@@ -312,6 +312,19 @@ pub fn run_process(args: Vec<OsString>, color: anstream::ColorChoice) -> u8 {
     code
 }
 
+/// What `--version` names: the release of the package holding the library
+/// (npm sets it at publish, after the binaries are built), else the crate's.
+fn release_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| {
+        let release = crate::config::std_lib::root()
+            .and_then(|root| crate::engine::reads::read_unrecorded(&root.join("package.json")).0)
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|json| json.get("version")?.as_str().map(str::to_owned));
+        release.unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_owned())
+    })
+}
+
 /// Runs one invocation without changing the process directory or exiting.
 /// Writers receive terminal style sequences; the host chooses colour policy.
 pub fn run<I, T, R, W, E>(args: I, cwd: &Path, input: R, mut stdout: W, mut stderr: E) -> u8
@@ -322,7 +335,10 @@ where
     W: Write + Send + 'static,
     E: Write,
 {
-    let cli = match Cli::try_parse_from(args) {
+    use clap::{CommandFactory, FromArgMatches};
+    let parsed = Cli::command().version(release_version()).try_get_matches_from(args)
+        .and_then(|matches| Cli::from_arg_matches(&matches));
+    let cli = match parsed {
         Ok(cli) => cli,
         Err(error) => {
             let writer: &mut dyn Write = if error.use_stderr() { &mut stderr } else { &mut stdout };
