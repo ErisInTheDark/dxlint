@@ -351,24 +351,23 @@ where
     }
     if let Some(Command::Map(args)) = &cli.command {
         if cli.lint.sources.is_some() || !cli.lint.paths.is_empty() || cli.lint.fix || cli.lint.fix_preview
-            || cli.lint.jobs.is_some() || cli.lint.stats || cli.lint.profile || cli.lint.no_cache || cli.lint.semantic_budget.is_some()
+            || cli.lint.jobs.is_some() || cli.lint.profile || cli.lint.semantic_budget.is_some()
             || cli.lint.format != Format::Human {
             let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
-            render::error(&mut output, "map accepts only --config, --protocol and file paths");
+            render::error(&mut output, "map accepts only --config, --protocol, --no-cache, --stats and file paths");
             return 2;
         }
-        {
-            let mut output = Output { cwd, stdout: &mut std::io::sink(), stderr: &mut stderr };
-            if let Err(code) = tool_view(&mut output, &cli.lint) { return code }
-        }
+        // Read beside the first config, as lint does.
+        let view = (workbench::active() && !cli.lint.no_workbench_view).then(|| workbench::start(cwd.to_path_buf()));
+        let options = map::Options { cache: !cli.lint.no_cache, stats: cli.lint.stats, view };
         // Serving, stdout carries only protocol messages.
         if args.paths.is_empty() {
             let mut no_output = std::io::sink();
             let mut output = Output { cwd, stdout: &mut no_output, stderr: &mut stderr };
-            return map::run(&mut output, args, &cli.config, &mut std::io::BufReader::new(input), &mut stdout);
+            return map::run(&mut output, args, &cli.config, options, &mut std::io::BufReader::new(input), &mut stdout);
         }
         let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
-        return map::run(&mut output, args, &cli.config, &mut std::io::BufReader::new(std::io::empty()), &mut std::io::sink());
+        return map::run(&mut output, args, &cli.config, options, &mut std::io::BufReader::new(std::io::empty()), &mut std::io::sink());
     }
     let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
     if matches!(&cli.command, Some(Command::Conformance)) {
@@ -522,14 +521,20 @@ fn load_tree_with(
     let (loaded, folded) = config::load_tree(path, nested, extra, &Disk);
     let load_time = started.elapsed();
     let lex_time = config::lexer::take_lexing_time();
+    build_project(output, loaded, root, purpose, load_time, lex_time).map(|project| (project, folded))
+}
+
+/// Builds a read config, printing its errors.
+fn build_project(output: &mut Output<'_>, loaded: config::Loaded, root: PathBuf, purpose: Purpose, load_time: std::time::Duration, lex_time: std::time::Duration) -> Result<Project, u8> {
+    let started = std::time::Instant::now();
     let built = build_for(loaded, root, purpose);
-    let build_time = started.elapsed() - load_time;
+    let build_time = started.elapsed();
     let config_ok = built.errors.is_empty();
     if !config_ok {
         render::config_errors(output, &built.errors, &built.sources);
     }
     match built.linter {
-        Some(linter) => Ok((Project { linter, symbols: built.symbols, config_ok, load_time, lex_time, build_time, build_phases: built.phases }, folded)),
+        Some(linter) => Ok(Project { linter, symbols: built.symbols, config_ok, load_time, lex_time, build_time, build_phases: built.phases }),
         None => Err(2),
     }
 }

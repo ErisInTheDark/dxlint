@@ -29,7 +29,7 @@ pub struct Problem {
     pub end: usize,
 }
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Mapped {
     pub text: String,
     /// In output order.

@@ -12,6 +12,10 @@
 //! Reads shared by many files (a tsconfig's globals, resolved member names)
 //! are stored once as groups, and every dep and group is checked at most
 //! once per run.
+//!
+//! `dxlint map` keeps its mappings in a section of its own ([`MappedCache`]):
+//! a file's mapping depends only on its text and the config, so it needs no
+//! reads. Each writer carries the other's section through unchanged.
 
 use std::collections::HashMap;
 use std::io;
@@ -20,6 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{Diagnostic, Edit, Fix, Linter, Suggestion};
+use super::transform::{Mapped, Piece, PieceKind, Problem};
 use crate::config::ast::Severity;
 use super::reads::{hash_bytes, Dep, Reads, Scan, ScanTest};
 
@@ -35,7 +40,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCF";
+const MAGIC: &[u8; 4] = b"ZLCG";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -489,13 +494,142 @@ impl Cache {
                 w.diag(d);
             }
         }
-        // Written aside and renamed over, so a reader never sees half a file.
-        let tmp = self.path.with_extension(format!("tmp{}", std::process::id()));
-        w.write_to(&tmp, self.key, &encode_runs(&self.commands.kept_runs()))?;
-        std::fs::rename(&tmp, &self.path).inspect_err(|_| {
-            let _ = std::fs::remove_file(&tmp);
-        })
+        // The newest mappings any writer saved.
+        let mapped = std::fs::read(&self.path).ok().and_then(|bytes| sections(&bytes).map(|s| s.mapped.to_vec())).unwrap_or_default();
+        let mut header = Vec::new();
+        w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), &mapped);
+        write_aside(&self.path, &header, &w.out)
     }
+}
+
+/// Written aside and renamed over, so a reader never sees half a file.
+fn write_aside(path: &Path, head: &[u8], body: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut file| { file.write_all(head)?; file.write_all(body) });
+    written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
+}
+
+/// A cache file's parts: command runs and mappings, which outlive its key,
+/// then lint's key and results.
+struct Sections<'a> {
+    runs: &'a [u8],
+    mapped: &'a [u8],
+    rest: &'a [u8],
+}
+
+fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
+    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
+    if r.take(4)? != MAGIC { return None }
+    let len = usize::try_from(r.u64()?).ok()?;
+    let runs = r.take(len)?;
+    let len = usize::try_from(r.u64()?).ok()?;
+    let mapped = r.take(len)?;
+    Some(Sections { runs, mapped, rest: &bytes[r.at..] })
+}
+
+/// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped
+/// and its mapping. Valid for one config and one dxlint, as lint's results.
+pub struct MappedCache {
+    path: PathBuf,
+    root: PathBuf,
+    key: u64,
+    saved: HashMap<String, (u64, Mapped)>,
+    fresh: HashMap<String, (u64, Mapped)>,
+}
+
+impl MappedCache {
+    /// The mappings saved beside the config at `root`, read as `fingerprint`
+    /// (the config's) and this dxlint.
+    pub fn open(root: &Path, fingerprint: u64) -> MappedCache {
+        let path = root.join(FILE_NAME);
+        let key = key(fingerprint);
+        let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key)).unwrap_or_default();
+        MappedCache { path, root: root.to_path_buf(), key, saved, fresh: HashMap::new() }
+    }
+
+    /// The saved mapping of `rel`, if `text` is what it mapped.
+    pub fn get(&self, rel: &str, text: &str) -> Option<Mapped> {
+        let content = hash_bytes(text.as_bytes());
+        let (saved, mapped) = self.fresh.get(rel).or_else(|| self.saved.get(rel))?;
+        (*saved == content).then(|| mapped.clone())
+    }
+
+    pub fn store(&mut self, rel: &str, text: &str, mapped: &Mapped) {
+        self.fresh.insert(rel.to_owned(), (hash_bytes(text.as_bytes()), mapped.clone()));
+    }
+
+    /// Writes this run's mappings over the newest saved ones, dropping files
+    /// that are gone; lint's section stays as the file has it.
+    pub fn save(self) -> io::Result<()> {
+        if self.fresh.is_empty() { return Ok(()) }
+        let bytes = std::fs::read(&self.path).ok();
+        let parts = bytes.as_deref().and_then(sections);
+        let mut entries = parts.as_ref().and_then(|parts| decode_mapped(parts.mapped, self.key)).unwrap_or_default();
+        entries.extend(self.fresh);
+        entries.retain(|rel, _| super::reads::is_file_unrecorded(&self.root.join(rel)));
+        let mapped = encode_mapped(self.key, &entries);
+        let (runs, rest) = match &parts {
+            Some(parts) => (parts.runs.to_vec(), parts.rest),
+            // No lint results: a key no run has.
+            None => (encode_runs(&[]), &[0u8; 8][..]),
+        };
+        let mut head = Vec::new();
+        Writer::sections(&mut head, &runs, &mapped);
+        write_aside(&self.path, &head, rest)
+    }
+}
+
+fn encode_mapped(key: u64, entries: &HashMap<String, (u64, Mapped)>) -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, text: &str) {
+        write_var(out, text.len() as u64);
+        out.extend_from_slice(text.as_bytes());
+    }
+    let mut out = key.to_le_bytes().to_vec();
+    write_var(&mut out, entries.len() as u64);
+    for (rel, (content, mapped)) in entries {
+        text(&mut out, rel);
+        out.extend_from_slice(&content.to_le_bytes());
+        text(&mut out, &mapped.text);
+        write_var(&mut out, mapped.pieces.len() as u64);
+        for piece in &mapped.pieces {
+            for at in [piece.output.start, piece.output.end, piece.source.start, piece.source.end] { write_var(&mut out, at as u64) }
+            out.push(PIECE_KINDS.iter().position(|kind| *kind == piece.kind).expect("piece kind") as u8);
+        }
+        write_var(&mut out, mapped.problems.len() as u64);
+        for problem in &mapped.problems {
+            text(&mut out, &problem.message);
+            write_var(&mut out, problem.start as u64);
+            write_var(&mut out, problem.end as u64);
+        }
+    }
+    out
+}
+
+const PIECE_KINDS: [PieceKind; 4] = [PieceKind::Kept, PieceKind::Copy, PieceKind::Mirror, PieceKind::Renamed];
+
+fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, (u64, Mapped)>> {
+    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
+    if r.u64()? != key { return None }
+    fn text(r: &mut Reader<'_>) -> Option<String> {
+        let len = usize::try_from(r.var()?).ok()?;
+        String::from_utf8(r.take(len)?.to_vec()).ok()
+    }
+    let at = |r: &mut Reader<'_>| usize::try_from(r.var()?).ok();
+    (0..r.var()?).map(|_| {
+        let rel = text(&mut r)?;
+        let content = r.u64()?;
+        let mapped_text = text(&mut r)?;
+        let pieces = (0..r.var()?).map(|_| Some(Piece {
+            output: at(&mut r)?..at(&mut r)?,
+            source: at(&mut r)?..at(&mut r)?,
+            kind: *PIECE_KINDS.get(usize::from(r.u8()?))?,
+        })).collect::<Option<Vec<_>>>()?;
+        let problems = (0..r.var()?).map(|_| Some(Problem { message: text(&mut r)?, start: at(&mut r)?, end: at(&mut r)? })).collect::<Option<Vec<_>>>()?;
+        Some((rel, (content, Mapped { text: mapped_text, pieces, problems })))
+    }).collect()
 }
 
 /// The rule state the cache belongs to.
@@ -703,22 +837,24 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
 }
 
 impl Writer {
-    /// The file: its header and strings in front of the body.
-    fn write_to(self, path: &Path, key: u64, runs: &[u8]) -> io::Result<()> {
-        use std::io::Write;
-        let mut header = Vec::with_capacity(64 * self.strings.len() + runs.len());
-        header.extend_from_slice(MAGIC);
-        header.extend_from_slice(&(runs.len() as u64).to_le_bytes());
-        header.extend_from_slice(runs);
+    /// What goes in front of the body: the sections that outlive the key,
+    /// then the key and strings.
+    fn header(&self, header: &mut Vec<u8>, key: u64, runs: &[u8], mapped: &[u8]) {
+        Writer::sections(header, runs, mapped);
         header.extend_from_slice(&key.to_le_bytes());
-        write_var(&mut header, self.strings.len() as u64);
+        write_var(header, self.strings.len() as u64);
         for s in &self.strings {
-            write_var(&mut header, s.len() as u64);
+            write_var(header, s.len() as u64);
             header.extend_from_slice(s.as_bytes());
         }
-        let mut file = std::fs::File::create(path)?;
-        file.write_all(&header)?;
-        file.write_all(&self.out)
+    }
+
+    fn sections(header: &mut Vec<u8>, runs: &[u8], mapped: &[u8]) {
+        header.extend_from_slice(MAGIC);
+        for section in [runs, mapped] {
+            header.extend_from_slice(&(section.len() as u64).to_le_bytes());
+            header.extend_from_slice(section);
+        }
     }
 
     /// What `write` writes, into `section` instead of the body.
@@ -998,10 +1134,7 @@ fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
 }
 
 fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
-    if r.take(4)? != MAGIC { return None }
-    let len = usize::try_from(r.u64()?).ok()?;
-    let mut r = Reader { bytes: r.take(len)?, at: 0, root: Path::new(""), strings: Vec::new() };
+    let mut r = Reader { bytes: sections(bytes)?.runs, at: 0, root: Path::new(""), strings: Vec::new() };
     fn text(r: &mut Reader<'_>) -> Option<String> {
         let len = usize::try_from(r.var()?).ok()?;
         String::from_utf8(r.take(len)?.to_vec()).ok()
@@ -1019,12 +1152,7 @@ fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
 }
 
 fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
-    let mut r = Reader { bytes, at: 0, root, strings: Vec::new() };
-    if r.take(4)? != MAGIC {
-        return None;
-    }
-    let runs = usize::try_from(r.u64()?).ok()?;
-    r.take(runs)?;
+    let mut r = Reader { bytes: sections(bytes)?.rest, at: 0, root, strings: Vec::new() };
     if r.u64()? != key {
         return None;
     }
@@ -1326,6 +1454,30 @@ mod tests {
         let saved = Cache::open(&linter);
         assert!(saved.lookup(&linter, "first", "first").is_some());
         assert!(saved.lookup(&linter, "second", "second").is_some());
+    }
+
+    #[test]
+    fn lint_and_map_saves_keep_each_others_results() {
+        let root = project("mapped");
+        std::fs::write(root.join("a.t"), "a").expect("input");
+        let linter = crate::engine::tests::linter_at(&root, "");
+        let mapping = Mapped {
+            text: "b".into(),
+            pieces: vec![Piece { output: 0..1, source: 0..1, kind: PieceKind::Mirror }],
+            problems: vec![Problem { message: "m".into(), start: 0, end: 1 }],
+        };
+        let mut mapped = MappedCache::open(&root, linter.fingerprint);
+        mapped.store("a.t", "a", &mapping);
+        mapped.save().expect("save");
+        let lint = Cache::open(&linter);
+        store(&lint, "first");
+        lint.save(true).expect("save");
+        assert_eq!(MappedCache::open(&root, linter.fingerprint).get("a.t", "a"), Some(mapping.clone()));
+        let mut again = MappedCache::open(&root, linter.fingerprint);
+        again.store("a.t", "changed", &mapping);
+        again.save().expect("save");
+        assert!(Cache::open(&linter).lookup(&linter, "first", "first").is_some());
+        assert_eq!(MappedCache::open(&root, linter.fingerprint).get("a.t", "a"), None);
     }
 
     #[test]

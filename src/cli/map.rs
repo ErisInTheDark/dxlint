@@ -8,15 +8,27 @@
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use super::{load_tree_with, ConfigArg, Output, Project};
+use super::{build_project, ConfigArg, Output, Project};
 use crate::config::{self, source::{normalize_path, Disk}};
+use crate::engine::cache::MappedCache;
 use crate::engine::Purpose;
 use crate::engine::transform::Mapped;
 use crate::expr::Value;
 use crate::lsp::transport;
+
+/// How `dxlint map` runs, from the command line.
+pub struct Options {
+    /// Keep mappings in `.dxcache` (`--no-cache` turns it off).
+    pub cache: bool,
+    /// `--stats`: where the time went, on stderr at exit.
+    pub stats: bool,
+    /// The Workbench arc view, being read.
+    pub view: Option<std::thread::JoinHandle<Result<super::workbench::View, String>>>,
+}
 
 const PROTOCOL_VERSION: u64 = 1;
 
@@ -30,30 +42,78 @@ pub struct MapArgs {
     pub protocol: Option<String>,
 }
 
-/// Loads configs as files ask for them, and maps files with them.
+/// Reads configs as files ask for them, builds one only when a file's
+/// mapping isn't kept in its `.dxcache`, and maps files with them.
 struct Server {
     cwd: PathBuf,
     /// `--config`: one config for every path.
     config: Option<PathBuf>,
-    projects: HashMap<PathBuf, Loaded>,
+    cache: bool,
+    configs: HashMap<PathBuf, Config>,
+    stats: Option<Stats>,
 }
 
-/// A config as it was loaded, and the files it was loaded from.
-struct Loaded {
-    /// `None` when it did not load or has errors (a partial config would
-    /// pass text through unmapped).
-    project: Option<Project>,
-    /// Each config file's hash at load: one server outlives edits to them.
+#[derive(Default)]
+struct Stats {
+    view: Duration,
+    reads: (usize, Duration),
+    builds: (usize, Duration),
+    files: usize,
+    hits: usize,
+    mapping: Duration,
+}
+
+/// A config as read, built when a file first needs it.
+struct Config {
+    root: PathBuf,
+    /// Each config file's hash when read: one server outlives edits to them.
     sources: Vec<(PathBuf, u64)>,
+    state: State,
+    cache: Option<MappedCache>,
 }
 
-impl Loaded {
+enum State {
+    Read(config::Loaded),
+    Built(Project),
+    /// It has errors, printed when it was built: a partial config would pass
+    /// text through unmapped.
+    Failed,
+}
+
+impl Config {
     fn current(&self) -> bool {
         self.sources.iter().all(|(path, hash)| crate::engine::reads::read_unrecorded(path).1 == *hash)
+    }
+
+    /// `path` as its cache entry names it.
+    fn rel(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+    }
+
+    fn project(&mut self, cwd: &Path, stats: &mut Option<Stats>) -> Result<&Project, String> {
+        if matches!(self.state, State::Read(_)) {
+            let State::Read(loaded) = std::mem::replace(&mut self.state, State::Failed) else { unreachable!() };
+            let started = Instant::now();
+            let (mut stdout, mut stderr) = (std::io::sink(), std::io::stderr());
+            let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
+            let built = build_project(&mut output, loaded, self.root.clone(), Purpose::Map, Duration::ZERO, Duration::ZERO);
+            if let Some(stats) = stats { stats.builds.0 += 1; stats.builds.1 += started.elapsed() }
+            if let Ok(project) = built.and_then(|project| if project.config_ok { Ok(project) } else { Err(2) }) {
+                self.state = State::Built(project);
+            }
+        }
+        match &self.state {
+            State::Built(project) => Ok(project),
+            _ => Err(format!("the `.dx` config in {} does not load", self.root.display())),
+        }
     }
 }
 
 impl Server {
+    fn new(cwd: PathBuf, config: Option<PathBuf>, options: &Options) -> Server {
+        Server { cwd, config, cache: options.cache, configs: HashMap::new(), stats: options.stats.then(Stats::default) }
+    }
+
     /// The config `path` (a file or directory) falls under.
     fn config_of(&self, path: &Path) -> Option<PathBuf> {
         if let Some(config) = &self.config { return Some(config.clone()) }
@@ -62,29 +122,101 @@ impl Server {
         config::find(directory)
     }
 
-    fn project(&mut self, path: &Path) -> Result<&Project, String> {
+    /// The config `path` falls under, by its key in [`Self::configs`]; read
+    /// again when one of its files changed.
+    fn config(&mut self, path: &Path) -> Result<PathBuf, String> {
         let config = self.config_of(path).ok_or_else(|| format!("no `.dx` config for {}", path.display()))?;
-        if self.projects.get(&config).is_some_and(|loaded| !loaded.current()) {
-            self.projects.remove(&config);
+        if self.configs.get(&config).is_some_and(|read| !read.current()) {
+            self.configs.remove(&config);
         }
-        let explicit = self.config.is_some();
-        let cwd = self.cwd.clone();
-        self.projects.entry(config.clone()).or_insert_with(|| {
-            let (path, between) = if explicit { (config.clone(), Vec::new()) } else { config::loader(&config, &Disk) };
-            let (mut stdout, mut stderr) = (std::io::sink(), std::io::stderr());
-            let mut output = Output { cwd: &cwd, stdout: &mut stdout, stderr: &mut stderr };
-            let project = load_tree_with(&mut output, &path, |_| between, None, Purpose::Map).ok().map(|(project, _)| project);
-            let sources = project.iter().flat_map(|project| project.linter.sources.files())
-                .filter_map(|(_, file)| file.path.clone())
-                .map(|path| { let hash = crate::engine::reads::read_unrecorded(&path).1; (path, hash) })
-                .collect();
-            Loaded { project: project.filter(|project| project.config_ok), sources }
-        }).project.as_ref().ok_or_else(|| format!("the `.dx` config for {} does not load", path.display()))
+        if !self.configs.contains_key(&config) {
+            let read = self.read(&config);
+            self.configs.insert(config.clone(), read);
+        }
+        Ok(config)
+    }
+
+    fn read(&mut self, config: &Path) -> Config {
+        let started = Instant::now();
+        let (path, between) = if self.config.is_some() { (config.to_path_buf(), Vec::new()) } else { config::loader(config, &Disk) };
+        let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
+        let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
+            .map(|path| { let hash = crate::engine::reads::read_unrecorded(&path).1; (path, hash) })
+            .collect();
+        let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint));
+        let mut read = Config { root, sources, cache, state: State::Read(loaded) };
+        // Errors in reading it show at once, as building prints them.
+        if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
+            let _ = read.project(&self.cwd, &mut None);
+        }
+        if let Some(stats) = &mut self.stats { stats.reads.0 += 1; stats.reads.1 += started.elapsed() }
+        read
+    }
+
+    fn project(&mut self, path: &Path) -> Result<&Project, String> {
+        let key = self.config(path)?;
+        let Server { cwd, configs, stats, .. } = self;
+        configs.get_mut(&key).expect("read config").project(cwd, stats)
+    }
+
+    /// Whether `path` has no config, or one that failed to build.
+    fn config_failed(&self, path: &Path) -> bool {
+        self.config_of(path).is_none_or(|config| self.configs.get(&config).is_some_and(|config| matches!(config.state, State::Failed)))
     }
 
     fn mapped(&mut self, path: &str, text: &str) -> Result<Mapped, String> {
         let path = normalize_path(&self.cwd.join(path));
-        Ok(self.project(&path)?.linter.mapped(&path, text))
+        let started = Instant::now();
+        let mapped = self.config(&path).and_then(|key| {
+            let Server { cwd, configs, stats, .. } = self;
+            let config = configs.get_mut(&key).expect("read config");
+            let rel = config.rel(&path);
+            if let Some(hit) = config.cache.as_ref().and_then(|cache| cache.get(&rel, text)) {
+                if let Some(stats) = stats { stats.hits += 1 }
+                return Ok(hit);
+            }
+            let mapped = config.project(cwd, stats)?.linter.mapped(&path, text);
+            if let Some(cache) = &mut config.cache { cache.store(&rel, text, &mapped) }
+            Ok(mapped)
+        });
+        if let Some(stats) = &mut self.stats { stats.files += 1; stats.mapping += started.elapsed() }
+        mapped
+    }
+
+    /// Reads the view while reading the config the server will most likely
+    /// need first, then reads again what another thread holds.
+    fn apply_view(&mut self, view: std::thread::JoinHandle<Result<super::workbench::View, String>>) -> Result<(), String> {
+        if let Some(config) = self.config_of(&self.cwd.clone()) { let _ = self.config(&config); }
+        let started = Instant::now();
+        let view = view.join().unwrap_or_else(|_| Err("reading it panicked".into()))?;
+        super::workbench::apply(&view);
+        if let Some(stats) = &mut self.stats { stats.view = started.elapsed() }
+        self.configs.retain(|_, config| !config.sources.iter().any(|(path, _)| super::workbench::holds(path)));
+        Ok(())
+    }
+}
+
+impl Drop for Config {
+    /// Keeps the mappings made with it, also when a newer read replaces it.
+    fn drop(&mut self) {
+        if let Some(Err(error)) = self.cache.take().map(MappedCache::save) {
+            eprintln!("note: mappings not kept in {}: {error}", self.root.display());
+        }
+    }
+}
+
+impl Drop for Server {
+    /// Says where the time went.
+    fn drop(&mut self) {
+        self.configs.clear();
+        if let Some(stats) = &self.stats {
+            let ms = |time: Duration| time.as_secs_f64() * 1000.0;
+            eprintln!(
+                "dxlint map: view {:.0} ms, {} config reads {:.0} ms, {} builds {:.0} ms, {} files {:.0} ms ({} from cache)",
+                ms(stats.view), stats.reads.0, ms(stats.reads.1), stats.builds.0, ms(stats.builds.1), stats.files, ms(stats.mapping), stats.hits,
+            );
+        }
     }
 }
 
@@ -96,8 +228,9 @@ impl crate::expr::protocol::Host for Server {
     /// Reads the config afresh: a tool asks when a project (re)opens.
     fn config_identity(&mut self, path: &str) -> Result<Value<'static>, String> {
         let Some(config) = self.config_of(Path::new(path)) else { return Ok(Value::from("no config")) };
-        self.projects.remove(&config);
-        Ok(Value::from(format!("{:x}", self.project(Path::new(path))?.linter.fingerprint)))
+        self.configs.remove(&config);
+        let project = self.project(Path::new(path))?;
+        Ok(Value::from(format!("{:x}", project.linter.fingerprint)))
     }
 
     fn config_files(&mut self, path: &str) -> Result<Value<'static>, String> {
@@ -126,8 +259,8 @@ fn mapped_value(mapped: &Mapped) -> Value<'static> {
     ])
 }
 
-pub(super) fn run(output: &mut Output<'_>, args: &MapArgs, config: &ConfigArg, input: &mut impl BufRead, out: &mut impl Write) -> u8 {
-    let code = map(output, args, config, input, out);
+pub(super) fn run(output: &mut Output<'_>, args: &MapArgs, config: &ConfigArg, options: Options, input: &mut impl BufRead, out: &mut impl Write) -> u8 {
+    let code = map(output, args, config, options, input, out);
     // `DXLINT_HEAP_STATS`: what a long-lived mapper held.
     if let Some(summary) = crate::alloc::heap::summary() {
         output.err(format_args!("dxlint map: {summary}"));
@@ -135,12 +268,17 @@ pub(super) fn run(output: &mut Output<'_>, args: &MapArgs, config: &ConfigArg, i
     code
 }
 
-fn map(output: &mut Output<'_>, args: &MapArgs, config: &ConfigArg, input: &mut impl BufRead, out: &mut impl Write) -> u8 {
-    let mut server = Server {
-        cwd: output.cwd.to_path_buf(),
-        config: config.config.as_ref().map(|path| normalize_path(&output.cwd.join(path))),
-        projects: HashMap::new(),
-    };
+fn map(output: &mut Output<'_>, args: &MapArgs, config: &ConfigArg, mut options: Options, input: &mut impl BufRead, out: &mut impl Write) -> u8 {
+    let config = config.config.as_ref().map(|path| normalize_path(&output.cwd.join(path)));
+    let mut server = Server::new(output.cwd.to_path_buf(), config, &options);
+    // A mapper answering from other threads' unfinished files would mislead
+    // its caller: one that can't read the view stops (exit 2).
+    if let Some(view) = options.view.take() {
+        if let Err(error) = server.apply_view(view) {
+            super::render::error(output, &format!("workbench view not applied ({error})"));
+            return 2;
+        }
+    }
     if !args.paths.is_empty() {
         return preview(output, &mut server, &args.paths);
     }
@@ -241,11 +379,6 @@ fn declared(output: &mut Output<'_>, spec: &str) -> Result<Declared, u8> {
 fn preview(output: &mut Output<'_>, server: &mut Server, paths: &[PathBuf]) -> u8 {
     let mut code = 0;
     for path in paths {
-        if let Err(error) = server.project(path) {
-            output.err(format_args!("{}: {error}", path.display()));
-            code = 2;
-            continue;
-        }
         // As the Workbench view has it, when one is applied.
         let text = match crate::engine::reads::read_unrecorded(&normalize_path(&output.cwd.join(path))).0 {
             Some(text) => text.to_string(),
@@ -259,7 +392,7 @@ fn preview(output: &mut Output<'_>, server: &mut Server, paths: &[PathBuf]) -> u
             Ok(mapped) => mapped,
             Err(error) => {
                 output.err(format_args!("{}: {error}", path.display()));
-                code = code.max(1);
+                code = code.max(if server.config_failed(path) { 2 } else { 1 });
                 continue;
             }
         };
@@ -332,9 +465,14 @@ mod tests {
         for request in requests { transport::write(&mut input, request).unwrap() }
         let (mut stdout, mut stderr, mut replies) = (Vec::new(), Vec::new(), Vec::new());
         let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
-        run(&mut output, args, &ConfigArg { config: None }, &mut std::io::BufReader::new(&input[..]), &mut replies);
+        let options = Options { cache: false, stats: false, view: None };
+        run(&mut output, args, &ConfigArg { config: None }, options, &mut std::io::BufReader::new(&input[..]), &mut replies);
         let mut reader = std::io::BufReader::new(&replies[..]);
         std::iter::from_fn(|| transport::read(&mut reader).unwrap()).collect()
+    }
+
+    fn server(dir: &Path, config: Option<PathBuf>, cache: bool) -> Server {
+        Server::new(dir.to_path_buf(), config, &Options { cache, stats: false, view: None })
     }
 
     fn request(id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {
@@ -406,7 +544,7 @@ mod tests {
         let dir = dir("explicit", "import .ts\n", TEXT);
         let other = dir.join("other.dx");
         std::fs::write(&other, CONFIG).unwrap();
-        let mut server = Server { cwd: dir.clone(), config: Some(other), projects: HashMap::new() };
+        let mut server = server(&dir, Some(other), false);
         let mapped = server.mapped(&dir.join("a.wts").to_string_lossy(), TEXT).unwrap();
         assert!(mapped.text.contains("get x ()"), "{}", mapped.text);
         std::fs::remove_dir_all(dir).ok();
@@ -419,7 +557,7 @@ mod tests {
         let config = format!("{CONFIG}in ts_class_property rule shout warn \"x\" {{ }}\nrule es-no-var\n");
         let dir = dir("transforms-only", &config, TEXT);
         let file = dir.join("a.wts");
-        let mut server = Server { cwd: dir.clone(), config: None, projects: HashMap::new() };
+        let mut server = server(&dir, None, false);
         let mapped = server.mapped(&file.to_string_lossy(), TEXT).unwrap();
         let full = crate::engine::build(crate::config::load_text(".dx", &config, &Disk), dir.clone()).linter.expect("compiled");
         assert_eq!(mapped.text, full.mapped(&file, TEXT).text);
@@ -436,10 +574,31 @@ mod tests {
     fn an_edited_config_maps_with_its_new_text() {
         let dir = dir("edited", "import .ts\nlang js \"*.ts\" \"*.wts\"\n", TEXT);
         let file = dir.join("a.wts").to_string_lossy().into_owned();
-        let mut server = Server { cwd: dir.clone(), config: None, projects: HashMap::new() };
+        let mut server = server(&dir, None, false);
         assert_eq!(server.mapped(&file, TEXT).unwrap().text, TEXT);
         std::fs::write(dir.join(".dx"), CONFIG).unwrap();
         assert!(server.mapped(&file, TEXT).unwrap().text.contains("get x ()"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// Mappings kept in `.dxcache` answer a later mapper without building
+    /// its config; a changed file or config maps afresh.
+    #[test]
+    fn a_later_mapper_answers_from_the_cache() {
+        let dir = dir("cached", CONFIG, TEXT);
+        let file = dir.join("a.wts").to_string_lossy().into_owned();
+        let built = |server: &Server| server.configs.values().all(|config| matches!(config.state, State::Built(_)));
+        let expected = server(&dir, None, true).mapped(&file, TEXT).unwrap();
+        let mut later = server(&dir, None, true);
+        assert_eq!(later.mapped(&file, TEXT).unwrap(), expected);
+        assert!(!built(&later));
+        assert!(later.mapped(&file, "class B {\n\tstate y = 2;\n}\n").unwrap().text.contains("get y ()"));
+        assert!(built(&later));
+        drop(later);
+        std::fs::write(dir.join(".dx"), format!("{CONFIG}rule es-no-var\n")).unwrap();
+        let mut edited = server(&dir, None, true);
+        assert_eq!(edited.mapped(&file, TEXT).unwrap(), expected);
+        assert!(built(&edited));
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -447,7 +606,7 @@ mod tests {
     #[test]
     fn a_config_with_errors_fails_the_mapping() {
         let dir = dir("broken", "import ../missing/mod.dx\n", TEXT);
-        let mut server = Server { cwd: dir.clone(), config: None, projects: HashMap::new() };
+        let mut server = server(&dir, None, false);
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut output = Output { cwd: &dir, stdout: &mut stdout, stderr: &mut stderr };
         assert_eq!(preview(&mut output, &mut server, &[dir.join("a.wts")]), 2);
