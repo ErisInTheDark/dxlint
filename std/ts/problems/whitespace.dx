@@ -6,10 +6,18 @@ define {
 # starting the file is not one.
 group problem_template ts_template, ts_template_type
 in ts_program layer text match problem_irregular_ws /[\u{000B}\u{000C}\u{0085}\u{00A0}\u{1680}\u{180E}\u{2000}-\u{200B}\u{202F}\u{205F}\u{3000}\u{FEFF}]+|[\u{2028}\u{2029}]/
-in problem_irregular_ws let irregular_whitespace_checked { value overlapping(ts_string); count } == 0
 in problem_irregular_ws rule es-no-irregular-whitespace {
+  option skipStrings boolean = true "allow inside string literals"
+  option skipComments boolean = false "allow inside comments"
+  option skipRegExps boolean = false "allow inside regular expression literals"
+  option skipTemplates boolean = false "allow inside template literal text"
+  option skipJSXText boolean = false "allow inside JSX text"
   when !(offset == 0 && text == "\u{FEFF}")
-  when irregular_whitespace_checked
+  when !(skipStrings && { value overlapping(ts_string); count } > 0)
+  when !(skipComments && { value overlapping(ts_comment); count } > 0)
+  when !(skipRegExps && { value overlapping(ts_regex); count } > 0)
+  when !(skipJSXText && { value overlapping(ts_jsx_text); count } > 0)
+  when !(skipTemplates && { value overlapping(problem_template); any (template) any(template.quasi.node, quasi => quasi.offset <= offset && end_offset <= quasi.end_offset) })
   warn "Irregular whitespace not allowed."
 }
 

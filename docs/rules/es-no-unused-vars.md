@@ -43,8 +43,9 @@ Options belong to the variants listed below.
 
 | Option | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `ignorePattern` | `regex` | `""` | Allow matching names to be unused; on variables, parameters, caught errors, and array elements. |
-| `reportUsedIgnorePattern` | `boolean` | `false` | Report ignored names that are actually used; on the same four variants. |
+| `ignorePattern` | `regex` | `""` | Allow matching names to be unused; on variables, parameters and caught errors. |
+| `arrayIgnorePattern` | `regex` | `""` | Allow matching elements of array destructuring (`[a, b]`) to be unused, checked before `ignorePattern`; on the same three variants. |
+| `reportUsedIgnorePattern` | `boolean` | `false` | Report ignored names that are actually used; on the same three variants. |
 | `enableAutofixRemoval` | `{ imports?: boolean }` | `{ imports: null }` | On `:variables`, set `imports` to `true` to remove unused import bindings automatically. |
 | `mode` | `"all"` or `"after-used"` | `"after-used"` | On `:parameters`, check all parameters or only those after the last used positional parameter. |
 | `vars` | `"all"` or `"local"` | `"all"` | On `:globals`, skip declared script globals when set to `"local"`. |
@@ -66,17 +67,16 @@ Removing a whole import can remove its module's side effects. Enable import remo
 | Variant | Checks |
 | --- | --- |
 | `es-no-unused-vars:variables` | Variable, function, type, and import bindings. |
-| `es-no-unused-vars:parameters` | Function parameters. |
+| `es-no-unused-vars:parameters` | Function parameters, including names destructured from them. |
 | `es-no-unused-vars:caught-errors` | Catch bindings. |
-| `es-no-unused-vars:array-elements` | Names introduced by array destructuring. |
 | `es-no-unused-vars:globals` | Unused names declared by `/* global ... */` comments. |
 
-`rule es-no-unused-vars` turns on every variant; `rule es-no-unused-vars:caught-errors off` turns one off.
+`rule es-no-unused-vars` turns on every variant; `rule es-no-unused-vars:caught-errors off` turns one off. A destructured name belongs to the variant of what declares it: `key` in `([key, value]) => value` is a parameter.
 
 ## Differences from upstream
 
 - The TypeScript upstream rule extends ESLint's core rule. dxlint uses variants instead of one shared option object.
-- Upstream `varsIgnorePattern`, `argsIgnorePattern`, `caughtErrorsIgnorePattern`, and `destructuredArrayIgnorePattern` become `ignorePattern` on the corresponding variant. `args` becomes parameter `mode`; disable the parameter or caught-error variant to skip that category.
+- Upstream `varsIgnorePattern`, `argsIgnorePattern` and `caughtErrorsIgnorePattern` become `ignorePattern` on the corresponding variant, and `destructuredArrayIgnorePattern` becomes `arrayIgnorePattern` on each. `args` becomes parameter `mode` (`"none"`: turn `:parameters` off); disable the caught-error variant to skip that category.
 - Upstream's `vars: "local"` is not a family-wide option here: `vars` belongs to `:globals`. There are no direct `ignoreRestSiblings`, `ignoreUsingDeclarations`, or `ignoreClassWithStaticInitBlock` options.
 - dxlint does not run ESLint plugins or their `markVariableAsUsed` hooks. Nine corpus cases depend on those hooks.
 - JSX factory imports can be counted differently depending on the configured JSX environment; one corpus case differs.

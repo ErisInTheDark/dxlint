@@ -46,6 +46,14 @@ rule es-max-statements-per-line {
 
 ## Differences from upstream
 
-- The upstream `ignoredNodes` option is not exposed.
+- The upstream `ignoredNodes` option names ESTree node types, so it is written as `.dx` lines dropping statement kinds from the count:
+
+```dx
+# ignoredNodes: ["BreakStatement", "ReturnStatement"]
+drop group max_statements_counted ts_break
+drop group max_statements_counted ts_return
+# ExportNamedDeclaration only (every export kind: drop ts_export)
+override in ts_export let max_statements_counted_here kind == "default" || operator == "*"
+```
 
 Adapted from the [ESLint Stylistic](https://eslint.style/rules/max-statements-per-line) documentation (MIT).

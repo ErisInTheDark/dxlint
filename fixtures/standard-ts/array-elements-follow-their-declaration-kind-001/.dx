@@ -1,4 +1,4 @@
 import .ts
 rule es-no-unused-vars
 rule es-no-unused-vars:variables { set ignorePattern "^_" }
-rule es-no-unused-vars:array-elements { set ignorePattern "" }
+rule es-no-unused-vars:parameters { set arrayIgnorePattern "^_skip" }

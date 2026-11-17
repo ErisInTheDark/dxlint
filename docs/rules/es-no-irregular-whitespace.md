@@ -1,6 +1,6 @@
 # es-no-irregular-whitespace
 
-Reports unusual whitespace characters that are easy to overlook or confuse with ordinary spaces. String literals and a leading byte-order mark are excluded.
+Reports unusual whitespace characters that are easy to overlook or confuse with ordinary spaces. String literals (unless `skipStrings` is off) and a leading byte-order mark are excluded.
 
 | | |
 | --- | --- |
@@ -33,9 +33,25 @@ Correct:
 const value = 1;
 ```
 
+## Options
+
+| Option | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `skipStrings` | `boolean` | `true` | Allow irregular whitespace inside string literals. |
+| `skipComments` | `boolean` | `false` | Allow it inside comments. |
+| `skipRegExps` | `boolean` | `false` | Allow it inside regular expression literals. |
+| `skipTemplates` | `boolean` | `false` | Allow it inside template literal text. |
+| `skipJSXText` | `boolean` | `false` | Allow it inside JSX text. |
+
+```dx
+rule es-no-irregular-whitespace {
+  set skipComments true
+  set skipRegExps true
+}
+```
+
 ## Differences from upstream
 
-- The `skipStrings`, `skipComments`, `skipRegExps`, `skipTemplates`, and `skipJSXText` options are not exposed. Strings are always skipped; comments, regex literals, templates, and JSX text are checked.
 - A consecutive run of irregular spaces is reported together.
 
 Adapted from the [ESLint](https://eslint.org/docs/latest/rules/no-irregular-whitespace) documentation (MIT).

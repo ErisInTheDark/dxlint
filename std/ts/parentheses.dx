@@ -204,6 +204,7 @@ fn structure_parens_replacement(source, pairs) = {
 }
 
 in structure_parens rule es-no-extra-parens {
+  default option mode ("all" | "functions") = "all" "`functions`: only parentheses around function expressions"
   option conditionalAssign boolean = true "enforce assignments in conditions"
   option ternaryOperandBinaryExpressions boolean = true "enforce binary ternary operands"
   option nestedBinaryExpressions boolean = true "enforce nested binary operands"
@@ -217,6 +218,7 @@ in structure_parens rule es-no-extra-parens {
   let inner structure_parens_inner
   when inner != null && inner not structure_parens
   when no_extra_parens_checked && inner is no_extra_parens_inner
+  when mode == "all" || inner is (ts_function, ts_arrow, structure_assertion)
   let outer structure_parens_outer
   let owner outer.parent.node
   when owner != null && outer not ts_node.type_argument

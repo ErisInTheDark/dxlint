@@ -1,3 +1,5 @@
 import .ts
-override in problem_irregular_ws let irregular_whitespace_checked { value overlapping(ts_jsx_text); count } == 0
-rule es-no-irregular-whitespace
+rule es-no-irregular-whitespace {
+  set skipStrings false
+  set skipJSXText true
+}
