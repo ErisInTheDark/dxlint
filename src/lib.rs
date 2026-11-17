@@ -51,6 +51,54 @@ pub fn no_error_dialogs() {
 #[cfg(not(windows))]
 pub fn no_error_dialogs() {}
 
+/// The variable a launcher (the npm `dxlint` command) names itself in.
+const LAUNCHER_PID: &str = "DXLINT_PARENT_PID";
+
+/// Ends the process when its launcher ends: killing a process leaves its
+/// children running (always on Windows), and a killed launcher can't stop
+/// this one itself. The variable is taken out of the environment so
+/// processes this one starts don't watch the launcher too. Call while the
+/// process is still single-threaded.
+pub fn exit_with_launcher() {
+    let Some(pid) = std::env::var(LAUNCHER_PID).ok().and_then(|pid| pid.parse::<u32>().ok()) else { return };
+    std::env::remove_var(LAUNCHER_PID);
+    let _ = std::thread::Builder::new().name("launcher".into()).spawn(move || {
+        if launcher_ended(pid) { std::process::exit(2) }
+    });
+}
+
+/// Waits until process `pid` ends; false when it can't be watched.
+#[cfg(windows)]
+fn launcher_ended(pid: u32) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = u32::MAX;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    extern "system" {
+        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    // SAFETY: waits on and closes only the handle opened here.
+    unsafe {
+        let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+        if handle.is_null() {
+            // No such process: it ended before we looked.
+            return std::io::Error::last_os_error().raw_os_error() == Some(ERROR_INVALID_PARAMETER);
+        }
+        WaitForSingleObject(handle, INFINITE);
+        CloseHandle(handle);
+    }
+    true
+}
+
+#[cfg(not(windows))]
+fn launcher_ended(pid: u32) -> bool {
+    while std::os::unix::process::parent_id() == pid {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    true
+}
+
 /// Test binaries have no `main` of ours: the C runtime calls this before the
 /// test harness starts.
 #[cfg(all(test, windows))]

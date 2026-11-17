@@ -1,20 +1,41 @@
 #!/usr/bin/env node
 // Runs the dxlint binary for this platform. It finds its library (std/,
 // rules/) in the nearest directory above it that holds both: this package.
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const os = require("node:os");
 const path = require("node:path");
 
 const binary = path.join(__dirname, `dxlint-${process.platform}-${process.arch}${process.platform === "win32" ? ".exe" : ""}`);
-const result = spawnSync(binary, process.argv.slice(2), { stdio: "inherit", windowsHide: true });
-if (result.error) {
-  process.stderr.write(result.error.code === "ENOENT"
+// Killing a process leaves its children running (always on Windows): the
+// binary exits when this launcher does, and this launcher when its own
+// parent is gone.
+const child = spawn(binary, process.argv.slice(2), {
+  stdio: "inherit",
+  windowsHide: true,
+  env: { ...process.env, DXLINT_PARENT_PID: String(process.pid) },
+});
+const orphaned = setInterval(() => {
+  try {
+    process.kill(process.ppid, 0);
+  } catch (error) {
+    if (error.code !== "ESRCH") return;
+    child.kill();
+    process.exit(2);
+  }
+}, 1000);
+orphaned.unref();
+// Signals meant for the command reach the binary; its exit decides ours.
+for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, () => child.kill(signal));
+child.on("error", error => {
+  process.stderr.write(error.code === "ENOENT"
     ? `dxlint: no binary for ${process.platform}-${process.arch} (expected ${binary})\n`
-    : `dxlint: ${result.error.message}\n`);
+    : `dxlint: ${error.message}\n`);
   process.exit(2);
-}
-if (result.signal) {
-  process.stderr.write(`dxlint: ${binary} was killed by ${result.signal}\n`);
-  process.exit(128 + (os.constants.signals[result.signal] ?? 0));
-}
-process.exit(result.status);
+});
+child.on("exit", (status, signal) => {
+  if (signal) {
+    process.stderr.write(`dxlint: ${binary} was killed by ${signal}\n`);
+    process.exit(128 + (os.constants.signals[signal] ?? 0));
+  }
+  process.exit(status);
+});
