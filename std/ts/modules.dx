@@ -48,16 +48,17 @@ import .ts/comments
     star_excludes ["default", "="]
     search order
     globals {
-      # TypeScript 7 ships them in its platform package instead.
+      # TypeScript 7 ships them in its platform package instead, found from
+      # the real `typescript` folder (`..` leaves where a link leads: pnpm).
       libraries [
         "{{package_dir}}/typescript/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-win32-x64/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-win32-arm64/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-linux-x64/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-linux-arm64/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-linux-arm/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-darwin-x64/lib/lib.{{name:lower}}.d.ts",
-        "{{package_dir}}/@typescript/typescript-darwin-arm64/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-win32-x64/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-win32-arm64/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-linux-x64/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-linux-arm64/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-linux-arm/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-darwin-x64/lib/lib.{{name:lower}}.d.ts",
+        "{{package_dir}}/typescript/../@typescript/typescript-darwin-arm64/lib/lib.{{name:lower}}.d.ts",
       ]
       # `/// <reference lib="x" />` asks for `lib:x`, wherever the release keeps it.
       library_prefix "lib:"

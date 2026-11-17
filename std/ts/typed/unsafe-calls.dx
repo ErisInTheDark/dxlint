@@ -55,6 +55,8 @@ fn unsafe_call_this_kind(n) = {
 }
 
 in ts_call.callee rule es-no-unsafe-call {
+  # `import x = require("m")` names a module; it calls nothing.
+  when parent not ts_import_equals.value
   let unsafe_kind unsafe_call_value_kind(node, false)
   when unsafe_kind != null
   warn if unsafe_kind == "error" then if unsafe_call_this_kind(node) == "error" then "Unsafe call of a `this` type that could not be resolved." else "Unsafe call of a type that could not be resolved." else "Unsafe call of {if unsafe_kind == 'function' then 'a `Function`' else 'an `any`'} typed value."

@@ -644,6 +644,12 @@ impl Resolved {
         }).get(&owner).copied()
     }
 
+    /// The later declarations merged into `first` (the first of merged
+    /// declarations), in document order.
+    pub fn merged_into(&self, first: u32) -> &[u32] {
+        self.merged_later.get(&first).map_or(&[], Vec::as_slice)
+    }
+
     /// The declaration of `classes` that `node` (a use or a declaration)
     /// stands for: among merged declarations (`interface X` + `namespace
     /// X`), the first that declares one of them, else the first.

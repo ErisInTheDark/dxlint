@@ -228,7 +228,13 @@ impl<'a> Queries<'a> {
                     if key == "*" {
                         targets.push(Target::Scope(scope));
                     } else {
-                        targets.extend(self.ask(scope, &key, self.asks(*asks, class))?);
+                        let found = self.ask(scope, &key, self.asks(*asks, class))?;
+                        // A module that assigns nothing as a whole is its
+                        // namespace when imported whole (`import x = require("m")`).
+                        if found.is_empty() && key == ASSIGNED && !self.assigns(scope)? {
+                            targets.push(Target::Scope(scope));
+                        }
+                        targets.extend(found);
                     }
                 }
                 if at == owner { break }
@@ -454,6 +460,10 @@ impl<'a> Queries<'a> {
         Ok(targets)
     }
 
+    fn assigns(&self, scope: ScopeRef) -> Result<bool, ()> {
+        Ok(self.export_names(scope).known().ok_or(())?.iter().any(|name| &**name == ASSIGNED))
+    }
+
     /// A name a module doesn't export, read from what it assigns (`export =
     /// Outer` exports `Outer`'s members too): the members of the assigned
     /// declarations' own publication scopes.
@@ -467,7 +477,11 @@ impl<'a> Queries<'a> {
         let mut targets = Vec::new();
         for target in assigned {
             let Target::Node(node) = target else { continue };
-            if self.owned_members(node, name, classes, &mut targets)? { continue }
+            let mut owned = false;
+            for merged in self.merged_declarations(node)? {
+                owned |= self.owned_members(merged, name, classes, &mut targets)?;
+            }
+            if owned { continue }
             // A qualified target (`export = Outer.Public`) is no declared
             // name: read the declarations it defines.
             let leaf = Leaf { target, frame: FrameId::ROOT };
@@ -478,6 +492,15 @@ impl<'a> Queries<'a> {
             }
         }
         Ok(targets)
+    }
+
+    /// Declaration name `node` and every declaration merged with it (`class
+    /// X` + `namespace X`).
+    fn merged_declarations(&self, node: NodeRef) -> Result<Vec<NodeRef>, ()> {
+        let names = self.semantic.world.names(node.file).ok_or(())?;
+        let first = names.merged.get(&node.node).copied().unwrap_or(node.node);
+        Ok(std::iter::once(first).chain(names.merged_into(first).iter().copied())
+            .map(|name| NodeRef { file: node.file, node: name }).collect())
     }
 
     /// `name` in the publication scopes `node` (a declaration or its name)

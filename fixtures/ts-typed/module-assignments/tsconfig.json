@@ -1,0 +1,10 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "module": "commonjs",
+    "noLib": true,
+    "lib": [],
+    "types": []
+  },
+  "files": ["lib.d.ts", "main.ts"]
+}

@@ -353,7 +353,7 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
                 let package_dir = ancestor.join(&**package);
                 for template in &self.settings.globals.libraries {
                     spend(question)?;
-                    let path = clean(Path::new(&expand(template, &[("package_dir", &package_dir.to_string_lossy()), ("name", name)])?));
+                    let path = self.physical(Path::new(&expand(template, &[("package_dir", &package_dir.to_string_lossy()), ("name", name)])?), question)?;
                     let request = DiscoveryRequest {
                         root: path.parent().ok_or(())?.to_path_buf(),
                         include: vec![path.file_name().and_then(|name| name.to_str()).ok_or(())?.into()],
@@ -364,6 +364,25 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
             }
         }
         Ok(None)
+    }
+
+    /// `path` cleaned, each `..` stepping out of where a linked directory
+    /// leads, as a package's own lookups start from its real folder (pnpm
+    /// keeps a package's dependencies beside the real one, not its link).
+    fn physical(&self, path: &Path, question: &QueryContext) -> Result<PathBuf, ()> {
+        let mut at = PathBuf::new();
+        for component in path.components() {
+            match component {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    spend(question)?;
+                    if let Some(target) = self.host.link(&at, question).known().ok_or(())? { at = target }
+                    at.pop();
+                }
+                other => at.push(other),
+            }
+        }
+        Ok(at)
     }
 
     fn candidates<T>(&self, dir: &Path, name: &str, question: &QueryContext, found: &dyn Fn(&Path) -> Result<Option<T>, ()>) -> Result<Option<T>, ()> {
@@ -414,14 +433,24 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
         if parts.len() < count { return Ok(Probe::Blocked) }
         let package = parts[..count].join("/");
         let subpath = if parts.len() == count { ".".to_owned() } else { format!("./{}", parts[count..].join("/")) };
+        // A package without its own declarations reads its types package
+        // (`pg` -> `@types/pg`) in the same directory, before going up.
+        let types = &*self.settings.packages.type_directory;
+        let typed = (!types.is_empty() && !package.starts_with(&format!("{types}/")))
+            .then(|| format!("{types}/{}", self.settings.packages.type_name(&package)));
         for ancestor in dir.ancestors() {
             spend(question)?;
             for directory in &self.settings.packages.directories {
-                let root = ancestor.join(&**directory).join(&package);
-                match self.package(&root, &subpath, conditions, question, found)? {
-                    Probe::Missing => {}
-                    result => return Ok(result),
+                let directory = ancestor.join(&**directory);
+                let own = self.package(&directory.join(&package), &subpath, conditions, question, found)?;
+                if let Probe::Found(_) = own { return Ok(own) }
+                if let Some(typed) = &typed {
+                    match self.package(&directory.join(typed), &subpath, conditions, question, found)? {
+                        Probe::Missing => {}
+                        result => return Ok(result),
+                    }
                 }
+                if let Probe::Blocked = own { return Ok(own) }
             }
         }
         Ok(Probe::Missing)
@@ -590,7 +619,7 @@ impl Settings {
 
     /// Whether `path` fits a `libraries` template.
     fn is_library(&self, path: &str) -> bool {
-        self.globals.libraries.iter().any(|template| self.fits_library(template, path))
+        self.globals.libraries.iter().any(|template| self.fits_library(&lexical(template), path))
     }
 
     /// Whether `path` fits `template`: `{package_dir}` is any prefix ending
@@ -634,6 +663,16 @@ impl Settings {
         }
         reached[path.len()]
     }
+}
+
+/// A template with each `segment/..` pair dropped: the path a found file
+/// has, whichever folder a `..` stepped out of.
+fn lexical(template: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in template.split('/') {
+        if segment == ".." && segments.last().is_some_and(|last| *last != "..") { segments.pop(); } else { segments.push(segment) }
+    }
+    segments.join("/")
 }
 
 enum Piece<'a> {
@@ -768,6 +807,44 @@ mod tests {
         assert_eq!(resolve(&files), Known::Yes(Some(real)));
         files.add("/app/mods/m/tsconfig.json", r#"{"compilerOptions":{"preserveSymlinks":true}}"#);
         assert_eq!(resolve(&files), Known::Yes(Some(linked)));
+    }
+
+    /// A package without declarations (`pg`, plain JavaScript) reads its
+    /// types package from the same `node_modules`, before any further up.
+    #[test]
+    fn untyped_packages_read_their_types_package() {
+        let mut files = Files::default();
+        let importer = files.add("/app/src/main.ts", "");
+        files.add("/app/node_modules/pg/package.json", r#"{"main":"lib/index.js"}"#);
+        files.add("/app/node_modules/pg/lib/index.js", "");
+        let typed = files.add("/app/node_modules/@types/pg/index.d.ts", "");
+        files.add("/node_modules/@types/pg/index.d.ts", "");
+        let own = files.add("/app/node_modules/typed/index.d.ts", "");
+        files.add("/app/node_modules/@types/typed/index.d.ts", "");
+        let settings = configured();
+        let resolve = |specifier: &str| Resolver { host: &files, settings: &settings }.resolve(importer.file, specifier, &[], &QueryContext::default());
+        assert_eq!(resolve("pg"), Known::Yes(Some(typed)));
+        assert_eq!(resolve("typed"), Known::Yes(Some(own)));
+    }
+
+    /// pnpm links `node_modules/typescript` into its store and keeps the
+    /// platform package beside the real folder: a template's `..` steps out
+    /// of where the link leads, and the found file still counts as a library.
+    #[test]
+    fn library_templates_step_out_of_linked_package_folders() {
+        let mut files = Files::default();
+        let user = files.add("/app/src/main.ts", "");
+        let store = "/app/node_modules/.pnpm/typescript@7/node_modules";
+        let base = files.add(&format!("{store}/@typescript/typescript-linux-x64/lib/lib.es5.d.ts"), "");
+        files.links.insert("/app/node_modules/typescript".into(), format!("{store}/typescript").into());
+        let mut settings = settings();
+        settings.globals.libraries = vec!["{package_dir}/typescript/lib/lib.{name:lower}.d.ts".into(), "{package_dir}/typescript/../@typescript/typescript-linux-x64/lib/lib.{name:lower}.d.ts".into()];
+        settings.globals.library_prefix = "lib:".into();
+        let resolve = |files: &Files| Resolver { host: files, settings: &settings }.resolve(user.file, "lib:es5", &[], &QueryContext::default());
+        assert_eq!(resolve(&files), Known::Yes(Some(base)));
+        assert_eq!(settings.origin(Path::new(&format!("{store}/@typescript/typescript-linux-x64/lib/lib.es5.d.ts"))), Origin::Library);
+        files.links.clear();
+        assert_eq!(resolve(&files), Known::Yes(None));
     }
 
     #[test]

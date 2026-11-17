@@ -951,6 +951,37 @@ impl Values<'_> {
         (eval::combine(self, values, true), site_free)
     }
 
+    /// Declaration name `name` and the declarations merged into it that
+    /// combine with its value (overloads, interface merging, a namespace
+    /// merged into a class or function), as the global publication route
+    /// gives. A plain redeclaration (`var a; var a`) keeps the first one's.
+    /// Later declarations come by their own owners: their names resolve to
+    /// the first.
+    fn combined_declarations(&self, name: NodeRef, classes: u64) -> Known<Vec<Target>> {
+        let found = Target::Node(name);
+        let Some(names) = self.world.names(name.file) else { return Known::Unknown };
+        let first = names.merged.get(&name.node).copied().unwrap_or(name.node);
+        let later = names.merged_into(first);
+        if later.is_empty() { return Known::Yes(vec![found]) }
+        let Some(tree) = self.world.tree(name.file) else { return Known::Unknown };
+        // A value also takes the members a merged declaration's own scope
+        // gives (a namespace merged into a class or function).
+        let value = classes == 0 || classes & self.tables.vocabulary.declaration_class("value") != 0;
+        let combines = |owner: u32| tree.nodes.get(owner as usize)
+            .and_then(|data| self.tables.kinds.get(data.matcher as usize))
+            .is_some_and(|kind| !kind.calls.signatures.is_empty() || !kind.calls.sources.is_empty() || kind.member_defaults != 0
+                || value && kind.fits.iter().any(|&(_, views, _)| views != 0));
+        // Only what declares the asked classes: `type sql` merged with a
+        // function and a namespace `sql` gives the value no type alias.
+        let declares = |other: u32| classes == 0 || names.declared.get(&other).is_some_and(|&(_, _, declared, _)| declared & classes != 0);
+        let mut owners: Vec<u32> = std::iter::once(first).chain(later.iter().copied())
+            .filter(|&other| other != name.node && declares(other))
+            .map(|other| names.declared.get(&other).map_or(other, |&(_, owner, ..)| owner))
+            .filter(|&owner| combines(owner)).collect();
+        owners.sort_unstable();
+        Known::Yes(std::iter::once(found).chain(owners.into_iter().map(|node| Target::Node(NodeRef { file: name.file, node }))).collect())
+    }
+
     fn definitions(&self, leaf: Leaf, through: Leaf) -> Known<Vec<Leaf>> {
         let Target::Node(node) = leaf.target else { return Known::Unknown };
         let Some(_nested) = self.question.budget.nest() else { return Known::Unknown };
@@ -1031,28 +1062,23 @@ impl Values<'_> {
         };
         let targets = match route {
             Known::Unknown => return Known::Unknown,
-            Known::Yes(Some(targets)) => targets,
+            // A module route naming one declaration brings what merges into
+            // it (`export = X` of a class and namespace `X`); a global route
+            // already lists every merged one.
+            Known::Yes(Some(targets)) => match &targets[..] {
+                &[Target::Node(name)] => match self.combined_declarations(name, classes.unwrap_or(0)) {
+                    Known::Yes(all) => all,
+                    Known::Unknown => return Known::Unknown,
+                },
+                _ => targets,
+            },
             Known::Yes(None) if keyless => return Known::Unknown,
             Known::Yes(None) if unnamed => return Known::Yes(Vec::new()),
             Known::Yes(None) => match name {
-                // Declarations merged into the name that combine (overloads,
-                // interface and namespace merging), as the global publication
-                // route gives. A plain redeclaration (`var a; var a`) keeps
-                // the first one's value.
-                Some(name) => {
-                    let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
-                    let combines = |owner: u32| tree.nodes.get(owner as usize)
-                        .and_then(|data| self.tables.kinds.get(data.matcher as usize))
-                        .is_some_and(|kind| !kind.calls.signatures.is_empty() || !kind.calls.sources.is_empty() || kind.member_defaults != 0);
-                    // Later declarations by their own owners: their names
-                    // resolve to the first.
-                    let mut later: Vec<u32> = names.merged.iter().filter(|&(_, &first)| first == name)
-                        .map(|(&later, _)| names.declared.get(&later).map_or(later, |&(_, owner, ..)| owner))
-                        .filter(|&owner| combines(owner)).collect();
-                    later.sort_unstable();
-                    let file = node.file;
-                    std::iter::once(name).chain(later).map(|declared| Target::Node(NodeRef { file, node: declared })).collect()
-                }
+                Some(name) => match self.combined_declarations(NodeRef { file: node.file, node: name }, classes.unwrap_or(0)) {
+                    Known::Yes(all) => all,
+                    Known::Unknown => return Known::Unknown,
+                },
                 None => {
                     let Some(classes) = classes else { return Known::Yes(Vec::new()) };
                     let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };

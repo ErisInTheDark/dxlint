@@ -1,0 +1,14 @@
+import .ts
+ignore "tsconfig.json"
+ignore "lib.d.ts"
+ignore "node_modules"
+
+# What a module assigned or exported as a whole reads as, across
+# `import x = require()`, `export =` of merged declarations and default
+# re-exports of a function merged with a namespace and a type.
+in ts_expression_statement rule ts-oracle {
+  warn "value " (ts_value_print_handle(expression.node) ?? "null")
+}
+rule ts-oracle
+rule es-no-unsafe-member-access
+rule es-no-unsafe-call
