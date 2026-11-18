@@ -1,0 +1,11 @@
+plain.ts:1:30-1:30 dxlint#error
+sugar.wts:1:36-1:42 arrow-body#0 .isLit
+sugar.wts:1:36-1:42 implicit#0 .isLit
+sugar.wts:2:35-2:42 implicit#0 ?.owner
+sugar.wts:2:35-2:53 arrow-body#0 ?.owner.name(1)[0]
+sugar.wts:3:30-3:38 leading#0 ?? other
+sugar.wts:3:30-3:46 logical#0 ?? other || last
+sugar.wts:3:48-3:53 leading#0 && ok
+sugar.wts:4:24-4:39 pipe#0 value | double
+sugar.wts:4:24-4:48 pipe#0 value |> double | print
+sugar.wts:5:30-5:45 logical#0 first || second

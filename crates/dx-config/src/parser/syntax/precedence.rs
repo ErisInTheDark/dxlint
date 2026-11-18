@@ -8,6 +8,12 @@ use dx_pattern::syntax::{Expr, Operator, Precedence, Prefix};
 impl Parser<'_> {
     pub(super) fn syntax_precedence(&mut self) -> Option<Expr> {
         let atom = Box::new(self.syntax_postfix(0, false)?);
+        let (prefix, rows) = self.syntax_rows()?;
+        Some(Expr::Pratt(Precedence { atom, prefix, rows }))
+    }
+
+    /// `{ prefix|left|right|suffix <power> <operator> => kind(fields) ... }`.
+    pub(super) fn syntax_rows(&mut self) -> Option<(Vec<Prefix>, Vec<Operator>)> {
         self.expect(Tk::LBrace, "`{` before precedence rows")?;
         let mut prefix = Vec::new();
         let mut rows = Vec::new();
@@ -65,6 +71,6 @@ impl Parser<'_> {
             }
             self.end_of_item();
         }
-        Some(Expr::Pratt(Precedence { atom, prefix, rows }))
+        Some((prefix, rows))
     }
 }

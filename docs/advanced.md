@@ -1240,12 +1240,35 @@ extend parser ts {
 }
 ```
 
-- `production name |= ...` adds an alternative, tried after the production's own
+Every production of the parser can be extended:
+
+- `production name |= ...` adds an alternative, tried after the production's own: it applies where the production's own syntax doesn't match, so an alternative starting with what the original already reads never runs (replace the production for that)
+- `production name |= { rows }` adds `prefix`, `left`, `right` and `suffix` rows to a `precedence` production, written as in its declaration; they are tried before the table's own rows, so `|>` is read before `|`
 - `override production name = ...` replaces a production
+- `token name |= pattern` reads a pattern as that token, before its own: new punctuation such as `|>`. Lexing isn't per file, so this holds in every file of the language even inside a `files` block (only the productions that use it are limited)
 - `files "glob" ...` limits the block's `|=` and `override` to matching files (config-relative globs, as `language` blocks take); without it they hold in every file of the language
 - anything else a `parser` holds (`token`, `node`, `production`, `flag`, ...) adds to it; a new name that already exists is an error that points at `|=` and `override`
 
-The TypeScript grammar keeps small productions as extension points: `class_modifier` (words a class member may start with), `class_initializer` (tokens standing for a member's `=`), `function_modifier` (words before `function`) and `variable_modifier` (words before `const`, `let` or `var`). Write a modifier as `text("word")` or a regex so it lands in the node's `modifier` field:
+New expression syntax, for example: arrows with no parameters whose body starts at a member (`items.filter(=> .isLit)`), `||` opening an operand, and a pipe operator. New node kinds become layers like the parser's own, so rules and transforms target them:
+
+```dx
+extend parser ts {
+  files "*.wts"
+  node ts_implicit_member { optional?: text, property: property_name }
+  node ts_leading_logical { operator: text, right: expression }
+  node ts_pipe { left: expression, operator: text, right: expression }
+  production ts_arrow |= operator:"=>" body:assignment
+  production primary_expression |= ts_implicit_member | ts_leading_logical
+  production ts_implicit_member = (optional:"?." | ".") property:property_name
+  production ts_leading_logical = operator:/\|\||&&|\?\?/ right:unary_expression
+  token punctuator |= "|>"
+  production binary_expression |= {
+    left 1 operator:"|>" => ts_pipe(left, operator, right)
+  }
+}
+```
+
+Read std's grammar (`std/ts/grammar.dx`) for the productions to extend. A few small ones exist only to make common edits one line: `class_modifier` (words a class member may start with), `class_initializer` (tokens standing for a member's `=`), `function_modifier` (words before `function`) and `variable_modifier` (words before `const`, `let` or `var`). Write a modifier as `text("word")` or a regex so it lands in the node's `modifier` field:
 
 ```dx
 extend parser ts {

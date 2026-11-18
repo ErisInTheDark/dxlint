@@ -80,6 +80,10 @@ fn extensions_change_what_a_declared_parser_reads() {
         "extend parser toy {\n production missing |= \"b\"\n}", "extend parser toy {\n override production missing = \"b\"\n}"] {
         assert!(!dx_config::load_text("grammar", &format!("{base}{wrong}"), &Disk).errors.is_empty(), "{wrong}");
     }
+    // A misspelt name is one error at the extension, never a broken parser.
+    let misspelt = dx_config::load_text("grammar", &format!("{base}extend parser toy {{\n production item |= nmae\n}}"), &Disk);
+    assert_eq!(misspelt.errors.len(), 1, "{:?}", misspelt.errors);
+    assert!(CompiledParser::compile(&misspelt.config.parsers[0].definition).is_ok());
 }
 
 #[test]
@@ -196,4 +200,63 @@ fn declared_precedence_uses_the_same_structured_parser_as_programmatic_grammars(
     let expression = &parsed.nodes[parsed.nodes[parsed.root as usize].children[0].node as usize];
     let right = &parsed.nodes[expression.children.iter().find(|edge| edge.label == 4).unwrap().node as usize];
     assert_eq!(&text[right.start as usize..right.end as usize], "b*c");
+}
+
+/// `production x |= { rows }` adds operators to a precedence production's
+/// table, binding as its own rows do, held only where `files` matches.
+#[test]
+fn extensions_add_rows_to_a_precedence_table() {
+    let base = r#"
+        parser toy in js {
+            token word /[a-z]+/
+            token plus /\+/
+            token multiply /\*/
+            trivia /\s+/
+            line_break /[\r\n]/
+            goal code { word plus multiply }
+            node root { value: expression }
+            node binary { left: expression, operator: text, right: expression }
+            node identifier {}
+            production expression precedence emit(identifier, word) {
+                left 1 operator:"+" => binary(left, operator, right)
+            }
+            production plain = word
+            root entry = emit(root, value:expression end)
+        }
+    "#;
+    // The text of the root expression's right operand, or None when it doesn't parse.
+    let right_of = |extension: &str, text: &str, in_files: bool| {
+        let loaded = dx_config::load_text("grammar", &format!("{base}{extension}"), &Disk);
+        assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+        let declaration = &loaded.config.parsers[0];
+        let parser = CompiledParser::compile(&declaration.definition).unwrap();
+        let mut context = Context::default();
+        for (flag, _) in declaration.file_flags.iter().filter(|_| in_files) {
+            context.flags |= 1 << parser.flags().iter().position(|known| known == flag).unwrap();
+        }
+        let parsed = parser.parse_root(text, context, &Registration {
+            matchers: vec![10, 11, 12], labels: vec![vec![1], vec![2, 3, 4], vec![]], text_matcher: crate::TEXT,
+        }).ok()?;
+        let expression = &parsed.nodes[parsed.nodes[parsed.root as usize].children[0].node as usize];
+        let right = &parsed.nodes[expression.children.iter().find(|edge| edge.label == 4)?.node as usize];
+        Some(text[right.start as usize..right.end as usize].to_owned())
+    };
+    let rows = "extend parser toy {\n production expression |= {\n  left 2 operator:\"*\" => binary(left, operator, right)\n }\n}";
+    assert_eq!(right_of("", "a+b*c", false), None);
+    assert_eq!(right_of(rows, "a+b*c", false).as_deref(), Some("b*c"));
+    let scoped = "extend parser toy {\n files \"*.x\"\n production expression |= {\n  left 2 operator:\"*\" => binary(left, operator, right)\n }\n}";
+    assert_eq!(right_of(scoped, "a+b*c", true).as_deref(), Some("b*c"));
+    assert_eq!(right_of(scoped, "a+b*c", false), None);
+    assert_eq!(right_of(scoped, "a+b", false).as_deref(), Some("b"));
+    // An added operator starting like an own one is tried first.
+    let longer = "extend parser toy {\n production expression |= {\n  left 2 operator:text(\"+\" \"+\") => binary(left, operator, right)\n }\n}";
+    assert_eq!(right_of(longer, "a++b", false).as_deref(), Some("b"));
+    assert_eq!(right_of(longer, "a+b", false).as_deref(), Some("b"));
+    // New punctuation: `token x |=` lexes it as one token, read before the own.
+    let punctuation = "extend parser toy {\n token plus |= \"+>\"\n production expression |= {\n  left 2 operator:\"+>\" => binary(left, operator, right)\n }\n}";
+    assert_eq!(right_of(punctuation, "a+>b", false).as_deref(), Some("b"));
+    assert_eq!(right_of(punctuation, "a+b", false).as_deref(), Some("b"));
+    assert!(!dx_config::load_text("grammar", &format!("{base}extend parser toy {{\n token missing |= \"+>\"\n}}"), &Disk).errors.is_empty());
+    let wrong = "extend parser toy {\n production plain |= {\n  left 2 operator:\"*\" => binary(left, operator, right)\n }\n}";
+    assert!(!dx_config::load_text("grammar", &format!("{base}{wrong}"), &Disk).errors.is_empty());
 }

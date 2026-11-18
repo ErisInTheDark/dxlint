@@ -460,10 +460,9 @@ parser ts in js {
     modifier:"*" @ts_parser_method_header (body:clear(no_in, set(generator, ts_block)) | @ts_parser_semi) |
     @ts_parser_method_header (body:clear(no_in, clear(generator, ts_block)) | @ts_parser_semi)
   ))
-  # Extension points: `extend parser ts { production class_modifier |= ... }`
-  # adds member modifiers, `class_initializer` tokens standing for `=`,
-  # `function_modifier` and `variable_modifier` words before `function` and
-  # `const`/`let`/`var`.
+  # Every production takes `extend parser ts { production x |= ... }`; these
+  # small ones make common edits one line: member modifiers, tokens standing
+  # for a member's `=`, and words before `function` and `const`/`let`/`var`.
   production function_modifier = text("declare")
   production variable_modifier = text("declare")
   production class_modifier = text("static") peek(accessor_next) | /public|private|protected|readonly|abstract|override|declare|accessor|async/ same_line peek(accessor_next)

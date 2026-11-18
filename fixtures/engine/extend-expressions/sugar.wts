@@ -1,0 +1,5 @@
+export const lit = items.filter(=> .isLit);
+export const names = items.map(=> ?.owner.name(1)[0]);
+export const picked = choose(?? other || last, && ok);
+export const printed = value |> double |> print;
+export const plain = a.b.c ? first || second : 2;

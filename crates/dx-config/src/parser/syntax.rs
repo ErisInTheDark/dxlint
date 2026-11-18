@@ -8,8 +8,29 @@ use super::Parser;
 use crate::ast::{Name, Parent, ParserDecl};
 use crate::error::ConfigError;
 use crate::lexer::{decode_escapes, Tk, Token};
-use dx_pattern::syntax::{Definition, Expr, Field, Goal, Node, Production};
+use dx_pattern::syntax::{Definition, Expr, Field, Goal, Node, Operator, Prefix, Production};
 use dx_pattern::{regex, Pat};
+
+/// What an `extend parser` item does to a production it names.
+enum Edit {
+    /// `production x |= ...`: an alternative after its own.
+    Alternative(Expr),
+    /// `override production x = ...`.
+    Override(Expr),
+    /// `production x |= { rows }`: operators joining its precedence table.
+    Rows(Vec<Prefix>, Vec<Operator>),
+}
+
+/// A production's body inside the node it emits, when it emits one.
+fn own_body(production: &mut Production) -> &mut Expr {
+    if !matches!(&production.body, Expr::Emit { kind, .. } if *kind == production.name) {
+        return &mut production.body;
+    }
+    match &mut production.body {
+        Expr::Emit { inner, .. } => inner,
+        body => body,
+    }
+}
 
 impl Parser<'_> {
     pub(super) fn syntax_parser(&mut self) {
@@ -93,7 +114,7 @@ impl Parser<'_> {
         let option_flags = &mut declaration.option_flags;
         let name_escapes = &mut declaration.name_escapes;
         // An extension's `|=` and `override` edits, applied once its `files` are known.
-        let mut edits: Vec<(Name, bool, Expr)> = Vec::new();
+        let mut edits: Vec<(Name, Edit)> = Vec::new();
         let mut files = Vec::new();
         loop {
             let Some(token) = self.peek() else {
@@ -113,7 +134,7 @@ impl Parser<'_> {
                     } else if let Some(production) = self.ident("a production name") {
                         let body = self.expect(Tk::Eq, "`=` before a production body").and_then(|_| self.syntax_expression(0));
                         match (definition.productions.iter().any(|own| own.name == production.text), body) {
-                            (true, Some(body)) => edits.push((production, false, body)),
+                            (true, Some(body)) => edits.push((production, Edit::Override(body))),
                             (false, _) => self.errors.push(ConfigError::new(production.span, format!("no production `{}` to override", production.text))),
                             (_, None) => {}
                         }
@@ -126,7 +147,19 @@ impl Parser<'_> {
                 (Tk::Ident, "token") => {
                     self.bump();
                     if let Some(token_name) = self.ident("a token name") {
-                        if let Some(pattern) = self.syntax_pattern() {
+                        if extending && self.syntax_peek(1).is_some_and(|token| token.kind == Tk::Pipe) {
+                            self.ts.next_raw();
+                            let pattern = self.expect(Tk::Eq, "`=` after `|`: `token x |= ...`").and_then(|_| self.syntax_pattern());
+                            match (pattern, definition.tokens.iter_mut().find(|own| own.name == token_name.text)) {
+                                // Read before the token's own: `|>` before `|`.
+                                (Some(pattern), Some(own)) => {
+                                    let old = std::mem::replace(&mut own.pattern, Pat::Alt(Vec::new()));
+                                    own.pattern = Pat::Alt(vec![pattern, old]);
+                                }
+                                (Some(_), None) => self.errors.push(ConfigError::new(token_name.span, format!("no token `{}` to add to", token_name.text))),
+                                (None, _) => {}
+                            }
+                        } else if let Some(pattern) = self.syntax_pattern() {
                             let lines = self.syntax_peek(0).is_some_and(|token| token.is_ident("lines"));
                             if lines { self.ts.next_raw(); }
                             let visible_kind = if self.syntax_peek(0).is_some_and(|token| token.is_ident("as")) {
@@ -180,32 +213,31 @@ impl Parser<'_> {
                             self.errors.push(ConfigError::new(production.span, "grammar constructor names are reserved"));
                         }
                         let own = definition.productions.iter().position(|own| own.name == production.text);
-                        let alternative = extending && self.syntax_peek(1).is_some_and(|token| token.kind == Tk::Pipe);
-                        let body = if alternative {
+                        if extending && self.syntax_peek(1).is_some_and(|token| token.kind == Tk::Pipe) {
                             self.ts.next_raw();
-                            self.expect(Tk::Eq, "`=` after `|`: `production x |= ...`").and_then(|_| self.syntax_expression(0))
-                        } else if self.word("precedence") {
-                            self.syntax_precedence()
+                            let own = own.map(|own| &definition.productions[own]);
+                            if let Some(edit) = self.syntax_addition(&production, own) { edits.push((production, edit)); }
                         } else {
-                            self.expect(Tk::Eq, "`=` before a production body")
-                                .and_then(|_| self.syntax_expression(0))
-                        };
-                        match (body, own) {
-                            (Some(body), Some(_)) if alternative => edits.push((production, true, body)),
-                            (Some(_), None) if alternative => self.errors.push(ConfigError::new(production.span,
-                                format!("no production `{}` to add an alternative to", production.text))),
-                            (Some(_), Some(_)) if extending => self.errors.push(ConfigError::new(production.span,
-                                format!("production `{}` exists: `override production` replaces it, `|=` adds an alternative", production.text))),
-                            (Some(body), _) => {
-                                if token.is_ident("root") {
-                                    if !definition.root.is_empty() {
-                                        self.errors.push(ConfigError::new(production.span, "a parser has one root"));
+                            let body = if self.word("precedence") {
+                                self.syntax_precedence()
+                            } else {
+                                self.expect(Tk::Eq, "`=` before a production body")
+                                    .and_then(|_| self.syntax_expression(0))
+                            };
+                            match (body, own) {
+                                (Some(_), Some(_)) if extending => self.errors.push(ConfigError::new(production.span,
+                                    format!("production `{}` exists: `override production` replaces it, `|=` adds an alternative", production.text))),
+                                (Some(body), _) => {
+                                    if token.is_ident("root") {
+                                        if !definition.root.is_empty() {
+                                            self.errors.push(ConfigError::new(production.span, "a parser has one root"));
+                                        }
+                                        definition.root = production.text.clone();
                                     }
-                                    definition.root = production.text.clone();
+                                    definition.productions.push(Production { name: production.text, body });
                                 }
-                                definition.productions.push(Production { name: production.text, body });
+                                (None, _) => {}
                             }
-                            (None, _) => {}
                         }
                     }
                 }
@@ -230,24 +262,61 @@ impl Parser<'_> {
             Some(flag) => Expr::Flag { name: flag.clone(), yes: Box::new(yes), no: Box::new(no) },
             None => yes,
         };
-        for (production, alternative, body) in edits {
+        // Outside the `files`, an added piece fails.
+        let added = |piece: Expr| scoped(piece, Expr::Choice(Vec::new()));
+        for (production, edit) in edits {
             let Some(own) = definition.productions.iter_mut().find(|own| own.name == production.text) else { continue };
             // A node's production holds its own emit: edits go inside it.
-            let unwrap = |body: Expr| match body {
-                Expr::Emit { kind, inner } if kind == production.text => *inner,
-                body => body,
-            };
-            let target = match &mut own.body {
-                Expr::Emit { kind, inner } if *kind == production.text => &mut **inner,
-                body => body,
-            };
-            let old = std::mem::replace(target, Expr::Seq(Vec::new()));
-            *target = if alternative {
-                Expr::Choice(vec![old, scoped(body, Expr::Choice(Vec::new()))])
-            } else {
-                scoped(unwrap(body), old)
-            };
+            let target = own_body(own);
+            match edit {
+                Edit::Alternative(body) => {
+                    let old = std::mem::replace(target, Expr::Seq(Vec::new()));
+                    *target = Expr::Choice(vec![old, added(body)]);
+                }
+                Edit::Override(body) => {
+                    let body = match body {
+                        Expr::Emit { kind, inner } if kind == production.text => *inner,
+                        body => body,
+                    };
+                    let old = std::mem::replace(target, Expr::Seq(Vec::new()));
+                    *target = scoped(body, old);
+                }
+                Edit::Rows(prefix, rows) => {
+                    let Expr::Pratt(table) = target else { continue };
+                    // Tried before the table's own: the first operator that
+                    // matches wins, so `|>` must come before `|`.
+                    let own_prefix = std::mem::take(&mut table.prefix);
+                    table.prefix = prefix.into_iter().map(|row| Prefix { operator: added(row.operator), ..row }).chain(own_prefix).collect();
+                    let own_rows = std::mem::take(&mut table.rows);
+                    table.rows = rows.into_iter().map(|row| Operator { operator: added(row.operator), ..row }).chain(own_rows).collect();
+                }
+            }
         }
+    }
+
+    /// After `production x |`: `= ...` adds an alternative to `own`,
+    /// `= { rows }` operators to its precedence table.
+    fn syntax_addition(&mut self, production: &Name, own: Option<&Production>) -> Option<Edit> {
+        self.expect(Tk::Eq, "`=` after `|`: `production x |= ...`")?;
+        let Some(own) = own else {
+            self.errors.push(ConfigError::new(production.span, format!("no production `{}` to add to", production.text)));
+            return None;
+        };
+        if !self.peek().is_some_and(|token| token.kind == Tk::LBrace) {
+            return self.syntax_expression(0).map(Edit::Alternative);
+        }
+        let table = match &own.body {
+            Expr::Emit { kind, inner } if *kind == own.name => &**inner,
+            body => body,
+        };
+        if !matches!(table, Expr::Pratt(_)) {
+            self.errors.push(ConfigError::new(production.span, format!(
+                "production `{}` has no precedence table: `|= {{ rows }}` adds operators to a `production x precedence ...`, `|= ...` an alternative",
+                production.text)));
+            return None;
+        }
+        let (prefix, rows) = self.syntax_rows()?;
+        Some(Edit::Rows(prefix, rows))
     }
 
     fn syntax_peek(&mut self, depth: usize) -> Option<Token> {

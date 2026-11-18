@@ -1,0 +1,29 @@
+import .ts
+
+lang js "*.ts" "*.wts"
+
+# Expression-level syntax of a project's own, in `.wts` only: an arrow with
+# no parameters whose body starts at a member (`=> .name`), operators
+# opening an operand (`|| fallback`), and a pipe added to the operator table.
+# The `|>` token lexes in `.ts` too (lexing isn't per file); only `.wts`
+# parses it.
+extend parser ts {
+  files "*.wts"
+  node ts_implicit_member { optional?: text, property: property_name }
+  node ts_leading_logical { operator: text, right: expression }
+  node ts_pipe { left: expression, operator: text, right: expression }
+  production ts_arrow |= operator:"=>" body:assignment
+  production primary_expression |= ts_implicit_member | ts_leading_logical
+  production ts_implicit_member = (optional:"?." | ".") property:property_name
+  production ts_leading_logical = operator:/\|\||&&|\?\?/ right:unary_expression
+  token punctuator |= "|>"
+  production binary_expression |= {
+    left 1 operator:"|>" => ts_pipe(left, operator, right)
+  }
+}
+
+in ts_arrow.body rule arrow-body info "{text}"
+in ts_implicit_member rule implicit info "{text}"
+in ts_leading_logical rule leading info "{text}"
+in ts_logical rule logical info "{left.text} {operator} {right.text}"
+in ts_pipe rule pipe info "{left.text} | {right.text}"
