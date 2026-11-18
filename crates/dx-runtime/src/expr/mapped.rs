@@ -1,7 +1,7 @@
 //! How a transform's output text relates to the original: piece kinds, and the
 //! marks rewrite templates carry around copied text.
 
-use crate::config::ast::{Expr, ExprKind, Name};
+use crate::config::ast::{Expr, ExprKind, Name, PipelineStage, PipelineStep};
 use crate::config::source::Span;
 
 /// How a piece of the output relates to the original text.
@@ -61,14 +61,21 @@ pub mod copy_mark {
 /// The internal function rewrite templates call around each interpolation.
 pub const MAPPED_TEXT: &str = "mapped_text";
 
-/// `mapped_text(kind, value, value.offset, value.end_offset, text)`: `text`
-/// marked as a `kind` piece of `value`'s span; made up when `value` is no
-/// node.
-pub fn marked(kind: PieceKind, value: &Expr, text: Expr, span: Span) -> Expr {
+/// `value` evaluated once, then `mapped_text(kind, value.offset,
+/// value.end_offset, text)`: `text` (`value` itself when `None`) marked as a
+/// `kind` piece of `value`'s span; made up when `value` is no node.
+pub fn marked(kind: PieceKind, value: &Expr, text: Option<Expr>, span: Span) -> Expr {
     let at = |kind: ExprKind| Expr { kind, span };
     let name = |text: &str| Name { text: text.into(), span };
-    let span_of = |key: &str| at(ExprKind::Key(Box::new(value.clone()), name(key)));
-    at(ExprKind::Call(name(MAPPED_TEXT), vec![at(ExprKind::Str(kind.name().into())), value.clone(), span_of("offset"), span_of("end_offset"), text]))
+    let bound = || at(ExprKind::Var(vec![name("$mapped")]));
+    let span_of = |key: &str| at(ExprKind::Key(Box::new(bound()), name(key)));
+    let call = at(ExprKind::Call(name(MAPPED_TEXT), vec![
+        at(ExprKind::Str(kind.name().into())), span_of("offset"), span_of("end_offset"), text.unwrap_or_else(bound),
+    ]));
+    at(ExprKind::Pipeline(vec![
+        PipelineStep { label: Some(name("$mapped")), stage: PipelineStage::Value(value.clone()), span },
+        PipelineStep { label: None, stage: PipelineStage::Value(call), span },
+    ]))
 }
 
 /// The function naming a piece kind, with the arguments it takes:
@@ -84,5 +91,5 @@ pub fn piece_call(e: &Expr) -> Option<Expr> {
     let ExprKind::Call(f, args) = &e.kind else { return None };
     let (_, kind, arity) = piece(&f.text)?;
     if args.len() != arity { return None }
-    Some(marked(kind, &args[0], args[arity - 1].clone(), e.span))
+    Some(marked(kind, &args[0], (arity > 1).then(|| args[arity - 1].clone()), e.span))
 }

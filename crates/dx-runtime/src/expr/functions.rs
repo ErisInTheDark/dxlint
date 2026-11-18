@@ -259,20 +259,20 @@ pub static FUNCTIONS: &[Function] = &[
     },
     Function {
         name: "mapped_text",
-        signature: "mapped_text(kind, value, offset, end_offset, text)",
+        signature: "mapped_text(kind, offset, end_offset, text)",
         doc: "what a transform's `rewrite` template turns `{value}` into: `text` marked as a `copy`, `mirror` or `renamed` piece of `value`'s span (written for you; `mirror(node)` and `renamed(node, text)` choose the kind)",
-        min: 5,
-        max: 5,
-        call: |a| Ok(match (&a[2], &a[3]) {
+        min: 4,
+        max: 4,
+        call: |a| Ok(match (&a[1], &a[2]) {
             (Value::Num(start), Value::Num(end)) => {
                 let kind = match &*a[0].text() {
                     "mirror" => crate::expr::mapped::PieceKind::Mirror,
                     "renamed" => crate::expr::mapped::PieceKind::Renamed,
                     _ => crate::expr::mapped::PieceKind::Copy,
                 };
-                Value::from(crate::expr::mapped::copy_mark::mark(kind, *start as usize, *end as usize, &a[4].text()))
+                Value::from(crate::expr::mapped::copy_mark::mark(kind, *start as usize, *end as usize, &a[3].text()))
             }
-            _ => Value::from(a[4].text().into_owned()),
+            _ => Value::from(a[3].text().into_owned()),
         }),
     },
     Function {

@@ -70,7 +70,7 @@ fn marked(text: &Expr) -> Expr {
 /// An interpolation as marked text: a copy of the node it reads, unless it
 /// names another piece kind (`{mirror(x)}`, `{renamed(x, text)}`).
 fn mark_call(e: &Expr) -> Expr {
-    crate::expr::mapped::piece_call(e).unwrap_or_else(|| crate::expr::mapped::marked(PieceKind::Copy, e, e.clone(), e.span))
+    crate::expr::mapped::piece_call(e).unwrap_or_else(|| crate::expr::mapped::marked(PieceKind::Copy, e, None, e.span))
 }
 
 impl Linter {
