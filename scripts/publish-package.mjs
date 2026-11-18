@@ -1,5 +1,5 @@
 // Prepares and publishes the npm package in package/.
-//   --prepare-version [--version <x.y.z>]  bump (or set) package/package.json's version; prints it
+//   --prepare-version [--version <x.y.z>]  check the binaries, then bump (or set) package/package.json's version; prints it
 //   --pack                                 npm pack into package/
 //   --publish --version <x.y.z>            pack, then npm publish that tarball, after checking the committed version
 //   --link                                 copy the package as npm would ship it into published/ (gitignored), the
@@ -37,7 +37,17 @@ function readManifest() {
   return JSON.parse(fs.readFileSync(manifestPath, "utf8"));
 }
 
+// The committed binaries are all there and built from the current sources.
+function checkBinaries() {
+  for (const binary of binaries) {
+    if (!fs.existsSync(path.join(packageDir, "bin", binary))) throw new Error(`package/bin/${binary} is missing; run npm run build:binaries.`);
+  }
+  checkStamp();
+}
+
+// Checks the binaries first: a release that can't publish never bumps.
 function prepareVersion(requested) {
+  checkBinaries();
   const manifest = readManifest();
   const [major, minor, patch] = stableVersion(manifest.version);
   const version = requested || `${major}.${minor}.${patch + 1}`;
@@ -50,10 +60,7 @@ function prepareVersion(requested) {
 }
 
 function withLibrary(run) {
-  for (const binary of binaries) {
-    if (!fs.existsSync(path.join(packageDir, "bin", binary))) throw new Error(`package/bin/${binary} is missing; run npm run build:binaries.`);
-  }
-  checkStamp();
+  checkBinaries();
   try {
     for (const name of copied) {
       fs.cpSync(path.join(root, name), path.join(packageDir, name), { recursive: true });
