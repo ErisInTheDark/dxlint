@@ -1,28 +1,45 @@
-//! Per-file state: pure contextual memo entries, lazy tokens, immutable receipts.
+//! Per-file state: pure contextual memo entries, lazy tokens, and the log
+//! of what the tree holds ([`log`]).
 
 mod execute;
 mod descend;
 mod tokens;
 mod memo;
-mod materialize;
+mod log;
 mod pratt;
 mod failure;
 mod caches;
-mod arena;
 
 pub(super) use caches::Pool;
 
 use failure::{error, merge_error, Failure};
 
 use dx_core::fx_hash::FxHashMap;
-use arena::{Chain, List};
+use log::{Item, Log};
 
 use super::compile::{Action, Op, Probe, Program, Terminal, NO_WORD};
-use super::{CompiledParser, Context, ParseError, Parsed, Registration, TokenSpan, TriviaSpan};
+use super::{CompiledParser, Context, ParseError, Parsed, Registration, TokenSpan};
 
-type Values = List<u32>;
-type Fields = List<(u16, Values)>;
 type Answer = Result<Matched, Failure>;
+
+/// A memoised answer: a match's span and where its log stretch is.
+#[derive(Clone, Copy)]
+struct MemoEntry {
+    start: Option<u32>,
+    end: u32,
+    stretch: log::Stretch,
+}
+
+type MemoTable = FxHashMap<memo::Key, Option<Result<MemoEntry, Failure>>>;
+
+/// Log ranges standing for what used to be bound-field lists.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Scope {
+    /// Fields bound in the log from here on are visible (none: no scope).
+    from: Option<u32>,
+    /// ...up to here (the log end when the scope was taken).
+    to: u32,
+}
 
 #[derive(Clone, Copy)]
 struct Input {
@@ -31,45 +48,38 @@ struct Input {
     context: Context,
     power: u16,
     /// Fields bound so far that `same_text` may read.
-    scope: Fields,
-    /// Private captures (`scope` headers) that `reuse` reads; unlike fields
-    /// they stay visible inside nodes.
-    captures: Fields,
+    scope: Scope,
+    /// The latest of the run's private captures (`scope` headers) `reuse`
+    /// may read, linking to the rest; unlike fields they stay visible
+    /// inside nodes. [`NO_CAPTURE`] when there are none.
+    captures: u32,
 }
 
+const NO_CAPTURE: u32 = u32::MAX;
+
 impl Input {
-    fn child(self, expression: usize, pos: u32, power: u16, scope: Fields) -> Self {
+    fn child(self, expression: usize, pos: u32, power: u16, scope: Scope) -> Self {
         Self { expression, pos, power, scope, ..self }
     }
 }
 
+/// A match: its span, where its stretch of the log starts, and whether it
+/// passed a cut.
 #[derive(Clone, Copy)]
 struct Matched {
     start: Option<u32>,
     end: u32,
-    values: Values,
-    fields: Fields,
-    receipt: Option<u32>,
+    mark: u32,
     cut: bool,
+    /// Whether its stretch holds bound fields no node took yet: only then
+    /// does keeping them inside (a production's return) need logging.
+    fields: bool,
 }
 
 impl Matched {
-    fn empty(pos: u32) -> Self {
-        Self { start: None, end: pos, values: Values::default(), fields: Fields::default(), receipt: None, cut: false }
+    fn empty(pos: u32, mark: u32) -> Self {
+        Self { start: None, end: pos, mark, cut: false, fields: false }
     }
-}
-
-struct Draft {
-    kind: Option<u16>,
-    start: u32,
-    end: u32,
-    fields: Fields,
-}
-
-enum Receipt {
-    Token(TokenSpan, Option<TriviaSpan>),
-    Trivia(TriviaSpan),
-    Join(u32, u32),
 }
 
 /// What lexing at a position read: trivia from that position up to `start`,
@@ -92,8 +102,8 @@ impl Lexed {
     fn kind(self) -> Option<u16> { (self.kind != NO_TOKEN).then_some(self.kind) }
 
     /// The trivia read from `pos`, the position this was lexed at.
-    fn trivia(self, pos: u32) -> Option<TriviaSpan> {
-        (self.start > pos).then_some(TriviaSpan { start: pos, end: self.start, line_break: self.line_break })
+    fn trivia(self, pos: u32) -> Option<(u32, u32, bool)> {
+        (self.start > pos).then_some((pos, self.start, self.line_break))
     }
 }
 
@@ -111,16 +121,15 @@ pub(super) struct Run<'a> {
 #[derive(Default)]
 struct Scratch {
     tokens: tokens::Tape,
-    memo: FxHashMap<(usize, u32, Context, u16), Option<Answer>>,
-    drafts: Vec<Draft>,
-    receipts: Vec<Receipt>,
-    values: Chain<u32>,
-    fields: Chain<(u16, Values)>,
-    flattened: Vec<u32>,
+    memo: MemoTable,
+    log: Log,
+    builder: log::Builder,
+    /// Private captures, each linked to the ones visible where it was
+    /// taken: (capture, its `Capture` item, its first value's start, parent).
+    captures: Vec<(u16, u32, Option<u32>, u32)>,
     execute: execute::Storage,
     alternatives: Vec<failure::Alternative>,
     farthest: failure::Farthest,
-    materialize: materialize::Storage,
     counts: Counts,
     /// The recursive executor gave up on nesting deeper than it recurses.
     too_deep: bool,
@@ -169,10 +178,8 @@ impl Scratch {
             ("count.impossible_starts", counts.impossible_starts),
             ("count.chain_joins", counts.joins),
             ("size.memo", self.memo.len() as u64),
-            ("size.drafts", self.drafts.len() as u64),
-            ("size.receipts", self.receipts.len() as u64),
-            ("size.values", self.values.len() as u64),
-            ("size.fields", self.fields.len() as u64),
+            ("size.log", self.log.items.len() as u64),
+            ("size.log_spill", self.log.spill.len() as u64),
             ("size.token_records", self.tokens.len() as u64),
         ] {
             super::phases::count(name, amount);
@@ -185,15 +192,12 @@ impl Scratch {
     fn clear(&mut self) {
         self.tokens.clear();
         self.memo.clear();
-        self.drafts.clear();
-        self.receipts.clear();
-        self.values.clear();
-        self.fields.clear();
-        self.flattened.clear();
+        self.log.clear();
+        self.builder.clear();
+        self.captures.clear();
         self.execute.clear();
         self.alternatives.clear();
         self.farthest.clear();
-        self.materialize.clear();
         self.too_deep = false;
     }
 }
@@ -246,77 +250,40 @@ impl<'a> Run<'a> {
         }
         super::phases::phase("prepare", || tokens::prepare(self, context.goal));
         let root_expression = self.program.productions[self.program.root];
-        let mut matched = super::phases::phase("match", || self.memoized(root_expression, 0, context, 0))?;
+        let matched = super::phases::phase("match", || self.memoized(root_expression, 0, context, 0))?;
         let tail = self.lex(context.goal, matched.end);
         if tail.start as usize != self.text.len() {
             return Err(self.fail(tail.start, "end of file"));
         }
-        if let Some(trivia) = tail.trivia(matched.end) {
-            let receipt = self.receipt(Receipt::Trivia(trivia));
-            matched.receipt = self.join([matched.receipt, Some(receipt)]);
+        if let Some((start, end, line_break)) = tail.trivia(matched.end) {
+            self.scratch.log.push(Item::Trivia { start, end, line_break });
         }
-        if matched.values.len() != 1 {
-            return Err(error(matched.end, "one root node"));
-        }
-        let root = self.scratch.values.first(matched.values).expect("one root value");
-        if self.scratch.drafts[root as usize].kind.is_none() {
-            return Err(error(0, "a declared root node"));
-        }
-        self.scratch.drafts[root as usize].start = 0;
-        self.scratch.drafts[root as usize].end = self.text.len() as u32;
-        let (nodes, root) = super::phases::phase("materialize", || materialize::build(self, root, registration))?;
-        let (tokens, trivia) = super::phases::phase("receipts", || {
-            let mut tokens = Vec::new();
-            let mut trivia = Vec::new();
-            let mut pending: Vec<_> = matched.receipt.into_iter().collect();
-            while let Some(id) = pending.pop() {
-                match &self.scratch.receipts[id as usize] {
-                    Receipt::Token(token, gap) => {
-                        if let Some(gap) = gap { trivia.push(gap.clone()); }
-                        tokens.push(token.clone());
-                    }
-                    Receipt::Trivia(gap) => trivia.push(gap.clone()),
-                    Receipt::Join(left, right) => { pending.push(*right); pending.push(*left); }
-                }
-            }
-            (tokens, trivia)
-        });
+        let Scratch { log, builder, .. } = &mut self.scratch;
+        let (nodes, root, tokens, trivia) = super::phases::phase("materialize", || {
+            builder.build(&log.items, self.program, self.text.len() as u32, registration, self.parser.nodes())
+        })?;
         Ok(Parsed { nodes, root, tokens, trivia })
     }
 
-    fn receipt(&mut self, receipt: Receipt) -> u32 {
-        let id = u32::try_from(self.scratch.receipts.len()).expect("receipts fit u32 ids");
-        self.scratch.receipts.push(receipt);
-        id
-    }
-
-    fn join(&mut self, receipts: impl IntoIterator<Item = Option<u32>>) -> Option<u32> {
-        let mut joined = None;
-        for next in receipts.into_iter().flatten() {
-            joined = Some(match joined {
-                None => next,
-                Some(previous) => self.receipt(Receipt::Join(previous, next)),
-            });
-        }
-        joined
-    }
-
+    /// `next`, which follows `target` in the log, joined to it.
     fn append(&mut self, target: &mut Matched, next: Matched) {
-        if !target.values.is_empty() && !next.values.is_empty() { self.scratch.counts.joins += 1; }
-        if !target.fields.is_empty() && !next.fields.is_empty() { self.scratch.counts.joins += 1; }
         target.start = target.start.or(next.start);
         target.end = next.end;
-        self.scratch.values.append(&mut target.values, next.values);
-        self.scratch.fields.append(&mut target.fields, next.fields);
-        target.receipt = self.join([target.receipt, next.receipt]);
         target.cut |= next.cut;
+        target.fields |= next.fields;
     }
 
-    fn draft(&mut self, kind: Option<u16>, start: u32, end: u32, fields: Fields) -> u32 {
-        let id = self.scratch.drafts.len() as u32;
-        self.scratch.drafts.push(Draft { kind, start, end, fields });
-        id
+    /// The log's current end: where a match starting now begins.
+    fn mark(&self) -> u32 { self.scratch.log.len() }
+
+    /// Forgets everything an abandoned attempt logged since `mark`.
+    fn truncate(&mut self, mark: u32) {
+        let Scratch { log, memo, .. } = &mut self.scratch;
+        log.truncate(mark, memo);
     }
+
+    /// An empty match here.
+    fn empty(&self, pos: u32) -> Matched { Matched::empty(pos, self.mark()) }
 
     fn lex(&mut self, goal: u16, pos: u32) -> Lexed { tokens::read(self, goal, pos) }
 
@@ -394,30 +361,34 @@ impl<'a> Run<'a> {
 
     /// The match of the token `lexed` read at `pos`.
     fn consume(&mut self, lexed: Lexed, pos: u32, emit: Option<u16>, values: bool) -> Matched {
-        let values = if values {
-            let value = self.draft(emit, lexed.start, lexed.end, Fields::default());
-            self.scratch.values.single(value)
-        } else { Values::default() };
-        let token = TokenSpan { token: lexed.kind, start: lexed.start, end: lexed.end };
-        let receipt = self.receipt(Receipt::Token(token, lexed.trivia(pos)));
-        Matched { start: Some(lexed.start), end: lexed.end, values, fields: Fields::default(), receipt: Some(receipt), cut: false }
+        let mark = self.mark();
+        self.scratch.log.push(Item::Token { kind: lexed.kind, start: lexed.start, end: lexed.end, trivia: lexed.trivia(pos), emit, value: values });
+        Matched { start: Some(lexed.start), end: lexed.end, mark, cut: false, fields: false }
     }
 
     fn memoized(&mut self, expression: usize, pos: u32, context: Context, power: u16) -> Answer {
-        let input = Input { expression, pos, context, power, scope: Fields::default(), captures: Fields::default() };
+        let input = Input { expression, pos, context, power, scope: Scope::default(), captures: NO_CAPTURE };
         if !self.diagnose {
             if let Some(answer) = descend::evaluate(self, input) { return answer; }
-            // Too deep to recurse: memo entries it left open would read as recursion.
+            // Too deep to recurse: memo entries it left open would read as
+            // recursion, and its log is abandoned.
             self.scratch.memo.clear();
+            self.scratch.log.clear();
+            self.scratch.captures.clear();
             self.scratch.too_deep = false;
         }
         execute::evaluate(self, input)
     }
 
     fn apply(&mut self, matched: &mut Matched, action: &Action, pos: u32, context: Context) {
+        let back = self.scratch.log.back(matched.mark);
         match action {
-            Action::Bind(field) => self.scratch.fields.push(&mut matched.fields, (*field, matched.values)),
+            Action::Bind(field) => {
+                self.scratch.log.push(Item::Bind { field: *field, back });
+                matched.fields = true;
+            }
             Action::Emit(kind, goal) => {
+                matched.fields = false;
                 let (start, end) = match matched.start {
                     Some(start) => (start, matched.end),
                     None => {
@@ -425,16 +396,21 @@ impl<'a> Run<'a> {
                         (anchor, anchor)
                     }
                 };
-                let value = self.draft(Some(*kind), start, end, std::mem::take(&mut matched.fields));
-                matched.values = self.scratch.values.single(value);
+                self.scratch.log.push(Item::Emit { kind: *kind, start, end, back });
             }
             Action::Text => {
-                let value = self.draft(None, matched.start.expect("terminal shape consumes text"), matched.end, Fields::default());
-                matched.values = self.scratch.values.single(value);
-                matched.fields = Fields::default();
+                let start = matched.start.expect("terminal shape consumes text");
+                self.scratch.log.push(Item::Text { start, end: matched.end, back });
+                matched.fields = false;
             }
-            Action::Discard => { matched.values = Values::default(); matched.fields = Fields::default(); }
-            Action::Boundary => { matched.fields = Fields::default(); matched.cut = false; }
+            Action::Discard => {
+                self.scratch.log.push(Item::Discard { back });
+                matched.fields = false;
+            }
+            Action::Boundary => {
+                if std::mem::take(&mut matched.fields) { self.scratch.log.push(Item::Clear { back }); }
+                matched.cut = false;
+            }
             Action::Choice => matched.cut = false,
             Action::Try => {}
         }
@@ -502,15 +478,15 @@ impl<'a> Run<'a> {
         false
     }
 
-    fn field_path(&self, fields: Fields, path: &[u16]) -> Option<&Draft> {
-        let (first, rest) = path.split_first()?;
-        let (_, values) = self.scratch.fields.reversed(fields).find(|(field, _)| field == first)?;
-        let mut draft = self.scratch.drafts.get(self.scratch.values.first(values)? as usize)?;
-        for component in rest {
-            let (_, values) = self.scratch.fields.reversed(draft.fields).filter(|(field, _)| field == component).last()?;
-            draft = self.scratch.drafts.get(self.scratch.values.first(values)? as usize)?;
-        }
-        Some(draft)
+    /// The span of the value a field path names in `scope` (`same_text`).
+    fn field_path(&mut self, scope: Scope, path: &[u16]) -> Option<(u32, u32)> {
+        let from = scope.from?;
+        let Scratch { log, builder, .. } = &mut self.scratch;
+        let items = log.items.get(from as usize..scope.to as usize)?;
+        // The run's builder is free while matching: it builds once, at the end.
+        let span = builder.field_span(items, self.program, path);
+        builder.clear();
+        span
     }
 
     fn without_pattern(&mut self, span: (u32, u32), predicate: usize) -> Vec<u8> {

@@ -1,4 +1,5 @@
-use super::{Answer, Context, Fields, Run};
+use super::log::Stretch;
+use super::{Answer, Context, Matched, MemoEntry, Run};
 
 pub(super) type Key = (usize, u32, Context, u16);
 
@@ -18,9 +19,17 @@ pub(super) fn enter(run: &mut Run<'_>, expression: usize, pos: u32, context: Con
     if !run.program.lowered[expression].memo { return Enter::Body(None); }
     let key = (expression, pos, context, power);
     match run.scratch.memo.get(&key) {
-        Some(Some(answer)) => {
+        Some(Some(Ok(entry))) => {
             run.scratch.counts.memo_hits += 1;
-            return Enter::Return(answer.clone());
+            let entry = *entry;
+            // The same stretch again, at the log's end.
+            let mark = run.mark();
+            run.scratch.log.paste(entry.stretch);
+            return Enter::Return(Ok(Matched { start: entry.start, end: entry.end, mark, cut: false, fields: false }));
+        }
+        Some(Some(Err(failure))) => {
+            run.scratch.counts.memo_hits += 1;
+            return Enter::Return(Err(failure.clone()));
         }
         Some(None) => return Enter::Return(Err(run.fail(pos, "non-recursive production"))),
         None => {}
@@ -29,15 +38,31 @@ pub(super) fn enter(run: &mut Run<'_>, expression: usize, pos: u32, context: Con
     Enter::Body(Some(key))
 }
 
+/// A production's answer as its callers see it: fields bound inside stay
+/// inside, a cut inside binds nothing outside. Kept for the next asker.
 pub(super) fn finish(run: &mut Run<'_>, key: Option<Key>, answer: Answer) -> Answer {
     let answer = answer.map(|mut matched| {
-        matched.fields = Fields::default();
+        if std::mem::take(&mut matched.fields) {
+            let back = run.scratch.log.back(matched.mark);
+            run.scratch.log.push(super::Item::Clear { back });
+        }
         matched.cut = false;
         matched
     });
     if let Some(key) = key {
         run.scratch.counts.memo_stores += 1;
-        run.scratch.memo.insert(key, Some(answer.clone()));
+        let stored = match &answer {
+            Ok(matched) => {
+                // Kept in start order (inner productions finish first) for
+                // the cut that moves stretches aside.
+                let recent = &mut run.scratch.log.recent;
+                let at = recent.partition_point(|&(_, start)| start <= matched.mark);
+                recent.insert(at, (key, matched.mark));
+                Ok(MemoEntry { start: matched.start, end: matched.end, stretch: Stretch::Log { start: matched.mark, end: run.mark() } })
+            }
+            Err(failure) => Err(failure.clone()),
+        };
+        run.scratch.memo.insert(key, Some(stored));
     }
     answer
 }

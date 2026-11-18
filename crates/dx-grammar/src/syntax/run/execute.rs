@@ -1,4 +1,5 @@
-use super::{merge_error, memo, pratt, Answer, Context, Fields, Input, Lexed, Matched, Run};
+use super::{merge_error, memo, pratt, Answer, Context, Input, Item, Lexed, Matched, Run, Scope, NO_CAPTURE};
+use super::descend::item_scope;
 use super::failure::{resource, ChoiceFailures};
 use crate::syntax::compile::{Action, Dispatch, Op, ScopeRule};
 use crate::syntax::compile::instructions::{Instruction, Span};
@@ -47,20 +48,22 @@ struct Frame {
     state: State,
 }
 
+/// What a frame waits for. `mark`s are the log's end when an attempt began:
+/// a failed attempt is cut back to it.
 enum State {
     Actions(Span),
     Memo(Option<memo::Key>),
-    Sequence { items: Span, next: usize, matched: Matched, scope: Fields },
-    Choice { items: Span, table: usize, selected: usize, failures: ChoiceFailures, cursor: Cursor },
-    Replay { items: Span, next: usize, record: Option<usize>, failures: ChoiceFailures, failure: super::Failure },
-    Repeat { inner: usize, min: u32, max: Option<u32>, count: u32, matched: Matched },
-    Look(bool),
+    Sequence { items: Span, next: usize, matched: Matched },
+    Choice { items: Span, table: usize, selected: usize, failures: ChoiceFailures, cursor: Cursor, mark: u32 },
+    Replay { items: Span, next: usize, record: Option<usize>, failures: ChoiceFailures, failure: super::Failure, mark: u32 },
+    Repeat { inner: usize, min: u32, max: Option<u32>, count: u32, matched: Matched, mark: u32 },
+    Look { negative: bool, mark: u32 },
     ScopeHeader { capture: u16, body: usize },
     ScopeBody(Matched),
-    PrefixProbe { source: usize, index: usize, cursor: Cursor },
+    PrefixProbe { source: usize, index: usize, cursor: Cursor, mark: u32 },
     PrefixRight { source: usize, index: usize, operator: Matched },
     Atom(usize),
-    RowProbe { source: usize, index: usize, left: Matched, cursor: Cursor },
+    RowProbe { source: usize, index: usize, left: Matched, cursor: Cursor, mark: u32 },
     RowRight { source: usize, index: usize, left: Matched, operator: Matched },
 }
 
@@ -125,8 +128,8 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                         memo::Enter::Return(answer) => { next = Next::Return(answer); continue; }
                         memo::Enter::Body(key) => frames.push(Frame { input, state: State::Memo(key) }),
                     }
-                    input.scope = Fields::default();
-                    input.captures = Fields::default();
+                    input.scope = Scope::default();
+                    input.captures = NO_CAPTURE;
                 }
                 let program = run.program;
                 let code = &program.instructions.code[input.expression];
@@ -140,23 +143,27 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                     continue;
                 }
                 next = match code.instruction {
-                    Instruction::Call { root, power } => Next::Enter(input.child(root, input.pos, power, Fields::default()), true),
+                    Instruction::Call { root, power } => Next::Enter(input.child(root, input.pos, power, Scope::default()), true),
                     Instruction::Sequence(items) => {
-                        if items.len == 0 { Next::Return(Ok(Matched::empty(input.pos))) }
+                        let matched = run.empty(input.pos);
+                        if items.len == 0 { Next::Return(Ok(matched)) }
                         else {
-                            frames.push(Frame { input, state: State::Sequence {
-                                items, next: 1, matched: Matched::empty(input.pos), scope: input.scope,
-                            } });
-                            Next::Enter(input.child(program.instructions.operands[items.start], input.pos, input.power, input.scope), false)
+                            let scope = item_scope(run, input.scope, matched.mark);
+                            frames.push(Frame { input, state: State::Sequence { items, next: 1, matched } });
+                            Next::Enter(input.child(program.instructions.operands[items.start], input.pos, input.power, scope), false)
                         }
                     }
-                    Instruction::Choice { items, table } => choice(run, input, items, table, None, ChoiceFailures::new(run), &mut frames),
+                    Instruction::Choice { items, table } => {
+                        let mark = run.mark();
+                        choice(run, input, items, table, None, ChoiceFailures::new(run), mark, &mut frames)
+                    }
                     Instruction::Repeat { inner, min, max } => {
+                        let matched = run.empty(input.pos);
                         if max == Some(0) || (min == 0 && !run.possible_start(inner, input.pos, input.context)) {
-                            Next::Return(Ok(Matched::empty(input.pos)))
+                            Next::Return(Ok(matched))
                         }
                         else {
-                            frames.push(Frame { input, state: State::Repeat { inner, min, max, count: 0, matched: Matched::empty(input.pos) } });
+                            frames.push(Frame { input, state: State::Repeat { inner, min, max, count: 0, matched, mark: matched.mark } });
                             Next::Enter(input.child(inner, input.pos, input.power, input.scope), false)
                         }
                     }
@@ -164,7 +171,7 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                         expression: if input.context.flags & flag != 0 { yes } else { no }, ..input
                     }, false),
                     Instruction::Look { inner, negative } => {
-                        frames.push(Frame { input, state: State::Look(negative) });
+                        frames.push(Frame { input, state: State::Look { negative, mark: run.mark() } });
                         Next::Enter(Input { expression: inner, ..input }, false)
                     }
                     Instruction::Scope { capture, header, body } => {
@@ -182,32 +189,35 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                 next = match frame.state {
                     State::Actions(actions) => Next::Return(apply_actions(run, input, actions, answer)),
                     State::Memo(key) => Next::Return(memo::finish(run, key, answer)),
-                    State::Sequence { items, next, mut matched, mut scope } => match answer {
+                    State::Sequence { items, next, mut matched } => match answer {
                         Ok(child) => {
-                            sequence_step(run, &mut scope, &mut matched, child);
+                            run.append(&mut matched, child);
                             if next == items.len { Next::Return(Ok(matched)) }
                             else {
+                                let scope = item_scope(run, input.scope, matched.mark);
                                 let child = input.child(program.instructions.operands[items.start + next], matched.end, input.power, scope);
-                                frames.push(Frame { input, state: State::Sequence { items, next: next + 1, matched, scope } });
+                                frames.push(Frame { input, state: State::Sequence { items, next: next + 1, matched } });
                                 Next::Enter(child, false)
                             }
                         }
                         Err(mut failure) => { failure.committed |= matched.cut; Next::Return(Err(failure)) }
                     },
-                    State::Choice { items, table, selected, mut failures, cursor } => match answer {
+                    State::Choice { items, table, selected, mut failures, cursor, mark } => match answer {
                         Ok(mut matched) => { failures.clear(run); matched.cut = false; Next::Return(Ok(matched)) }
                         Err(failure) if failure.committed || failure.fatal => { failures.clear(run); Next::Return(Err(failure)) }
                         Err(failure) => {
+                            run.truncate(mark);
                             if run.diagnose { failures.push(run, selected, failure); }
-                            choice(run, input, items, table, Some(cursor), failures, &mut frames)
+                            choice(run, input, items, table, Some(cursor), failures, mark, &mut frames)
                         }
                     },
-                    State::Replay { items, next, record, failures, failure } => {
+                    State::Replay { items, next, record, failures, failure, mark } => {
                         let child = match answer { Err(failure) => failure, Ok(_) => unreachable!("excluded FIRST arm cannot match") };
+                        run.truncate(mark);
                         if child.fatal { failures.clear(run); Next::Return(Err(child)) }
-                        else { replay(run, input, items, next, record, failures, merge_error(failure, child), &mut frames) }
+                        else { replay(run, input, items, next, record, failures, merge_error(failure, child), mark, &mut frames) }
                     }
-                    State::Repeat { inner, min, max, count, mut matched } => match answer {
+                    State::Repeat { inner, min, max, count, mut matched, mark } => match answer {
                         Ok(child) if child.end > matched.end => {
                             run.append(&mut matched, child);
                             let count = count + 1;
@@ -217,20 +227,22 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                             }
                             else {
                                 let child = input.child(inner, matched.end, input.power, input.scope);
-                                frames.push(Frame { input, state: State::Repeat { inner, min, max, count, matched } });
+                                frames.push(Frame { input, state: State::Repeat { inner, min, max, count, matched, mark: run.mark() } });
                                 Next::Enter(child, false)
                             }
                         }
                         Ok(_) => Next::Return(Err(run.fail(matched.end, "consuming repetition"))),
                         Err(failure) if failure.committed || failure.fatal || count < min => Next::Return(Err(failure)),
-                        Err(_) => Next::Return(Ok(matched)),
+                        Err(_) => { run.truncate(mark); Next::Return(Ok(matched)) }
                     },
-                    State::Look(negative) => Next::Return(look(run, input.pos, negative, answer)),
-                    State::ScopeHeader { capture, body } => match answer {
+                    State::Look { negative, mark } => {
+                        run.truncate(mark);
+                        Next::Return(look(run, input.pos, negative, answer))
+                    }
+                    State::ScopeHeader { capture: name, body } => match answer {
                         Ok(mut header) => {
-                            let mut captures = input.captures;
-                            run.scratch.fields.push(&mut captures, (capture, std::mem::take(&mut header.values)));
-                            header.fields = Fields::default();
+                            let captures = capture(run, input, name, &header);
+                            header.fields = false;
                             let child = Input { captures, ..input.child(body, header.end, input.power, input.scope) };
                             frames.push(Frame { input, state: State::ScopeBody(header) });
                             Next::Enter(child, false)
@@ -241,15 +253,14 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                         Ok(body) => { run.append(&mut header, body); Ok(header) }
                         Err(mut failure) => { failure.committed |= header.cut; Err(failure) }
                     }),
-                    State::PrefixProbe { source, index, cursor } => match answer {
+                    State::PrefixProbe { source, index, cursor, mark } => match answer {
                         Ok(operator) => prefix_operand(run, input, source, index, operator, &mut frames),
                         Err(failure) if failure.committed || failure.fatal => Next::Return(Err(failure)),
-                        Err(_) => prefix(run, input, source, Some(cursor), &mut frames),
+                        Err(_) => { run.truncate(mark); prefix(run, input, source, Some(cursor), &mut frames) }
                     },
                     State::PrefixRight { source, index, operator } => match answer {
                         Ok(argument) => {
-                            let Op::Pratt { prefix, .. } = &program.expressions[source] else { unreachable!() };
-                            let left = pratt::prefix(run, &prefix[index], operator, argument, input.pos);
+                            let left = pratt::prefix(run, source, index, operator, argument, input.pos);
                             row(run, input, source, None, left, &mut frames)
                         }
                         Err(mut failure) => { failure.committed |= operator.cut; Next::Return(Err(failure)) }
@@ -258,18 +269,17 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                         Ok(left) => row(run, input, source, None, left, &mut frames),
                         Err(failure) => Next::Return(Err(failure)),
                     },
-                    State::RowProbe { source, index, left, cursor } => match answer {
+                    State::RowProbe { source, index, left, cursor, mark } => match answer {
                         Ok(operator) => match row_operand(run, input, source, index, left, operator, &mut frames) {
                             RowNext::Operand(next) => next,
                             RowNext::Folded(left) => row(run, input, source, None, left, &mut frames),
                         },
                         Err(failure) if failure.committed || failure.fatal => Next::Return(Err(failure)),
-                        Err(_) => row(run, input, source, Some(cursor), left, &mut frames),
+                        Err(_) => { run.truncate(mark); row(run, input, source, Some(cursor), left, &mut frames) }
                     },
                     State::RowRight { source, index, left, operator } => match answer {
                         Ok(right) => {
-                            let Op::Pratt { rows, .. } = &program.expressions[source] else { unreachable!() };
-                            let left = pratt::fold(run, &rows[index], left, operator, Some(right), input.pos);
+                            let left = pratt::fold(run, source, index, left, operator, Some(right), input.pos);
                             row(run, input, source, None, left, &mut frames)
                         }
                         Err(mut failure) => { failure.committed |= operator.cut || left.cut; Next::Return(Err(failure)) }
@@ -284,14 +294,18 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
     answer
 }
 
-/// A sequence item's answer added to the sequence's match and to the scope
-/// later items see. While the scope is the match's own fields, both stay one
-/// shared list instead of joining the item twice.
-pub(super) fn sequence_step(run: &mut Run<'_>, scope: &mut Fields, matched: &mut Matched, child: Matched) {
-    let shared = *scope == matched.fields;
-    let fields = child.fields;
-    run.append(matched, child);
-    if shared { *scope = matched.fields; } else { run.scratch.fields.append(scope, fields); }
+/// A scope header's values kept as `capture` for the body's `reuse`: logs
+/// the capture and answers the captures the body sees.
+pub(super) fn capture(run: &mut Run<'_>, input: Input, capture: u16, header: &Matched) -> u32 {
+    let start = {
+        let super::Scratch { log, builder, .. } = &mut run.scratch;
+        builder.first_value_start(&log.items[header.mark as usize..], run.program)
+    };
+    let item = run.mark();
+    let back = run.scratch.log.back(header.mark);
+    run.scratch.log.push(Item::Capture { back });
+    run.scratch.captures.push((capture, item, start, input.captures));
+    (run.scratch.captures.len() - 1) as u32
 }
 
 /// A leaf's actions applied to its answer, as its `Actions` frame would.
@@ -313,9 +327,14 @@ pub(super) fn apply_actions(run: &mut Run<'_>, input: Input, actions: Span, mut 
 
 /// A dispatched arm that is one token match, answered in place without arm
 /// or action frames. `None` when the arm needs the general path, and always
-/// while diagnosing (failure replay records each arm on its frame).
+/// while diagnosing (failure replay records each arm on its frame). A
+/// failed arm leaves nothing in the log.
 pub(super) fn leaf_arm(run: &mut Run<'_>, input: Input) -> Option<Answer> {
-    (!run.diagnose && run.program.instructions.inline[input.expression]).then(|| inline(run, input))
+    if run.diagnose || !run.program.instructions.inline[input.expression] { return None }
+    let mark = run.mark();
+    let answer = inline(run, input);
+    if answer.is_err() { run.truncate(mark); }
+    Some(answer)
 }
 
 /// An [`Instructions::inline`] graph answered in place: the answer entering
@@ -329,16 +348,18 @@ pub(super) fn inline(run: &mut Run<'_>, outer: Input) -> Answer {
     let answer = if let Some(answer) = leaf(run, input, code.instruction) { answer } else { match code.instruction {
         Instruction::Flag { flag, yes, no } => inline(run, Input { expression: if input.context.flags & flag != 0 { yes } else { no }, ..input }),
         Instruction::Look { inner, negative } => {
+            let mark = run.mark();
             let answer = inline(run, Input { expression: inner, ..input });
+            run.truncate(mark);
             look(run, input.pos, negative, answer)
         }
         Instruction::Sequence(items) => {
-            let mut matched = Matched::empty(input.pos);
-            let mut scope = input.scope;
+            let mut matched = run.empty(input.pos);
             let mut failed = None;
             for &item in &program.instructions.operands[items.start..items.end()] {
+                let scope = item_scope(run, input.scope, matched.mark);
                 match inline(run, input.child(item, matched.end, input.power, scope)) {
-                    Ok(child) => sequence_step(run, &mut scope, &mut matched, child),
+                    Ok(child) => run.append(&mut matched, child),
                     Err(mut failure) => {
                         failure.committed |= matched.cut;
                         failed = Some(failure);
@@ -351,6 +372,7 @@ pub(super) fn inline(run: &mut Run<'_>, outer: Input) -> Answer {
         Instruction::Choice { items, table } => {
             let dispatch = program.lowered[table].choice.as_ref().expect("choice dispatch");
             let mut cursor = Cursor::open(run, dispatch, input.context.goal, input.pos);
+            let mark = run.mark();
             loop {
                 let Some(selected) = cursor.find(run, dispatch, input.pos, input.context, |index| Some(program.instructions.operands[items.start + index])) else {
                     break Err(run.fail(input.pos, "alternative"));
@@ -358,7 +380,7 @@ pub(super) fn inline(run: &mut Run<'_>, outer: Input) -> Answer {
                 match inline(run, Input { expression: program.instructions.operands[items.start + selected], ..input }) {
                     Ok(mut matched) => { matched.cut = false; break Ok(matched) }
                     Err(failure) if failure.committed || failure.fatal => break Err(failure),
-                    Err(_) => {}
+                    Err(_) => run.truncate(mark),
                 }
             }
         }
@@ -373,21 +395,21 @@ pub(super) fn own_input(run: &Run<'_>, mut input: Input) -> Input {
     let code = &run.program.instructions.code[input.expression];
     match code.scope {
         ScopeRule::Keep => {}
-        ScopeRule::Empty => { input.scope = Fields::default(); input.captures = Fields::default(); }
-        ScopeRule::Private => input.scope = Fields::default(),
+        ScopeRule::Empty => { input.scope = Scope::default(); input.captures = NO_CAPTURE; }
+        ScopeRule::Private => input.scope = Scope::default(),
     }
     input.context = Context { goal: code.goal.unwrap_or(input.context.goal), flags: (input.context.flags | code.set) & !code.clear };
     input.power = code.power.unwrap_or(input.power);
     input
 }
 
-/// A lookahead's answer from its inner answer.
+/// A lookahead's answer from its inner answer (whose log is already cut).
 pub(super) fn look(run: &mut Run<'_>, pos: u32, negative: bool, answer: Answer) -> Answer {
     match answer {
         Err(failure) if failure.fatal => Err(failure),
-        Ok(_) if !negative => Ok(Matched::empty(pos)),
+        Ok(_) if !negative => Ok(run.empty(pos)),
         Err(failure) if !negative => Err(failure),
-        Err(_) => Ok(Matched::empty(pos)),
+        Err(_) => Ok(run.empty(pos)),
         Ok(_) => Err(run.fail(pos, "negative lookahead")),
     }
 }
@@ -401,7 +423,7 @@ pub(super) fn leaf(run: &mut Run<'_>, input: Input, instruction: Instruction) ->
         Instruction::Pattern { predicate, emit, values } => run.token_pattern(predicate, emit, input.pos, input.context, values),
         Instruction::Probe { expression, goal, negative } => {
             let matches = run.probe_matches(super::super::compile::Probe { expression, goal }, input.pos, input.context);
-            if matches != negative { Ok(Matched::empty(input.pos)) }
+            if matches != negative { Ok(run.empty(input.pos)) }
             else if negative { Err(run.fail(input.pos, "negative lookahead")) }
             else {
                 let at = run.lex(goal.unwrap_or(input.context.goal), input.pos).start;
@@ -411,29 +433,41 @@ pub(super) fn leaf(run: &mut Run<'_>, input: Input, instruction: Instruction) ->
                 })
             }
         }
-        Instruction::Reuse(capture) => match run.scratch.fields.reversed(input.captures).find(|(field, _)| *field == capture) {
-            Some((_, values)) => Ok(Matched { start: run.scratch.values.first(values)
-                .map(|value| run.scratch.drafts[value as usize].start), values, ..Matched::empty(input.pos) }),
-            None => Err(run.fail(input.pos, "private capture")),
-        },
-        Instruction::Cut => Ok(Matched { cut: true, ..Matched::empty(input.pos) }),
+        Instruction::Reuse(capture) => {
+            let mut at = input.captures;
+            let mut found = None;
+            while let Some(&(name, item, start, parent)) = run.scratch.captures.get(at as usize) {
+                if name == capture { found = Some((item, start)); break }
+                at = parent;
+            }
+            match found {
+                Some((item, start)) => {
+                    let mark = run.mark();
+                    let back = run.scratch.log.back(item);
+                    run.scratch.log.push(Item::Reuse { back });
+                    Ok(Matched { start, end: input.pos, mark, cut: false, fields: false })
+                }
+                None => Err(run.fail(input.pos, "private capture")),
+            }
+        }
+        Instruction::Cut => Ok(Matched { cut: true, ..run.empty(input.pos) }),
         Instruction::SameLine => {
             let token = run.lex(input.context.goal, input.pos);
-            if token.line_break { Err(run.fail(token.start, "same line")) } else { Ok(Matched::empty(input.pos)) }
+            if token.line_break { Err(run.fail(token.start, "same line")) } else { Ok(run.empty(input.pos)) }
         }
         Instruction::End => {
             let token = run.lex(input.context.goal, input.pos);
-            if token.start as usize == run.text.len() { Ok(Matched::empty(input.pos)) } else { Err(run.fail(token.start, "end of file")) }
+            if token.start as usize == run.text.len() { Ok(run.empty(input.pos)) } else { Err(run.fail(token.start, "end of file")) }
         }
         Instruction::SameText { source } => {
             let Op::SameText(left, right, ignore) = &program.expressions[source] else { unreachable!() };
-            let left = run.field_path(input.scope, left).map(|value| (value.start, value.end));
-            let right = run.field_path(input.scope, right).map(|value| (value.start, value.end));
+            let left = run.field_path(input.scope, left);
+            let right = run.field_path(input.scope, right);
             let equal = left.zip(right).is_some_and(|(left, right)| match ignore {
                 Some(predicate) => run.without_pattern(left, *predicate) == run.without_pattern(right, *predicate),
                 None => run.text[left.0 as usize..left.1 as usize] == run.text[right.0 as usize..right.1 as usize],
             });
-            if equal { Ok(Matched::empty(input.pos)) } else { Err(run.fail(input.pos, "equal field text")) }
+            if equal { Ok(run.empty(input.pos)) } else { Err(run.fail(input.pos, "equal field text")) }
         }
         Instruction::Terminator { source } => {
             let Op::Terminator { explicit, before, newline, eof } = &program.expressions[source] else { unreachable!() };
@@ -445,7 +479,7 @@ pub(super) fn leaf(run: &mut Run<'_>, input: Input, instruction: Instruction) ->
                     let before = before.iter().any(|terminal| token.kind().is_some_and(|kind|
                         terminal.word.is_none_or(|word| word == token.word) && terminal.tokens.contains(&kind)));
                     if before || (*eof && token.start as usize == run.text.len()) || (*newline && token.line_break) {
-                        Ok(Matched::empty(input.pos))
+                        Ok(run.empty(input.pos))
                     } else { Err(run.fail(token.start, "statement terminator")) }
                 }
             }
@@ -455,7 +489,8 @@ pub(super) fn leaf(run: &mut Run<'_>, input: Input, instruction: Instruction) ->
     })
 }
 
-fn choice(run: &mut Run<'_>, input: Input, items: Span, table: usize, cursor: Option<Cursor>, failures: ChoiceFailures, frames: &mut Vec<Frame>) -> Next {
+#[allow(clippy::too_many_arguments)]
+fn choice(run: &mut Run<'_>, input: Input, items: Span, table: usize, cursor: Option<Cursor>, failures: ChoiceFailures, mark: u32, frames: &mut Vec<Frame>) -> Next {
     let program = run.program;
     let dispatch = program.lowered[table].choice.as_ref().expect("choice dispatch");
     let mut cursor = cursor.unwrap_or_else(|| Cursor::open(run, dispatch, input.context.goal, input.pos));
@@ -463,7 +498,7 @@ fn choice(run: &mut Run<'_>, input: Input, items: Span, table: usize, cursor: Op
         let Some(selected) = cursor.find(run, dispatch, input.pos, input.context, |index| Some(program.instructions.operands[items.start + index])) else {
             let failure = run.fail(input.pos, "alternative");
             if !run.diagnose { return Next::Return(Err(failure)); }
-            return replay(run, input, items, 0, failures.first, failures, failure, frames);
+            return replay(run, input, items, 0, failures.first, failures, failure, mark, frames);
         };
         let arm = Input { expression: program.instructions.operands[items.start + selected], ..input };
         match leaf_arm(run, arm) {
@@ -471,14 +506,15 @@ fn choice(run: &mut Run<'_>, input: Input, items: Span, table: usize, cursor: Op
             Some(Err(failure)) if failure.committed || failure.fatal => { failures.clear(run); return Next::Return(Err(failure)); }
             Some(Err(_)) => {}
             None => {
-                frames.push(Frame { input, state: State::Choice { items, table, selected, failures, cursor } });
+                frames.push(Frame { input, state: State::Choice { items, table, selected, failures, cursor, mark } });
                 return Next::Enter(arm, false);
             }
         }
     }
 }
 
-fn replay(run: &mut Run<'_>, input: Input, items: Span, mut next: usize, mut record: Option<usize>, failures: ChoiceFailures, mut failure: super::Failure, frames: &mut Vec<Frame>) -> Next {
+#[allow(clippy::too_many_arguments)]
+fn replay(run: &mut Run<'_>, input: Input, items: Span, mut next: usize, mut record: Option<usize>, failures: ChoiceFailures, mut failure: super::Failure, mark: u32, frames: &mut Vec<Frame>) -> Next {
     while next < items.len {
         if let Some(id) = record {
             let found = &run.scratch.alternatives[id];
@@ -489,7 +525,7 @@ fn replay(run: &mut Run<'_>, input: Input, items: Span, mut next: usize, mut rec
                 continue;
             }
         }
-        frames.push(Frame { input, state: State::Replay { items, next: next + 1, record, failures, failure } });
+        frames.push(Frame { input, state: State::Replay { items, next: next + 1, record, failures, failure, mark } });
         return Next::Enter(Input { expression: run.program.instructions.operands[items.start + next], ..input }, false);
     }
     failures.clear(run);
@@ -512,7 +548,8 @@ fn prefix(run: &mut Run<'_>, input: Input, source: usize, cursor: Option<Cursor>
             Some(Err(failure)) if failure.committed || failure.fatal => return Next::Return(Err(failure)),
             Some(Err(_)) => {}
             None => {
-                frames.push(Frame { input, state: State::PrefixProbe { source, index, cursor } });
+                let mark = run.mark();
+                frames.push(Frame { input, state: State::PrefixProbe { source, index, cursor, mark } });
                 return Next::Enter(operator, false);
             }
         }
@@ -522,7 +559,7 @@ fn prefix(run: &mut Run<'_>, input: Input, source: usize, cursor: Option<Cursor>
 /// After a prefix operator: its operand, parsed at the operator's power.
 fn prefix_operand(run: &Run<'_>, input: Input, source: usize, index: usize, operator: Matched, frames: &mut Vec<Frame>) -> Next {
     let Op::Pratt { prefix, .. } = &run.program.expressions[source] else { unreachable!() };
-    let child = input.child(source, operator.end, prefix[index].power, Fields::default());
+    let child = input.child(source, operator.end, prefix[index].power, Scope::default());
     frames.push(Frame { input, state: State::PrefixRight { source, index, operator } });
     Next::Enter(child, true)
 }
@@ -538,9 +575,9 @@ fn row_operand(run: &mut Run<'_>, input: Input, source: usize, index: usize, lef
     let program = run.program;
     let Op::Pratt { rows, .. } = &program.expressions[source] else { unreachable!() };
     let spec = &rows[index];
-    if !spec.operand { return RowNext::Folded(pratt::fold(run, spec, left, operator, None, input.pos)); }
+    if !spec.operand { return RowNext::Folded(pratt::fold(run, source, index, left, operator, None, input.pos)); }
     let power = if spec.right_associative { spec.power } else { spec.power + 1 };
-    let child = input.child(source, operator.end, power, Fields::default());
+    let child = input.child(source, operator.end, power, Scope::default());
     frames.push(Frame { input, state: State::RowRight { source, index, left, operator } });
     RowNext::Operand(Next::Enter(child, true))
 }
@@ -566,7 +603,8 @@ fn row(run: &mut Run<'_>, input: Input, source: usize, cursor: Option<Cursor>, m
             Some(Err(_)) => {}
             None => {
                 let cursor = cursor.take().expect("open cursor");
-                frames.push(Frame { input, state: State::RowProbe { source, index, left, cursor } });
+                let mark = run.mark();
+                frames.push(Frame { input, state: State::RowProbe { source, index, left, cursor, mark } });
                 return Next::Enter(operator, false);
             }
         }

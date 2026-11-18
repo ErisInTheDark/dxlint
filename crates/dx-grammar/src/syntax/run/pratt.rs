@@ -1,56 +1,28 @@
-use super::{Fields, Matched, Run, Values};
-use crate::syntax::compile::{Prefix, Row};
+use super::{Item, Matched, Run};
 
-pub(super) fn prefix(run: &mut Run<'_>, prefix: &Prefix, operator: Matched, argument: Matched, pos: u32) -> Matched {
-    let mut fields = operator.fields;
-    if let Some(field) = prefix.operator_field { run.scratch.fields.push(&mut fields, (field, operator.values)); }
-    run.scratch.fields.push(&mut fields, (prefix.argument, argument.values));
+/// A prefix operator applied: logs its node over the operator and argument.
+pub(super) fn prefix(run: &mut Run<'_>, source: usize, index: usize, operator: Matched, argument: Matched, pos: u32) -> Matched {
     let start = operator.start.unwrap_or(pos);
     let end = argument.end;
-    let receipt = run.join([operator.receipt, argument.receipt]);
-    let value = run.draft(Some(prefix.kind), start, end, fields);
-    Matched {
-        start: Some(start), end, values: run.scratch.values.single(value), fields: Fields::default(), receipt,
-        cut: operator.cut || argument.cut,
-    }
+    let log = &mut run.scratch.log;
+    let item = Item::Prefix {
+        source: source as u32, index: index as u16,
+        operator: log.back(operator.mark), argument: log.back(argument.mark), start, end,
+    };
+    log.push(item);
+    Matched { start: Some(start), end, mark: operator.mark, cut: operator.cut || argument.cut, fields: false }
 }
 
-pub(super) fn fold(run: &mut Run<'_>, row: &Row, left: Matched, operator: Matched, right: Option<Matched>, pos: u32) -> Matched {
-    let mut fields = Fields::default();
-    let left_values = operands(run, row, left.values);
-    run.scratch.fields.push(&mut fields, (row.left, left_values));
-    run.scratch.fields.append(&mut fields, operator.fields);
-    if let Some(field) = row.operator_field { run.scratch.fields.push(&mut fields, (field, operator.values)); }
-    if let (Some(field), Some(right)) = (row.right, &right) {
-        let values = operands(run, row, right.values);
-        run.scratch.fields.push(&mut fields, (field, values));
-    }
+/// An operator row applied: logs its node over the left side, the operator
+/// and (for infix rows) the right side.
+pub(super) fn fold(run: &mut Run<'_>, source: usize, index: usize, left: Matched, operator: Matched, right: Option<Matched>, pos: u32) -> Matched {
     let start = left.start.unwrap_or(pos);
     let end = right.as_ref().map_or(operator.end, |right| right.end);
-    let receipt = run.join([left.receipt, operator.receipt, right.as_ref().and_then(|right| right.receipt)]);
-    let value = run.draft(Some(row.kind), start, end, fields);
-    Matched {
-        start: Some(start), end, values: run.scratch.values.single(value), fields: Fields::default(), receipt,
-        cut: left.cut || operator.cut || right.is_some_and(|right| right.cut),
-    }
-}
-
-fn operands(run: &mut Run<'_>, row: &Row, values: Values) -> Values {
-    if !row.flatten { return values; }
-    run.scratch.flattened.clear();
-    for id in run.scratch.values.reversed(values) {
-        let draft = &run.scratch.drafts[id as usize];
-        if draft.kind == Some(row.kind) {
-            for (field, values) in run.scratch.fields.reversed(draft.fields) {
-                if field == row.left { run.scratch.flattened.extend(run.scratch.values.reversed(values)); }
-            }
-        } else {
-            run.scratch.flattened.push(id);
-        }
-    }
-    let mut flattened = Values::default();
-    for index in (0..run.scratch.flattened.len()).rev() {
-        run.scratch.values.push(&mut flattened, run.scratch.flattened[index]);
-    }
-    flattened
+    let log = &mut run.scratch.log;
+    let item = Item::Fold {
+        source: source as u32, index: index as u16,
+        left: log.back(left.mark), operator: log.back(operator.mark), right: right.map(|right| log.back(right.mark)), start, end,
+    };
+    log.push(item);
+    Matched { start: Some(start), end, mark: left.mark, cut: left.cut || operator.cut || right.is_some_and(|right| right.cut), fields: false }
 }
