@@ -5,6 +5,35 @@
 use dx_config::source::Disk;
 use crate::syntax::{CompiledParser, Context, Registration};
 
+/// A ruler, not a check: with `DXLINT_TREE_LIST` naming a file of paths,
+/// prints each one's TypeScript parse (nodes, tokens, trivia) as a hash, so
+/// two builds' trees can be compared file by file
+/// (scratch/tasks/map-speed/treehash.ps1).
+#[test]
+#[ignore]
+fn tree_hashes_from_env() {
+    let Some(list) = std::env::var_os("DXLINT_TREE_LIST") else { return };
+    let loaded = dx_config::load_text("ruler", "import .ts\n", &Disk);
+    let declaration = loaded.config.parsers.iter().find(|parser| parser.name.text == "ts").expect("std's ts parser");
+    let parser = CompiledParser::compile(&declaration.definition).expect("compiles");
+    let registration = Registration {
+        matchers: (0..parser.nodes().len() as u32).collect(),
+        labels: parser.nodes().iter().map(|node| (0..node.fields.len() as u16).collect()).collect(),
+        text_matcher: crate::TEXT,
+    };
+    let paths = dx_core::reads::read_unrecorded(std::path::Path::new(&list)).0.expect("list");
+    for path in paths.lines().filter(|line| !line.is_empty()) {
+        let text = dx_core::reads::read_unrecorded(std::path::Path::new(path)).0.expect("readable");
+        match parser.parse_root(&text, Context::default(), &registration) {
+            Ok(parsed) => {
+                let shape = format!("{} {:?} {:?} {:?}", parsed.root, parsed.nodes, parsed.tokens, parsed.trivia);
+                println!("{path} {:016x}", dx_core::reads::hash_bytes(shape.as_bytes()));
+            }
+            Err(_) => println!("{path} error"),
+        }
+    }
+}
+
 #[test]
 fn production_references_can_be_followed_by_grouped_sequences() {
     let loaded = dx_config::load_text("grammar", r#"
