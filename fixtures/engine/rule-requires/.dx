@@ -1,0 +1,13 @@
+import .ts
+
+# `requires`: the rule runs only in files whose text matches every pattern.
+in ts_call rule gated warn "call" {
+  requires /\bTODO\b/
+}
+in ts_call rule gated-twice warn "call" {
+  requires /\bTODO\b/
+  requires /\bNOW\b/
+}
+# A configuring line gates a rule defined elsewhere.
+in ts_call rule gated-later warn "call"
+rule gated-later { requires /\bNOW\b/ }

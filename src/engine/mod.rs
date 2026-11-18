@@ -95,6 +95,8 @@ pub struct Rule {
     options: Vec<OptionSlot>,
     files: PathGlobs,
     ignore: PathGlobs,
+    /// `requires`: what the file's text must all match for the rule to run.
+    requires: Vec<std::sync::Arc<dx_ir::re::Regex>>,
     /// With `each`: the `when`s not reading the item, checked once per node
     /// before the list is built.
     node_when: Vec<CExpr>,
@@ -1046,7 +1048,11 @@ impl Linter {
         let severity = |i: usize| settings.as_ref().map_or(self.rules[i].severity, |s| s.severity[i]);
         // Transforms and highlights run only when asked for (mapping a file,
         // an editor colouring it), never when linting it.
-        let active: Vec<bool> = self.rules.iter().enumerate().map(|(i, f)| only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, severity(i))).collect();
+        // A rule whose `requires` the text misses is off here: when that
+        // leaves nothing, the file is never parsed.
+        let active: Vec<bool> = self.rules.iter().enumerate()
+            .map(|(i, f)| only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, severity(i)) && f.requires.iter().all(|regex| regex.is_match(text)))
+            .collect();
         // One kept off here by its own `files`, `ignore` or severity could
         // apply after an edit of it: as good as met.
         if let (Some(met), Some(only)) = (met, only) {

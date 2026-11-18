@@ -154,6 +154,7 @@ in ts_if.test rule complex-condition warn "Name this condition" {
 | `option name <type> = <default> "description"` | a configurable value of that type, see [Option types](#option-types) |
 | `files "glob" ...` | only these files |
 | `ignore "glob" ...` | not these files |
+| `requires /regex/` | only files whose text matches (several lines: all of them). Checked before the file is parsed, so a cheap pattern for the syntax a rule is about skips every file without it |
 | `report node\|change\|end` | where diagnostics point: the whole node (default), only the part the fix changes, or the node's end |
 | `report at expr` | a byte offset selects a zero-width point; a `{start, end}` record or node selects its span. Without a report clause, diagnostics cover the matched node. Report positions do not change fix regions |
 | `@each name in list` | one diagnostic per item of a list from the rule's options (`@each entry in paths`): `when`, the message, `fix` and `report at` see the item as `name` (`let`s stay per node). The list is known when the config loads; rules never loop over code |
@@ -1355,7 +1356,7 @@ these clauses:
 | `when expr` | the transform applies where every `when` holds |
 | `rewrite as expr`, `rewrite { at <span> as expr ... }` | what that text maps to: the node, or each `at { start, end }` byte span; several spans rewrite together |
 | `error "message"` (on the head line) | a problem in the mapped file where it applies, reported by the tool as a syntax error; a transform with no `rewrite` only reports |
-| `each`, `let`, `files` | as in rules |
+| `each`, `let`, `files`, `requires` | as in rules. A file that no transform's `requires` matches maps to itself **without being parsed**: give each transform a pattern for its syntax (`requires /\bpure\b/`) and files without that syntax cost one text scan |
 
 Rules repair code with `fix`; transforms map it with `rewrite`, and each word
 in the other's place is a config error, as is `suggest` in a transform.

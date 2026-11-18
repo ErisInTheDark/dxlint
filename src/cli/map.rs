@@ -646,6 +646,22 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// A file no transform's `requires` matches maps unchanged without being
+    /// parsed: even broken syntax passes through with no problem.
+    #[test]
+    fn a_file_no_transform_requires_is_never_parsed() {
+        let config = "import .ts\nlang js \"*.ts\" \"*.wts\"\nin ts_call transform marked {\n  requires /\\bmark\\b/\n  rewrite at { start: offset, end: offset } as \"M\"\n}\n";
+        let dir = dir("requires", config, "");
+        let wts = dir.join("a.wts").to_string_lossy().into_owned();
+        let mut server = server(&dir, None, false);
+        let broken = "f(;\n";
+        let skipped = server.mapped(&wts, broken).unwrap();
+        assert_eq!((skipped.text.as_str(), skipped.problems.len()), (broken, 0));
+        assert!(!server.mapped(&wts, "f(; // mark\n").unwrap().problems.is_empty());
+        assert_eq!(server.mapped(&wts, "f(); // mark\n").unwrap().text, "Mf(); // mark\n");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A transform its own `files` kept off a file can start applying there.
     #[test]
     fn widening_a_transforms_files_maps_afresh() {

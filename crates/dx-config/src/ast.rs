@@ -516,6 +516,9 @@ pub struct RuleDef {
     pub options: Vec<OptionDef>,
     pub files: Vec<(String, Span)>,
     pub ignore: Vec<(String, Span)>,
+    /// `requires /re/`: regexes the file's text must all match for the rule
+    /// to run there (a file no transform passes is mapped without parsing).
+    pub requires: Vec<(String, Span)>,
     pub when: Vec<Expr>,
     /// `fix ... as expr`: what the selected regions should look like.
     /// Different text => diagnostic + fix.
@@ -585,7 +588,7 @@ impl RuleDef {
         self.message.is_none() && self.fix.is_none() && self.suggestions.is_empty()
             && self.locals.is_empty() && self.when.is_empty() && self.item_locals.is_empty() && self.item_when.is_empty()
             && self.indents.is_empty() && self.indent_reset.is_none() && self.report.is_none() && self.report_at.is_none()
-            && self.each.is_none() && self.files.is_empty() && self.ignore.is_empty()
+            && self.each.is_none() && self.files.is_empty() && self.ignore.is_empty() && self.requires.is_empty()
     }
 
     /// A rule with nothing but its name and targets.
@@ -603,6 +606,7 @@ impl RuleDef {
             options: Vec::new(),
             files: Vec::new(),
             ignore: Vec::new(),
+            requires: Vec::new(),
             when: Vec::new(),
             fix: None,
             suggestions: Vec::new(),

@@ -931,6 +931,7 @@ fn configure(config: &mut crate::config::ast::Config, errors: &mut Vec<ConfigErr
             def.item_locals.extend(patch.item_locals.iter().cloned());
             def.files.extend(patch.files.iter().cloned());
             def.ignore.extend(patch.ignore.iter().cloned());
+            def.requires.extend(patch.requires.iter().cloned());
             def.indents.extend(patch.indents.iter().cloned());
             if patch.indent_reset.is_some() {
                 def.indent_reset = patch.indent_reset.clone();
@@ -1326,6 +1327,13 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
     };
     let files = globs(&def.files, errors);
     let ignore = globs(&def.ignore, errors);
+    let requires: Vec<_> = def.requires.iter().filter_map(|(source, span)| match dx_ir::re::compile(source) {
+        Ok(regex) => Some(regex),
+        Err(message) => {
+            errors.push(ConfigError::new(*span, message));
+            None
+        }
+    }).collect();
 
     if errors.len() > before {
         return None;
@@ -1377,6 +1385,7 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
         options,
         files,
         ignore,
+        requires,
         node_when,
         when,
         node_when_vm: Vec::new(),

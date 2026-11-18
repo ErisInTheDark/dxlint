@@ -2854,12 +2854,20 @@ impl<'a> Parser<'a> {
                         def.ignore.extend(globs);
                     }
                 }
+                (Tk::Ident, "requires") => {
+                    self.bump();
+                    self.skip(false, true);
+                    match self.ts.next_raw() {
+                        Some(regex) if regex.kind == Tk::Regex => def.requires.push((regex.text.to_string(), regex.span)),
+                        other => self.errors.push(ConfigError::new(other.map(|t| t.span), "expected a regex the file must match: `requires /\\bpure\\b/`")),
+                    }
+                }
                 // A macro of clauses: its lines are read as clauses.
                 (Tk::Ident, _) if self.ts.expand(&mut self.errors) => continue,
                 _ => {
                     self.errors.push(
                         ConfigError::new(t.span, format!("expected a rule clause, found {}", t.describe()))
-                            .note("rule clauses: a severity and message (`warn \"...\"`), when, let, each, fix, suggest, indent, option (or set, when configuring), files, ignore, report"),
+                            .note("rule clauses: a severity and message (`warn \"...\"`), when, let, each, fix, suggest, indent, option (or set, when configuring), files, ignore, requires, report"),
                     );
                     self.bump();
                 }

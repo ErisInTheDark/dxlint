@@ -1,0 +1,4 @@
+both.ts:1:1-1:6 gated#0 call
+both.ts:1:1-1:6 gated-later#0 call
+both.ts:1:1-1:6 gated-twice#0 call
+marked.ts:1:1-1:6 gated#0 call
