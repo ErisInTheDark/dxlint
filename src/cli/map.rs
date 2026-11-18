@@ -152,7 +152,7 @@ impl Server {
         let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
-        let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint));
+        let cache = self.cache.then(|| MappedCache::open(&root, crate::engine::mapping_fingerprint(&loaded)));
         let mut read = Config { root, sources, cache, state: State::Read(loaded) };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
@@ -608,6 +608,10 @@ mod tests {
         let mut edited = server(&dir, None, true);
         assert_eq!(edited.mapped(&file, TEXT).unwrap(), expected);
         assert!(built(&edited));
+        drop(edited);
+        // A transform's own text is no part of the config's fingerprint.
+        std::fs::write(dir.join(".dx"), CONFIG.replace("// {str(key)}", "// edited {str(key)}")).unwrap();
+        assert!(server(&dir, None, true).mapped(&file, TEXT).unwrap().text.contains("// edited"));
         std::fs::remove_dir_all(dir).ok();
     }
 

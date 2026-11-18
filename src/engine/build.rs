@@ -750,11 +750,25 @@ fn extend_rules(config: &mut crate::config::ast::Config, errors: &mut Vec<Config
     }
 }
 
-/// Applies `rule name ...` lines to the definitions, in order: turning
-/// rules on or off, replacing messages and fixes, adding clauses. Lines in
-/// `files` blocks change no definition. Returns, per definition, every line
-/// that configures it (in order, blocks included): its severity changes and
-/// the option values to set once the rules are compiled.
+/// What a file's mapping depends on besides its text. The config's
+/// fingerprint leaves rule items out (lint keeps a state per rule), so the
+/// transforms' states join it; other rules' edits keep mappings.
+pub fn mapping_fingerprint(loaded: &crate::config::Loaded) -> u64 {
+    use std::hash::Hasher;
+    let mut states: Vec<(&str, u64)> = loaded.config.rules.iter()
+        .filter(|rule| matches!(rule.kind, crate::config::ast::RuleKind::Transform))
+        .map(|rule| (rule.name.text.as_str(), rule_state(&rule.name.text, &loaded.config)))
+        .collect();
+    states.sort_unstable();
+    let mut hash = crate::fx_hash::FxHasher::default();
+    hash.write_u64(loaded.fingerprint);
+    for (name, state) in states {
+        hash.write(name.as_bytes());
+        hash.write_u64(state);
+    }
+    hash.finish()
+}
+
 /// A hash of the rule items (in order) that touch rule `name`, directly, by
 /// glob or family, or through the rule it extends.
 fn rule_state(name: &str, config: &crate::config::ast::Config) -> u64 {
@@ -789,6 +803,11 @@ fn rule_state(name: &str, config: &crate::config::ast::Config) -> u64 {
     hash.finish()
 }
 
+/// Applies `rule name ...` lines to the definitions, in order: turning
+/// rules on or off, replacing messages and fixes, adding clauses. Lines in
+/// `files` blocks change no definition. Returns, per definition, every line
+/// that configures it (in order, blocks included): its severity changes and
+/// the option values to set once the rules are compiled.
 fn configure(config: &mut crate::config::ast::Config, errors: &mut Vec<ConfigError>) -> Vec<Vec<Setting>> {
     extend_rules(config, errors);
     let mut settings: Vec<Vec<Setting>> = vec![Vec::new(); config.rules.len()];
