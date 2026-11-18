@@ -1076,6 +1076,28 @@ pub fn read_unrecorded(path: &Path) -> (Option<Arc<str>>, u64) {
     content(path)
 }
 
+/// What a file looks like without reading it, unrecorded: an open or held
+/// buffer by its text, a disk file by its length and modified time.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stamp {
+    Missing,
+    Buffer(u64),
+    Disk(u64, Option<std::time::SystemTime>),
+}
+
+/// `path`'s [`Stamp`]: a long-lived process asks it to notice edits far
+/// more cheaply than reading the file again.
+pub fn stamp_unrecorded(path: &Path) -> Stamp {
+    match overlay(path) {
+        Overlay::Text(text) => Stamp::Buffer(buffer_hash(&text)),
+        Overlay::Hidden => Stamp::Missing,
+        Overlay::Disk => match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => Stamp::Disk(metadata.len(), metadata.modified().ok()),
+            _ => Stamp::Missing,
+        },
+    }
+}
+
 /// Whether `path` is a file, unrecorded: for callers that record the
 /// [`Dep::IsFile`] themselves (a run's shared probe).
 pub fn is_file_unrecorded(path: &Path) -> bool {

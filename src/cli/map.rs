@@ -15,6 +15,7 @@ use serde_json::json;
 use super::{build_project, ConfigArg, Output, Project};
 use crate::config::{self, source::{normalize_path, Disk}};
 use crate::engine::cache::MappedCache;
+use crate::engine::reads::{stamp_unrecorded, Stamp};
 use crate::engine::Purpose;
 use crate::engine::transform::Mapped;
 use crate::expr::Value;
@@ -66,8 +67,8 @@ struct Stats {
 /// A config as read, built when a file first needs it.
 struct Config {
     root: PathBuf,
-    /// Each config file's hash when read: one server outlives edits to them.
-    sources: Vec<(PathBuf, u64)>,
+    /// Each config file's stamp when read: one server outlives edits to them.
+    sources: Vec<(PathBuf, Stamp)>,
     state: State,
     cache: Option<MappedCache>,
 }
@@ -75,14 +76,14 @@ struct Config {
 enum State {
     Read(config::Loaded),
     Built(Project),
-    /// It has errors, printed when it was built: a partial config would pass
-    /// text through unmapped.
-    Failed,
+    /// It has errors, printed when it was built and kept as plain text for
+    /// protocol clients: a partial config would pass text through unmapped.
+    Failed(String),
 }
 
 impl Config {
     fn current(&self) -> bool {
-        self.sources.iter().all(|(path, hash)| crate::engine::reads::read_unrecorded(path).1 == *hash)
+        self.sources.iter().all(|(path, stamp)| stamp_unrecorded(path) == *stamp)
     }
 
     /// `path` as its cache entry names it.
@@ -92,19 +93,26 @@ impl Config {
 
     fn project(&mut self, cwd: &Path, stats: &mut Option<Stats>) -> Result<&Project, String> {
         if matches!(self.state, State::Read(_)) {
-            let State::Read(loaded) = std::mem::replace(&mut self.state, State::Failed) else { unreachable!() };
+            let State::Read(loaded) = std::mem::replace(&mut self.state, State::Failed(String::new())) else { unreachable!() };
             let started = Instant::now();
-            let (mut stdout, mut stderr) = (std::io::sink(), std::io::stderr());
+            let (mut stdout, mut stderr) = (std::io::sink(), anstream::StripStream::new(Vec::new()));
             let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
             let built = build_project(&mut output, loaded, self.root.clone(), Purpose::Map, Duration::ZERO, Duration::ZERO);
             if let Some(stats) = stats { stats.builds.0 += 1; stats.builds.1 += started.elapsed() }
-            if let Ok(project) = built.and_then(|project| if project.config_ok { Ok(project) } else { Err(2) }) {
-                self.state = State::Built(project);
-            }
+            let printed = String::from_utf8_lossy(&stderr.into_inner()).trim_end().to_owned();
+            if !printed.is_empty() { eprintln!("{printed}") }
+            self.state = match built.and_then(|project| if project.config_ok { Ok(project) } else { Err(2) }) {
+                Ok(project) => State::Built(project),
+                Err(_) => State::Failed(printed),
+            };
         }
         match &self.state {
             State::Built(project) => Ok(project),
-            _ => Err(format!("the `.dx` config in {} does not load", self.root.display())),
+            State::Failed(errors) => {
+                let failed = format!("the `.dx` config in {} does not load", self.root.display());
+                Err(if errors.is_empty() { failed } else { format!("{failed}\n{errors}") })
+            }
+            State::Read(_) => unreachable!("built above"),
         }
     }
 }
@@ -142,7 +150,7 @@ impl Server {
         let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
         let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
         let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
-            .map(|path| { let hash = crate::engine::reads::read_unrecorded(&path).1; (path, hash) })
+            .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
         let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint));
         let mut read = Config { root, sources, cache, state: State::Read(loaded) };
@@ -162,7 +170,7 @@ impl Server {
 
     /// Whether `path` has no config, or one that failed to build.
     fn config_failed(&self, path: &Path) -> bool {
-        self.config_of(path).is_none_or(|config| self.configs.get(&config).is_some_and(|config| matches!(config.state, State::Failed)))
+        self.config_of(path).is_none_or(|config| self.configs.get(&config).is_some_and(|config| matches!(config.state, State::Failed(_))))
     }
 
     fn mapped(&mut self, path: &str, text: &str) -> Result<Mapped, String> {
@@ -391,7 +399,8 @@ fn preview(output: &mut Output<'_>, server: &mut Server, paths: &[PathBuf]) -> u
         let mapped = match server.mapped(&path.to_string_lossy(), &text) {
             Ok(mapped) => mapped,
             Err(error) => {
-                output.err(format_args!("{}: {error}", path.display()));
+                // The config's own errors were printed as it was built.
+                output.err(format_args!("{}: {}", path.display(), error.lines().next().unwrap_or_default()));
                 code = code.max(if server.config_failed(path) { 2 } else { 1 });
                 continue;
             }
@@ -610,7 +619,9 @@ mod tests {
         let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
         let mut output = Output { cwd: &dir, stdout: &mut stdout, stderr: &mut stderr };
         assert_eq!(preview(&mut output, &mut server, &[dir.join("a.wts")]), 2);
-        assert!(server.mapped(&dir.join("a.wts").to_string_lossy(), TEXT).is_err());
+        // A protocol client sees why, not only that it failed.
+        let error = server.mapped(&dir.join("a.wts").to_string_lossy(), TEXT).unwrap_err();
+        assert!(error.contains("missing") && !error.contains('\u{1b}'), "{error}");
         assert_eq!(String::from_utf8_lossy(&stdout), "");
         std::fs::remove_dir_all(dir).ok();
     }
