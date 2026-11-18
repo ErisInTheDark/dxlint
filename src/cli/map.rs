@@ -27,6 +27,9 @@ pub struct Options {
     pub cache: bool,
     /// `--stats`: where the time went, on stderr at exit.
     pub stats: bool,
+    /// `--profile`: transforms, `let`s and `fn`s by time, on stderr at exit;
+    /// maps everything afresh, as lint's does.
+    pub profile: bool,
     /// The Workbench arc view, being read.
     pub view: Option<std::thread::JoinHandle<Result<super::workbench::View, String>>>,
 }
@@ -52,6 +55,7 @@ struct Server {
     cache: bool,
     configs: HashMap<PathBuf, Config>,
     stats: Option<Stats>,
+    profile: bool,
 }
 
 #[derive(Default)]
@@ -73,6 +77,7 @@ struct Config {
     sources: Vec<(PathBuf, Stamp)>,
     state: State,
     cache: Option<MappedCache>,
+    profile: bool,
 }
 
 enum State {
@@ -104,7 +109,10 @@ impl Config {
             let printed = String::from_utf8_lossy(&stderr.into_inner()).trim_end().to_owned();
             if !printed.is_empty() { eprintln!("{printed}") }
             self.state = match built.and_then(|project| if project.config_ok { Ok(project) } else { Err(2) }) {
-                Ok(project) => State::Built(project),
+                Ok(mut project) => {
+                    if self.profile { project.linter.enable_profile() }
+                    State::Built(project)
+                }
                 Err(_) => State::Failed(printed),
             };
         }
@@ -121,7 +129,10 @@ impl Config {
 
 impl Server {
     fn new(cwd: PathBuf, config: Option<PathBuf>, options: &Options) -> Server {
-        Server { cwd, config, cache: options.cache, configs: HashMap::new(), stats: options.stats.then(Stats::default) }
+        Server {
+            cwd, config, cache: options.cache && !options.profile, configs: HashMap::new(),
+            stats: options.stats.then(Stats::default), profile: options.profile,
+        }
     }
 
     /// The config `path` (a file or directory) falls under.
@@ -155,7 +166,7 @@ impl Server {
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
         let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint, crate::engine::transform_states(&loaded.config)));
-        let mut read = Config { root, sources, cache, state: State::Read(loaded) };
+        let mut read = Config { root, sources, cache, state: State::Read(loaded), profile: self.profile };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
             let _ = read.project(&self.cwd, &mut None);
@@ -220,6 +231,15 @@ impl Drop for Config {
 impl Drop for Server {
     /// Says where the time went.
     fn drop(&mut self) {
+        if self.profile {
+            let (mut stdout, mut stderr) = (std::io::sink(), anstream::stderr());
+            let mut output = Output { cwd: &self.cwd, stdout: &mut stdout, stderr: &mut stderr };
+            for config in self.configs.values() {
+                let State::Built(project) = &config.state else { continue };
+                output.err(format_args!("dxlint map: profile of {}", config.root.display()));
+                super::info::profile(&mut output, &project.linter, super::Format::Human, &Default::default());
+            }
+        }
         self.configs.clear();
         if let Some(stats) = &self.stats {
             let ms = |time: Duration| time.as_secs_f64() * 1000.0;
@@ -477,14 +497,14 @@ mod tests {
         for request in requests { transport::write(&mut input, request).unwrap() }
         let (mut stdout, mut stderr, mut replies) = (Vec::new(), Vec::new(), Vec::new());
         let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
-        let options = Options { cache: false, stats: false, view: None };
+        let options = Options { cache: false, stats: false, profile: false, view: None };
         run(&mut output, args, &ConfigArg { config: None }, options, &mut std::io::BufReader::new(&input[..]), &mut replies);
         let mut reader = std::io::BufReader::new(&replies[..]);
         std::iter::from_fn(|| transport::read(&mut reader).unwrap()).collect()
     }
 
     fn server(dir: &Path, config: Option<PathBuf>, cache: bool) -> Server {
-        Server::new(dir.to_path_buf(), config, &Options { cache, stats: false, view: None })
+        Server::new(dir.to_path_buf(), config, &Options { cache, stats: false, profile: false, view: None })
     }
 
     fn request(id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {

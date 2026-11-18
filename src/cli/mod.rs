@@ -367,15 +367,15 @@ where
     }
     if let Some(Command::Map(args)) = &cli.command {
         if cli.lint.sources.is_some() || !cli.lint.paths.is_empty() || cli.lint.fix || cli.lint.fix_preview
-            || cli.lint.jobs.is_some() || cli.lint.profile || cli.lint.semantic_budget.is_some()
+            || cli.lint.jobs.is_some() || cli.lint.semantic_budget.is_some()
             || cli.lint.format != Format::Human {
             let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
-            render::error(&mut output, "map accepts only --config, --protocol, --no-cache, --stats and file paths");
+            render::error(&mut output, "map accepts only --config, --protocol, --no-cache, --stats, --profile and file paths");
             return 2;
         }
         // Read beside the first config, as lint does.
         let view = (workbench::active() && !cli.lint.no_workbench_view).then(|| workbench::start(cwd.to_path_buf()));
-        let options = map::Options { cache: !cli.lint.no_cache, stats: cli.lint.stats, view };
+        let options = map::Options { cache: !cli.lint.no_cache, stats: cli.lint.stats, profile: cli.lint.profile, view };
         // Serving, stdout carries only protocol messages.
         if args.paths.is_empty() {
             let mut no_output = std::io::sink();

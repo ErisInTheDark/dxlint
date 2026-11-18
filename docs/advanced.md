@@ -1473,7 +1473,8 @@ without building the config, while the config changed only in transforms that
 never met a node of that file (so editing one language's transforms keeps the
 others' mappings; a new transform, or a change outside transforms, maps
 everything again). `dxlint --no-cache map` maps everything afresh. `dxlint --stats map` prints where its time went (Workbench view,
-config reads, builds, mapping, cache hits) when it exits.
+config reads, builds, mapping, cache hits) when it exits, and `dxlint --profile map`
+maps everything afresh and lists, per config, its transforms, `let`s and `fn`s by time.
 
 `fixtures/engine/transform-state` is a worked example.
 
