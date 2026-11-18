@@ -152,7 +152,7 @@ impl Server {
         let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
-        let cache = self.cache.then(|| MappedCache::open(&root, crate::engine::mapping_fingerprint(&loaded)));
+        let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint, crate::engine::transform_states(&loaded.config)));
         let mut read = Config { root, sources, cache, state: State::Read(loaded) };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
@@ -184,8 +184,8 @@ impl Server {
                 if let Some(stats) = stats { stats.hits += 1 }
                 return Ok(hit);
             }
-            let mapped = config.project(cwd, stats)?.linter.mapped(&path, text);
-            if let Some(cache) = &mut config.cache { cache.store(&rel, text, &mapped) }
+            let (mapped, met) = config.project(cwd, stats)?.linter.mapped_meeting(&path, text);
+            if let Some(cache) = &mut config.cache { cache.store(&rel, text, &mapped, &met) }
             Ok(mapped)
         });
         if let Some(stats) = &mut self.stats { stats.files += 1; stats.mapping += started.elapsed() }
@@ -612,6 +612,50 @@ mod tests {
         // A transform's own text is no part of the config's fingerprint.
         std::fs::write(dir.join(".dx"), CONFIG.replace("// {str(key)}", "// edited {str(key)}")).unwrap();
         assert!(server(&dir, None, true).mapped(&file, TEXT).unwrap().text.contains("// edited"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A mapping waits only on the transforms that met a node of its file:
+    /// editing another language's transform keeps it, without a build.
+    #[test]
+    fn a_mapping_outlives_edits_of_transforms_that_never_met_its_file() {
+        let config = |ts: &str, q: &str| format!(concat!(
+            "import .ts\nlang js \"*.ts\" \"*.wts\"\nlang q \"*.q\"\n",
+            "in ts_call transform ts-mark {{\n  rewrite at {{ start: offset, end: offset }} as \"{}\"\n}}\n",
+            "in .q transform q-mark {{\n  rewrite at {{ start: 0, end: 0 }} as \"{}\"\n}}\n",
+        ), ts, q);
+        let dir = dir("met", &config("T", "Q"), "f();\n");
+        std::fs::write(dir.join("b.q"), "word\n").unwrap();
+        let (wts, q) = (dir.join("a.wts").to_string_lossy().into_owned(), dir.join("b.q").to_string_lossy().into_owned());
+        let built = |server: &Server| server.configs.values().all(|config| matches!(config.state, State::Built(_)));
+        let mut first = server(&dir, None, true);
+        assert_eq!(first.mapped(&wts, "f();\n").unwrap().text, "Tf();\n");
+        assert_eq!(first.mapped(&q, "word\n").unwrap().text, "Qword\n");
+        drop(first);
+        std::fs::write(dir.join(".dx"), config("U", "Q")).unwrap();
+        let mut ts_edited = server(&dir, None, true);
+        assert_eq!(ts_edited.mapped(&q, "word\n").unwrap().text, "Qword\n");
+        assert!(!built(&ts_edited));
+        assert_eq!(ts_edited.mapped(&wts, "f();\n").unwrap().text, "Uf();\n");
+        drop(ts_edited);
+        std::fs::write(dir.join(".dx"), config("U", "R")).unwrap();
+        let mut q_edited = server(&dir, None, true);
+        assert_eq!(q_edited.mapped(&wts, "f();\n").unwrap().text, "Uf();\n");
+        assert!(!built(&q_edited));
+        assert_eq!(q_edited.mapped(&q, "word\n").unwrap().text, "Rword\n");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A transform its own `files` kept off a file can start applying there.
+    #[test]
+    fn widening_a_transforms_files_maps_afresh() {
+        let config = |files: &str| format!(
+            "import .ts\nlang js \"*.ts\" \"*.wts\"\nin ts_call transform ts-scoped {{\n  files \"{files}\"\n  rewrite at {{ start: offset, end: offset }} as \"S\"\n}}\n");
+        let dir = dir("scoped", &config("other.wts"), "f();\n");
+        let wts = dir.join("a.wts").to_string_lossy().into_owned();
+        assert_eq!(server(&dir, None, true).mapped(&wts, "f();\n").unwrap().text, "f();\n");
+        std::fs::write(dir.join(".dx"), config("*.wts")).unwrap();
+        assert_eq!(server(&dir, None, true).mapped(&wts, "f();\n").unwrap().text, "Sf();\n");
         std::fs::remove_dir_all(dir).ok();
     }
 

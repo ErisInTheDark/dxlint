@@ -14,8 +14,9 @@
 //! once per run.
 //!
 //! `dxlint map` keeps its mappings in a section of its own ([`MappedCache`]):
-//! a file's mapping depends only on its text and the config, so it needs no
-//! reads. Each writer carries the other's section through unchanged.
+//! a file's mapping depends only on its text, the shared config and the
+//! transforms that met its nodes, so it needs no reads. Each writer carries
+//! the other's section through unchanged.
 
 use std::collections::HashMap;
 use std::io;
@@ -23,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{Diagnostic, Edit, Fix, Linter, Suggestion};
+use super::{Diagnostic, Edit, Fix, Linter, Suggestion, TransformState};
 use super::transform::{Mapped, Piece, PieceKind, Problem};
 use crate::config::ast::Severity;
 use super::reads::{hash_bytes, Dep, Reads, Scan, ScanTest};
@@ -530,35 +531,72 @@ fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
     Some(Sections { runs, mapped, rest: &bytes[r.at..] })
 }
 
-/// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped
-/// and its mapping. Valid for one config and one dxlint, as lint's results.
+/// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped,
+/// its mapping and the transforms it was made with. Valid for one shared
+/// config fingerprint and one dxlint, as lint's results.
 pub struct MappedCache {
     path: PathBuf,
     root: PathBuf,
     key: u64,
-    saved: HashMap<String, (u64, Mapped)>,
-    fresh: HashMap<String, (u64, Mapped)>,
+    /// The config's transforms now, by name.
+    transforms: Vec<(String, TransformState)>,
+    saved: HashMap<String, MappedEntry>,
+    fresh: HashMap<String, MappedEntry>,
+}
+
+struct MappedEntry {
+    content: u64,
+    /// The transforms that met a node of the file, with their states then.
+    met: Vec<(String, u64)>,
+    /// The other transforms' names and targets then.
+    rest: u64,
+    mapped: Mapped,
 }
 
 impl MappedCache {
     /// The mappings saved beside the config at `root`, read as `fingerprint`
-    /// (the config's) and this dxlint.
-    pub fn open(root: &Path, fingerprint: u64) -> MappedCache {
+    /// (the config's) with `transforms` (its transforms' states) and this dxlint.
+    pub fn open(root: &Path, fingerprint: u64, transforms: HashMap<String, TransformState>) -> MappedCache {
         let path = root.join(FILE_NAME);
         let key = key(fingerprint);
         let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key)).unwrap_or_default();
-        MappedCache { path, root: root.to_path_buf(), key, saved, fresh: HashMap::new() }
+        let mut transforms: Vec<_> = transforms.into_iter().collect();
+        transforms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        MappedCache { path, root: root.to_path_buf(), key, transforms, saved, fresh: HashMap::new() }
     }
 
-    /// The saved mapping of `rel`, if `text` is what it mapped.
+    /// The saved mapping of `rel`, if `text` is what it mapped and no
+    /// transform that could shape it changed. With the same text and shared
+    /// config the file's tree is the same, so a transform that met none of
+    /// its nodes stays out of it until its targets change.
     pub fn get(&self, rel: &str, text: &str) -> Option<Mapped> {
-        let content = hash_bytes(text.as_bytes());
-        let (saved, mapped) = self.fresh.get(rel).or_else(|| self.saved.get(rel))?;
-        (*saved == content).then(|| mapped.clone())
+        let entry = self.fresh.get(rel).or_else(|| self.saved.get(rel))?;
+        let current = entry.content == hash_bytes(text.as_bytes())
+            && entry.met.iter().all(|(name, state)| self.state(name).is_some_and(|now| now.state == *state))
+            && entry.rest == self.rest(&entry.met);
+        current.then(|| entry.mapped.clone())
     }
 
-    pub fn store(&mut self, rel: &str, text: &str, mapped: &Mapped) {
-        self.fresh.insert(rel.to_owned(), (hash_bytes(text.as_bytes()), mapped.clone()));
+    /// Keeps `mapped`, made from `text` by the transforms named in `met`.
+    pub fn store(&mut self, rel: &str, text: &str, mapped: &Mapped, met: &[String]) {
+        let met: Vec<(String, u64)> = met.iter().filter_map(|name| Some((name.clone(), self.state(name)?.state))).collect();
+        let rest = self.rest(&met);
+        self.fresh.insert(rel.to_owned(), MappedEntry { content: hash_bytes(text.as_bytes()), met, rest, mapped: mapped.clone() });
+    }
+
+    fn state(&self, name: &str) -> Option<TransformState> {
+        self.transforms.binary_search_by(|(own, _)| own.as_str().cmp(name)).ok().map(|at| self.transforms[at].1)
+    }
+
+    /// The names and targets of the transforms not in `met`.
+    fn rest(&self, met: &[(String, u64)]) -> u64 {
+        let mut bytes = Vec::new();
+        for (name, state) in self.transforms.iter().filter(|(name, _)| !met.iter().any(|(met, _)| met == name)) {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(0);
+            bytes.extend_from_slice(&state.targets.to_le_bytes());
+        }
+        hash_bytes(&bytes)
     }
 
     /// Writes this run's mappings over the newest saved ones, dropping files
@@ -582,16 +620,22 @@ impl MappedCache {
     }
 }
 
-fn encode_mapped(key: u64, entries: &HashMap<String, (u64, Mapped)>) -> Vec<u8> {
+fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
     fn text(out: &mut Vec<u8>, text: &str) {
         write_var(out, text.len() as u64);
         out.extend_from_slice(text.as_bytes());
     }
     let mut out = key.to_le_bytes().to_vec();
     write_var(&mut out, entries.len() as u64);
-    for (rel, (content, mapped)) in entries {
+    for (rel, MappedEntry { content, met, rest, mapped }) in entries {
         text(&mut out, rel);
         out.extend_from_slice(&content.to_le_bytes());
+        write_var(&mut out, met.len() as u64);
+        for (name, state) in met {
+            text(&mut out, name);
+            out.extend_from_slice(&state.to_le_bytes());
+        }
+        out.extend_from_slice(&rest.to_le_bytes());
         text(&mut out, &mapped.text);
         write_var(&mut out, mapped.pieces.len() as u64);
         for piece in &mapped.pieces {
@@ -610,7 +654,7 @@ fn encode_mapped(key: u64, entries: &HashMap<String, (u64, Mapped)>) -> Vec<u8> 
 
 const PIECE_KINDS: [PieceKind; 4] = [PieceKind::Kept, PieceKind::Copy, PieceKind::Mirror, PieceKind::Renamed];
 
-fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, (u64, Mapped)>> {
+fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>> {
     let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
     if r.u64()? != key { return None }
     fn text(r: &mut Reader<'_>) -> Option<String> {
@@ -621,6 +665,8 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, (u64, Mapped)
     (0..r.var()?).map(|_| {
         let rel = text(&mut r)?;
         let content = r.u64()?;
+        let met = (0..r.var()?).map(|_| Some((text(&mut r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+        let rest = r.u64()?;
         let mapped_text = text(&mut r)?;
         let pieces = (0..r.var()?).map(|_| Some(Piece {
             output: at(&mut r)?..at(&mut r)?,
@@ -628,7 +674,7 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, (u64, Mapped)
             kind: *PIECE_KINDS.get(usize::from(r.u8()?))?,
         })).collect::<Option<Vec<_>>>()?;
         let problems = (0..r.var()?).map(|_| Some(Problem { message: text(&mut r)?, start: at(&mut r)?, end: at(&mut r)? })).collect::<Option<Vec<_>>>()?;
-        Some((rel, (content, Mapped { text: mapped_text, pieces, problems })))
+        Some((rel, MappedEntry { content, met, rest, mapped: Mapped { text: mapped_text, pieces, problems } }))
     }).collect()
 }
 
@@ -1466,18 +1512,19 @@ mod tests {
             pieces: vec![Piece { output: 0..1, source: 0..1, kind: PieceKind::Mirror }],
             problems: vec![Problem { message: "m".into(), start: 0, end: 1 }],
         };
-        let mut mapped = MappedCache::open(&root, linter.fingerprint);
-        mapped.store("a.t", "a", &mapping);
+        let open = || MappedCache::open(&root, linter.fingerprint, HashMap::new());
+        let mut mapped = open();
+        mapped.store("a.t", "a", &mapping, &[]);
         mapped.save().expect("save");
         let lint = Cache::open(&linter);
         store(&lint, "first");
         lint.save(true).expect("save");
-        assert_eq!(MappedCache::open(&root, linter.fingerprint).get("a.t", "a"), Some(mapping.clone()));
-        let mut again = MappedCache::open(&root, linter.fingerprint);
-        again.store("a.t", "changed", &mapping);
+        assert_eq!(open().get("a.t", "a"), Some(mapping.clone()));
+        let mut again = open();
+        again.store("a.t", "changed", &mapping, &[]);
         again.save().expect("save");
         assert!(Cache::open(&linter).lookup(&linter, "first", "first").is_some());
-        assert_eq!(MappedCache::open(&root, linter.fingerprint).get("a.t", "a"), None);
+        assert_eq!(open().get("a.t", "a"), None);
     }
 
     #[test]

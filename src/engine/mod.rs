@@ -31,8 +31,9 @@ pub(crate) mod tests;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 
-pub use build::{build, build_for, build_for_lint, mapping_fingerprint, Built, Purpose};
+pub use build::{build, build_for, build_for_lint, transform_states, Built, Purpose, TransformState};
 pub use diagnostic::{Diagnostic, Edit, Fix, Suggestion, ENGINE_RULE};
 pub use fix::{apply_fixes, placeholder, Fixed};
 use fix::{FixPlan, Region};
@@ -218,11 +219,16 @@ impl Rule {
         if severity == Severity::Off {
             return false;
         }
-        // A rule only on other languages' files has nothing to do here.
-        if self.targets.iter().all(|t| matches!(t, Target::Lang(Some(l)) if *l != lang)) {
+        if self.other_languages(lang) {
             return false;
         }
         (self.files.is_empty() || self.files.matches(rel)) && !self.ignore.matches(rel)
+    }
+
+    /// Whether the rule is only on other languages' files: it has nothing
+    /// to do here, whatever else it says.
+    fn other_languages(&self, lang: usize) -> bool {
+        self.targets.iter().all(|t| matches!(t, Target::Lang(Some(l)) if *l != lang))
     }
 }
 
@@ -502,12 +508,18 @@ impl LintRun<'_> {
 
     /// [`Self::lint`] with only the rules `only` marks.
     pub(crate) fn lint_only(&self, path: &Path, text: &str, only: &[bool]) -> Vec<Diagnostic> {
-        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only)))
+        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), None))
+    }
+
+    /// [`Self::lint_only`], marking in `met` each rule that met a node of
+    /// the file: one that met none had nothing to say about it.
+    pub(crate) fn lint_meeting(&self, path: &Path, text: &str, only: &[bool], met: &[AtomicBool]) -> Vec<Diagnostic> {
+        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), Some(met)))
     }
 
     /// [`Self::lint_tracked`] with only the rules `only` marks.
     pub(crate) fn lint_rules_tracked(&self, path: &Path, text: &str, only: &[bool]) -> (Vec<Diagnostic>, Reads) {
-        reads::track(|| crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only))))
+        reads::track(|| crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), None)))
     }
 
     /// The run's answers, for [`Linter::run_after`].
@@ -852,7 +864,7 @@ impl Linter {
 
     /// `ask` on a world over `unit` alone.
     fn alone_on<T>(&self, unit: &units::Unit, ask: impl for<'w> FnOnce(&'w world::LintWorld<'w>, &'w units::Unit) -> T) -> T {
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
         let native = unit.parsed.front.map(|front| self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone()));
         let memo = AttrMemo::default();
         let reindented = RefCell::default();
@@ -873,7 +885,7 @@ impl Linter {
         let names = &self.names;
         let tree = &unit.parsed.tree;
         if !tree.nodes.iter().any(|node| names.kinds.get(node.matcher as usize).is_some_and(|kind| !kind.opaque.is_empty())) { return Vec::new() }
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
         let native = unit.parsed.front.map(|front| self.native_facts(front, tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone()));
         let memo = AttrMemo::default();
         let reindented = RefCell::default();
@@ -919,7 +931,7 @@ impl Linter {
         use crate::names::modules::index::PublicationKind;
         let Some(unit) = self.unit_quiet(path, None).1 else { return true };
         let Some(front) = unit.parsed.front else { return true };
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
         let native = self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone());
         let index = crate::names::modules::index::module_index(&unit.parsed.tree, &self.names, &unit.text, &|text| native.name_key(text), None);
         let links = index.links(unit.parsed.tree.root);
@@ -1018,13 +1030,13 @@ impl Linter {
     }
 
     fn lint_in(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str) -> Vec<Diagnostic> {
-        let found = self.lint_rules(programs, rule_jobs, path, text, None);
+        let found = self.lint_rules(programs, rule_jobs, path, text, None, None);
         programs.lint_ended(&self.units);
         found
     }
 
     /// A lint with the rules `only` marks (`None`: all).
-    fn lint_rules(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>) -> Vec<Diagnostic> {
+    fn lint_rules(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&[AtomicBool]>) -> Vec<Diagnostic> {
         let rel = self.relative(path);
         if self.ignores.matches(&rel) {
             return Vec::new();
@@ -1035,6 +1047,13 @@ impl Linter {
         // Transforms and highlights run only when asked for (mapping a file,
         // an editor colouring it), never when linting it.
         let active: Vec<bool> = self.rules.iter().enumerate().map(|(i, f)| only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, severity(i))).collect();
+        // One kept off here by its own `files`, `ignore` or severity could
+        // apply after an edit of it: as good as met.
+        if let (Some(met), Some(only)) = (met, only) {
+            for (i, _) in self.rules.iter().enumerate().filter(|&(i, f)| only[i] && !active[i] && !f.other_languages(lang)) {
+                met[i].store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         if !active.iter().any(|a| *a) {
             return Vec::new();
         }
@@ -1106,7 +1125,7 @@ impl Linter {
         }
         let lines = LineIndex::new(text);
         let file = rel.to_string_lossy().replace('\\', "/");
-        let run = Run { path, lang, text, lines: &lines, file: &file, active: &active, settings: settings.as_deref() };
+        let run = Run { path, lang, text, lines: &lines, file: &file, active: &active, settings: settings.as_deref(), met };
         let mut out = Vec::new();
 
         let overlays: Vec<bool> = self.reach.iter().map(|r| r.iter().zip(&targets).any(|(r, t)| *r && *t)).collect();
@@ -1372,6 +1391,8 @@ impl Linter {
             let Some(selections) = self.by_selection.get(&tree.node(owner).matcher) else { continue };
             for (selection, rules) in selections {
                 if !rules.iter().any(|&fi| run.active[fi]) { continue; }
+                // Its selection runs here, and can fail here.
+                for &fi in rules.iter().filter(|&&fi| run.active[fi]) { run.meets(fi) }
                 let nodes = match selection {
                     NodeSelection::Attribute(attr) => {
                         memo.enter_node(owner);
@@ -1434,6 +1455,7 @@ impl Linter {
             memo.enter_node(id);
             let mut apply = |fi: usize| {
                 if run.active[fi] {
+                    run.meets(fi);
                     applied = true;
                     indented |= !self.rules[fi].indents.is_empty();
                     memo.enter_rule(fi as u32);
@@ -1680,6 +1702,14 @@ struct Run<'a> {
     active: &'a [bool],
     /// Inside a `files` block: the severities and runtime options there.
     settings: Option<&'a scopes::FileSettings>,
+    /// Per rule: whether it met a node (only kept when asked for).
+    met: Option<&'a [AtomicBool]>,
+}
+
+impl Run<'_> {
+    fn meets(&self, rule: usize) {
+        if let Some(met) = self.met { met[rule].store(true, std::sync::atomic::Ordering::Relaxed) }
+    }
 }
 
 /// What a [`reads::ScanTest::Pulls`] keeps per file: its pulled specifiers

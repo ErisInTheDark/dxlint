@@ -750,23 +750,26 @@ fn extend_rules(config: &mut crate::config::ast::Config, errors: &mut Vec<Config
     }
 }
 
-/// What a file's mapping depends on besides its text. The config's
-/// fingerprint leaves rule items out (lint keeps a state per rule), so the
-/// transforms' states join it; other rules' edits keep mappings.
-pub fn mapping_fingerprint(loaded: &crate::config::Loaded) -> u64 {
-    use std::hash::Hasher;
-    let mut states: Vec<(&str, u64)> = loaded.config.rules.iter()
-        .filter(|rule| matches!(rule.kind, crate::config::ast::RuleKind::Transform))
-        .map(|rule| (rule.name.text.as_str(), rule_state(&rule.name.text, &loaded.config)))
-        .collect();
-    states.sort_unstable();
-    let mut hash = crate::fx_hash::FxHasher::default();
-    hash.write_u64(loaded.fingerprint);
-    for (name, state) in states {
-        hash.write(name.as_bytes());
-        hash.write_u64(state);
-    }
-    hash.finish()
+/// Per transform, from the parsed config alone: its [`rule_state`] (the
+/// config's fingerprint leaves rule items out) and a hash of what it
+/// targets. A mapping kept in `.dxcache` holds while the transforms that
+/// met a node of its file keep their states and the others their targets.
+pub fn transform_states(config: &Config) -> HashMap<String, TransformState> {
+    config.rules.iter().filter(|rule| matches!(rule.kind, RuleKind::Transform)).map(|rule| {
+        let targets: Vec<String> = rule.targets.iter().map(|target| match target {
+            AstTarget::Matcher(name) => format!("m {}", name.text),
+            AstTarget::Field(owner, field) => format!("f {}.{}", owner.text, field.text),
+            AstTarget::Lang(name) => format!("l {}", name.text),
+        }).collect();
+        let state = TransformState { state: rule_state(&rule.name.text, config), targets: super::reads::hash_bytes(targets.join("\n").as_bytes()) };
+        (rule.name.text.clone(), state)
+    }).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TransformState {
+    pub state: u64,
+    pub targets: u64,
 }
 
 /// A hash of the rule items (in order) that touch rule `name`, directly, by

@@ -76,9 +76,17 @@ fn mark_call(e: &Expr) -> Expr {
 impl Linter {
     /// `text` of `path` as its transforms map it.
     pub fn mapped(&self, path: &Path, text: &str) -> Mapped {
+        self.mapped_meeting(path, text).0
+    }
+
+    /// [`Self::mapped`], and the transforms that met a node of the file:
+    /// only those can have shaped its mapping.
+    pub fn mapped_meeting(&self, path: &Path, text: &str) -> (Mapped, Vec<String>) {
         let only: Vec<bool> = self.rules.iter().map(|rule| matches!(rule.kind, crate::config::ast::RuleKind::Transform)).collect();
-        let run = self.run();
-        apply(text, run.lint_only(path, text, &only))
+        let met: Vec<std::sync::atomic::AtomicBool> = self.rules.iter().map(|_| Default::default()).collect();
+        let mapped = apply(text, self.run().lint_meeting(path, text, &only, &met));
+        let met = self.rules.iter().zip(&met).filter(|(_, met)| met.load(std::sync::atomic::Ordering::Relaxed)).map(|(rule, _)| rule.name.clone()).collect();
+        (mapped, met)
     }
 }
 

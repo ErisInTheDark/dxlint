@@ -1467,9 +1467,11 @@ closes; it holds only the configs' transforms, and an edited `.dx` applies
 from the next file it maps.
 
 `dxlint map` keeps its mappings in the config's `.dxcache` beside lint's
-results: a file whose text, config and dxlint are unchanged is answered from
-there, without building the config (`dxlint --no-cache map` maps everything
-afresh). `dxlint --stats map` prints where its time went (Workbench view,
+results: a file whose text and dxlint are unchanged is answered from there,
+without building the config, while the config changed only in transforms that
+never met a node of that file (so editing one language's transforms keeps the
+others' mappings; a new transform, or a change outside transforms, maps
+everything again). `dxlint --no-cache map` maps everything afresh. `dxlint --stats map` prints where its time went (Workbench view,
 config reads, builds, mapping, cache hits) when it exits.
 
 `fixtures/engine/transform-state` is a worked example.
