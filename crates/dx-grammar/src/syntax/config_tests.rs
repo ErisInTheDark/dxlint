@@ -31,8 +31,8 @@ fn production_references_can_be_followed_by_grouped_sequences() {
     assert_eq!(values, vec!["a", "b"]);
 }
 
-/// `extend parser`: `|=` adds an alternative after a production's own,
-/// `override production` replaces one; a node's production keeps
+/// `extend parser`: `|=` adds an alternative tried before a production's
+/// own, `override production` replaces one; a node's production keeps
 /// building its node.
 #[test]
 fn extensions_change_what_a_declared_parser_reads() {
@@ -68,6 +68,10 @@ fn extensions_change_what_a_declared_parser_reads() {
     let parse = |extension: &str, text: &str| parse_in(extension, text, false);
     assert!(parse("", "a + b").is_err());
     assert_eq!(parse("extend parser toy {\n production item |= name:\"b\"\n}", "a + b"), Ok(2));
+    // Where both would match, the addition wins; where it fails partway, the own reads.
+    let overlapping = "extend parser toy {\n production item |= name:\"a\" \"a\"\n}";
+    assert_eq!(parse(overlapping, "a a"), Ok(1));
+    assert_eq!(parse(overlapping, "a + a"), Ok(2));
     assert!(parse("extend parser toy {\n override production joiner = \"*\"\n}", "a + a").is_err());
     assert_eq!(parse("extend parser toy {\n override production joiner = \"*\"\n}", "a * a"), Ok(2));
     // `files`: the edits hold only where the globs match.

@@ -468,7 +468,9 @@ impl Parser<'_> {
         Some(question)
     }
 
-    /// A primary, then `.key` reads into what it gives (`find(xs, x => ...).name`).
+    /// A primary, then `.key` reads into what it gives (`find(xs, x => ...).name`)
+    /// and `.name(args)` calls on it (`first(xs).descendants(ts_call)`), as
+    /// they do on a path.
     pub(super) fn e_primary(&mut self) -> Option<Expr> {
         let mut e = self.e_atom()?;
         loop {
@@ -481,8 +483,16 @@ impl Parser<'_> {
                 (Some(d), Some(k), Some(last)) if d.kind == Tk::Dot && k.kind == Tk::Ident && last.end == d.span.start && d.touches(&k) => {
                     self.ts.next_raw();
                     self.ts.next_raw();
+                    let name = Name { text: k.text.to_string(), span: k.span };
+                    if let Some(paren) = self.ts.peek_raw(0).filter(|p| p.kind == Tk::LParen && k.touches(p)).cloned() {
+                        self.ts.next_raw();
+                        let args = self.comma_list(Tk::RParen, "`)`")?;
+                        let span = e.span.to(self.ts.last_span.unwrap_or(paren.span));
+                        e = Expr { kind: ExprKind::NodeCall(Box::new(e), name, args), span };
+                        continue;
+                    }
                     let span = e.span.to(k.span);
-                    e = Expr { kind: ExprKind::Key(Box::new(e), Name { text: k.text.to_string(), span: k.span }), span };
+                    e = Expr { kind: ExprKind::Key(Box::new(e), name), span };
                 }
                 _ => break,
             }
@@ -550,6 +560,12 @@ impl Parser<'_> {
                 "null" => {
                     self.ts.next_raw();
                     simple(ExprKind::Null)
+                }
+                // Its braces close it, so it can stand as an operand: `a && when { ... }`.
+                "when" if self.ts.peek_raw(1).is_some_and(|next| next.kind == Tk::LBrace) => {
+                    self.ts.next_raw();
+                    self.ts.next_raw();
+                    self.when_arms(t.span)
                 }
                 _ if self.ts.is_macro(&t.text) => {
                     self.ts.expand(&mut self.errors);

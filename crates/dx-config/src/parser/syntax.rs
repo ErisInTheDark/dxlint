@@ -13,7 +13,7 @@ use dx_pattern::{regex, Pat};
 
 /// What an `extend parser` item does to a production it names.
 enum Edit {
-    /// `production x |= ...`: an alternative after its own.
+    /// `production x |= ...`: an alternative tried before its own.
     Alternative(Expr),
     /// `override production x = ...`.
     Override(Expr),
@@ -71,7 +71,7 @@ impl Parser<'_> {
 
     /// `extend parser name { ... }`: more items for a parser declared above,
     /// where `override production x = ...` replaces a production and
-    /// `production x |= ...` adds an alternative after its own.
+    /// `production x |= ...` adds an alternative tried before its own.
     pub(super) fn syntax_extension(&mut self) {
         self.bump();
         if !self.word("parser") {
@@ -269,9 +269,11 @@ impl Parser<'_> {
             // A node's production holds its own emit: edits go inside it.
             let target = own_body(own);
             match edit {
+                // Additions come first, as rows and tokens do: where the own
+                // syntax also matches, the extension is what was meant.
                 Edit::Alternative(body) => {
                     let old = std::mem::replace(target, Expr::Seq(Vec::new()));
-                    *target = Expr::Choice(vec![old, added(body)]);
+                    *target = Expr::Choice(vec![added(body), old]);
                 }
                 Edit::Override(body) => {
                     let body = match body {
@@ -283,8 +285,6 @@ impl Parser<'_> {
                 }
                 Edit::Rows(prefix, rows) => {
                     let Expr::Pratt(table) = target else { continue };
-                    // Tried before the table's own: the first operator that
-                    // matches wins, so `|>` must come before `|`.
                     let own_prefix = std::mem::take(&mut table.prefix);
                     table.prefix = prefix.into_iter().map(|row| Prefix { operator: added(row.operator), ..row }).chain(own_prefix).collect();
                     let own_rows = std::mem::take(&mut table.rows);

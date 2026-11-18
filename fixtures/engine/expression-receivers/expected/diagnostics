@@ -1,0 +1,6 @@
+input.ts:1:1-1:25 receivers#0 4 2 true
+input.ts:1:10-1:13 receivers#0 0 0 true
+input.ts:1:15-1:18 receivers#0 0 0 true
+input.ts:1:21-1:24 receivers#0 0 0 true
+input.ts:1:5-1:19 receivers#0 2 0 true
+input.ts:2:1-2:11 receivers#0 0 0 false

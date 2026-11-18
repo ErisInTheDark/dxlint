@@ -1,0 +1,10 @@
+import .ts
+
+# `.name(...)` reads on any expression's value, not only on a path; a
+# `when { ... }` is an operand like any other.
+fn self(n) = n
+fn calls_in(n) = self(n).descendants(ts_call)
+fn first_argument_calls(n) = first(n.argument.nodes).descendants(ts_call)
+fn plain_callee(n) = n != null && when { n.callee is ts_identifier then true; else then false }
+
+in ts_call rule receivers info "{count(calls_in(node))} {count(first_argument_calls(node) ?? [])} {plain_callee(node)}"

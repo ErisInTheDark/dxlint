@@ -371,7 +371,7 @@ Write these inside any comment:
 | syntax | meaning |
 |---|---|
 | `"text {expr} more"` | template string; `{{` and `}}` for literal braces; `{expr?}` is `{expr ?? ""}` (absence prints as nothing) |
-| `'text'` | single-quoted string (handy inside `{...}`) |
+| `'text'` | single-quoted string: the one to write inside a `{...}` hole, where `"` would end the template |
 | `"""` ... `"""` | multi-line string, see below |
 | `42`, `1.5`, `7e-8`, `true`, `false`, `null` | literals |
 | `[a, b]` | list |
@@ -391,7 +391,7 @@ Write these inside any comment:
 | `right.nodes`, `n.callee.nodes` | the field's node values, always a list, including for zero or one match |
 | `overlapping(layer)`, `overlapping(layer, from, to)` | the nodes of a layer or group anywhere in the file whose span overlaps the node's (or bytes `from..to`), in source order: on a `ts_line`, `overlapping(ts_comment)` |
 | `descendants(layer)` | the nodes of a layer or group (specialisations too) inside the current node, in source order: `descendants(ts_export)`. Always the node being evaluated, never a piped or `value` result |
-| `n.descendants(layer)` | the same under node `n` (a name or field path): `item.body.descendants(ts_return)`; empty when `n` is not a node |
+| `n.descendants(layer)` | the same under node `n`, any expression giving a node: `item.body.descendants(ts_return)`, `first(xs).descendants(ts_call)`; empty when `n` is not a node |
 | `walk(roots, n => next)` | the nodes reachable from `roots` by `next` (nodes or lists of them), each once, roots first: `walk(references.nodes, n => n.writer.right.node)` |
 | `f(a, b)` | function call |
 | `a b` | join: values side by side join as text (`text "="`), or as lists if either is one (`[a] [b]`) |
@@ -405,8 +405,8 @@ Write these inside any comment:
 | `is a.field` | does the node sit in that field of a node of kind `a` (`is ts_if.alternate`) |
 | `is layer name`, `is .lang` | is the node in that named layer; is the file in that language |
 | `/regex/` elsewhere | the regex source as text, for the `re_*` functions |
-| `if c then a else b` | conditional |
-| `when { c then a; d then b; else then e }` | the first true arm's value (arms on their own lines or split by `;`); null when none holds and there is no `else` |
+| `if c then a else b` | conditional; `else` takes everything after it, so parenthesise it as an operand: `a && (if c then x else y)` |
+| `when { c then a; d then b; else then e }` | the first true arm's value (arms on their own lines or split by `;`); null when none holds and there is no `else`. Its braces close it, so it is an operand anywhere: `ok && when { ... }` |
 | `when x is { ts_a then a; (ts_b, ts_c) then b; else then e }` | kind dispatch: the first arm whose layers or groups `x` is (as `x is ...`) |
 
 **Spacing.** Binary operators stand apart from both operands: `a - 1`,
@@ -592,7 +592,9 @@ count UTF-16 units; `js_line_start` is the byte offset that line starts at.
 Regex functions take the full syntax of Rust's `regex` crate (no lookaround
 or backreferences there): `re_test(text, re)`, `re_find(text, re)` (first
 match or `null`), `re_count(text, re)`, `re_replace(text, re, with)` (`$1`
-for groups) and `re_escape(text)` to build patterns from text.
+for groups) and `re_escape(text)` to build patterns from text. A pattern
+may be any text, so one can be built from values:
+`re_test(source, "\\b" re_escape(name) "\\(")` asks whether `name` is called.
 
 If an expression has several independent failures, evaluation reports one real cause; which cause is reported is unspecified.
 
@@ -612,7 +614,7 @@ let names {
 
 A stage names any function, with the preceding value as its first argument: `trim`, `slice 0 8`, `replace "old" "new"`. Remaining arguments are whitespace-separated operands; parenthesise arithmetic or other compound expressions. Newlines or `;` separate steps: `{ value before; trim; nonempty } ?? indent`.
 
-`then (value) expression` transforms the **whole** preceding value, rather than each item. `label: stage` saves a step's result for later steps. Label the seed with `value label: expression`. Labels are unique within a pipeline, shadow surrounding names only after their step, and never escape the block. Another `value expression` restarts the chain without discarding labels:
+`then (value) expression` transforms the **whole** preceding value, rather than each item. `label: stage` saves a step's result for later steps. Label the seed with `value label: expression`. Labels are unique within a pipeline, shadow surrounding names only after their step, and never escape the block. So `value name: x` names a value for later steps, while a bare `value x` restarts the chain from `x` (keeping labels), and the chain's last value is the pipeline's result:
 
 ```dx
 let selected {
@@ -1242,8 +1244,8 @@ extend parser ts {
 
 Every production of the parser can be extended:
 
-- `production name |= ...` adds an alternative, tried after the production's own: it applies where the production's own syntax doesn't match, so an alternative starting with what the original already reads never runs (replace the production for that)
-- `production name |= { rows }` adds `prefix`, `left`, `right` and `suffix` rows to a `precedence` production, written as in its declaration; they are tried before the table's own rows, so `|>` is read before `|`
+- `production name |= ...` adds an alternative, tried before the production's own: where both would match, the extension wins (`do { ... }` in a type, though a type name could read `do`); where it fails, the own syntax reads as before
+- `production name |= { rows }` adds `prefix`, `left`, `right` and `suffix` rows to a `precedence` production, written as in its declaration; they too are tried before the table's own rows, so `|>` is read before `|`
 - `override production name = ...` replaces a production
 - `token name |= pattern` reads a pattern as that token, before its own: new punctuation such as `|>`. Lexing isn't per file, so this holds in every file of the language even inside a `files` block (only the productions that use it are limited)
 - `files "glob" ...` limits the block's `|=` and `override` to matching files (config-relative globs, as `language` blocks take); without it they hold in every file of the language
@@ -1267,6 +1269,8 @@ extend parser ts {
   }
 }
 ```
+
+To see what an extension does: `dxlint map file` prints what a file maps to, with each problem at its line and column; `dxlint tree file --at LINE:COL` explains how one position parsed; `dxlint check` prints a config's errors with their causes, as `dxlint map` replies do.
 
 Read std's grammar (`std/ts/grammar.dx`) for the productions to extend. A few small ones exist only to make common edits one line: `class_modifier` (words a class member may start with), `class_initializer` (tokens standing for a member's `=`), `function_modifier` (words before `function`) and `variable_modifier` (words before `const`, `let` or `var`). Write a modifier as `text("word")` or a regex so it lands in the node's `modifier` field:
 
