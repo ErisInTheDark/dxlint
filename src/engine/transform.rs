@@ -79,14 +79,15 @@ impl Linter {
         self.mapped_meeting(path, text).0
     }
 
-    /// [`Self::mapped`], and the transforms that met a node of the file:
-    /// only those can have shaped its mapping.
-    pub fn mapped_meeting(&self, path: &Path, text: &str) -> (Mapped, Vec<String>) {
+    /// [`Self::mapped`], the transforms that met a node of the file (only
+    /// those can have shaped its mapping), and whether text gates skipped it.
+    pub fn mapped_meeting(&self, path: &Path, text: &str) -> (Mapped, Vec<String>, bool) {
+        use std::sync::atomic::Ordering;
         let only: Vec<bool> = self.rules.iter().map(|rule| matches!(rule.kind, crate::config::ast::RuleKind::Transform)).collect();
-        let met: Vec<std::sync::atomic::AtomicBool> = self.rules.iter().map(|_| Default::default()).collect();
-        let mapped = apply(text, self.run().lint_meeting(path, text, &only, &met));
-        let met = self.rules.iter().zip(&met).filter(|(_, met)| met.load(std::sync::atomic::Ordering::Relaxed)).map(|(rule, _)| rule.name.clone()).collect();
-        (mapped, met)
+        let meeting = super::Meeting::new(self.rules.len());
+        let mapped = apply(text, self.run().lint_meeting(path, text, &only, &meeting));
+        let met = self.rules.iter().zip(&meeting.met).filter(|(_, met)| met.load(Ordering::Relaxed)).map(|(rule, _)| rule.name.clone()).collect();
+        (mapped, met, meeting.gated.load(Ordering::Relaxed))
     }
 }
 

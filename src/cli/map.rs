@@ -61,6 +61,8 @@ struct Stats {
     builds: (usize, Duration),
     files: usize,
     hits: usize,
+    /// Files no transform's `requires` let through: never parsed.
+    gated: usize,
     mapping: Duration,
 }
 
@@ -184,7 +186,8 @@ impl Server {
                 if let Some(stats) = stats { stats.hits += 1 }
                 return Ok(hit);
             }
-            let (mapped, met) = config.project(cwd, stats)?.linter.mapped_meeting(&path, text);
+            let (mapped, met, gated) = config.project(cwd, stats)?.linter.mapped_meeting(&path, text);
+            if let (true, Some(stats)) = (gated, stats.as_mut()) { stats.gated += 1 }
             if let Some(cache) = &mut config.cache { cache.store(&rel, text, &mapped, &met) }
             Ok(mapped)
         });
@@ -221,8 +224,8 @@ impl Drop for Server {
         if let Some(stats) = &self.stats {
             let ms = |time: Duration| time.as_secs_f64() * 1000.0;
             eprintln!(
-                "dxlint map: view {:.0} ms, {} config reads {:.0} ms, {} builds {:.0} ms, {} files {:.0} ms ({} from cache)",
-                ms(stats.view), stats.reads.0, ms(stats.reads.1), stats.builds.0, ms(stats.builds.1), stats.files, ms(stats.mapping), stats.hits,
+                "dxlint map: view {:.0} ms, {} config reads {:.0} ms, {} builds {:.0} ms, {} files {:.0} ms ({} from cache, {} skipped by requires)",
+                ms(stats.view), stats.reads.0, ms(stats.reads.1), stats.builds.0, ms(stats.builds.1), stats.files, ms(stats.mapping), stats.hits, stats.gated,
             );
         }
     }
@@ -654,11 +657,14 @@ mod tests {
         let dir = dir("requires", config, "");
         let wts = dir.join("a.wts").to_string_lossy().into_owned();
         let mut server = server(&dir, None, false);
+        server.stats = Some(Stats::default());
         let broken = "f(;\n";
         let skipped = server.mapped(&wts, broken).unwrap();
         assert_eq!((skipped.text.as_str(), skipped.problems.len()), (broken, 0));
         assert!(!server.mapped(&wts, "f(; // mark\n").unwrap().problems.is_empty());
         assert_eq!(server.mapped(&wts, "f(); // mark\n").unwrap().text, "Mf(); // mark\n");
+        // `--stats` counts the file the gate skipped, not the two it let through.
+        assert_eq!(server.stats.as_ref().map(|stats| stats.gated), Some(1));
         std::fs::remove_dir_all(dir).ok();
     }
 

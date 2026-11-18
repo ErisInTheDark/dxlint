@@ -154,7 +154,7 @@ in ts_if.test rule complex-condition warn "Name this condition" {
 | `option name <type> = <default> "description"` | a configurable value of that type, see [Option types](#option-types) |
 | `files "glob" ...` | only these files |
 | `ignore "glob" ...` | not these files |
-| `requires /regex/` | only files whose text matches (several lines: all of them). Checked before the file is parsed, so a cheap pattern for the syntax a rule is about skips every file without it |
+| `requires /regex/` | only files whose text matches (several lines: all of them). Checked before the file is parsed, so a cheap pattern for the syntax a rule is about skips every file without it. Rust `regex` syntax (escape `[` inside a class: `[(\[{]`); `dxlint --stats map` counts the files gates skipped |
 | `report node\|change\|end` | where diagnostics point: the whole node (default), only the part the fix changes, or the node's end |
 | `report at expr` | a byte offset selects a zero-width point; a `{start, end}` record or node selects its span. Without a report clause, diagnostics cover the matched node. Report positions do not change fix regions |
 | `@each name in list` | one diagnostic per item of a list from the rule's options (`@each entry in paths`): `when`, the message, `fix` and `report at` see the item as `name` (`let`s stay per node). The list is known when the config loads; rules never loop over code |

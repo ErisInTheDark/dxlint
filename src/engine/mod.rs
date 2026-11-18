@@ -515,8 +515,8 @@ impl LintRun<'_> {
 
     /// [`Self::lint_only`], marking in `met` each rule that met a node of
     /// the file: one that met none had nothing to say about it.
-    pub(crate) fn lint_meeting(&self, path: &Path, text: &str, only: &[bool], met: &[AtomicBool]) -> Vec<Diagnostic> {
-        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), Some(met)))
+    pub(crate) fn lint_meeting(&self, path: &Path, text: &str, only: &[bool], meeting: &Meeting) -> Vec<Diagnostic> {
+        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), Some(meeting)))
     }
 
     /// [`Self::lint_tracked`] with only the rules `only` marks.
@@ -1038,7 +1038,7 @@ impl Linter {
     }
 
     /// A lint with the rules `only` marks (`None`: all).
-    fn lint_rules(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&[AtomicBool]>) -> Vec<Diagnostic> {
+    fn lint_rules(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&Meeting>) -> Vec<Diagnostic> {
         let rel = self.relative(path);
         if self.ignores.matches(&rel) {
             return Vec::new();
@@ -1050,17 +1050,24 @@ impl Linter {
         // an editor colouring it), never when linting it.
         // A rule whose `requires` the text misses is off here: when that
         // leaves nothing, the file is never parsed.
+        let mut gated = false;
         let active: Vec<bool> = self.rules.iter().enumerate()
-            .map(|(i, f)| only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, severity(i)) && f.requires.iter().all(|regex| regex.is_match(text)))
+            .map(|(i, f)| {
+                let on = only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, severity(i));
+                let passes = f.requires.iter().all(|regex| regex.is_match(text));
+                gated |= on && !passes;
+                on && passes
+            })
             .collect();
-        // One kept off here by its own `files`, `ignore` or severity could
-        // apply after an edit of it: as good as met.
-        if let (Some(met), Some(only)) = (met, only) {
+        if let (Some(meeting), Some(only)) = (met, only) {
+            // One kept off here by its own `files`, `ignore` or severity could
+            // apply after an edit of it: as good as met.
             for (i, _) in self.rules.iter().enumerate().filter(|&(i, f)| only[i] && !active[i] && !f.other_languages(lang)) {
-                met[i].store(true, std::sync::atomic::Ordering::Relaxed);
+                meeting.met[i].store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
         if !active.iter().any(|a| *a) {
+            if let (true, Some(meeting)) = (gated, met) { meeting.gated.store(true, std::sync::atomic::Ordering::Relaxed) }
             return Vec::new();
         }
 
@@ -1708,13 +1715,28 @@ struct Run<'a> {
     active: &'a [bool],
     /// Inside a `files` block: the severities and runtime options there.
     settings: Option<&'a scopes::FileSettings>,
-    /// Per rule: whether it met a node (only kept when asked for).
-    met: Option<&'a [AtomicBool]>,
+    /// What a mapping notes per rule (only kept when asked for).
+    met: Option<&'a Meeting>,
 }
 
 impl Run<'_> {
     fn meets(&self, rule: usize) {
-        if let Some(met) = self.met { met[rule].store(true, std::sync::atomic::Ordering::Relaxed) }
+        if let Some(meeting) = self.met { meeting.met[rule].store(true, std::sync::atomic::Ordering::Relaxed) }
+    }
+}
+
+/// What a mapping run notes about the file and each rule.
+pub(crate) struct Meeting {
+    /// Per rule: whether it met a node of the file.
+    pub(crate) met: Vec<AtomicBool>,
+    /// Text gates (`requires`) turned off every rule that would have run:
+    /// the file was never parsed.
+    pub(crate) gated: AtomicBool,
+}
+
+impl Meeting {
+    pub(crate) fn new(rules: usize) -> Meeting {
+        Meeting { met: (0..rules).map(|_| AtomicBool::new(false)).collect(), gated: AtomicBool::new(false) }
     }
 }
 
