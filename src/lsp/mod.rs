@@ -5,6 +5,7 @@
 //! reload configs live, with errors shown in place.
 
 mod config_docs;
+mod config_highlights;
 mod convert;
 mod live_cache;
 mod projects;
@@ -997,12 +998,18 @@ impl Server {
         }
     }
 
-    /// `dxlint/highlights`: what the file's `highlight`s colour, as
-    /// `{ tokens: [{ line, character, length, tokenType }] }` (UTF-16, never
-    /// across a line end), in text order.
+    /// `dxlint/highlights`: what the file's `highlight`s colour (a `.dx`
+    /// file: its own words), as `{ tokens: [{ line, character, length,
+    /// tokenType }] }` (UTF-16, never across a line end), in text order.
     fn highlights(&self, params: &Value) -> Value {
         let none = || json!({ "tokens": [] });
         let Some((path, _)) = Self::doc_path(params) else { return none() };
+        if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(config::CONFIG_NAME)) {
+            let text = self.text_of(&path).unwrap_or_default();
+            let built = self.projects.config_file(&path);
+            let built = built.as_ref().map(|(symbols, file)| config_highlights::Built { symbols, file: *file });
+            return json!({ "tokens": convert::highlights(&text, &config_highlights::colour(&text, built)) });
+        }
         let Some(linter) = self.projects.linter_for(&path).filter(|linter| linter.highlights_anything()) else { return none() };
         let text = self.text_of(&path).unwrap_or_default();
         // The editor's lint of this very text coloured it already.

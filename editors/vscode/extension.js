@@ -287,7 +287,9 @@ async function highlightsOf(uri) {
   }
 }
 
-// A file a `.dx` highlights is coloured by dxlint alone: VS Code shows one
+// `.dx` files, and files a `.dx` highlights, are coloured by dxlint alone
+// (the server knows the dx language; the extension ships no grammar for
+// it, so new syntax needs no extension release): VS Code shows one
 // provider's semantic tokens, the first of the best-matching ones that has
 // tokens, and between equal matches the latest registered goes first. So the
 // provider registers again whenever another (TypeScript 7's, for a file it

@@ -1546,7 +1546,9 @@ never runs highlights: the language server answers them when the editor asks.
 
 In VS Code, a file some highlight colours is coloured by dxlint alone (an
 editor shows one provider's semantic tokens), so its highlights should cover
-the whole syntax; other files keep their language's colours. The extension
+the whole syntax; other files keep their language's colours. `.dx` files are
+coloured the same way, by the language server's own lexer and name
+resolution, so the extension ships no grammar for them. The extension
 turns semantic highlighting on, as some themes leave it off. std's
 `.ts/highlights` colour JS/TS as VS Code's TypeScript grammar does; turn them
 on for extensions no grammar colours, such as ones TypeScript 7 maps:

@@ -13,7 +13,7 @@ Runs [dxlint](https://github.com/ErisInTheDark/dxlint) as a language server, for
 
 **Writing `.dx` configs and rules**:
 
-- syntax highlighting
+- syntax highlighting from the server: keywords, and names coloured by what they are (rules, layers, options, functions, macros), so new dx syntax arrives with dxlint itself
 - config errors live in the `.dx` file, with links to related places ("first defined here")
 - hover on any name: rules with their final severity and options, layers with their fields, attributes, macros, functions, keywords
 - go to definition (into the built-in library, read-only), find all references, outline

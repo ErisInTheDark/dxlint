@@ -50,13 +50,6 @@
         "configuration": "./language-configuration.json"
       }
     ],
-    "grammars": [
-      {
-        "language": "dx",
-        "scopeName": "source.dx",
-        "path": "./syntaxes/dx.tmLanguage.json"
-      }
-    ],
     "semanticTokenTypes": [
       { "id": "keyword-control", "description": "TextMate scope keyword.control" },
       { "id": "keyword-control-flow", "description": "TextMate scope keyword.control.flow" },

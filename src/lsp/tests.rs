@@ -345,6 +345,50 @@ fn highlights_are_served_per_line_in_utf16() {
 }
 
 #[test]
+fn dx_files_are_coloured_by_what_their_words_are() {
+    let dir = project("lsp-dx-colours");
+    let config = dir.join(".dx");
+    let text = format!("{CONFIG}# twice as bad\nfn twice(x) = x * 2\nin bad rule big info \"{{twice(3)}} bads\"\n");
+    std::fs::write(&config, &text).expect("config");
+    let mut c = Client::start(&dir);
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&config), "languageId": "dx", "version": 1, "text": text } }));
+    let colours = |c: &mut Client| {
+        let found = c.request("dxlint/highlights", json!({ "textDocument": { "uri": uri(&config) } }));
+        let tokens = found["tokens"].as_array().cloned().unwrap_or_default();
+        move |line: u32, character: u32, length: u32| {
+            tokens.iter().find(|t| t["line"] == line && t["character"] == character && t["length"] == length)
+                .and_then(|t| t["tokenType"].as_str()).unwrap_or("none").to_string()
+        }
+    };
+    let at = colours(&mut c);
+    // `in bad rule no-bad warn "no BAD here" fix as "good"`
+    assert_eq!(at(6, 0, 2), "keyword-other");
+    assert_eq!(at(6, 3, 3), "entity-name-type", "a layer, by what it resolves to");
+    assert_eq!(at(6, 12, 6), "entity-name-tag", "the rule's name");
+    assert_eq!(at(6, 19, 4), "constant-other", "a severity");
+    assert_eq!(at(6, 24, 13), "string-quoted");
+    assert_eq!(at(7, 0, 14), "comment-line");
+    // `fn twice(x) = x * 2`
+    assert_eq!(at(8, 0, 2), "storage-type-function");
+    assert_eq!(at(8, 3, 5), "entity-name-function");
+    assert_eq!(at(8, 18, 1), "constant-numeric");
+    // A string's hole colours like code: `"{twice(3)} bads"`.
+    assert_eq!(at(9, 23, 5), "entity-name-function");
+    assert_eq!(at(9, 29, 1), "constant-numeric");
+
+    // A line that breaks the config: its words colour from the text, and
+    // names elsewhere keep their colours, moved.
+    c.notify("textDocument/didChange", json!({
+        "textDocument": { "uri": uri(&config), "version": 2 },
+        "contentChanges": [{ "range": { "start": { "line": 7, "character": 0 }, "end": { "line": 7, "character": 0 } }, "text": "oops rule\n" }]
+    }));
+    let at = colours(&mut c);
+    assert_eq!(at(7, 5, 4), "keyword-other");
+    assert_eq!(at(10, 3, 3), "entity-name-type", "the layer `bad`, a line down");
+    c.shutdown();
+}
+
+#[test]
 fn decorations_mark_matching_files() {
     let dir = project("lsp-decorate");
     std::fs::write(dir.join(".dx"), format!("{CONFIG}\ndecorate \"*.t\" badge \"T\" color \"charts.purple\"\n")).expect("config");

@@ -41,6 +41,19 @@ const RULE_WORDS: [&str; 3] = ["rule", "transform", "highlight"];
 const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwraps", "widens", "defines", "refers", "constrains", "defaults", "enumerates", "assigned", "fits", "carries", "arguments", "indexed", "members", "member", "runs", "labels", "opaque", "exports", "globals", "uses", "merges",
     "signature", "signatures", "calls", "constructs", "discards", "identity", "optional", "flag", "variance", "generics", "overloads", "pack"];
 
+/// Other words items and clauses start with.
+const ITEM_WORDS: &[&str] = &[
+    "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "exclusive", "trait", "top", "dynamic",
+    "skip", "keys", "product", "apparent", "module_resolution", "decorate", "command", "severity", "default", "suggest", "requires",
+    "by", "from", "not", "highlight", "transform",
+];
+
+/// Whether `word` has a meaning of its own in `.dx` (editors colour it as
+/// a keyword wherever it names nothing).
+pub fn is_keyword(word: &str) -> bool {
+    [RESERVED, &RULE_WORDS, NAME_ITEMS, ITEM_WORDS].iter().any(|words| words.contains(&word))
+}
+
 /// What the lines of a `{ ... }` block (or one `in ...` line) are about:
 /// their parent layers, or what their rules check.
 #[derive(Clone)]

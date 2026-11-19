@@ -104,17 +104,24 @@ fn is_highlight(rule: &super::Rule) -> bool {
     matches!(rule.kind, RuleKind::Highlight(_))
 }
 
-/// Highlight rules' findings as non-overlapping highlights in text order.
-/// Equal spans sort by definition order, so the later definition is the
-/// inner one [`flatten`] keeps.
+/// Highlight rules' findings as non-overlapping highlights in text order;
+/// of equal spans, the later definition's.
 fn ordered(rules: &[super::Rule], found: Vec<Diagnostic>) -> Vec<Highlight> {
     let defined: std::collections::HashMap<&str, usize> = rules.iter().enumerate().map(|(i, rule)| (rule.name.as_str(), i)).collect();
     let mut found: Vec<(usize, Highlight)> = found.into_iter()
-        .filter(|d| d.start < d.end)
         .map(|d| (defined.get(d.rule.as_str()).copied().unwrap_or(0), Highlight { start: d.start, end: d.end, token_type: d.message }))
         .collect();
-    found.sort_by_key(|(order, h)| (h.start, std::cmp::Reverse(h.end), *order));
-    flatten(found.into_iter().map(|(_, h)| h).collect())
+    found.sort_by_key(|(order, _)| *order);
+    nest(found.into_iter().map(|(_, h)| h).collect())
+}
+
+/// Possibly nested highlights as non-overlapping ones in text order: an
+/// inner one wins over the one around it, and of two covering exactly the
+/// same text, the one later in `found`.
+pub fn nest(mut found: Vec<Highlight>) -> Vec<Highlight> {
+    found.retain(|h| h.start < h.end);
+    found.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
+    flatten(found)
 }
 
 /// Non-overlapping highlights: an inner one splits the one around it.

@@ -6,7 +6,7 @@ pub mod ast;
 pub mod error;
 pub mod lexer;
 mod parser;
-pub use parser::build_one_config;
+pub use parser::{build_one_config, is_keyword};
 pub mod schema;
 pub mod source;
 pub mod std_lib;
