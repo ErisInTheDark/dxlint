@@ -19,10 +19,9 @@ const ready = (loaded
 	&& list.length === 0
 );
 let picked;
-picked = (ok
+picked = ok
 	? list
-	: []
-);
+	: [];
 take((list
 	.map(value => value)
 ), 1);
@@ -61,3 +60,27 @@ take(1, list
 const loose = list
 	.map(value => value)
 take(loose);
+// a statement's own parentheses hold its test
+if (loaded
+	&& !failed) {
+	take(1);
+}
+while (loaded
+	&& ok) {
+	take(2);
+}
+do {
+	take(3);
+} while (loaded
+	&& ok);
+switch (list
+	.at(0)) {
+	default:
+}
+// a ternary reads fine across lines; a multiline operand inside it still counts
+const choice = ok
+	? list
+	: [];
+const nested = ok ? (list
+	.map(value => value)
+) : [];

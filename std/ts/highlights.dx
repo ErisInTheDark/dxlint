@@ -14,7 +14,10 @@ fn ts_highlight_operators() = ["typeof", "instanceof", "in", "of", "new", "delet
 in ts_keyword highlight ts-highlight-control keyword.control { when contains(ts_highlight_control(), text) }
 in ts_keyword highlight ts-highlight-storage storage.type { when contains(ts_highlight_storage(), text) }
 in ts_keyword highlight ts-highlight-modifiers storage.modifier { when contains(ts_highlight_modifiers(), text) }
-in ts_keyword highlight ts-highlight-operator-words keyword.operator.expression { when contains(ts_highlight_operators(), text) }
+in ts_keyword highlight ts-highlight-operator-words keyword.operator.expression {
+  when contains(ts_highlight_operators(), text) && !(parent is (ts_for_in, ts_for_of) && (text == "in" || text == "of"))
+}
+in ts_keyword highlight ts-highlight-loop-words keyword.control { when parent is (ts_for_in, ts_for_of) && (text == "in" || text == "of") }
 in ts_await, ts_yield highlight ts-highlight-await keyword.control { report at { start: offset, end: offset + 5 } }
 in ts_debugger highlight ts-highlight-debugger keyword.control { report at { start: offset, end: offset + 8 } }
 in ts_this, ts_super highlight ts-highlight-this variable.language

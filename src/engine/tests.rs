@@ -449,14 +449,27 @@ pub(crate) fn native_linter(rules: &str) -> Linter {
 #[test]
 fn std_ts_highlights_colour_syntax_not_names() {
     let l = native_linter("rule ts-highlight-*");
-    let text = "let type = `a${type}b`;\nasync function f() { await type; }\n";
+    let text = "let type = `a${type}b`;\nasync function f() { await type; }\nfor (const k of [\"x\" in type]) {}\n";
     let found: Vec<(&str, String)> = l.highlights(Path::new("/root/file.ts"), text).into_iter()
         .map(|h| (&text[h.start..h.end], h.token_type)).collect();
     let has = |part: &str, token_type: &str| found.iter().any(|(p, t)| *p == part && t == token_type);
     assert!(has("let", "storage.type") && has("async", "storage.modifier") && has("function", "storage.type"), "{found:?}");
+    assert!(has("of", "keyword.control") && has("in", "keyword.operator.expression"), "a loop's `of`, an operator's `in`: {found:?}");
     assert!(has("await", "keyword.control") && has("`a${", "string.template") && has("}b`", "string.template"), "{found:?}");
     assert!(has("f", "entity.name.function"), "{found:?}");
     assert!(found.iter().filter(|(part, _)| *part == "type").all(|(_, t)| t == "variable.other"), "a name is no keyword: {found:?}");
+}
+
+/// Of two highlights covering exactly the same text, the later definition
+/// wins: a project recolours a word std already colours.
+#[test]
+fn a_later_highlight_recolours_the_same_text() {
+    let l = native_linter("rule ts-highlight-*\nin ts_keyword highlight mine keyword.operator.expression { when text == \"readonly\" }");
+    let text = "class A { readonly x = 1; static y = 2; }\n";
+    let found: Vec<(&str, String)> = l.highlights(Path::new("/root/file.ts"), text).into_iter()
+        .map(|h| (&text[h.start..h.end], h.token_type)).collect();
+    assert!(found.contains(&("readonly", "keyword.operator.expression".to_owned())), "{found:?}");
+    assert!(found.contains(&("static", "storage.modifier".to_owned())), "{found:?}");
 }
 
 #[test]

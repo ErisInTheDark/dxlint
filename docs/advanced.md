@@ -1520,7 +1520,9 @@ The scopes are the common ones: `keyword.control` (`.flow`, `.import`,
 `punctuation.terminator`, `punctuation.accessor`, `punctuation.decorator`,
 `meta.brace.round` and `meta.brace.square` (the editor extension declares each).
 
-Where two highlights cover the same text, the inner one wins. `when`, `let`,
+Where two highlights cover the same text, the inner one wins; of two covering
+exactly the same text, the one defined later, so a project can recolour what
+an imported highlight colours. `when`, `let`,
 `each` and `files` work as in rules; `rule name off` turns one off. Linting
 never runs highlights: the language server answers them when the editor asks.
 

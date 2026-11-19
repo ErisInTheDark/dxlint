@@ -1,0 +1,5 @@
+import .ts
+rule es-wrap-multiline-expression {
+  set minLineBreaks 2
+  set arrows "around"
+}

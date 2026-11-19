@@ -73,11 +73,12 @@ impl Linter {
 
     /// What `text` of `path` looks like to its highlights, in text order;
     /// where two cover the same bytes, the inner (later starting, earlier
-    /// ending) one wins.
+    /// ending) one wins, and of two covering exactly the same bytes, the one
+    /// defined later.
     pub fn highlights(&self, path: &Path, text: &str) -> Vec<Highlight> {
         if !self.highlights_anything() { return Vec::new() }
         let only: Vec<bool> = self.rules.iter().map(is_highlight).collect();
-        ordered(self.run().lint_only(path, text, &only))
+        ordered(&self.rules, self.run().lint_only(path, text, &only))
     }
 }
 
@@ -95,7 +96,7 @@ impl LintRun<'_> {
         });
         let colouring: std::collections::HashSet<&str> = self.linter.rules.iter().filter(|rule| is_highlight(rule)).map(|rule| rule.name.as_str()).collect();
         let (highlights, diagnostics): (Vec<Diagnostic>, Vec<Diagnostic>) = found.into_iter().partition(|d| colouring.contains(d.rule.as_str()));
-        (diagnostics, Some(ordered(highlights)))
+        (diagnostics, Some(ordered(&self.linter.rules, highlights)))
     }
 }
 
@@ -104,13 +105,16 @@ fn is_highlight(rule: &super::Rule) -> bool {
 }
 
 /// Highlight rules' findings as non-overlapping highlights in text order.
-fn ordered(found: Vec<Diagnostic>) -> Vec<Highlight> {
-    let mut found: Vec<Highlight> = found.into_iter()
+/// Equal spans sort by definition order, so the later definition is the
+/// inner one [`flatten`] keeps.
+fn ordered(rules: &[super::Rule], found: Vec<Diagnostic>) -> Vec<Highlight> {
+    let defined: std::collections::HashMap<&str, usize> = rules.iter().enumerate().map(|(i, rule)| (rule.name.as_str(), i)).collect();
+    let mut found: Vec<(usize, Highlight)> = found.into_iter()
         .filter(|d| d.start < d.end)
-        .map(|d| Highlight { start: d.start, end: d.end, token_type: d.message })
+        .map(|d| (defined.get(d.rule.as_str()).copied().unwrap_or(0), Highlight { start: d.start, end: d.end, token_type: d.message }))
         .collect();
-    found.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
-    flatten(found)
+    found.sort_by_key(|(order, h)| (h.start, std::cmp::Reverse(h.end), *order));
+    flatten(found.into_iter().map(|(_, h)| h).collect())
 }
 
 /// Non-overlapping highlights: an inner one splits the one around it.
