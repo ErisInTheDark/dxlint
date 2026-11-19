@@ -152,7 +152,8 @@ mod tests {
     }
 
     /// VS Code colours a token type only if the extension declares it: every
-    /// scope must be declared there, mapped to itself.
+    /// scope must be declared there, mapped to itself under a `source` root,
+    /// as grammar tokens sit (themes write rules like `source variable`).
     #[test]
     fn the_vs_code_extension_declares_every_scope() {
         let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/editors/vscode/package.json")).expect("extension manifest");
@@ -163,7 +164,7 @@ mod tests {
         let wanted: Vec<String> = SCOPES.iter().map(|scope| token_type_id(scope)).collect();
         assert_eq!(declared, wanted);
         for scope in SCOPES {
-            assert_eq!(mapped[token_type_id(scope)], serde_json::json!([scope]), "{scope}");
+            assert_eq!(mapped[token_type_id(scope)], serde_json::json!([format!("source {scope}")]), "{scope}");
         }
     }
 
