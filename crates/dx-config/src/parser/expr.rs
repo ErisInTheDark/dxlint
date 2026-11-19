@@ -183,8 +183,9 @@ impl Parser<'_> {
     }
 
     /// Binary operators continue across lines inside brackets, or when the
-    /// next line starts with one (`&&`, `||`, a comparison): no item or
-    /// clause can start that way.
+    /// next line starts with one (`&&`, `||`, a comparison, arithmetic): no
+    /// item or clause can start that way. `-` may start a `when` arm, so
+    /// there it doesn't continue.
     fn op_peek(&mut self) -> Option<Tk> {
         let continues = self.expr_depth > 0 || self.next_line_continues();
         self.skip(continues, false);
@@ -204,7 +205,9 @@ impl Parser<'_> {
                     let keyword = !self.in_arms
                         && (t.is_ident("is") || t.is_ident("could") || t.is_ident("always") || t.is_ident("not"));
                     return crossed
-                        && (matches!(kind, Tk::AndAnd | Tk::OrOr | Tk::Nullish | Tk::PipeGt | Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge | Tk::Tilde)
+                        && (matches!(kind, Tk::AndAnd | Tk::OrOr | Tk::Nullish | Tk::PipeGt | Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge | Tk::Tilde
+                            | Tk::Plus | Tk::Star | Tk::Percent)
+                            || kind == Tk::Minus && !self.in_arms
                             || keyword)
                 }
             }
@@ -214,12 +217,12 @@ impl Parser<'_> {
     }
 
     /// Consumes a binary operator, which must stand apart from both
-    /// operands: `a - 1`, not `a-1` or `a -1`.
+    /// operands: `a - 1`, not `a-1` or `a -1`. A line break after it is space.
     fn spaced_op(&mut self) -> Token {
         let before = self.ts.last_span;
         let op = self.ts.next_raw().expect("peeked");
         let touches_before = before.is_some_and(|b| b.file == op.span.file && b.end == op.span.start);
-        let touches_after = self.ts.peek_raw(0).is_some_and(|next| op.touches(next));
+        let touches_after = self.ts.peek_raw(0).is_some_and(|next| next.kind != Tk::Newline && op.touches(next));
         if touches_before || touches_after {
             self.errors.push(ConfigError::new(op.span, format!("put spaces around `{}`", op.text)));
         }

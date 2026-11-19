@@ -16,6 +16,7 @@ See [everyday use](basic.md) for running dxlint and the [TypeScript library](ts.
 - [Debugging rules](#debugging-rules)
 - [Changing imported definitions](#changing-imported-definitions-override-drop)
 - [Imports and macros](#imports-and-macros)
+- [Writing readable `.dx`](#writing-readable-dx)
 - [Defining a language](#defining-a-language): [items](#items), [contexts](#context-blocks), [layers](#layers), [patterns](#patterns), [parsers](#parsers)
 - [Performance and caching](#performance-and-caching)
 - [Transforms: syntax of your own](#transforms-syntax-of-your-own)
@@ -421,9 +422,10 @@ runs to the end of the line (inside brackets, across lines) or to `then`,
 `else`, `fix` or a `{`. Numbers join as their text, `null` as nothing. `+`
 only adds numbers.
 
-**Long conditions.** A line that starts with `&&`, `||`, a comparison or `is`
-continues the expression above it, as does a line after a trailing operator
-or inside brackets:
+**Long expressions.** A line that starts with `&&`, `||`, `??`, a comparison,
+`+`, `-`, `*`, `%` or `is` continues the expression above it (in `when { }`
+arms, `-` and `is` start the next arm), as does a line after a trailing
+operator or inside brackets:
 
 ```dx
 let wants_blank_after is_conditional
@@ -885,6 +887,22 @@ space, is a one-line macro whose body starts with `(`. An expansion behaves
 like a parenthesised group wherever it lands, so `@macro digits /\d/+` then
 `@digits?` means `(/\d/+)?`. Macros cannot recurse, and redefining one needs
 `override @macro`. Plain `macro` definitions are errors; bare names never expand.
+
+## Writing readable `.dx`
+
+std follows these, and a project's `.dx` reads best when it does too.
+
+| name | style | examples |
+| --- | --- | --- |
+| `fn`, `let`, `@macro`, `group`, layers, `node`s, `production`s | `snake_case` | `wrap_line_breaks`, `ts_class_property` |
+| rules, highlights, transforms | `kebab-case`, a `:sub` part for variants | `es-wrap-multiline-expression`, `shared-eol-last:never` |
+| options | `camelCase`, as ESLint names them, so options carry over | `minLineBreaks`, `allowExpressions` |
+
+- **Whole words.** Prefix a name with its language or topic (`ts_`, `quilt_`, `wrap_`) so a reader knows where it belongs; no one- or two-letter abbreviations (`q_voff`, `mp_`): spell out what it is (`quilt_view_offset`, `match_pattern`).
+- **One topic per file.** Split a big config into imported files by feature (`import lint/autosort.dx`), each starting with a comment that says what it checks or maps to and how, in a sentence or two.
+- **Name the steps.** A `let` per intermediate value reads better than nested calls, and `dxlint eval` and `describe` can show it.
+- **Break long expressions at operators.** A line may end in an operator or start with one (`&&`, `||`, `??`, a comparison, `+`, `-`, `*`, `%`), and a `fix at <span>` may put its `as` on the next line. `when { }` reads better than an `if` chain of three or more branches.
+- **Generated code.** Text a fix or transform writes is easiest to read as a `"""` string when it spans lines; keep `{{`/`}}` escapes for one-liners.
 
 ## Defining a language
 

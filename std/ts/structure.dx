@@ -859,11 +859,11 @@ in structure_comment rule name {
   option allowEnumEnd boolean = false "allow comments at enum ends"
   option allowModuleStart boolean = false "allow comments at module starts"
   option allowModuleEnd boolean = false "allow comments at module ends"
-  let allowedStart {
+  let allowed_start {
     value [if allowClassStart == true then "Class" else null, if allowObjectStart then "Object" else null, if allowArrayStart then "Array" else null, if allowInterfaceStart then "Interface" else null, if allowTypeStart then "Type" else null, if allowEnumStart then "Enum" else null, if allowModuleStart then "Module" else null]
     compact
   }
-  let allowedEnd {
+  let allowed_end {
     value [if allowClassEnd == true then "Class" else null, if allowObjectEnd then "Object" else null, if allowArrayEnd then "Array" else null, if allowInterfaceEnd then "Interface" else null, if allowTypeEnd then "Type" else null, if allowEnumEnd then "Enum" else null, if allowModuleEnd then "Module" else null]
     compact
   }
@@ -881,7 +881,7 @@ in structure_comment rule name {
     && (if before then position(parent.structure_boundary_start).js_line + 1 == position(offset).js_line
       else position(parent.end_offset).js_line == position(end_offset).js_line + 1)
   let targets if boundary then parent.structure_boundary_targets.nonempty ?? [] else []
-  when !any(targets, target => { value if before then allowedStart else allowedEnd; contains target })
+  when !any(targets, target => { value if before then allowed_start else allowed_end; contains target })
   when !(contains(targets, "Block") && (if before then allowBlockStart else allowBlockEnd) && !(contains(targets, "Class") && (if before then allowClassStart else allowClassEnd) == false))
   warn if before then "Expected line before comment." else "Expected line after comment."
   let comment_fix_site if before then row.offset else end_offset

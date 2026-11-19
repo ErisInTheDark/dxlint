@@ -2574,6 +2574,12 @@ impl<'a> Parser<'a> {
         self.ts.next_raw();
         let at = self.expr();
         self.skip(false, true);
+        // A long span may leave its `as` for the next line.
+        if self.ts.peek_raw(0).is_some_and(|t| t.kind == Tk::Newline) {
+            let mut i = 0;
+            while self.ts.peek_raw(i).is_some_and(|t| matches!(t.kind, Tk::Newline | Tk::InvOpen | Tk::InvClose)) { i += 1 }
+            if self.ts.peek_raw(i).is_some_and(|t| t.is_ident("as")) { self.skip(true, true) }
+        }
         (target, at)
     }
 
@@ -3217,6 +3223,18 @@ mod tests {
         let (_, errors, _) = parse_str("in x rule a {\n  when 1+2 > 0\n  when 1 -2 == -1\n  when 1 <=2\n  when text~ /x/\n}\n");
         let all: Vec<&str> = errors.iter().map(|e| e.message.as_str()).collect();
         assert_eq!(all, vec!["put spaces around `+`", "put spaces around `-`", "put spaces around `<=`", "put spaces around `~`"]);
+    }
+
+    /// Long arithmetic breaks at its operators: a trailing one, or a line
+    /// starting with one; a long fix span leaves `as` for the next line.
+    #[test]
+    fn expressions_and_fix_spans_continue_across_lines() {
+        let c = ok("fn f(a, b) = if a > 0 then a +\n  b else a\n  - b\n  * 2\nin x rule r {\n  fix at { start: offset, end: end_offset }\n    as \"x\"\n}\n");
+        let sum = |e: &Expr| matches!(e.kind, ExprKind::Binary(BinOp::Add | BinOp::Sub, ..));
+        let ExprKind::If(_, then, other) = &c.functions[0].body.kind else { panic!("{:?}", c.functions[0].body) };
+        assert!(sum(then) && sum(other), "{then:?} {other:?}");
+        let part = &c.rules[0].fix.as_ref().expect("fix").parts[0];
+        assert!(part.at.is_some() && matches!(part.text.kind, ExprKind::Str(..) | ExprKind::Template(..)), "{part:?}");
     }
 
     #[test]
