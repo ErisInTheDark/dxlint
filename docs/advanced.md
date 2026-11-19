@@ -1490,20 +1490,46 @@ in ts_class_property.modifier highlight state-keyword keyword { when text == "st
 in quilt_entry.name highlight quilt-names property
 ```
 
-Token types are the editor's standard ones, which every theme colours:
-`namespace`, `type`, `class`, `enum`, `interface`, `struct`,
-`typeParameter`, `parameter`, `variable`, `property`, `enumMember`, `event`,
-`function`, `method`, `macro`, `keyword`, `modifier`, `comment`, `string`,
-`number`, `regexp`, `operator`, `decorator`. Where two highlights cover the
-same text, the inner one wins. `when`, `let`, `each` and `files` work as in
-rules; `rule name off` turns one off. Linting never runs highlights: the
-language server answers them when the editor asks.
+A token type is one of the editor's standard ones (`namespace`, `type`,
+`class`, `enum`, `interface`, `struct`, `typeParameter`, `parameter`,
+`variable`, `property`, `enumMember`, `event`, `function`, `method`, `macro`,
+`keyword`, `modifier`, `comment`, `string`, `number`, `regexp`, `operator`,
+`decorator`), or a TextMate scope, which themes colour exactly as they colour
+grammars:
 
-In VS Code, a file TypeScript 7 also serves (a `.wts`, or a `contentMappers`
-extension) keeps TypeScript's colours for the names it knows, and dxlint's
-highlights fill in the rest (keywords, punctuation); other files get dxlint's
-highlights alone. std's `.ts/highlights` are those for JS/TS syntax; turn them
-on for the mapped extensions only, as TypeScript files have VS Code's grammar:
+```dx
+in ts_open_brace, ts_close_brace highlight braces punctuation.definition.block
+in ts_function.name highlight function-names entity.name.function
+```
+
+The scopes are the common ones: `keyword.control` (`.flow`, `.import`,
+`.conditional`, `.loop`, `.trycatch`, `.export`), `keyword.operator`
+(`.expression`, `.new`, `.assignment`, `.arithmetic`, `.logical`,
+`.comparison`, `.type`, `.type.annotation`, `.spread`, `.optional`,
+`.ternary`), `keyword.other`, `storage.type` (`.function`, `.function.arrow`,
+`.class`, `.interface`, `.type`, `.enum`, `.namespace`), `storage.modifier`
+(`.async`), `constant.language`, `constant.numeric`,
+`constant.character.escape`, `constant.other`, `variable.language`,
+`variable.parameter`, `variable.other` (`.constant`, `.property`, `.object`),
+`entity.name.function`, `entity.name.type` (`.class`), `entity.name.namespace`,
+`entity.name.tag`, `entity.other.attribute-name`,
+`entity.other.inherited-class`, `support.type.primitive`, `string.quoted`,
+`string.template`, `string.regexp`, `comment.line`, `comment.block`
+(`.documentation`), `punctuation.definition.block`,
+`punctuation.definition.typeparameters`, `punctuation.separator`,
+`punctuation.terminator`, `punctuation.accessor`, `punctuation.decorator`,
+`meta.brace.round` and `meta.brace.square` (the editor extension declares each).
+
+Where two highlights cover the same text, the inner one wins. `when`, `let`,
+`each` and `files` work as in rules; `rule name off` turns one off. Linting
+never runs highlights: the language server answers them when the editor asks.
+
+In VS Code, a file some highlight colours is coloured by dxlint alone (an
+editor shows one provider's semantic tokens), so its highlights should cover
+the whole syntax; other files keep their language's colours. The extension
+turns semantic highlighting on, as some themes leave it off. std's
+`.ts/highlights` colour JS/TS as VS Code's TypeScript grammar does; turn them
+on for extensions no grammar colours, such as ones TypeScript 7 maps:
 
 ```dx
 files "*.wts" {

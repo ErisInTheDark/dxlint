@@ -16,6 +16,37 @@ pub const TOKEN_TYPES: [&str; 23] = [
     "operator", "decorator",
 ];
 
+/// TextMate scopes a highlight may name instead: the vocabulary themes
+/// colour grammars by. Editors take them as token types named by
+/// [`token_type_id`]; the VS Code extension's manifest declares each one.
+pub const SCOPES: [&str; 62] = [
+    "keyword.control", "keyword.control.flow", "keyword.control.import", "keyword.control.conditional", "keyword.control.loop",
+    "keyword.control.trycatch", "keyword.control.export", "keyword.operator", "keyword.operator.expression", "keyword.operator.new",
+    "keyword.operator.assignment", "keyword.operator.arithmetic", "keyword.operator.logical", "keyword.operator.comparison",
+    "keyword.operator.type", "keyword.operator.type.annotation", "keyword.operator.spread", "keyword.operator.optional",
+    "keyword.operator.ternary", "keyword.other", "storage.type", "storage.type.function", "storage.type.function.arrow",
+    "storage.type.class", "storage.type.interface", "storage.type.type", "storage.type.enum", "storage.type.namespace",
+    "storage.modifier", "storage.modifier.async", "constant.language", "constant.numeric", "constant.character.escape",
+    "constant.other", "variable.language", "variable.parameter", "variable.other", "variable.other.constant",
+    "variable.other.property", "variable.other.object", "entity.name.function", "entity.name.type", "entity.name.type.class",
+    "entity.name.namespace", "entity.name.tag", "entity.other.attribute-name", "entity.other.inherited-class",
+    "support.type.primitive", "string.quoted", "string.template", "string.regexp", "comment.line", "comment.block",
+    "comment.block.documentation", "punctuation.definition.block", "punctuation.definition.typeparameters",
+    "punctuation.separator", "punctuation.terminator", "punctuation.accessor", "punctuation.decorator",
+    "meta.brace.round", "meta.brace.square",
+];
+
+/// A token type's name for editors: TextMate scopes with `-` for `.`
+/// (semantic token type names allow no dots).
+pub fn token_type_id(token_type: &str) -> String {
+    token_type.replace('.', "-")
+}
+
+/// Every token type a highlight may produce, as editors name them.
+pub fn legend() -> Vec<String> {
+    TOKEN_TYPES.iter().chain(SCOPES.iter()).map(|t| token_type_id(t)).collect()
+}
+
 /// A stretch of a file to colour, by byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Highlight {
@@ -26,10 +57,11 @@ pub struct Highlight {
 
 /// Reports a token type no editor knows.
 pub(super) fn check_token_type(token_type: &Name, errors: &mut Vec<ConfigError>) {
-    if !TOKEN_TYPES.contains(&token_type.text.as_str()) {
-        errors.push(ConfigError::new(token_type.span, format!("`{}` is not a token type", token_type.text))
-            .suggest(&token_type.text, TOKEN_TYPES)
-            .note(format!("token types: {}", TOKEN_TYPES.join(", "))));
+    let text = token_type.text.as_str();
+    if !TOKEN_TYPES.contains(&text) && !SCOPES.contains(&text) {
+        errors.push(ConfigError::new(token_type.span, format!("`{text}` is not a token type or known scope"))
+            .suggest(text, TOKEN_TYPES.iter().chain(SCOPES.iter()).copied())
+            .note(format!("token types: {}; scopes: {}", TOKEN_TYPES.join(", "), SCOPES.join(", "))));
     }
 }
 
@@ -117,6 +149,22 @@ mod tests {
 
     fn h(start: usize, end: usize, token_type: &str) -> Highlight {
         Highlight { start, end, token_type: token_type.into() }
+    }
+
+    /// VS Code colours a token type only if the extension declares it: every
+    /// scope must be declared there, mapped to itself.
+    #[test]
+    fn the_vs_code_extension_declares_every_scope() {
+        let manifest = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/editors/vscode/package.json")).expect("extension manifest");
+        let manifest: serde_json::Value = serde_json::from_str(&manifest).expect("json");
+        let contributes = &manifest["contributes"];
+        let declared: Vec<&str> = contributes["semanticTokenTypes"].as_array().expect("types").iter().filter_map(|t| t["id"].as_str()).collect();
+        let mapped = &contributes["semanticTokenScopes"][0]["scopes"];
+        let wanted: Vec<String> = SCOPES.iter().map(|scope| token_type_id(scope)).collect();
+        assert_eq!(declared, wanted);
+        for scope in SCOPES {
+            assert_eq!(mapped[token_type_id(scope)], serde_json::json!([scope]), "{scope}");
+        }
     }
 
     #[test]

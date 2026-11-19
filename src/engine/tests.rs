@@ -453,9 +453,10 @@ fn std_ts_highlights_colour_syntax_not_names() {
     let found: Vec<(&str, String)> = l.highlights(Path::new("/root/file.ts"), text).into_iter()
         .map(|h| (&text[h.start..h.end], h.token_type)).collect();
     let has = |part: &str, token_type: &str| found.iter().any(|(p, t)| *p == part && t == token_type);
-    assert!(has("let", "keyword") && has("async", "keyword") && has("function", "keyword"), "{found:?}");
-    assert!(has("await", "keyword") && has("`a${", "string") && has("}b`", "string"), "{found:?}");
-    assert!(!found.iter().any(|(part, _)| part.contains("type")), "names stay uncoloured: {found:?}");
+    assert!(has("let", "storage.type") && has("async", "storage.modifier") && has("function", "storage.type"), "{found:?}");
+    assert!(has("await", "keyword.control") && has("`a${", "string.template") && has("}b`", "string.template"), "{found:?}");
+    assert!(has("f", "entity.name.function"), "{found:?}");
+    assert!(found.iter().filter(|(part, _)| *part == "type").all(|(_, t)| t == "variable.other"), "a name is no keyword: {found:?}");
 }
 
 #[test]

@@ -624,7 +624,7 @@ impl Server {
                 "completionProvider": { "triggerCharacters": [".", " ", "\"", "["] },
                 // `dxlint/highlights`: what a file's `highlight`s colour, by
                 // token type name; the client merges them with other tokens.
-                "experimental": { "highlights": { "tokenTypes": crate::engine::highlight::TOKEN_TYPES } },
+                "experimental": { "highlights": { "tokenTypes": crate::engine::highlight::legend() } },
             },
             "serverInfo": { "name": "dxlint", "version": env!("CARGO_PKG_VERSION") },
         })

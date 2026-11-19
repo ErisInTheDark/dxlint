@@ -29,7 +29,7 @@ pub fn highlights(text: &str, found: &[Highlight]) -> Value {
             let to = if text[..line_end].ends_with('\r') { line_end - 1 } else { line_end };
             let ((line, character), (_, end)) = (lines.to_utf16(text, from), lines.to_utf16(text, to.max(from)));
             if end > character {
-                tokens.push(json!({ "line": line, "character": character, "length": end - character, "tokenType": h.token_type }));
+                tokens.push(json!({ "line": line, "character": character, "length": end - character, "tokenType": crate::engine::highlight::token_type_id(&h.token_type) }));
             }
             from = line_end + 1;
         }

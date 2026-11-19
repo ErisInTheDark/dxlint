@@ -19,18 +19,21 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
       isTrusted: true, workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
       getConfiguration: () => ({ get: (name, fallback) => name === "path" ? configured : fallback }),
       onDidChangeWorkspaceFolders: noop, onDidChangeConfiguration: noop,
-      onDidGrantWorkspaceTrust: noop, createFileSystemWatcher: noop,
+      onDidGrantWorkspaceTrust: noop, createFileSystemWatcher: noop, onDidOpenTextDocument: noop,
     },
     window: {
-      onDidChangeActiveTextEditor: noop, onDidChangeVisibleTextEditors: noop,
+      onDidChangeActiveTextEditor: noop, onDidChangeVisibleTextEditors: noop, registerFileDecorationProvider: noop,
       tabGroups: { onDidChangeTabs: noop }, showErrorMessage: text => { errors.push(text); return Promise.resolve(); },
     },
     commands: { registerCommand: noop },
+    languages: { registerDocumentSemanticTokensProvider: noop },
+    EventEmitter: class { event() {} fire() {} dispose() {} },
   };
   class LanguageClient {
     constructor(_id, _name, server) { servers.push(server); }
     async start() {}
     isRunning() { return false; }
+    onNotification() {}
   }
   const copies = new Set();
   const io = {

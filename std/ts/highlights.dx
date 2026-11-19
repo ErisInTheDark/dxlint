@@ -1,17 +1,78 @@
-# Editor colours for JS/TS syntax: what TypeScript's semantic tokens leave out
-# (keywords, literals, comments, operators). For files TypeScript 7 maps
-# through a content mapper, which VS Code knows no grammar for:
-# `files "*.wts" { rule ts-highlight-* }`.
+# Editor colours for JS/TS syntax, scoped as VS Code's TypeScript grammar
+# scopes it, for files no grammar colours (ones TypeScript 7 maps through a
+# content mapper): `files "*.wts" { rule ts-highlight-* }`.
 define {
 
-in ts_keyword, ts_this, ts_super, ts_null, ts_boolean, ts_type_keyword highlight ts-highlight-keywords keyword
-in ts_await, ts_yield highlight ts-highlight-operator-keywords keyword { report at { start: offset, end: offset + 5 } }
-in ts_debugger highlight ts-highlight-debugger keyword { report at { start: offset, end: offset + 8 } }
-in ts_string highlight ts-highlight-strings string
-in ts_template.quasi highlight ts-highlight-templates string
-in ts_number, ts_bigint highlight ts-highlight-numbers number
-in ts_regex highlight ts-highlight-regex regexp
-in ts_line_comment, ts_block_comment highlight ts-highlight-comments comment
-in ts_punctuator highlight ts-highlight-operators operator
+# Keywords by role.
+fn ts_highlight_control() = ["if", "else", "for", "while", "do", "switch", "case", "default", "break", "continue", "return",
+  "throw", "try", "catch", "finally", "import", "export", "from", "yield", "await", "debugger", "with"]
+fn ts_highlight_storage() = ["const", "let", "var", "function", "class", "interface", "type", "enum", "namespace", "module", "using"]
+fn ts_highlight_modifiers() = ["public", "private", "protected", "static", "readonly", "abstract", "declare", "async", "override",
+  "accessor", "extends", "implements", "get", "set"]
+fn ts_highlight_operators() = ["typeof", "instanceof", "in", "of", "new", "delete", "void", "keyof", "infer", "as", "satisfies", "is",
+  "asserts", "unique"]
+in ts_keyword highlight ts-highlight-control keyword.control { when contains(ts_highlight_control(), text) }
+in ts_keyword highlight ts-highlight-storage storage.type { when contains(ts_highlight_storage(), text) }
+in ts_keyword highlight ts-highlight-modifiers storage.modifier { when contains(ts_highlight_modifiers(), text) }
+in ts_keyword highlight ts-highlight-operator-words keyword.operator.expression { when contains(ts_highlight_operators(), text) }
+in ts_await, ts_yield highlight ts-highlight-await keyword.control { report at { start: offset, end: offset + 5 } }
+in ts_debugger highlight ts-highlight-debugger keyword.control { report at { start: offset, end: offset + 8 } }
+in ts_this, ts_super highlight ts-highlight-this variable.language
+in ts_null, ts_boolean highlight ts-highlight-constants constant.language
+in ts_identifier highlight ts-highlight-undefined constant.language { when text == "undefined" || text == "NaN" || text == "Infinity" }
+in ts_type_keyword highlight ts-highlight-primitives support.type.primitive
+
+# Literals and comments.
+in ts_string highlight ts-highlight-strings string.quoted
+in ts_template.quasi, ts_template_type.quasi highlight ts-highlight-templates string.template
+in ts_number, ts_bigint highlight ts-highlight-numbers constant.numeric
+in ts_regex highlight ts-highlight-regex string.regexp
+in ts_line_comment highlight ts-highlight-line-comments comment.line
+in ts_block_comment highlight ts-highlight-block-comments comment.block { when !starts_with(text, "/**") }
+in ts_block_comment highlight ts-highlight-doc-comments comment.block.documentation { when starts_with(text, "/**") }
+
+# Names by what they declare or call.
+in ts_function.name, ts_method.key, ts_method_signature.key highlight ts-highlight-function-names entity.name.function { when node is ts_identifier }
+in ts_call.callee highlight ts-highlight-calls entity.name.function { when node is ts_identifier }
+in ts_call.callee highlight ts-highlight-method-calls entity.name.function { when node is ts_member; report at property.node }
+in ts_class.name highlight ts-highlight-class-names entity.name.type.class
+in ts_interface.name, ts_type_alias.name, ts_enum.name, ts_type_parameter.name highlight ts-highlight-type-names entity.name.type
+in ts_type_reference.name highlight ts-highlight-type-references entity.name.type { when node is ts_identifier }
+in ts_new.callee highlight ts-highlight-constructed entity.name.type { when node is ts_identifier }
+in ts_class.extends highlight ts-highlight-inherited entity.other.inherited-class { when node is ts_identifier }
+in ts_namespace.name highlight ts-highlight-namespaces entity.name.namespace
+in ts_parameter.name highlight ts-highlight-parameters variable.parameter { when node is ts_identifier }
+in ts_declarator.name highlight ts-highlight-constants-declared variable.other.constant { when node is ts_identifier && parent.parent.kind == "const" }
+in ts_declarator.name highlight ts-highlight-variables-declared variable.other { when node is ts_identifier && parent.parent.kind != "const" }
+in ts_member.property highlight ts-highlight-properties variable.other.property { when !(parent is ts_call.callee) }
+in ts_class_property.key, ts_property_signature.key, ts_property.key highlight ts-highlight-property-keys variable.other.property { when node is ts_identifier }
+in ts_jsx_name highlight ts-highlight-tags entity.name.tag { when parent is (ts_jsx_opening, ts_jsx_closing) }
+in ts_jsx_attribute.name highlight ts-highlight-attributes entity.other.attribute-name
+in ts_decorator highlight ts-highlight-decorators punctuation.decorator { report at { start: offset, end: offset + 1 } }
+in ts_decorator.expression highlight ts-highlight-decorator-names entity.name.function { when node is ts_identifier }
+in ts_member.object highlight ts-highlight-objects variable.other.object { when node is ts_identifier && !(parent is ts_member.object) }
+# Any other name read or written: what the grammar calls a plain variable.
+in ts_identifier highlight ts-highlight-variables variable.other {
+  when text != "undefined" && text != "NaN" && text != "Infinity"
+  when !(is (ts_function.name, ts_method.key, ts_method_signature.key, ts_call.callee, ts_new.callee, ts_class.name, ts_class.extends,
+    ts_interface.name, ts_type_alias.name, ts_enum.name, ts_type_parameter.name, ts_type_reference.name, ts_namespace.name,
+    ts_parameter.name, ts_declarator.name, ts_member.object, ts_member.property, ts_class_property.key, ts_property_signature.key,
+    ts_property.key, ts_decorator.expression))
+}
+
+# Punctuation and operators.
+in ts_open_brace, ts_close_brace highlight ts-highlight-braces punctuation.definition.block
+in ts_open_paren, ts_close_paren highlight ts-highlight-parens meta.brace.round
+in ts_open_bracket, ts_close_bracket highlight ts-highlight-brackets meta.brace.square
+in ts_comma highlight ts-highlight-commas punctuation.separator
+in ts_semicolon highlight ts-highlight-semicolons punctuation.terminator
+in ts_dot highlight ts-highlight-dots punctuation.accessor
+in ts_colon highlight ts-highlight-colons keyword.operator.type.annotation
+in ts_question highlight ts-highlight-questions keyword.operator.ternary
+in ts_equals highlight ts-highlight-equals keyword.operator.assignment
+in ts_ellipsis highlight ts-highlight-spread keyword.operator.spread
+in ts_open_angle, ts_close_angle highlight ts-highlight-angles punctuation.definition.typeparameters
+in ts_punctuator highlight ts-highlight-arrows storage.type.function.arrow { when text == "=>" }
+in ts_punctuator highlight ts-highlight-operators keyword.operator { when text != "=>" && text != "@" }
 
 }

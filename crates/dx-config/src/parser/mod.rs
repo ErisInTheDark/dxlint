@@ -2127,7 +2127,11 @@ impl<'a> Parser<'a> {
             def.kind = RuleKind::Transform;
         } else if kw.is_ident("highlight") {
             self.skip(false, true);
-            let Some(token_type) = self.ident("a token type: `keyword`, `property`, `type`, `string`, ...") else { return };
+            // A token type, or a TextMate scope (`punctuation.definition.block`).
+            let Some(path) = self.name_path("a token type or scope: `keyword`, `string`, `entity.name.function`, ...") else { return };
+            let span = path[0].span.to(path[path.len() - 1].span);
+            let text: Vec<&str> = path.iter().map(|part| part.text.as_str()).collect();
+            let token_type = Name { text: text.join("."), span };
             // Its diagnostics carry the token type.
             def.message = Some(Expr { kind: ExprKind::Str(token_type.text.clone()), span: token_type.span });
             def.kind = RuleKind::Highlight(token_type);

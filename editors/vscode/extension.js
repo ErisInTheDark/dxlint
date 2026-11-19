@@ -13,6 +13,9 @@ const REBUILD_SETTLE_MS = 500;
 // Binaries are polled rather than watched: `files.watcherExclude` often
 // excludes `node_modules`, and polling works before a file exists.
 const BUILD_POLL_MS = 1000;
+// When to register the highlight provider again after starting (see
+// `registerHighlights`): around when language servers finish loading projects.
+const PROJECT_LOAD_RETRIES_MS = [3000, 10000, 30000];
 
 let client;
 // Where binaries are copied to before running (per workspace).
@@ -228,7 +231,11 @@ async function start() {
     client = createClient(server);
     await client.start();
     runningBuild = server.build && server.build.key;
-    client.onNotification("dxlint/decorationsChanged", () => decorationsChanged.fire(undefined));
+    // A config reload may change both what files wear and how they're coloured.
+    client.onNotification("dxlint/decorationsChanged", () => {
+      decorationsChanged.fire(undefined);
+      highlightsChanged.fire();
+    });
     decorationsChanged.fire(undefined);
     sendFocus();
   } catch (error) {
@@ -267,9 +274,6 @@ const decorations = {
   },
 };
 
-// TypeScript 7's extension: its server colours (and maps) the files it owns.
-const TYPESCRIPT_7 = "TypeScriptTeam.native-preview";
-
 // What the `.dx` `highlight`s colour in a document, as
 // `{ line, character, length, tokenType }`; none when the server can't say.
 async function highlightsOf(uri) {
@@ -283,41 +287,25 @@ async function highlightsOf(uri) {
   }
 }
 
-// An editor shows one provider's semantic tokens per file. Where TypeScript 7
-// serves a file, dxlint's highlights go into its tokens through its LSP
-// middleware; returns whether it is there to take them.
-async function mergeIntoTypeScript(context) {
-  const typescript = vscode.extensions.getExtension(TYPESCRIPT_7);
-  const api = typescript && (await typescript.activate().catch(() => undefined));
-  if (!api || typeof api.registerLspMiddleware !== "function") {
-    return false;
-  }
-  const merged = async (result, { params }) => {
-    if (!result || !Array.isArray(result.data)) {
-      return result;
-    }
-    const highlights = await highlightsOf(params.textDocument.uri);
-    if (!highlights.length) {
-      return result;
-    }
-    const legend = await vscode.commands.executeCommand("vscode.provideDocumentSemanticTokensLegend", vscode.Uri.parse(params.textDocument.uri));
-    return legend ? { ...result, data: tokens.merge(result.data, legend.tokenTypes, highlights, params.range) } : result;
-  };
-  for (const method of ["textDocument/semanticTokens/full", "textDocument/semanticTokens/range"]) {
-    context.subscriptions.push(api.registerLspMiddleware(method, merged));
-  }
-  return true;
-}
+// A file a `.dx` highlights is coloured by dxlint alone: VS Code shows one
+// provider's semantic tokens, the first of the best-matching ones that has
+// tokens, and between equal matches the latest registered goes first. So the
+// provider registers again whenever another (TypeScript 7's, for a file it
+// maps) may have registered since; files with no highlights fall through to
+// the others.
+const highlightsChanged = new vscode.EventEmitter();
+let highlightProvider;
 
-// Without TypeScript 7, dxlint's highlights are a file's tokens on their own.
-function provideHighlights(context, tokenTypes) {
+function registerHighlights(tokenTypes) {
+  highlightProvider?.dispose();
   const legend = new vscode.SemanticTokensLegend(tokenTypes, []);
-  context.subscriptions.push(vscode.languages.registerDocumentSemanticTokensProvider({ scheme: "file" }, {
+  highlightProvider = vscode.languages.registerDocumentSemanticTokensProvider({ scheme: "file" }, {
+    onDidChangeSemanticTokens: highlightsChanged.event,
     async provideDocumentSemanticTokens(document) {
       const highlights = await highlightsOf(client.code2ProtocolConverter.asUri(document.uri));
       return highlights.length ? new vscode.SemanticTokens(new Uint32Array(tokens.merge([], tokenTypes, highlights))) : undefined;
     },
-  }, legend));
+  }, legend);
 }
 
 // A dxlint fix or suggestion left a name to choose (`placeholder(...)` in
@@ -361,8 +349,20 @@ async function activate(context) {
   await start();
   // Servers that answer `dxlint/highlights` say which token types they use.
   const tokenTypes = client?.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes;
-  if (tokenTypes && !(await mergeIntoTypeScript(context))) {
-    provideHighlights(context, tokenTypes);
+  if (tokenTypes) {
+    registerHighlights(tokenTypes);
+    context.subscriptions.push(
+      highlightsChanged,
+      { dispose: () => highlightProvider?.dispose() },
+      vscode.workspace.onDidOpenTextDocument(() => registerHighlights(tokenTypes)),
+      vscode.window.onDidChangeActiveTextEditor(() => registerHighlights(tokenTypes)),
+    );
+    // TypeScript 7 registers for the files it maps once its project loads,
+    // which no editor event marks.
+    for (const delay of PROJECT_LOAD_RETRIES_MS) {
+      const timer = setTimeout(() => registerHighlights(tokenTypes), delay);
+      context.subscriptions.push({ dispose: () => clearTimeout(timer) });
+    }
   }
 }
 
