@@ -50,8 +50,15 @@ pub fn text_edits(text: &str, lines: &LineIndex, edits: &[Edit]) -> Value {
     Value::Array(edits.iter().map(|e| json!({ "range": range(text, lines, e.start, e.end), "newText": e.text })).collect())
 }
 
-/// Fixes travel inside `data`, so code actions need no server-side state.
-pub fn diagnostic(text: &str, lines: &LineIndex, d: &Diagnostic) -> Value {
+/// Which text a diagnostic's fixes were made for ([`diagnostic`]'s `data.text`).
+pub fn text_stamp(text: &str) -> String {
+    format!("{:x}", crate::engine::reads::hash_bytes(text.as_bytes()))
+}
+
+/// Fixes travel inside `data`, so code actions need no server-side state;
+/// `data.text` says which text they fit, as editors move a diagnostic's range
+/// on edits but never its data.
+fn diagnostic(text: &str, lines: &LineIndex, stamp: &mut Option<String>, d: &Diagnostic) -> Value {
     let mut v = json!({
         "range": range(text, lines, d.start, d.end),
         "severity": severity(d.severity),
@@ -73,6 +80,9 @@ pub fn diagnostic(text: &str, lines: &LineIndex, d: &Diagnostic) -> Value {
             }
             suggestion
         }).collect());
+    }
+    if !v["data"].is_null() {
+        v["data"]["text"] = Value::String(stamp.get_or_insert_with(|| text_stamp(text)).clone());
     }
     v
 }
@@ -115,11 +125,12 @@ fn position_after(text: &str, lines: &LineIndex, edits: &[Edit], at: usize) -> (
 pub fn diagnostics(text: &str, diags: &[Diagnostic], linter: &Linter) -> Value {
     let lines = LineIndex::new(text);
     let mut links: HashMap<&str, Option<String>> = HashMap::new();
+    let mut stamp = None;
     Value::Array(
         diags
             .iter()
             .map(|d| {
-                let mut v = diagnostic(text, &lines, d);
+                let mut v = diagnostic(text, &lines, &mut stamp, d);
                 if let Some(href) = links.entry(&d.rule).or_insert_with(|| rule_link(linter, &d.rule)) {
                     v["codeDescription"] = json!({ "href": href });
                 }

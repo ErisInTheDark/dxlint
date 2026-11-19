@@ -897,14 +897,31 @@ impl Server {
         (fixed.applied > 0 && fixed.text != doc.text).then(|| convert::whole_document_edit(&doc.text, &fixed.text))
     }
 
+    /// `path`'s text as the editor has it: its open buffer, else the disk.
+    fn text_of(&self, path: &Path) -> Option<std::borrow::Cow<'_, str>> {
+        match self.docs.get(path) {
+            Some(doc) => Some(std::borrow::Cow::Borrowed(doc.text.as_str())),
+            None => std::fs::read_to_string(path).ok().map(std::borrow::Cow::Owned),
+        }
+    }
+
     fn code_actions(&self, params: &Value) -> Value {
-        let Some((_, u)) = Self::doc_path(params) else { return json!([]) };
+        let Some((path, u)) = Self::doc_path(params) else { return json!([]) };
         let only: Vec<&str> = params["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let wants = |kind: &str| only.is_empty() || only.iter().any(|o| kind == *o || kind.starts_with(&format!("{o}.")));
+        // A diagnostic linted from an older text still carries that text's
+        // edits: applied now they would land on the wrong characters.
+        let current = self.text_of(&path).map(|text| convert::text_stamp(&text));
         let mut actions = Vec::new();
         let mut fixable = 0;
         for d in params["context"]["diagnostics"].as_array().into_iter().flatten() {
             if d["source"] != "dxlint" {
+                continue;
+            }
+            if d["data"].get("fix").is_some() {
+                fixable += 1;
+            }
+            if current.is_none() || d["data"]["text"].as_str() != current.as_deref() {
                 continue;
             }
             // The editor starts renaming the placeholder the fix leaves.
@@ -922,7 +939,6 @@ impl Server {
                 action
             };
             if let Some(fix) = d["data"].get("fix") {
-                fixable += 1;
                 if wants("quickfix") {
                     actions.push(action(format!("Fix: {}", d["message"].as_str().unwrap_or_default()), fix, &d["data"]["rename"], true));
                 }
@@ -974,15 +990,8 @@ impl Server {
         let none = || json!({ "tokens": [] });
         let Some((path, _)) = Self::doc_path(params) else { return none() };
         let Some(linter) = self.projects.linter_for(&path).filter(|linter| linter.highlights_anything()) else { return none() };
-        let disk;
-        let text = match self.docs.get(&path) {
-            Some(doc) => doc.text.as_str(),
-            None => {
-                disk = std::fs::read_to_string(&path).unwrap_or_default();
-                disk.as_str()
-            }
-        };
-        json!({ "tokens": convert::highlights(text, &linter.highlights(&path, text)) })
+        let text = self.text_of(&path).unwrap_or_default();
+        json!({ "tokens": convert::highlights(&text, &linter.highlights(&path, &text)) })
     }
 
     /// In `.dx` files: what the name is. In source files, when enabled:
@@ -996,13 +1005,7 @@ impl Server {
             return Value::Null;
         }
         let Some(linter) = self.projects.linter_for(&path) else { return Value::Null };
-        let text = match self.docs.get(&path) {
-            Some(doc) => doc.text.clone(),
-            None => match std::fs::read_to_string(&path) {
-                Ok(t) => t,
-                Err(_) => return Value::Null,
-            },
-        };
+        let Some(text) = self.text_of(&path) else { return Value::Null };
         let pos = &params["position"];
         let lines = LineIndex::new(&text);
         let offset = lines.from_utf16(&text, pos["line"].as_u64().unwrap_or(0) as u32, pos["character"].as_u64().unwrap_or(0) as u32);

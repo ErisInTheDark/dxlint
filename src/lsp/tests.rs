@@ -273,6 +273,14 @@ fn streams_workspace_diagnostics_and_serves_fixes() {
             "contentChanges": [{ "range": { "start": { "line": 1, "character": 0 }, "end": { "line": 1, "character": 3 } }, "text": "fine BAD" }]
         }),
     );
+    // The editor still holds the old diagnostic: its fix was made for the old
+    // text, and applied now it would land on the wrong characters.
+    let stale = c.request(
+        "textDocument/codeAction",
+        json!({ "textDocument": { "uri": uri(&open) }, "range": diags[0]["range"], "context": { "diagnostics": diags } }),
+    );
+    let titles: Vec<&str> = stale.as_array().unwrap().iter().filter_map(|a| a["title"].as_str()).collect();
+    assert_eq!(titles, ["Fix all dxlint problems in this file"]);
     let diags = c.diagnostics_for(&open);
     assert_eq!(diags.len(), 1);
     assert_eq!(diags[0]["range"]["start"]["character"], 5);
