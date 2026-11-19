@@ -37,6 +37,11 @@ mod tests;
 /// from that position once a fix leaving a placeholder is applied.
 const RENAME_COMMAND: &str = "dxlint.renamePlaceholder";
 
+/// Code-action kinds that ask for every fix in a file. One per spelling in
+/// use: the extension is `dxlint`, the language is `dx`, and a settings key
+/// the server drops silently is indistinguishable from working.
+const FIX_ALL_KINDS: [&str; 2] = ["source.fixAll.dx", "source.fixAll.dxlint"];
+
 struct Doc {
     uri: String,
     text: String,
@@ -615,7 +620,7 @@ impl Server {
         json!({
             "capabilities": {
                 "textDocumentSync": { "openClose": true, "change": 2, "save": { "includeText": false } },
-                "codeActionProvider": { "codeActionKinds": ["quickfix", "source.fixAll.dx"], "resolveProvider": true },
+                "codeActionProvider": { "codeActionKinds": ["quickfix", FIX_ALL_KINDS[0], FIX_ALL_KINDS[1]], "resolveProvider": true },
                 "documentFormattingProvider": true,
                 "hoverProvider": true,
                 "definitionProvider": true,
@@ -913,6 +918,11 @@ impl Server {
         let Some((path, u)) = Self::doc_path(params) else { return json!([]) };
         let only: Vec<&str> = params["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         let wants = |kind: &str| only.is_empty() || only.iter().any(|o| kind == *o || kind.starts_with(&format!("{o}.")));
+        // `source.fixAll` alone asks for every such kind; a client naming one
+        // spelling gets that spelling back.
+        let requested = only.iter().find_map(|o| FIX_ALL_KINDS.iter().copied().find(|k| *k == *o));
+        let asks_fix_all = !only.is_empty()
+            && only.iter().any(|o| FIX_ALL_KINDS.iter().any(|k| *k == *o || k.starts_with(&format!("{o}."))));
         // A diagnostic linted from an older text still carries that text's
         // edits: applied now they would land on the wrong characters.
         let current = self.text_of(&path).map(|text| convert::text_stamp(&text));
@@ -955,8 +965,8 @@ impl Server {
         }
         // Editors ask for actions whenever the cursor rests on a problem:
         // fixing the whole file waits until this one is chosen.
-        if (fixable > 0 && wants("quickfix")) || (!only.is_empty() && wants("source.fixAll.dx")) {
-            let kind = if wants("source.fixAll.dx") && !only.is_empty() { "source.fixAll.dx" } else { "quickfix" };
+        if (fixable > 0 && wants("quickfix")) || asks_fix_all {
+            let kind = if asks_fix_all { requested.unwrap_or(FIX_ALL_KINDS[0]) } else { "quickfix" };
             actions.push(json!({
                 "title": "Fix all dxlint problems in this file",
                 "kind": kind,
