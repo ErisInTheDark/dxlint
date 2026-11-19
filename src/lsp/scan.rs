@@ -48,6 +48,9 @@ pub struct Shared {
     pub closing: AtomicBool,
     /// [`relint_check`]: each file on disk's latest problems, as compared.
     checked: Mutex<HashMap<PathBuf, Vec<String>>>,
+    /// Each editor file's highlights from its latest lint, with the text
+    /// they colour ([`convert::text_stamp`]): the editor asks for them next.
+    pub highlights: Mutex<HashMap<PathBuf, (String, Vec<crate::engine::highlight::Highlight>)>>,
 }
 
 /// `DXLINT_RELINT_CHECK=1`: files on disk an edit's dependency check let
@@ -171,10 +174,14 @@ impl Shared {
         p.queue.pop_front()
     }
 
-    /// Lints `path` with `text` in `run`, keeping what the lint read.
-    fn lint(&self, run: &LintRun<'_>, path: &Path, text: &str) -> Vec<crate::engine::Diagnostic> {
-        let (diags, reads) = run.lint_tracked(path, text);
+    /// Lints an editor file's `text` in `run`, keeping what the lint read and
+    /// the file's highlights.
+    fn lint_editor(&self, run: &LintRun<'_>, path: &Path, text: &str) -> Vec<crate::engine::Diagnostic> {
+        let ((diags, highlights), reads) = crate::engine::reads::track(|| run.lint_highlighting(path, text));
         self.reads.lock().expect("lock").insert(path.to_path_buf(), crate::engine::reads::kept(reads));
+        if let Some(highlights) = highlights {
+            self.highlights.lock().expect("lock").insert(path.to_path_buf(), (convert::text_stamp(text), highlights));
+        }
         diags
     }
 }
@@ -315,7 +322,7 @@ pub fn edit(shared: &Arc<Shared>, out: &Outbox, lint: EditorLint) {
                 Some(text) => {
                     let saved = lint.unedited.then(|| Cache::open(&lint.linter))
                         .and_then(|cache| saved_result(&cache, &lint.linter, &lint.path, text, &shared));
-                    let found = saved.unwrap_or_else(|| shared.lint(run, &lint.path, text));
+                    let found = saved.unwrap_or_else(|| shared.lint_editor(run, &lint.path, text));
                     if std::env::var_os("DXLINT_EDITOR_CHECK").is_some() {
                         check_against_fresh(&lint.linter, &lint.path, text, &found);
                     }

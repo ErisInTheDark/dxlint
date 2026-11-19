@@ -271,6 +271,8 @@ pub struct Compiled {
     pub rules: Vec<Rule>,
     pub inert: Vec<InertRule>,
     ignores: PathGlobs,
+    /// `decorate` items, in order: the last matching one marks a file.
+    decorations: Vec<(PathGlobs, crate::config::ast::Decoration)>,
     /// See [`Grammar::reach`].
     reach: Vec<Vec<bool>>,
     by_matcher: Vec<Vec<usize>>,
@@ -786,6 +788,12 @@ impl Linter {
 
     pub fn is_ignored(&self, path: &Path) -> bool {
         self.ignores.matches(&self.relative(path))
+    }
+
+    /// How editors mark `path`: the last `decorate` item matching it.
+    pub fn decoration(&self, path: &Path) -> Option<&crate::config::ast::Decoration> {
+        let rel = self.relative(path);
+        self.decorations.iter().rev().find(|(globs, _)| globs.matches(&rel)).map(|(_, decoration)| decoration)
     }
 
     /// [`Linter::lint`], plus what the lint read besides `text` (other

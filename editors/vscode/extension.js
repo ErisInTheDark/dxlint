@@ -228,6 +228,8 @@ async function start() {
     client = createClient(server);
     await client.start();
     runningBuild = server.build && server.build.key;
+    client.onNotification("dxlint/decorationsChanged", () => decorationsChanged.fire(undefined));
+    decorationsChanged.fire(undefined);
     sendFocus();
   } catch (error) {
     // Not awaited: activation shouldn't block on the user dismissing this.
@@ -245,6 +247,25 @@ async function start() {
       });
   }
 }
+
+// `.dx` `decorate` items: a badge (and theme colour) beside the names of the
+// files they match. VS Code asks for visible files only; a config reload or a
+// new server asks again for all.
+const decorationsChanged = new vscode.EventEmitter();
+const decorations = {
+  onDidChangeFileDecorations: decorationsChanged.event,
+  async provideFileDecoration(uri) {
+    if (uri.scheme !== "file" || !client || !client.isRunning()) {
+      return undefined;
+    }
+    try {
+      const found = await client.sendRequest("dxlint/decoration", { textDocument: { uri: client.code2ProtocolConverter.asUri(uri) } });
+      return found ? new vscode.FileDecoration(found.badge, found.tooltip ?? undefined, found.color ? new vscode.ThemeColor(found.color) : undefined) : undefined;
+    } catch {
+      return undefined;
+    }
+  },
+};
 
 // TypeScript 7's extension: its server colours (and maps) the files it owns.
 const TYPESCRIPT_7 = "TypeScriptTeam.native-preview";
@@ -334,6 +355,8 @@ async function activate(context) {
     vscode.window.onDidChangeActiveTextEditor(sendFocus),
     vscode.window.onDidChangeVisibleTextEditors(sendFocus),
     vscode.window.tabGroups.onDidChangeTabs(sendFocus),
+    decorationsChanged,
+    vscode.window.registerFileDecorationProvider(decorations),
   );
   await start();
   // Servers that answer `dxlint/highlights` say which token types they use.

@@ -516,6 +516,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "native") => self.native(),
             (Tk::Ident, "set") => self.old_set(),
             (Tk::Ident, "ignore") => self.ignore(),
+            (Tk::Ident, "decorate") if ctx.is_none() => self.decorate(),
             (Tk::Ident, "command") if ctx.is_none() => self.command(),
             (Tk::Ident, "severity") if ctx.is_none() => self.severity_item(),
             (Tk::Ident, "files") if ctx.is_none() && self.defining == 0 => self.files_block(),
@@ -532,7 +533,7 @@ impl<'a> Parser<'a> {
             _ => {
                 self.errors.push(
                     ConfigError::new(t.span, format!("expected an item, found {}", t.describe())).note(
-                        "items are: lang, language, group, match, in ..., rule, indent, let, fn, @macro, schema, import, ignore, command, files, native, define, drop, override",
+                        "items are: lang, language, group, match, in ..., rule, indent, let, fn, @macro, schema, import, ignore, decorate, command, files, native, define, drop, override",
                     ),
                 );
                 self.bump();
@@ -2887,6 +2888,41 @@ impl<'a> Parser<'a> {
             return;
         }
         self.config.ignores.extend(globs);
+        self.end_of_item();
+    }
+
+    /// `decorate "glob"... badge "B" [color "id"] [tooltip "text"]`.
+    fn decorate(&mut self) {
+        let kw = self.bump().expect("peeked");
+        let globs = self.globs("a path glob");
+        if globs.is_empty() {
+            return;
+        }
+        let (mut badge, mut color, mut tooltip) = (None, None, None);
+        loop {
+            self.skip(false, true);
+            let Some(word) = self.ts.peek_raw(0).filter(|t| t.kind == Tk::Ident).cloned() else { break };
+            let slot = match &*word.text {
+                "badge" => &mut badge,
+                "color" => &mut color,
+                "tooltip" => &mut tooltip,
+                _ => break,
+            };
+            self.ts.next_raw();
+            let Some(value) = self.string(&format!("the {} text", word.text)) else { return };
+            if slot.replace(value).is_some() {
+                self.errors.push(ConfigError::new(word.span, format!("`{}` is given twice", word.text)));
+            }
+        }
+        let Some((badge, span)) = badge else {
+            self.errors.push(ConfigError::new(kw.span, "a decoration needs a `badge \"..\"` (one or two characters)"));
+            self.recover_if_mid_line();
+            return;
+        };
+        if badge.chars().count() > 2 || badge.is_empty() {
+            self.errors.push(ConfigError::new(span, "a badge is one or two characters").note("editors show it beside the file name"));
+        }
+        self.config.decorations.push(Decoration { globs, badge, color: color.map(|(c, _)| c), tooltip: tooltip.map(|(t, _)| t) });
         self.end_of_item();
     }
 

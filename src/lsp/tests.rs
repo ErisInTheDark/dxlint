@@ -331,6 +331,30 @@ fn highlights_are_served_per_line_in_utf16() {
         { "line": 1, "character": 0, "length": 2, "tokenType": "string" },
         { "line": 1, "character": 3, "length": 3, "tokenType": "keyword" },
     ]));
+    // After an edit, the colours follow the new text (the editor's lint of it
+    // coloured it already).
+    c.notify("textDocument/didChange", json!({
+        "textDocument": { "uri": uri(&open), "version": 2 },
+        "contentChanges": [{ "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 3 } }, "text": "BAD " }]
+    }));
+    c.diagnostics_for(&open);
+    let found = c.request("dxlint/highlights", json!({ "textDocument": { "uri": uri(&open) } }));
+    assert_eq!(found["tokens"][2], json!({ "line": 1, "character": 3, "length": 3, "tokenType": "keyword" }));
+    assert_eq!(found["tokens"][3], json!({ "line": 1, "character": 7, "length": 3, "tokenType": "keyword" }));
+    c.shutdown();
+}
+
+#[test]
+fn decorations_mark_matching_files() {
+    let dir = project("lsp-decorate");
+    std::fs::write(dir.join(".dx"), format!("{CONFIG}\ndecorate \"*.t\" badge \"T\" color \"charts.purple\"\n")).expect("config");
+    let mut c = Client::start(&dir);
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&dir.join("a.t")), "languageId": "t", "version": 1, "text": "BAD\n" } }));
+    c.diagnostics_for(&dir.join("a.t"));
+    let marked = c.request("dxlint/decoration", json!({ "textDocument": { "uri": uri(&dir.join("a.t")) } }));
+    assert_eq!(marked, json!({ "badge": "T", "color": "charts.purple", "tooltip": null }));
+    let plain = c.request("dxlint/decoration", json!({ "textDocument": { "uri": uri(&dir.join("a.txt")) } }));
+    assert!(plain.is_null());
     c.shutdown();
 }
 

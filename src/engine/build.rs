@@ -447,6 +447,14 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
             PathGlobs::default()
         }
     };
+    let decorations = config.decorations.iter().filter_map(|d| match PathGlobs::new(d.globs.iter().map(|(g, _)| g.as_str())) {
+        Ok(globs) => Some((globs, d.clone())),
+        Err((glob, e)) => {
+            let span = d.globs.iter().find(|(g, _)| *g == glob).map(|(_, s)| *s);
+            errors.push(ConfigError::new(span, format!("invalid glob `{glob}`: {e}")));
+            None
+        }
+    }).collect();
 
     // A mistake inside a macro is one mistake, however often it expands.
     let mut seen = Vec::new();
@@ -544,6 +552,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         rules,
         inert,
         ignores,
+        decorations,
         by_matcher,
         by_field,
         by_selection,

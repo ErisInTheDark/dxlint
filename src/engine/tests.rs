@@ -81,6 +81,20 @@ fn highlights_colour_only_when_asked_and_inner_ones_win() {
 }
 
 #[test]
+fn the_last_matching_decoration_marks_a_file() {
+    let l = linter(r#"
+        decorate "*.t" badge "T" color "charts.blue"
+        decorate "special/*.t" badge "S" tooltip "special"
+    "#);
+    let badge = |path: &str| l.decoration(Path::new(path)).map(|d| (d.badge.clone(), d.color.clone(), d.tooltip.clone()));
+    assert_eq!(badge("/root/a.t"), Some(("T".into(), Some("charts.blue".into()), None)));
+    assert_eq!(badge("/root/special/b.t"), Some(("S".into(), None, Some("special".into()))));
+    assert_eq!(badge("/root/c.txt"), None);
+    assert!(errors(r#"decorate "*.t" badge "TOO""#).iter().any(|e| e.contains("one or two characters")));
+    assert!(errors(r#"decorate "*.t" color "red""#).iter().any(|e| e.contains("needs a `badge")));
+}
+
+#[test]
 fn context_blocks_preserve_message_severity() {
     let l = linter(r#"
         in .t {
@@ -430,6 +444,19 @@ pub(crate) fn native_linter(rules: &str) -> Linter {
     built.linter.expect("no errors")
 }
 
+/// std's TypeScript highlights colour keywords, not names that read like
+/// them; a template's text, not its `${}` code; `await`'s word, not its operand.
+#[test]
+fn std_ts_highlights_colour_syntax_not_names() {
+    let l = native_linter("rule ts-highlight-*");
+    let text = "let type = `a${type}b`;\nasync function f() { await type; }\n";
+    let found: Vec<(&str, String)> = l.highlights(Path::new("/root/file.ts"), text).into_iter()
+        .map(|h| (&text[h.start..h.end], h.token_type)).collect();
+    let has = |part: &str, token_type: &str| found.iter().any(|(p, t)| *p == part && t == token_type);
+    assert!(has("let", "keyword") && has("async", "keyword") && has("function", "keyword"), "{found:?}");
+    assert!(has("await", "keyword") && has("`a${", "string") && has("}b`", "string"), "{found:?}");
+    assert!(!found.iter().any(|(part, _)| part.contains("type")), "names stay uncoloured: {found:?}");
+}
 
 #[test]
 fn native_layers_cannot_be_redefined_as_patterns() {

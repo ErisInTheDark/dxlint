@@ -922,6 +922,7 @@ in rs_function.name rule fn-snake-case warn "function names are snake_case" fix 
 | `extend parser name { ... }` | change an imported parser, see [Extending a parser](#extending-a-parser) |
 | `in A transform name ... { rewrite ... }` | what files map to for other tools, see [Transforms](#transforms-syntax-of-your-own) |
 | `in A highlight name <token type>` | how editors colour `A`'s nodes, see [Highlighting](#highlighting) |
+| `decorate "glob" badge "B"` | a badge beside matching file names in editors, see [File badges](#file-badges) |
 | `protocol name { method m (params) = expr }` | an adapter `dxlint map --protocol` serves, see [Adapters](#adapters-speaking-a-tools-own-protocol) |
 | `override <definition>`, `drop ...` | replace or remove what an import defined, see [Changing imported definitions](#changing-imported-definitions-override-drop) |
 | `ignore "glob" "!glob"` | never lint matching files (`!` takes some back; the last matching glob decides) |
@@ -1501,7 +1502,32 @@ language server answers them when the editor asks.
 In VS Code, a file TypeScript 7 also serves (a `.wts`, or a `contentMappers`
 extension) keeps TypeScript's colours for the names it knows, and dxlint's
 highlights fill in the rest (keywords, punctuation); other files get dxlint's
-highlights alone.
+highlights alone. std's `.ts/highlights` are those for JS/TS syntax; turn them
+on for the mapped extensions only, as TypeScript files have VS Code's grammar:
+
+```dx
+files "*.wts" {
+  rule ts-highlight-*
+}
+```
+
+Leave such an extension out of `files.associations`: associated with
+`typescript` too, VS Code syncs each document to TypeScript 7 twice, and
+TypeScript applies every edit twice.
+
+### File badges
+
+`decorate` marks files in the editor's explorer and tabs: a badge of one or
+two characters beside the name, optionally tinted by a theme colour (its id,
+such as `charts.purple`), with a tooltip:
+
+```dx
+decorate "*.wts" badge "W" color "charts.purple" tooltip "Wayward TypeScript"
+decorate "*.quilt" badge "Q"
+```
+
+Globs work as `ignore`'s; where several items match a file, the last one
+wins, so a config can restyle what it imports.
 
 ## Editor and tooling
 

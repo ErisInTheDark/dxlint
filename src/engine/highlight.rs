@@ -4,7 +4,7 @@
 
 use std::path::Path;
 
-use super::Linter;
+use super::{Diagnostic, LintRun, Linter};
 use crate::config::ast::{Name, RuleKind};
 use crate::config::error::ConfigError;
 
@@ -44,14 +44,41 @@ impl Linter {
     /// ending) one wins.
     pub fn highlights(&self, path: &Path, text: &str) -> Vec<Highlight> {
         if !self.highlights_anything() { return Vec::new() }
-        let only: Vec<bool> = self.rules.iter().map(|rule| matches!(rule.kind, RuleKind::Highlight(_))).collect();
-        let mut found: Vec<Highlight> = self.run().lint_only(path, text, &only).into_iter()
-            .filter(|d| d.start < d.end)
-            .map(|d| Highlight { start: d.start, end: d.end, token_type: d.message })
-            .collect();
-        found.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
-        flatten(found)
+        let only: Vec<bool> = self.rules.iter().map(is_highlight).collect();
+        ordered(self.run().lint_only(path, text, &only))
     }
+}
+
+impl LintRun<'_> {
+    /// [`LintRun::lint`] that also runs the file's highlights over the same
+    /// tree: an editor's lint has just parsed the text the editor colours next.
+    /// No highlights (`None`) when the config defines none.
+    pub fn lint_highlighting(&self, path: &Path, text: &str) -> (Vec<Diagnostic>, Option<Vec<Highlight>>) {
+        if !self.linter.highlights_anything() { return (self.lint(path, text), None) }
+        let only: Vec<bool> = self.linter.rules.iter().map(|rule| rule.checks() || is_highlight(rule)).collect();
+        let found = crate::parts::linting(path, || {
+            let found = self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(&only), None);
+            self.programs.lint_ended(&self.linter.units);
+            found
+        });
+        let colouring: std::collections::HashSet<&str> = self.linter.rules.iter().filter(|rule| is_highlight(rule)).map(|rule| rule.name.as_str()).collect();
+        let (highlights, diagnostics): (Vec<Diagnostic>, Vec<Diagnostic>) = found.into_iter().partition(|d| colouring.contains(d.rule.as_str()));
+        (diagnostics, Some(ordered(highlights)))
+    }
+}
+
+fn is_highlight(rule: &super::Rule) -> bool {
+    matches!(rule.kind, RuleKind::Highlight(_))
+}
+
+/// Highlight rules' findings as non-overlapping highlights in text order.
+fn ordered(found: Vec<Diagnostic>) -> Vec<Highlight> {
+    let mut found: Vec<Highlight> = found.into_iter()
+        .filter(|d| d.start < d.end)
+        .map(|d| Highlight { start: d.start, end: d.end, token_type: d.message })
+        .collect();
+    found.sort_by_key(|h| (h.start, std::cmp::Reverse(h.end)));
+    flatten(found)
 }
 
 /// Non-overlapping highlights: an inner one splits the one around it.

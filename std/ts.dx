@@ -81,3 +81,4 @@ import .ts/suggestions
 import .ts/selectors
 import .ts/restrictions
 import .ts/jsx
+import .ts/highlights

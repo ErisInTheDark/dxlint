@@ -1,0 +1,17 @@
+# Editor colours for JS/TS syntax: what TypeScript's semantic tokens leave out
+# (keywords, literals, comments, operators). For files TypeScript 7 maps
+# through a content mapper, which VS Code knows no grammar for:
+# `files "*.wts" { rule ts-highlight-* }`.
+define {
+
+in ts_keyword, ts_this, ts_super, ts_null, ts_boolean, ts_type_keyword highlight ts-highlight-keywords keyword
+in ts_await, ts_yield highlight ts-highlight-operator-keywords keyword { report at { start: offset, end: offset + 5 } }
+in ts_debugger highlight ts-highlight-debugger keyword { report at { start: offset, end: offset + 8 } }
+in ts_string highlight ts-highlight-strings string
+in ts_template.quasi highlight ts-highlight-templates string
+in ts_number, ts_bigint highlight ts-highlight-numbers number
+in ts_regex highlight ts-highlight-regex regexp
+in ts_line_comment, ts_block_comment highlight ts-highlight-comments comment
+in ts_punctuator highlight ts-highlight-operators operator
+
+}

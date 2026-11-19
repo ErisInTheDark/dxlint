@@ -284,6 +284,7 @@ impl Server {
                     "textDocument/formatting" => self.out.respond(id, self.format(params)),
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
                     "dxlint/highlights" => self.out.respond(id, self.highlights(params)),
+                    "dxlint/decoration" => self.out.respond(id, self.decoration(params)),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
                     "textDocument/documentSymbol" => self.out.respond(id, self.in_config(params, |c| c.outline())),
@@ -698,6 +699,8 @@ impl Server {
         if changed {
             self.dirty.extend(self.docs.keys().cloned());
             self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
+            // Its `decorate` items may differ: editors ask again.
+            self.out.notify("dxlint/decorationsChanged", Value::Null);
         }
         rescan || reach_changed
     }
@@ -817,6 +820,7 @@ impl Server {
     fn did_close(&mut self, params: &Value) {
         let Some((path, u)) = Self::doc_path(params) else { return };
         self.docs.remove(&path);
+        self.shared.highlights.lock().expect("lock").remove(&path);
         // A gitignored tab stays the request loop's to lint.
         if !self.ignored_tabs.contains(&path) {
             self.shared.editor.lock().expect("lock").remove(&path);
@@ -991,7 +995,22 @@ impl Server {
         let Some((path, _)) = Self::doc_path(params) else { return none() };
         let Some(linter) = self.projects.linter_for(&path).filter(|linter| linter.highlights_anything()) else { return none() };
         let text = self.text_of(&path).unwrap_or_default();
-        json!({ "tokens": convert::highlights(&text, &linter.highlights(&path, &text)) })
+        // The editor's lint of this very text coloured it already.
+        let stamp = convert::text_stamp(&text);
+        let kept = self.shared.highlights.lock().expect("lock").get(&path).filter(|(of, _)| *of == stamp).map(|(_, kept)| kept.clone());
+        let found = kept.unwrap_or_else(|| linter.highlights(&path, &text));
+        json!({ "tokens": convert::highlights(&text, &found) })
+    }
+
+    /// `dxlint/decoration`: how editors mark the file (`decorate` items), as
+    /// `{ badge, color?, tooltip? }`, or null.
+    fn decoration(&self, params: &Value) -> Value {
+        let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
+        let Some(linter) = self.projects.linter_for(&path) else { return Value::Null };
+        match linter.decoration(&path) {
+            Some(d) => json!({ "badge": d.badge, "color": d.color, "tooltip": d.tooltip }),
+            None => Value::Null,
+        }
     }
 
     /// In `.dx` files: what the name is. In source files, when enabled:
