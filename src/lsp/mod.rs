@@ -26,7 +26,7 @@ use scan::Shared;
 use transport::Outbox;
 use crate::config::source::{normalize_path, SourceProvider};
 use crate::config::{self};
-use crate::engine::Linter;
+use crate::engine::{Linter, Moves};
 use crate::line_index::LineIndex;
 use crate::engine::Stale;
 use crate::engine::reads::{self, Reads};
@@ -103,6 +103,9 @@ struct Server {
     docs: HashMap<PathBuf, Doc>,
     scan_workspace: bool,
     progress: bool,
+    /// The client applies file renames in workspace edits: fixes that move
+    /// a file are offered.
+    renames: bool,
     /// Hover in source files shows the layers and facts at the cursor
     /// (`dxlint.inspectHover`).
     inspect_hover: bool,
@@ -191,6 +194,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
         docs: HashMap::new(),
         scan_workspace: true,
         progress: false,
+        renames: false,
         inspect_hover: false,
         warned_no_config: false,
         dirty: HashSet::new(),
@@ -606,6 +610,9 @@ impl Server {
             self.roots.extend(root.or_else(|| params["rootPath"].as_str().map(|p| normalize_path(Path::new(p)))));
         }
         self.progress = params["capabilities"]["window"]["workDoneProgress"].as_bool().unwrap_or(false);
+        let edits = &params["capabilities"]["workspace"]["workspaceEdit"];
+        self.renames = edits["documentChanges"].as_bool().unwrap_or(false)
+            && edits["resourceOperations"].as_array().is_some_and(|operations| operations.iter().any(|operation| operation == "rename"));
         if let Some(scan) = params["initializationOptions"]["scanWorkspace"].as_bool() {
             self.scan_workspace = scan;
         }
@@ -900,11 +907,17 @@ impl Server {
         }
     }
 
-    fn fix_all(&self, path: &Path) -> Option<Value> {
+    /// The open file with every fix applied: one edit of its whole text, and
+    /// where the file moves to.
+    fn fix_all(&self, path: &Path, moves: Moves) -> Option<(Value, Option<PathBuf>)> {
         let doc = self.docs.get(path).filter(|d| d.lint)?;
         let linter = self.projects.linter_for(path)?;
-        let fixed = linter.fix(path, &doc.text);
-        (fixed.applied > 0 && fixed.text != doc.text).then(|| convert::whole_document_edit(&doc.text, &fixed.text))
+        let fixed = linter.fix(path, &doc.text, moves);
+        (fixed.applied > 0 && (fixed.text != doc.text || fixed.moved.is_some())).then(|| (convert::whole_document_edit(&doc.text, &fixed.text), fixed.moved))
+    }
+
+    fn moves(&self) -> Moves {
+        if self.renames { Moves::Follow } else { Moves::Never }
     }
 
     /// `path`'s text as the editor has it: its open buffer, else the disk.
@@ -940,27 +953,29 @@ impl Server {
                 continue;
             }
             // The editor starts renaming the placeholder the fix leaves.
-            let action = |title: String, edits: &Value, rename: &Value, preferred: bool| {
+            let action = |title: String, edits: &Value, rename: &Value, moves_to: &Value, preferred: bool| {
                 let mut action = json!({
                     "title": title,
                     "kind": "quickfix",
                     "diagnostics": [d],
                     "isPreferred": preferred,
-                    "edit": { "changes": { u.clone(): edits } },
+                    "edit": convert::workspace_edit(&u, edits, moves_to.as_str()),
                 });
                 if !rename.is_null() {
                     action["command"] = json!({ "title": "Rename", "command": RENAME_COMMAND, "arguments": [u, rename] });
                 }
                 action
             };
+            // A fix that moves the file needs a client that renames files.
+            let offered = |moves_to: &Value| self.renames || moves_to.is_null();
             if let Some(fix) = d["data"].get("fix") {
-                if wants("quickfix") {
-                    actions.push(action(format!("Fix: {}", d["message"].as_str().unwrap_or_default()), fix, &d["data"]["rename"], true));
+                if wants("quickfix") && offered(&d["data"]["moveTo"]) {
+                    actions.push(action(format!("Fix: {}", d["message"].as_str().unwrap_or_default()), fix, &d["data"]["rename"], &d["data"]["moveTo"], true));
                 }
             }
             if wants("quickfix") {
-                for suggestion in d["data"]["suggestions"].as_array().into_iter().flatten() {
-                    actions.push(action(suggestion["title"].as_str().unwrap_or_default().to_owned(), &suggestion["edits"], &suggestion["rename"], false));
+                for suggestion in d["data"]["suggestions"].as_array().into_iter().flatten().filter(|suggestion| offered(&suggestion["moveTo"])) {
+                    actions.push(action(suggestion["title"].as_str().unwrap_or_default().to_owned(), &suggestion["edits"], &suggestion["rename"], &suggestion["moveTo"], false));
                 }
             }
         }
@@ -982,8 +997,8 @@ impl Server {
         let mut action = action.clone();
         let Some(u) = action["data"]["fixAll"].as_str().map(str::to_owned) else { return action };
         if let Some(path) = uri::to_path(&u) {
-            if let Some(edit) = self.fix_all(&path) {
-                action["edit"] = json!({ "changes": { u: [edit] } });
+            if let Some((edit, moved)) = self.fix_all(&path, self.moves()) {
+                action["edit"] = convert::workspace_edit(&u, &json!([edit]), moved.as_deref().map(uri::from_path).as_deref());
             }
         }
         action
@@ -1053,8 +1068,9 @@ impl Server {
 
     fn format(&self, params: &Value) -> Value {
         let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
-        match self.fix_all(&path) {
-            Some(edit) => json!([edit]),
+        // Formatting only edits text: the file stays where it is.
+        match self.fix_all(&path, Moves::Never) {
+            Some((edit, _)) => json!([edit]),
             None => json!([]),
         }
     }

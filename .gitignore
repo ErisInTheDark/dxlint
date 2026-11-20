@@ -1,6 +1,6 @@
 /target
 /published
-.dxcache
+.dxcache*
 !fixtures/**/.dxcache
 fixtures/**/actual/
 /scratch

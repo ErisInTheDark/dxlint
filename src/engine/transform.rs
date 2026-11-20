@@ -253,7 +253,7 @@ mod tests {
     use crate::engine::{Edit, Fix};
 
     fn edit(start: usize, end: usize, text: &str) -> Diagnostic {
-        let fix = Fix { range: start..end, edits: vec![Edit { start, end, text: text.into() }], placeholders: Vec::new() };
+        let fix = Fix { range: start..end, edits: vec![Edit { start, end, text: text.into() }], ..Fix::default() };
         Diagnostic { fix: Some(fix), ..Diagnostic::new("t".into(), Severity::Warn, String::new(), Some(0), start, end) }
     }
 

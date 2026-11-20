@@ -994,16 +994,36 @@ fn walks_fold_nested_configs_importing_their_parent_and_skip_other_projects() {
 }
 
 #[test]
-fn a_workbench_view_lints_held_files_as_it_has_them_and_fixes_none_of_them() {
+fn a_workbench_view_lints_held_files_as_it_has_them() {
     let dir = crate::config::source::normalize_path(&project("cli-workbench-view", &[(".dx", RULES), ("held.t", "quiet\n"), ("gone.t", "LOUD\n"), ("own.t", "LOUD\n")]));
     // Another thread holds `held.t` (LOUD at HEAD, edited on disk) and `gone.t` (new, not at HEAD).
     super::workbench::apply(&super::workbench::View { texts: vec![(dir.join("held.t"), "LOUD\n".into())], absent: vec![dir.join("gone.t")] });
-    let out = dxlint(&dir, &["--format", "jsonl", "--fix", "--no-cache"]);
+    let out = dxlint(&dir, &["--format", "jsonl", "--no-cache"]);
     let lines = stdout(&out);
     assert!(lines.contains("\"file\":\"held.t\""), "{lines}");
     assert!(!lines.contains("gone.t"), "{lines}");
-    assert_eq!(std::fs::read_to_string(dir.join("held.t")).unwrap(), "quiet\n");
-    assert_eq!(std::fs::read_to_string(dir.join("own.t")).unwrap(), "loud\n");
+}
+
+#[test]
+fn fix_moves_files_and_lints_them_on_under_their_new_name() {
+    let config = r#"
+lang t "*.t"
+lang u "*.u"
+in .t match word /[a-z]+/
+in word rule moves warn "moves" fix file as re_replace(file, "\\.t$", ".u")
+in .u match shout /[a-z]+/
+in shout rule loud warn "loud" fix if text == "quiet" as "LOUD"
+"#;
+    let dir = project("cli-fix-moves", &[(".dx", config), ("a.t", "quiet"), ("b.t", "quiet"), ("b.u", "taken")]);
+    let out = dxlint(&dir, &["--no-cache", "--fix"]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(std::fs::read_to_string(dir.join("a.u")).unwrap(), "LOUD");
+    assert!(!dir.join("a.t").exists(), "moved files leave their old path");
+    assert!(err.contains("moved a.t to a.u"), "{err}");
+    // `b.u` exists: `b.t` keeps its place and its text, and the run fails.
+    assert_eq!(std::fs::read_to_string(dir.join("b.t")).unwrap(), "quiet");
+    assert_eq!(std::fs::read_to_string(dir.join("b.u")).unwrap(), "taken");
+    assert!(err.contains("b.t: cannot move it to") && out.code == 1, "{err}");
 }
 
 #[test]

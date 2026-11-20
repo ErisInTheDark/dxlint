@@ -60,7 +60,7 @@ fn fix_application_counts_only_changed_matches() {
         }
     "#);
     let text = "(a:int, b: int, c  :  int)";
-    let fixed = l.fix(Path::new("/root/file.t"), text);
+    let fixed = l.fix(Path::new("/root/file.t"), text, super::Moves::Follow);
     assert_eq!(fixed.applied, 2);
 }
 
@@ -172,8 +172,7 @@ fn opener_indentation_is_corrected_in_one_fix_pass() {
     // where it belongs, so they are not reported, and one pass fixes it all.
     let text = "x (\n    a (\n    b\n  )\n)";
     let diags = lint(&l, text);
-    let (fixed, _) = super::apply_fixes(text, &diags);
-    assert_eq!(fixed, "x (\n  a (\n    b\n  )\n)");
+    assert_eq!(super::apply_fixes(text, &diags).text, "x (\n  a (\n    b\n  )\n)");
 }
 
 #[test]

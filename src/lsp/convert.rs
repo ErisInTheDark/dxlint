@@ -50,6 +50,18 @@ pub fn text_edits(text: &str, lines: &LineIndex, edits: &[Edit]) -> Value {
     Value::Array(edits.iter().map(|e| json!({ "range": range(text, lines, e.start, e.end), "newText": e.text })).collect())
 }
 
+/// `edits` of the file at `uri`, which then moves to `moves_to`: a rename
+/// goes after the edits, so they apply to the file where it is.
+pub fn workspace_edit(uri: &str, edits: &Value, moves_to: Option<&str>) -> Value {
+    match moves_to {
+        None => json!({ "changes": { uri: edits } }),
+        Some(to) => json!({ "documentChanges": [
+            { "textDocument": { "uri": uri, "version": null }, "edits": edits },
+            { "kind": "rename", "oldUri": uri, "newUri": to },
+        ] }),
+    }
+}
+
 /// Which text a diagnostic's fixes were made for ([`diagnostic`]'s `data.text`).
 pub fn text_stamp(text: &str) -> String {
     format!("{:x}", crate::engine::reads::hash_bytes(text.as_bytes()))
@@ -71,12 +83,18 @@ fn diagnostic(text: &str, lines: &LineIndex, stamp: &mut Option<String>, d: &Dia
         if let Some(at) = rename_at(text, lines, fix) {
             v["data"]["rename"] = at;
         }
+        if let Some(to) = &fix.moved {
+            v["data"]["moveTo"] = Value::String(super::uri::from_path(to));
+        }
     }
     if !d.suggestions.is_empty() {
         v["data"]["suggestions"] = Value::Array(d.suggestions.iter().map(|s| {
             let mut suggestion = json!({ "title": s.title, "edits": text_edits(text, lines, &s.fix.edits) });
             if let Some(at) = rename_at(text, lines, &s.fix) {
                 suggestion["rename"] = at;
+            }
+            if let Some(to) = &s.fix.moved {
+                suggestion["moveTo"] = Value::String(super::uri::from_path(to));
             }
             suggestion
         }).collect());
@@ -194,7 +212,7 @@ mod tests {
             Edit { start: 7, end: 13, text: "ok".into() },
             Edit { start: 23, end: 25, text: "ü\nü".into() },
         ];
-        let fix = Fix { range: 3..25, edits: edits.to_vec(), placeholders: Vec::new() };
+        let fix = Fix { range: 3..25, edits: edits.to_vec(), ..Fix::default() };
         let after = fix.apply(text);
         let after_lines = LineIndex::new(&after);
         let lines = LineIndex::new(text);

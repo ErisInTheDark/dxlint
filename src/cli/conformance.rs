@@ -59,6 +59,7 @@ fn request(output: &mut Output<'_>, config: &ConfigArg, path: &Path, cache: &mut
         paths: Vec::new(), sources: None, jobs: std::num::NonZeroUsize::new(1),
         fix: false, fix_preview: true, format: Format::Jsonl,
         stats: false, progress: None, profile: false, no_cache: true, semantic_budget: None, no_workbench_view: true,
+        claimed: false, unclaimed: false,
     }, project, Some(&sources), started);
     if !project.config_ok { *cache = None; }
     code

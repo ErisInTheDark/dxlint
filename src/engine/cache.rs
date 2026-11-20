@@ -1150,6 +1150,10 @@ impl Writer {
             self.var(range.start as u64);
             self.var(range.end as u64);
         }
+        self.var(u64::from(fix.moved.is_some()));
+        if let Some(moved) = &fix.moved {
+            self.str(&moved.to_string_lossy());
+        }
     }
 }
 
@@ -1469,7 +1473,11 @@ impl<'a> Reader<'a> {
         let count = usize::try_from(self.var()?).ok()?;
         if count > self.bytes.len().saturating_sub(self.at) { return None; }
         let placeholders = (0..count).map(|_| Some(self.var()? as usize..self.var()? as usize)).collect::<Option<Vec<_>>>()?;
-        Some(Fix { range, edits, placeholders })
+        let moved = match self.var()? {
+            0 => None,
+            _ => Some(std::path::PathBuf::from(self.str()?)),
+        };
+        Some(Fix { range, edits, placeholders, moved })
     }
 }
 
@@ -1626,7 +1634,7 @@ mod tests {
         }
         let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings };
         let cached: Vec<_> = (0..diagnostics.len()).map(|_| reader.diag().expect("cached diagnostic")).collect();
-        assert_eq!(crate::engine::apply_fixes("abc", &cached), ("abX".into(), 1));
+        assert_eq!(crate::engine::apply_fixes("abc", &cached).text, "abX");
     }
     #[test]
     fn part_reads_keep_what_they_read_and_of_which_version_when_saved() {

@@ -270,7 +270,7 @@ fn mapped_value_trees_drive_real_vm_fixes_at_the_written_escape() {
         }}
     "#);
     let linter = linter(&rules);
-    let fixed = linter.fix(std::path::Path::new("/root/file.t"), r"'\x61b'");
+    let fixed = linter.fix(std::path::Path::new("/root/file.t"), r"'\x61b'", crate::engine::Moves::Follow);
     assert_eq!(fixed.applied, 1);
     assert_eq!(fixed.text, "'Ab'");
 }

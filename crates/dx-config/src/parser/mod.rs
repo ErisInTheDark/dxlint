@@ -2557,7 +2557,8 @@ impl<'a> Parser<'a> {
 
     /// After `fix` or `suggest "title"`: `[target] [if cond] as expr`, or, in a
     /// rule body, `[if cond] { [target] as expr ... }` (regions rewritten
-    /// together). A target is `space_before`, `space_after` or `at expr`.
+    /// together). A target is `space_before`, `space_after`, `file` (the
+    /// file's path) or `at expr`.
     fn fix_def(&mut self, block: bool) -> Option<FixDef> {
         let target = self.fix_target();
         let when = if self.ts.peek_raw(0).is_some_and(|t| t.is_ident("if")) {
@@ -2599,15 +2600,21 @@ impl<'a> Parser<'a> {
             self.errors.push(ConfigError::new(open.span, "a fix block needs `as` lines: `{ at <span> as <text> }`"));
             return None;
         }
+        if parts.iter().filter(|part| part.target == FixTarget::File).count() > 1 {
+            self.errors.push(ConfigError::new(open.span, "a fix moves its file once: one `file as <path>` line"));
+            return None;
+        }
         Some(FixDef { when, parts })
     }
 
-    /// `space_before`, `space_after`, `at expr` or nothing (the node).
+    /// `space_before`, `space_after`, `file`, `at expr` or nothing (the node).
     fn fix_target(&mut self) -> (FixTarget, Option<Expr>) {
         self.skip(false, true);
+        let as_next = self.ts.peek_raw(1).is_some_and(|next| next.is_ident("as"));
         let target = match self.ts.peek_raw(0) {
             Some(t) if t.is_ident("space_before") => FixTarget::SpaceBefore,
             Some(t) if t.is_ident("space_after") => FixTarget::SpaceAfter,
+            Some(t) if t.is_ident("file") && as_next => FixTarget::File,
             _ => FixTarget::Node,
         };
         if target != FixTarget::Node {
@@ -2641,7 +2648,7 @@ impl<'a> Parser<'a> {
                 let span = other.map(|t| t.span).or(self.ts.last_span);
                 self.errors.push(
                     ConfigError::new(span, "expected `as`: `fix as <what the text should be>`")
-                        .note("`fix space_before as \" \"` / `fix space_after as \"\"` rewrite adjacent whitespace; `fix at <span> as ...` rewrites explicit bytes; `fix if <cond> as ...` fixes only when cond holds; `fix { at <span> as ... }` rewrites several regions together"),
+                        .note("`fix space_before as \" \"` / `fix space_after as \"\"` rewrite adjacent whitespace; `fix at <span> as ...` rewrites explicit bytes; `fix file as <path>` moves the file; `fix if <cond> as ...` fixes only when cond holds; `fix { at <span> as ... }` rewrites several regions together"),
                 );
                 None
             }

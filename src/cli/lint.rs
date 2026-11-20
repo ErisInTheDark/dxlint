@@ -7,11 +7,13 @@ use std::time::Instant;
 use ignore::{WalkBuilder, WalkState};
 use serde::Serialize;
 
+use super::workbench::State;
+use super::writes::{self, Change, Refused};
 use super::{load_for_lint, render, ConfigArg, Format, LintArgs, Output, Project, Sources};
 use crate::config::ast::Severity;
 use crate::config::source::normalize_path;
 use crate::engine::cache::{self, Cache};
-use crate::engine::{Diagnostic, Edit, Fix, Linter, LintRun};
+use crate::engine::{Diagnostic, Edit, Fix, Linter, LintRun, Moves, Pass};
 use crate::line_index::LineIndex;
 use crate::engine::reads;
 
@@ -23,8 +25,28 @@ struct FileResult {
     text: String,
     diags: Vec<Diagnostic>,
     fixed: usize,
-    /// `--fix-preview`: the text after one fix pass.
-    preview: Option<String>,
+    /// `--fix-preview`: the file after one fix pass.
+    preview: Option<Pass>,
+    /// `--fix` changed the file: written once every file is done.
+    unwritten: Option<Unwritten>,
+}
+
+/// What a fixed file was before its fixes, until they are written.
+struct Unwritten {
+    text: String,
+    found: Vec<Diagnostic>,
+    moved: Option<PathBuf>,
+}
+
+impl FileResult {
+    /// Back to the file as given: its fixes were not written.
+    fn unfixed(&mut self) {
+        if let Some(before) = self.unwritten.take() {
+            self.text = before.text;
+            self.diags = before.found;
+            self.fixed = 0;
+        }
+    }
 }
 
 enum Msg {
@@ -62,6 +84,8 @@ struct JsonFixPreview<'a> {
     file: &'a str,
     kind: &'static str,
     text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -71,12 +95,19 @@ struct JsonFix<'a> {
     /// Byte ranges in the text with only this fix applied.
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
     placeholders: &'a [std::ops::Range<usize>],
+    /// The file's new path (absolute).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved: Option<String>,
 }
 
 impl<'a> JsonFix<'a> {
     fn new(fix: &'a Fix) -> Self {
-        JsonFix { edits: &fix.edits, placeholders: &fix.placeholders }
+        JsonFix { edits: &fix.edits, placeholders: &fix.placeholders, moved: fix.moved.as_deref().map(slashed) }
     }
+}
+
+fn slashed(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }
 
 #[derive(Serialize)]
@@ -192,15 +223,14 @@ fn lint_order(queue: &[(u64, PathBuf)], threads: usize) -> Vec<usize> {
 }
 
 fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &Path, fix: bool, preview: bool) -> Msg {
-    // Another Workbench thread's file: reported, never rewritten.
-    let fix = fix && !super::workbench::holds(path);
+    let result = |text: String, diags: Vec<Diagnostic>| FileResult { path: path.to_path_buf(), text, diags, fixed: 0, preview: None, unwritten: None };
     let text = if let Some(text) = reads::buffer(path) {
         text.to_string()
     } else {
         match std::fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(t) => t,
-                Err(_) => return Msg::File(FileResult { path: path.to_path_buf(), text: String::new(), diags: Vec::new(), fixed: 0, preview: None }),
+                Err(_) => return Msg::File(result(String::new(), Vec::new())),
             },
             Err(e) => return Msg::Error(path.to_path_buf(), e.to_string()),
         }
@@ -214,7 +244,7 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
     };
     if let Some(diags) = saved {
         if !fix || diags.iter().all(|d| d.fix.is_none()) {
-            return Msg::File(FileResult { path: path.to_path_buf(), text, diags, fixed: 0, preview: None });
+            return Msg::File(result(text, diags));
         }
     }
     if !fix {
@@ -226,16 +256,80 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
             }
             None => run.lint(path, &text),
         };
-        let preview = preview.then(|| linter.fix_pass(path, &text, &diags).0);
-        return Msg::File(FileResult { path: path.to_path_buf(), text, diags, fixed: 0, preview });
+        let preview = preview.then(|| linter.fix_pass(path, &text, &diags));
+        return Msg::File(FileResult { preview, ..result(text, diags) });
     }
-    let fixed = run.fix(path, &text);
-    if fixed.applied > 0 && fixed.text != text {
-        if let Err(e) = std::fs::write(path, &fixed.text) {
-            return Msg::Error(path.to_path_buf(), format!("cannot write fixes: {e}"));
+    let fixed = run.fix(path, &text, Moves::Follow);
+    let changed = fixed.applied > 0 && (fixed.text != text || fixed.moved.is_some());
+    let unwritten = changed.then(|| Unwritten { text, found: fixed.found, moved: fixed.moved });
+    Msg::File(FileResult { fixed: if changed { fixed.applied } else { 0 }, unwritten, ..result(fixed.text, fixed.remaining) })
+}
+
+/// Writes what `--fix` changed, once every file is done ([`writes::commit`]),
+/// and gives the results back for reporting: files whose fixes stay
+/// unwritten read as they were given, with the problems found there.
+fn write_fixes(output: &mut Output<'_>, root: &Path, args: &LintArgs, mut fixed: Vec<FileResult>, tally: &mut Tally) -> Vec<FileResult> {
+    if fixed.is_empty() {
+        return fixed;
+    }
+    let cwd = output.cwd;
+    let moved = |r: &FileResult| r.unwritten.as_ref().and_then(|before| before.moved.clone());
+    if args.claimed || args.unclaimed {
+        let keeps = |state: State| state == State::Ignored || (args.claimed && state == State::Claimed) || (args.unclaimed && state == State::Unclaimed);
+        let paths: Vec<PathBuf> = fixed.iter().flat_map(|r| std::iter::once(r.path.clone()).chain(moved(r))).collect();
+        let states = match super::workbench::check(root, &paths) {
+            Ok(states) => states,
+            Err(error) => {
+                render::error(output, &format!("fixes not written: {error}"));
+                tally.failed = true;
+                fixed.iter_mut().for_each(FileResult::unfixed);
+                return fixed;
+            }
+        };
+        let mut states = states.into_iter();
+        let mut left = Vec::new();
+        for r in &mut fixed {
+            let source = states.next().flatten();
+            let target = if moved(r).is_some() { states.next().flatten() } else { source };
+            if !(source.is_some_and(keeps) && target.is_some_and(State::writable)) {
+                let why = source.map_or("in a state this dxlint does not know", State::name);
+                left.push(format!("{} ({why})", display(&r.path, cwd)));
+                r.unfixed();
+            }
+        }
+        if !left.is_empty() {
+            render::note(output, &format!("left {} unfixed: {}", plural(left.len(), "file"), left.join(", ")));
         }
     }
-    Msg::File(FileResult { path: path.to_path_buf(), text: fixed.text, diags: fixed.remaining, fixed: fixed.applied, preview: None })
+    let changes: Vec<Change> = fixed.iter().filter(|r| r.unwritten.is_some()).map(|r| Change { path: r.path.clone(), moved: moved(r), text: r.text.clone() }).collect();
+    let (changes, mut refused) = writes::movable(changes);
+    match writes::commit(root, &changes) {
+        Ok(failed) => refused.extend(failed),
+        Err(error) => {
+            render::error(output, &format!("fixes not written: {error}"));
+            tally.failed = true;
+            fixed.iter_mut().for_each(FileResult::unfixed);
+            return fixed;
+        }
+    }
+    for Refused { path, why } in &refused {
+        render::error(output, &format!("{}: {why}", display(path, cwd)));
+        tally.failed = true;
+        if let Some(r) = fixed.iter_mut().find(|r| &r.path == path) {
+            r.unfixed();
+        }
+    }
+    for r in &mut fixed {
+        if let Some(to) = r.unwritten.take().and_then(|before| before.moved) {
+            render::note(output, &format!("moved {} to {}", display(&r.path, cwd), display(&to, cwd)));
+            r.path = to;
+        }
+    }
+    fixed
+}
+
+fn plural(count: usize, word: &str) -> String {
+    format!("{count} {word}{}", if count == 1 { "" } else { "s" })
 }
 
 pub(super) fn run(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Option<&Sources>) -> u8 {
@@ -516,6 +610,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     // budget gives other results than cached ones.
     let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| Cache::open(&linter).compacting());
     let cwd = output.cwd;
+    let root = linter.root.clone();
     let Scope { roots, named, whole, walked, exiting } = scope;
     let jobs = args.jobs.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |n| n.get());
 
@@ -613,45 +708,52 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
         });
 
         let mut results: Vec<FileResult> = Vec::new();
+        let mut unwritten: Vec<FileResult> = Vec::new();
+        let mut report = |output: &mut Output<'_>, tally: &mut Tally, r: FileResult| {
+            files += 1;
+            bytes += r.text.len();
+            tally.fixed += r.fixed;
+            for d in &r.diags {
+                if args.profile && format == Format::Jsonl && d.message_index.is_some() {
+                    *fired.entry(d.rule.clone()).or_default() += 1;
+                }
+                match d.severity {
+                    Severity::Error => tally.errors += 1,
+                    Severity::Warn => tally.warnings += 1,
+                    _ => tally.other += 1,
+                }
+                tally.fixable += usize::from(d.fix.is_some());
+            }
+            match format {
+                Format::Jsonl => {
+                    let name = display(&r.path, cwd);
+                    let lines = LineIndex::new(&r.text);
+                    for d in &r.diags {
+                        let json = JsonDiag::new(&name, &r.text, &lines, d);
+                        let _ = writeln!(output.stdout, "{}", serde_json::to_string(&json).unwrap_or_default());
+                    }
+                    if let Some(pass) = &r.preview {
+                        let json = JsonFixPreview { file: &name, kind: "fix-preview", text: pass.text.clone(), moved: pass.moved.as_deref().map(slashed) };
+                        let _ = writeln!(output.stdout, "{}", serde_json::to_string(&json).unwrap_or_default());
+                    }
+                }
+                Format::Human if !r.diags.is_empty() => results.push(r),
+                Format::Human => {}
+            }
+        };
         for msg in in_order(rx) {
             match msg {
                 Msg::Error(path, e) => {
                     render::error(output, &format!("{}: {e}", display(&path, cwd)));
                     tally.failed = true;
                 }
-                Msg::File(r) => {
-                    files += 1;
-                    bytes += r.text.len();
-                    tally.fixed += r.fixed;
-                    for d in &r.diags {
-                        if args.profile && format == Format::Jsonl && d.message_index.is_some() {
-                            *fired.entry(d.rule.clone()).or_default() += 1;
-                        }
-                        match d.severity {
-                            Severity::Error => tally.errors += 1,
-                            Severity::Warn => tally.warnings += 1,
-                            _ => tally.other += 1,
-                        }
-                        tally.fixable += usize::from(d.fix.is_some());
-                    }
-                    match format {
-                        Format::Jsonl => {
-                            let name = display(&r.path, cwd);
-                            let lines = LineIndex::new(&r.text);
-                            for d in &r.diags {
-                                let json = JsonDiag::new(&name, &r.text, &lines, d);
-                                let _ = writeln!(output.stdout, "{}", serde_json::to_string(&json).unwrap_or_default());
-                            }
-                            if let Some(text) = &r.preview {
-                                let json = JsonFixPreview { file: &name, kind: "fix-preview", text: text.clone() };
-                                let _ = writeln!(output.stdout, "{}", serde_json::to_string(&json).unwrap_or_default());
-                            }
-                        }
-                        Format::Human if !r.diags.is_empty() => results.push(r),
-                        Format::Human => {}
-                    }
-                }
+                // Reported once it is known whether its fixes are written.
+                Msg::File(r) if r.unwritten.is_some() => unwritten.push(r),
+                Msg::File(r) => report(output, tally, r),
             }
+        }
+        for r in write_fixes(output, &root, args, unwritten, tally) {
+            report(output, tally, r);
         }
         let _ = output.stdout.flush();
         // Human output is sorted so runs are reproducible.
@@ -724,7 +826,7 @@ mod tests {
             fix: Some(Fix { range: 0..source.len(), edits: vec![
                 Edit { start: 0, end: 2, text: "E".into() },
                 Edit { start: 4, end: 4, text: "!".into() },
-            ], placeholders: Vec::new() }),
+            ], ..Fix::default() }),
             ..Diagnostic::new("replace".into(), Severity::Warn, "replace".into(), Some(0), 3, source.len())
         };
         let json = serde_json::to_value(JsonDiag::new("test", source, &LineIndex::new(source), &diagnostic)).unwrap();

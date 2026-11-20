@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use anstyle::Style;
 
+use super::writes::{self, Change};
 use super::{info, render, Output};
 use crate::engine::cache::{self, Cache};
 use crate::engine::{Diagnostic, Linter, LintRun};
@@ -150,10 +151,6 @@ fn suggest(output: &mut Output<'_>, lint: &Lint<'_>, request: &Request<'_>, file
         render::error(output, &format!("--apply takes 1 to {} at {}", d.suggestions.len(), place(d)));
         return 2;
     };
-    if super::workbench::holds(&path) {
-        render::error(output, &format!("{name} is claimed by another Workbench thread: not rewritten"));
-        return 2;
-    }
     let mut after = suggestion.fix.apply(&text);
     let mut placeholders = suggestion.fix.placeholders.clone();
     if let Some(chosen) = request.name {
@@ -162,11 +159,24 @@ fn suggest(output: &mut Output<'_>, lint: &Lint<'_>, request: &Request<'_>, file
             after.replace_range(range, chosen);
         }
     }
-    if let Err(e) = std::fs::write(&path, &after) {
-        render::error(output, &format!("cannot write {name}: {e}"));
-        return 2;
+    let moved = suggestion.fix.moved.clone();
+    let (changes, refused) = writes::movable(vec![Change { path: path.clone(), moved: moved.clone(), text: after.clone() }]);
+    let refused = writes::commit(&lint.linter.root, &changes).map(|failed| refused.into_iter().chain(failed).map(|refused| refused.why).collect::<Vec<_>>());
+    match refused.as_deref() {
+        Ok([]) => {}
+        Ok(whys) => {
+            render::error(output, &format!("{name}: {}", whys.join("; ")));
+            return 2;
+        }
+        Err(error) => {
+            render::error(output, &format!("{name} not rewritten: {error}"));
+            return 2;
+        }
     }
     output.out(format_args!("applied \"{}\" at {}", suggestion.title, place(d)));
+    if let Some(to) = &moved {
+        output.out(format_args!("moved {name} to {}", to.strip_prefix(output.cwd).unwrap_or(to).to_string_lossy().replace('\\', "/")));
+    }
     let after_lines = LineIndex::new(&after);
     if let Some(first) = placeholders.iter().min_by_key(|range| range.start) {
         let (line, col) = after_lines.line_col(&after, first.start);

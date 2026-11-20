@@ -1,0 +1,14 @@
+# `fix file as`: a fix moves its file, and fixing goes on under the new name
+lang t "*.t"
+lang u "*.u"
+in .t match word /[a-z]+/
+in word rule to-u {
+  when text == "move"
+  warn "this belongs in a .u file"
+  fix {
+    as "moved"
+    file as re_replace(file, "\\.t$", ".u")
+  }
+}
+in .u match shout /[a-z]+/
+in shout rule loud-u warn "shout in .u files" fix as upper(text)

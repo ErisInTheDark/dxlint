@@ -685,7 +685,7 @@ impl SuggestDef {
     }
 }
 
-/// `fix as`, `fix space_before as`, `fix space_after as`.
+/// `fix as`, `fix space_before as`, `fix space_after as`, `fix file as`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum FixTarget {
     #[default]
@@ -694,6 +694,9 @@ pub enum FixTarget {
     SpaceBefore,
     /// The whitespace right after the node.
     SpaceAfter,
+    /// The file's path: its text is where the file should be, relative to
+    /// the config.
+    File,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

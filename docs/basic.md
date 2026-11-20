@@ -143,7 +143,7 @@ Exit codes: `0` no errors, `1` errors found, `2` broken config or input.
 
 ## The cache
 
-Results are kept in `.dxcache` beside the config; add it to `.gitignore`. A file is linted again only when its text changed, the config changed, or something its result read changed: a file its type questions read (through any number of imports), module resolution, a `tsconfig.json` or `package.json`. Editing one file re-checks the files that depend on it, so a cached run is safe before a release; `--no-cache` is never needed for correctness. Editing a `rule` line, an `in x rule y` definition, or a top-level `fn` or `in x let` re-runs only the rules that reach it; any other config change re-lints everything.
+Results are kept in `.dxcache` beside the config; add `.dxcache*` to `.gitignore`. A file is linted again only when its text changed, the config changed, or something its result read changed: a file its type questions read (through any number of imports), module resolution, a `tsconfig.json` or `package.json`. Editing one file re-checks the files that depend on it, so a cached run is safe before a release; `--no-cache` is never needed for correctness. Editing a `rule` line, an `in x rule y` definition, or a top-level `fn` or `in x let` re-runs only the rules that reach it; any other config change re-lints everything.
 
 ## Suppressing a finding
 
@@ -173,7 +173,17 @@ Such a config is a `files` block that lives in its folder: when it holds only wh
 
 ## Agents in Workbench
 
-In a Workbench agent's shell, `dxlint` lints the agent's view of the repository (`wb git arc held`): files other live threads claim read as the view has them, the rest from disk. `--fix` never rewrites those files. `--no-workbench-view` lints the disk as it is.
+In a Workbench agent's shell, `dxlint` lints the agent's view of the repository (`wb git arc held`): files other live threads claim read as the view has them, the rest from disk. `--no-workbench-view` lints the disk as it is.
+
+`--fix` (and `dxlint suggest --apply`) writes once every file is fixed, after claiming every path it writes for the agent's arc in one `wb git arc claims` call, including where moved files go. It is all or nothing: if Workbench refuses any path (another thread holds it, it has changes nobody owns, the agent is in a mode that may not edit), nothing is written and dxlint prints why. To fix only part of the project:
+
+| | writes fixes to |
+| --- | --- |
+| `--fix --claimed` | files the agent already claims |
+| `--fix --unclaimed` | files nobody claims, claiming them |
+| `--fix --claimed --unclaimed` | both |
+
+Files Git ignores count as both; the others keep their problems, and one note lists them with why. The claims list goes to wb in `.dxcache-claims.json` at the project root, removed right after: ignore `.dxcache*`.
 
 ## Language settings
 

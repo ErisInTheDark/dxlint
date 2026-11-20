@@ -4,7 +4,7 @@
 //! that parses stop parsing.
 
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::{Diagnostic, Edit, Fix, Linter};
 use crate::config::ast::FixTarget;
@@ -88,7 +88,7 @@ impl Fix {
             }
         }
         let range = range.unwrap_or(0..0);
-        Ok(Fix { range, edits, placeholders })
+        Ok(Fix { range, edits, placeholders, moved: None })
     }
 
     /// `text` with only this fix applied.
@@ -110,22 +110,44 @@ pub struct Fixed {
     pub applied: usize,
     /// Problems left after fixing (unfixable, or still failing).
     pub remaining: Vec<Diagnostic>,
+    /// Where the file is once fixed, when a fix moved it.
+    pub moved: Option<PathBuf>,
+    /// The problems of the text as given, once any fix applied (empty
+    /// otherwise: `remaining` are those).
+    pub found: Vec<Diagnostic>,
+}
+
+/// One fix pass's result.
+pub struct Pass {
+    pub text: String,
+    pub applied: usize,
+    /// Where the file should be after the pass.
+    pub moved: Option<PathBuf>,
 }
 
 /// Applies fixes in declared-range order; touching ranges and gaps within
-/// atomic fixes are reserved for the next pass.
-pub fn apply_fixes(text: &str, diags: &[Diagnostic]) -> (String, usize) {
-    let mut fixes: Vec<_> = diags.iter().filter_map(|d| d.fix.as_ref()).filter(|f| !f.edits.is_empty()).collect();
+/// atomic fixes are reserved for the next pass, and so is every move after
+/// the first.
+pub fn apply_fixes(text: &str, diags: &[Diagnostic]) -> Pass {
+    let mut fixes: Vec<_> = diags.iter().filter_map(|d| d.fix.as_ref()).filter(|f| f.changes()).collect();
     fixes.sort_by_key(|fix| (fix.range.start, fix.range.end));
     let mut chosen: Vec<&Edit> = Vec::new();
     let mut last_end = None;
     let mut applied = 0;
+    let mut moved = None;
     for fix in fixes {
-        if last_end.is_some_and(|previous| previous >= fix.range.start) {
+        if fix.moved.is_some() && moved.is_some() {
             continue;
         }
-        chosen.extend(fix.edits.iter());
-        last_end = Some(fix.range.end);
+        // A fix that only moves the file reserves no text.
+        if !fix.edits.is_empty() {
+            if last_end.is_some_and(|previous| previous >= fix.range.start) {
+                continue;
+            }
+            chosen.extend(fix.edits.iter());
+            last_end = Some(fix.range.end);
+        }
+        moved = moved.or_else(|| fix.moved.clone());
         applied += 1;
     }
     chosen.sort_by_key(|e| (e.start, e.end));
@@ -140,7 +162,7 @@ pub fn apply_fixes(text: &str, diags: &[Diagnostic]) -> (String, usize) {
         pos = e.end;
     }
     out.push_str(&text[pos..]);
-    (out, applied)
+    Pass { text: out, applied, moved }
 }
 
 /// The smallest edit turning `source[start..end]` into `want`: common
@@ -164,23 +186,36 @@ pub fn minimal_edit(source: &str, start: usize, end: usize, want: &str) -> Edit 
     }
 }
 
+/// Whether fixes may move the file ([`Fix::moved`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Moves {
+    Follow,
+    /// The file stays where it is (formatting, editors that cannot rename
+    /// files): fixes that would move it do not apply.
+    Never,
+}
+
 impl Linter {
-    pub fn fix(&self, path: &Path, text: &str) -> Fixed {
-        self.run().fix(path, text)
+    pub fn fix(&self, path: &Path, text: &str, moves: Moves) -> Fixed {
+        self.run().fix(path, text, moves)
     }
 
-    /// One fix pass: [`apply_fixes`], keeping a text that parses parsing.
-    /// When the pass breaks it, only the fixes that keep it parsing on their
-    /// own apply together, and none when even those break it.
-    pub fn fix_pass(&self, path: &Path, text: &str, diags: &[Diagnostic]) -> (String, usize) {
-        let (next, n) = apply_fixes(text, diags);
-        if n == 0 || self.parses(path, &next) || !self.parses(path, text) {
-            return (next, n);
+    /// One fix pass: [`apply_fixes`], keeping a text that parses parsing
+    /// (read at the path the pass moves it to). When the pass breaks it,
+    /// only the fixes that keep it parsing on their own apply together, and
+    /// none when even those break it.
+    pub fn fix_pass(&self, path: &Path, text: &str, diags: &[Diagnostic]) -> Pass {
+        let parses = |pass: &Pass| self.parses(pass.moved.as_deref().unwrap_or(path), &pass.text);
+        let pass = apply_fixes(text, diags);
+        if pass.applied == 0 || parses(&pass) || !self.parses(path, text) {
+            return pass;
         }
-        let kept: Vec<Diagnostic> = diags.iter().filter(|d| d.fix.as_ref().is_some_and(|fix| !fix.edits.is_empty() && self.parses(path, &fix.apply(text)))).cloned().collect();
+        let kept: Vec<Diagnostic> = diags.iter().filter(|d| d.fix.as_ref().is_some_and(|fix| {
+            fix.changes() && self.parses(fix.moved.as_deref().unwrap_or(path), &fix.apply(text))
+        })).cloned().collect();
         match apply_fixes(text, &kept) {
-            (next, n) if n > 0 && self.parses(path, &next) => (next, n),
-            _ => (text.to_owned(), 0),
+            pass if pass.applied > 0 && parses(&pass) => pass,
+            _ => Pass { text: text.to_owned(), applied: 0, moved: None },
         }
     }
 }
@@ -188,22 +223,39 @@ impl Linter {
 impl super::LintRun<'_> {
     /// `path` (reading `text`) with its fixes applied until none apply. Every
     /// pass shares this run: what other files say is read once, and once
-    /// for every file a whole-project `--fix` touches.
-    pub fn fix(&self, path: &Path, text: &str) -> Fixed {
+    /// for every file a whole-project `--fix` touches. After a pass moves
+    /// the file, later passes lint it at its new path.
+    pub fn fix(&self, path: &Path, text: &str, moves: Moves) -> Fixed {
         let run = self;
+        let mut at = path.to_path_buf();
         let mut current = text.to_string();
         let mut applied = 0;
+        let mut found = Vec::new();
         for _ in 0..MAX_PASSES {
-            let diags = run.lint(path, &current);
-            let (next, n) = run.linter.fix_pass(path, &current, &diags);
-            if n == 0 || next == current {
-                return Fixed { text: current, applied, remaining: diags };
+            let mut diags = run.lint(&at, &current);
+            let pass = match moves {
+                Moves::Never if diags.iter().any(|d| d.fix.as_ref().is_some_and(|fix| fix.moved.is_some())) => {
+                    let staying: Vec<Diagnostic> = diags.iter().filter(|d| d.fix.as_ref().is_none_or(|fix| fix.moved.is_none())).cloned().collect();
+                    run.linter.fix_pass(&at, &current, &staying)
+                }
+                _ => run.linter.fix_pass(&at, &current, &diags),
+            };
+            if pass.applied == 0 || (pass.text == current && pass.moved.is_none()) {
+                let moved = (at != path).then_some(at);
+                return Fixed { text: current, applied, remaining: diags, moved, found };
             }
-            applied += n;
-            current = next;
+            if applied == 0 {
+                found = std::mem::take(&mut diags);
+            }
+            applied += pass.applied;
+            current = pass.text;
+            if let Some(to) = pass.moved {
+                at = to;
+            }
         }
-        let remaining = run.lint(path, &current);
-        Fixed { text: current, applied, remaining }
+        let remaining = run.lint(&at, &current);
+        let moved = (at != path).then_some(at);
+        Fixed { text: current, applied, remaining, moved, found }
     }
 }
 
@@ -213,8 +265,14 @@ mod tests {
     use crate::config::ast::Severity;
 
     fn fix(start: usize, end: usize, text: &str) -> Diagnostic {
-        let fix = Fix { range: start..end, edits: vec![Edit { start, end, text: text.into() }], placeholders: Vec::new() };
+        let fix = Fix { range: start..end, edits: vec![Edit { start, end, text: text.into() }], ..Fix::default() };
         Diagnostic { fix: Some(fix), ..Diagnostic::new("r".into(), Severity::Warn, String::new(), Some(0), start, end) }
+    }
+
+    /// The text and count of one pass, for tests of where fixes land.
+    fn apply_fixes(text: &str, diags: &[Diagnostic]) -> (String, usize) {
+        let pass = super::apply_fixes(text, diags);
+        (pass.text, pass.applied)
     }
 
     #[test]
@@ -248,6 +306,23 @@ mod tests {
     }
 
     #[test]
+    fn a_moved_file_goes_on_fixing_under_its_new_path() {
+        let linter = crate::engine::tests::linter(r#"
+            in .t match word /[a-z]+/
+            in word rule moves warn "moves" fix file as re_replace(file, "\\.t$", ".u")
+            lang u "*.u"
+            in .u match shout /[a-z]+/
+            in shout rule loud warn "loud" fix if text == "quiet" as "LOUD"
+        "#);
+        let fixed = linter.fix(Path::new("/root/file.t"), "quiet", Moves::Follow);
+        assert_eq!(fixed.moved, Some(crate::config::source::normalize_path(Path::new("/root/file.u"))));
+        assert_eq!(fixed.text, "LOUD");
+        assert!(fixed.found.iter().any(|d| d.rule == "moves") && !fixed.found.iter().any(|d| d.rule == "loud"), "{:?}", fixed.found);
+        let stayed = linter.fix(Path::new("/root/file.t"), "quiet", Moves::Never);
+        assert_eq!((stayed.moved, stayed.text.as_str(), stayed.applied), (None, "quiet", 0));
+    }
+
+    #[test]
     fn a_pass_never_makes_a_parsing_file_stop_parsing() {
         let linter = crate::engine::tests::linter(r#"
             import .ts
@@ -258,7 +333,7 @@ mod tests {
             }
             in ts_number rule lands warn "lands" fix as "2"
         "#);
-        let fixed = linter.fix(Path::new("/root/file.ts"), "let a = 1;");
+        let fixed = linter.fix(Path::new("/root/file.ts"), "let a = 1;", Moves::Follow);
         assert_eq!(fixed.text, "let a = 2;");
         assert!(fixed.remaining.iter().any(|d| d.rule == "breaks"), "{:?}", fixed.remaining);
     }

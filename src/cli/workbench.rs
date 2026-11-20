@@ -2,7 +2,8 @@
 //! read as the view has them, the rest from disk. `wb git arc held
 //! --contents` gives each held file's checkout bytes in the view (or that it
 //! is absent there). Nothing else in dxlint knows about Workbench: the view
-//! becomes read overlays.
+//! becomes read overlays, and writes claim their paths first
+//! ([`claim`], [`check`]).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -59,13 +60,11 @@ pub fn apply(view: &View) {
 }
 
 fn read(dir: &Path) -> Result<View, String> {
-    let held = run(Command::new("wb").args(["git", "arc", "held", "--contents"]).current_dir(dir)
-        // A tool calling wb, as Workbench asks scripts to say.
-        .env("THIS_IS_A_MANAGED_SCRIPT", "1"));
+    let held = run(wb(dir).args(["git", "arc", "held", "--contents"]));
     match held {
         Ok(json) => view(&json, dir),
         // A repository Workbench does not manage has no view: the disk is it.
-        Err(error) if rejection(&error).as_deref() == Some("unmanagedRepository") => Ok(View::default()),
+        Err(error) if rejection(&error).as_deref() == Some(UNMANAGED) => Ok(View::default()),
         Err(error) => Err(error),
     }
 }
@@ -116,6 +115,122 @@ fn base64(text: &str) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
+/// Where a path stands for the agent's arc (`wb git arc check`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum State {
+    /// The agent claims it: writable now.
+    Claimed,
+    /// Git ignores it: writable without a claim.
+    Ignored,
+    /// Nobody claims it (or it does not exist yet): writable once claimed.
+    Unclaimed,
+    /// Uncommitted changes nobody owns.
+    Dirty,
+    /// Another thread claims it.
+    Held,
+    /// In one of the agent's own pending proposals.
+    Frozen,
+    /// Handed to the user as a task.
+    Sliced,
+}
+
+impl State {
+    fn parse(name: &str) -> Option<State> {
+        Some(match name {
+            "claimed" => State::Claimed,
+            "ignored" => State::Ignored,
+            "unclaimed" => State::Unclaimed,
+            "dirty" => State::Dirty,
+            "held" => State::Held,
+            "frozen" => State::Frozen,
+            "sliced" => State::Sliced,
+            _ => return None,
+        })
+    }
+
+    /// Whether a claim can make it writable.
+    pub fn writable(self) -> bool {
+        matches!(self, State::Claimed | State::Ignored | State::Unclaimed)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            State::Claimed => "claimed",
+            State::Ignored => "ignored",
+            State::Unclaimed => "unclaimed",
+            State::Dirty => "changed without an owner",
+            State::Held => "held by another thread",
+            State::Frozen => "in a pending proposal",
+            State::Sliced => "handed to the user",
+        }
+    }
+}
+
+/// wb's rejection reason for a repository it does not manage for the agent.
+const UNMANAGED: &str = "unmanagedRepository";
+
+/// The claims file [`claim`] hands wb, at the project root beside the cache.
+pub const CLAIMS_FILE: &str = ".dxcache-claims.json";
+
+/// Paths per `wb git arc check` call: its paths are arguments.
+const CHECK_BATCH: usize = 200;
+
+/// Claims every path for the agent's arc in one atomic `wb git arc claims`
+/// call (none on refusal, with wb's reason). Paths are relative to `root`,
+/// which wb runs in.
+pub fn claim(root: &Path, paths: &[PathBuf]) -> Result<(), String> {
+    let file = root.join(CLAIMS_FILE);
+    std::fs::write(&file, claims_json(root, paths)).map_err(|e| format!("cannot write {}: {e}", file.display()))?;
+    let claimed = run(wb(root).args(["git", "arc", "claims", "--inherit", "--paths-file", CLAIMS_FILE]));
+    let _ = std::fs::remove_file(&file);
+    match claimed {
+        // A repository Workbench does not manage has no claims to take.
+        Err(error) if rejection(&error).as_deref() == Some(UNMANAGED) => Ok(()),
+        other => other.map(|_| ()),
+    }
+}
+
+fn claims_json(root: &Path, paths: &[PathBuf]) -> String {
+    serde_json::json!({ "addPaths": paths.iter().map(|path| relative(root, path)).collect::<Vec<_>>() }).to_string()
+}
+
+/// Each path's state, in order (`None`: a state this dxlint does not know,
+/// never writable). `Err` when the agent may not write at all (wb's denial).
+pub fn check(root: &Path, paths: &[PathBuf]) -> Result<Vec<Option<State>>, String> {
+    let mut states = Vec::with_capacity(paths.len());
+    for batch in paths.chunks(CHECK_BATCH) {
+        let json = run(wb(root).args(["git", "arc", "check", "--"]).args(batch.iter().map(|path| relative(root, path))))?;
+        states.extend(parse_states(&json, batch.len())?);
+    }
+    Ok(states)
+}
+
+/// `wb git arc check` output: `{ denial, paths: [{ path, state }] }`, one
+/// entry per asked path in order.
+fn parse_states(json: &str, count: usize) -> Result<Vec<Option<State>>, String> {
+    let value: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("unexpected `wb git arc check` output: {e}"))?;
+    if let Some(denial) = value["denial"].as_str() {
+        return Err(format!("Workbench denies writes: {denial}"));
+    }
+    let states: Vec<Option<State>> = value["paths"].as_array().into_iter().flatten().map(|entry| entry["state"].as_str().and_then(State::parse)).collect();
+    if states.len() != count {
+        return Err(format!("`wb git arc check` answered {} of {count} paths", states.len()));
+    }
+    Ok(states)
+}
+
+/// `path` as wb reads it from `root`: relative, with `/`.
+fn relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+}
+
+fn wb(dir: &Path) -> Command {
+    let mut command = Command::new("wb");
+    // A tool calling wb, as Workbench asks scripts to say.
+    command.current_dir(dir).env("THIS_IS_A_MANAGED_SCRIPT", "1");
+    command
+}
+
 /// The reason of a wb rejection (`rejection {"reason": ...}` in its output).
 fn rejection(output: &str) -> Option<String> {
     let line = output.lines().find_map(|line| line.trim().strip_prefix("rejection "))?;
@@ -127,7 +242,9 @@ fn run(command: &mut Command) -> Result<String, String> {
     let name = command.get_program().to_string_lossy().into_owned();
     let out = command.stdin(Stdio::null()).output().map_err(|e| format!("cannot run `{name}`: {e}"))?;
     if !out.status.success() {
-        return Err(format!("`{name}` failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        // wb says why on either stream.
+        let said = [&out.stderr, &out.stdout].map(|bytes| String::from_utf8_lossy(bytes).trim().to_owned());
+        return Err(format!("`{name}` failed: {}", said.into_iter().filter(|text| !text.is_empty()).collect::<Vec<_>>().join("\n")));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -148,6 +265,22 @@ mod tests {
         assert_eq!(super::view(json, Path::new("/elsewhere")).unwrap(), View::default());
         assert!(super::view("not json", Path::new("/w")).is_err());
         assert!(super::view(r#"{"repositories":[{"repoRoot":"/w","contents":{"a":"not base64!"}}]}"#, Path::new("/w")).is_err());
+    }
+
+    #[test]
+    fn check_answers_each_path_in_order_and_a_denial_refuses_them_all() {
+        let json = r#"{"denial":null,"paths":[{"path":"a.ts","state":"claimed"},{"path":"b.ts","state":"held","owner":"x"},{"path":"c.ts","state":"brand-new"}]}"#;
+        assert_eq!(parse_states(json, 3).unwrap(), [Some(State::Claimed), Some(State::Held), None]);
+        assert!(parse_states(json, 2).is_err(), "an answer for other paths is no answer");
+        assert!(parse_states(r#"{"denial":"Inspect mode denies edits","paths":[]}"#, 0).unwrap_err().contains("Inspect mode"));
+        assert!(Some(State::Unclaimed).is_some_and(State::writable) && !State::Dirty.writable());
+    }
+
+    #[test]
+    fn claims_name_paths_from_the_root_wb_runs_in() {
+        let root = Path::new("/w/project");
+        let json: serde_json::Value = serde_json::from_str(&claims_json(root, &[root.join("src").join("a.ts"), root.join("b.wts")])).unwrap();
+        assert_eq!(json, serde_json::json!({ "addPaths": ["src/a.ts", "b.wts"] }));
     }
 
     #[test]

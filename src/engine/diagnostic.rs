@@ -11,7 +11,7 @@ pub struct Edit {
 }
 
 /// A rewrite reserves its declared range even when its edits are smaller.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Fix {
     pub range: std::ops::Range<usize>,
     /// Sorted, non-overlapping.
@@ -19,6 +19,16 @@ pub struct Fix {
     /// Names left for the user to choose (`placeholder(...)`), as ranges of
     /// the text with only this fix applied.
     pub placeholders: Vec<std::ops::Range<usize>>,
+    /// Where the file should be once fixed (`fix file as`): edits apply to
+    /// its text, which then lives at this path.
+    pub moved: Option<std::path::PathBuf>,
+}
+
+impl Fix {
+    /// Whether applying it changes anything.
+    pub fn changes(&self) -> bool {
+        !self.edits.is_empty() || self.moved.is_some()
+    }
 }
 
 /// A fix offered as a choice (`suggest "title" ...`), never applied by
@@ -77,7 +87,7 @@ mod tests {
     use super::*;
 
     fn at(start: usize, message: &str, fix: Option<&str>) -> Diagnostic {
-        let fix = fix.map(|text| Fix { range: start..start + 1, edits: vec![Edit { start, end: start + 1, text: text.into() }], placeholders: Vec::new() });
+        let fix = fix.map(|text| Fix { range: start..start + 1, edits: vec![Edit { start, end: start + 1, text: text.into() }], ..Fix::default() });
         Diagnostic { fix, ..Diagnostic::new("r".into(), Severity::Warn, message.into(), Some(0), start, start + 1) }
     }
 

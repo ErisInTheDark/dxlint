@@ -638,8 +638,9 @@ rule active warn "{read(node)}" fix as lower(text) { when accepted(node) }
         let path = Path::new("/root/test.t");
         let summaries = |linter: &Linter| linter.lint(path, "<X>").into_iter().map(|d| (d.rule, d.severity, d.message, d.start, d.end, d.fix)).collect::<Vec<_>>();
         assert_eq!(summaries(&runtime), summaries(&tooling));
-        assert_eq!(runtime.fix(path, "<X>").text, tooling.fix(path, "<X>").text);
-        assert_eq!(runtime.fix(path, "<X>").text, "<x>");
+        let fixed = |linter: &Linter| linter.fix(path, "<X>", crate::engine::Moves::Follow).text;
+        assert_eq!(fixed(&runtime), fixed(&tooling));
+        assert_eq!(fixed(&runtime), "<x>");
     }
 }
 

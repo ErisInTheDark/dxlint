@@ -9,6 +9,7 @@ mod map;
 mod render;
 mod suggest;
 mod workbench;
+mod writes;
 
 #[cfg(test)]
 mod tests;
@@ -174,6 +175,14 @@ pub struct LintArgs {
     /// (files other threads claim, as at HEAD)
     #[arg(long)]
     pub no_workbench_view: bool,
+    /// With --fix in a Workbench agent's shell: fix only files the agent
+    /// claims (or Git ignores); others are left as they are
+    #[arg(long)]
+    pub claimed: bool,
+    /// With --fix in a Workbench agent's shell: fix only files nobody claims
+    /// (or Git ignores), claiming them; with --claimed, both
+    #[arg(long)]
+    pub unclaimed: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -349,6 +358,11 @@ where
     if cli.lint.fix_preview && (cli.lint.format != Format::Jsonl || cli.lint.fix) {
         let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
         render::error(&mut output, "--fix-preview requires --format jsonl and cannot be combined with --fix");
+        return 2;
+    }
+    if (cli.lint.claimed || cli.lint.unclaimed) && !(cli.lint.fix && workbench::active()) {
+        let mut output = Output { cwd, stdout: &mut stdout, stderr: &mut stderr };
+        render::error(&mut output, "--claimed and --unclaimed choose which files --fix writes in a Workbench agent's shell");
         return 2;
     }
     // Clap global arguments cannot reference root-only conflict IDs.

@@ -35,7 +35,7 @@ use std::sync::atomic::AtomicBool;
 
 pub use build::{build, build_for, build_for_lint, transform_states, Built, Purpose, TransformState};
 pub use diagnostic::{Diagnostic, Edit, Fix, Suggestion, ENGINE_RULE};
-pub use fix::{apply_fixes, placeholder, Fixed};
+pub use fix::{apply_fixes, placeholder, Fixed, Moves, Pass};
 use fix::{FixPlan, Region};
 pub use profile::{EffectBuild, Profile, Query, StepSite};
 pub(crate) use profile::new_profile;
@@ -1656,14 +1656,14 @@ impl Linter {
         }
         let fix = match f.fix.as_ref().map(|plan| self.fix_here(plan, ctx, session, item, start, end)).transpose() {
             // Already what the fix wants: nothing to report.
-            Ok(Some(Some(fix))) if fix.edits.is_empty() => return None,
+            Ok(Some(Some(fix))) if !fix.changes() => return None,
             Ok(fix) => fix.flatten(),
             Err(e) => return Some(failed(e)),
         };
         let mut suggestions = Vec::new();
         for plan in &f.suggestions {
             match self.fix_here(plan, ctx, session, item, start, end) {
-                Ok(Some(fix)) if !fix.edits.is_empty() => match self.clause(session, item, plan.title.as_ref().and_then(|t| t.vm.as_ref())) {
+                Ok(Some(fix)) if fix.changes() => match self.clause(session, item, plan.title.as_ref().and_then(|t| t.vm.as_ref())) {
                     Ok(title) => suggestions.push(Suggestion { title: title.text().into_owned(), fix }),
                     Err(e) => return Some(failed(e)),
                 },
@@ -1672,7 +1672,7 @@ impl Linter {
             }
         }
         let (start, end) = match (f.report, &fix) {
-            (Report::Change, Some(fix)) => (fix.edits[0].start, fix.edits[0].end),
+            (Report::Change, Some(Fix { edits, .. })) if !edits.is_empty() => (edits[0].start, edits[0].end),
             (Report::End, _) => (end, end),
             _ => (start, end),
         };
@@ -1733,15 +1733,25 @@ impl Linter {
             }
         }
         let mut regions = Vec::with_capacity(plan.parts.len());
+        let mut moved = None;
         for part in &plan.parts {
             let text = self.clause(session, item, part.text.vm.as_ref())?.text().into_owned();
+            if part.target == FixTarget::File {
+                if text.is_empty() {
+                    return Err("`fix file as` needs a path".to_owned());
+                }
+                let at = |path: &str| crate::config::source::normalize_path(&self.root.join(path));
+                let to = at(&text);
+                moved = (to != at(ctx.file)).then_some(to);
+                continue;
+            }
             let (start, end) = match &part.at {
                 Some(at) => explicit_fix_region(ctx, self.clause(session, item, at.vm.as_ref())?)?,
                 None => fix_region(ctx.source, start, end, part.target),
             };
             regions.push(Region { start, end, text });
         }
-        Fix::from_regions(ctx.source, regions).map(Some)
+        Fix::from_regions(ctx.source, regions).map(|fix| Some(Fix { moved, ..fix }))
     }
 }
 
@@ -1812,6 +1822,8 @@ fn fix_region(source: &str, start: usize, end: usize, target: FixTarget) -> (usi
             let ws = source[end..].len() - source[end..].trim_start().len();
             (end, end + ws)
         }
+        // Never a region: `fix_here` takes it as the file's new path.
+        FixTarget::File => (start, start),
     }
 }
 

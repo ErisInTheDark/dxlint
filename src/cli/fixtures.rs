@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::{load_from_with, Output};
 use crate::engine::cache::{Cache, FILE_NAME};
-use crate::engine::Linter;
+use crate::engine::{Linter, Moves};
 use crate::line_index::LineIndex;
 
 #[derive(Default, PartialEq, Eq)]
@@ -15,6 +15,8 @@ struct Actual {
     fixed_diagnostics: Vec<String>,
     fixed: BTreeMap<PathBuf, String>,
     fix_preview: BTreeMap<PathBuf, String>,
+    /// `old -> new` for each input fixing moves.
+    moved: Vec<String>,
     /// Each suggestion's changed lines, placeholders marked.
     suggestions: Vec<String>,
     /// Warm replay must preserve messages and atomic edits too.
@@ -162,15 +164,20 @@ fn collect(linter: &Linter, files: &[PathBuf], cache: Option<&Cache>, warm: bool
         actual.diagnostics.extend(reports(&name, &text, &diagnostics, &local));
         actual.suggestions.extend(suggestions(&name, &text, &diagnostics));
         if diagnostics.iter().any(|diagnostic| diagnostic.fix.is_some()) {
-            actual.fix_preview.insert(relative.to_path_buf(), linter.fix_pass(file, &text, &diagnostics).0);
+            actual.fix_preview.insert(relative.to_path_buf(), linter.fix_pass(file, &text, &diagnostics).text);
         }
-        let fixed = linter.fix(file, &text);
-        let remaining = linter.lint(file, &fixed.text);
-        actual.fixed_diagnostics.extend(reports(&name, &fixed.text, &remaining, &local));
-        if fixed.text != text { actual.fixed.insert(relative.to_path_buf(), fixed.text); }
+        let fixed = linter.fix(file, &text, Moves::Follow);
+        let at = fixed.moved.as_deref().unwrap_or(file);
+        let at_relative = at.strip_prefix(&linter.root).map_err(|e| e.to_string())?;
+        let at_name = at_relative.to_string_lossy().replace('\\', "/");
+        let remaining = linter.lint(at, &fixed.text);
+        actual.fixed_diagnostics.extend(reports(&at_name, &fixed.text, &remaining, &local));
+        if fixed.moved.is_some() { actual.moved.push(format!("{name} -> {at_name}")); }
+        if fixed.text != text || fixed.moved.is_some() { actual.fixed.insert(at_relative.to_path_buf(), fixed.text); }
     }
     actual.diagnostics.sort();
     actual.fixed_diagnostics.sort();
+    actual.moved.sort();
     Ok(actual)
 }
 
@@ -207,6 +214,12 @@ fn write_actual(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String
     fs::write(actual_dir.join("diagnostics"), diagnostic_text(&actual.diagnostics)).map_err(|e| e.to_string())?;
     fs::write(actual_dir.join("fixed-diagnostics"), diagnostic_text(&actual.fixed_diagnostics)).map_err(|e| e.to_string())?;
     fs::write(actual_dir.join("suggestions"), diagnostic_text(&actual.suggestions)).map_err(|e| e.to_string())?;
+    // Only scenarios that move files have a moved list, actual or expected.
+    if actual.moved.is_empty() {
+        let _ = fs::remove_file(actual_dir.join("moved"));
+    } else {
+        fs::write(actual_dir.join("moved"), diagnostic_text(&actual.moved)).map_err(|e| e.to_string())?;
+    }
     if bless {
         let expected = root.join("expected");
         if fs::symlink_metadata(&expected).is_ok_and(|meta| meta.file_type().is_symlink()) {
@@ -220,6 +233,11 @@ fn write_actual(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String
         }
         if !actual.suggestions.is_empty() || expected.join("suggestions").is_file() {
             fs::copy(actual_dir.join("suggestions"), expected.join("suggestions")).map_err(|e| e.to_string())?;
+        }
+        if actual.moved.is_empty() {
+            let _ = fs::remove_file(expected.join("moved"));
+        } else {
+            fs::copy(actual_dir.join("moved"), expected.join("moved")).map_err(|e| e.to_string())?;
         }
         let preview_dir = expected.join("fix-preview");
         let opted_in = preview_dir.is_dir();
@@ -336,6 +354,9 @@ fn differences(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String>
         Err(_) if !actual.suggestions.is_empty() => differences.push("suggestions: offered, but expected/suggestions is missing".into()),
         _ => {}
     }
+    let moved = fs::read_to_string(expected.join("moved")).unwrap_or_default();
+    let text = diagnostic_text(&actual.moved);
+    if !same_lines(&moved, &text) { differences.push(format!("moved:\n{}", difference(&moved, &text))); }
     let fixed_root = expected.join("fixed");
     let mut fixed = BTreeMap::new();
     fixed_outputs(&fixed_root, &fixed_root, &mut fixed)?;

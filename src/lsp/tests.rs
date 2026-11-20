@@ -112,7 +112,11 @@ impl Client {
             }
         });
         let mut c = Client { server, stdin, rx, next_id: 0 };
-        let init = c.request("initialize", json!({ "rootUri": uri(root), "capabilities": { "window": { "workDoneProgress": true } } }));
+        let capabilities = json!({
+            "window": { "workDoneProgress": true },
+            "workspace": { "workspaceEdit": { "documentChanges": true, "resourceOperations": ["create", "rename", "delete"] } },
+        });
+        let init = c.request("initialize", json!({ "rootUri": uri(root), "capabilities": capabilities }));
         assert_eq!(init["capabilities"]["documentFormattingProvider"], true);
         c.notify("initialized", json!({}));
         c
@@ -289,6 +293,30 @@ fn streams_workspace_diagnostics_and_serves_fixes() {
     let edits = c.request("textDocument/formatting", json!({ "textDocument": { "uri": uri(&open) }, "options": {} }));
     assert_eq!(edits[0]["newText"], "ok\nfine good\n");
 
+    c.shutdown();
+}
+
+#[test]
+fn fixes_that_move_a_file_rename_it_after_their_edits_and_formatting_never_moves() {
+    let dir = project("lsp-move");
+    std::fs::write(dir.join(".dx"), format!("{CONFIG}\nin bad rule moves {{\n  warn \"moves\"\n  fix {{\n    as \"good\"\n    file as re_replace(file, \"\\\\.t$\", \".u\")\n  }}\n}}\n")).expect("config");
+    let mut c = Client::start(&dir);
+    let open = dir.join("open.t");
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&open), "languageId": "t", "version": 1, "text": "ok BAD\n" } }));
+    let diags: Vec<Value> = c.diagnostics_for(&open).into_iter().filter(|d| d["code"] == "moves").collect();
+    let actions = c.request(
+        "textDocument/codeAction",
+        json!({ "textDocument": { "uri": uri(&open) }, "range": diags[0]["range"], "context": { "diagnostics": diags } }),
+    );
+    let fix = actions.as_array().unwrap().iter().find(|a| a["title"] == "Fix: moves").expect("moving quick fix");
+    let changes = fix["edit"]["documentChanges"].as_array().expect("document changes");
+    assert!(same_uri(changes[0]["textDocument"]["uri"].as_str().unwrap(), &uri(&open)));
+    assert_eq!(changes[0]["edits"][0]["newText"], "good");
+    assert_eq!(changes[1]["kind"], "rename");
+    assert!(same_uri(changes[1]["newUri"].as_str().unwrap(), &uri(&dir.join("open.u"))), "{changes:?}");
+    // Formatting applies only fixes that leave the file where it is.
+    let edits = c.request("textDocument/formatting", json!({ "textDocument": { "uri": uri(&open) }, "options": {} }));
+    assert_eq!(edits[0]["newText"], "ok good\n");
     c.shutdown();
 }
 
