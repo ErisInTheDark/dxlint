@@ -313,10 +313,12 @@ define {
   # The name a binding imports: "default", "*", the decoded specifier name, else null.
   in ts_node let imported_name = {
     value binding: unparenthesised_node(node).declaration
-    value if binding is ts_import.default_import then "default"
-      else if binding is ts_import.namespace then "*"
-      else if binding.parent is ts_import_specifier then ts_module_name(binding.parent.imported.node)
-      else null
+    value when {
+      binding is ts_import.default_import then "default"
+      binding is ts_import.namespace then "*"
+      binding.parent is ts_import_specifier then ts_module_name(binding.parent.imported.node)
+      else then null
+    }
   }
 }
 in ts_reference_path, ts_reference_types, ts_reference_lib let ts_module_reference =

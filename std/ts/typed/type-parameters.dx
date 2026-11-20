@@ -33,31 +33,34 @@ fn type_parameter_object(part, target, from_class, seen) = {
     ])
 }
 fn type_parameter_part(part, target, returned, from_class, seen) =
-  if part.carrier.description.kind == "parameter" then {
-    known: true,
-    uses: if part.carrier.file == target.file && part.carrier.node == target.node then [true] else [],
-  } else if part.carrier_known != true || part.product_known != true
-    || count(part.uncertain_traits) > 0
-    || any(part.traits, trait => contains(["any", "error", "unknown"], trait)) then { known: false, uses: [] }
-  else if part.product != null && count(part.product.elements) == 0 then { known: true, uses: [] }
-  else if count(part.carrier.arguments) > 0 && part.handle != null && contains(seen, part.handle)
-    then { known: false, uses: [] }
-  else if count(part.carrier.arguments) > 0 then {
-    value multiple: from_class || (if part.carrier.description.kind == "template" then false
-      else if part.product != null then returned && !part.product.readonly
-      else if contains(["Array", "ReadonlyArray"], part.carrier.description.name)
-        then returned && part.carrier.description.name == "Array" else true)
-    value uses: type_parameter_usages(map(part.carrier.arguments,
-      argument => if argument.value_handle != null
-        then type_parameter_handle(argument, target, returned, from_class, seen [part.handle])
-        else type_parameter_parts(argument, target, returned, from_class, seen [part.handle])))
-    value { known: uses.known, uses: if multiple then uses.uses uses.uses else uses.uses }
-  } else if any(part.traits, trait => contains(["structural", "callable"], trait))
-    && !any(part.traits, trait => contains(["constructible", "intersection"], trait))
-    then type_parameter_object(part, target, from_class, seen)
-  else if any(part.traits, trait => contains(["structural", "callable", "constructible", "intersection"], trait))
-    then { known: false, uses: [] }
-  else { known: true, uses: [] }
+  when {
+    part.carrier.description.kind == "parameter" then {
+      known: true,
+      uses: if part.carrier.file == target.file && part.carrier.node == target.node then [true] else [],
+    }
+    part.carrier_known != true || part.product_known != true
+      || count(part.uncertain_traits) > 0
+      || any(part.traits, trait => contains(["any", "error", "unknown"], trait)) then { known: false, uses: [] }
+    part.product != null && count(part.product.elements) == 0 then { known: true, uses: [] }
+    count(part.carrier.arguments) > 0 && part.handle != null && contains(seen, part.handle) then { known: false, uses: [] }
+    count(part.carrier.arguments) > 0 then {
+      value multiple: from_class || (when {
+        part.carrier.description.kind == "template" then false
+        part.product != null then returned && !part.product.readonly
+        contains(["Array", "ReadonlyArray"], part.carrier.description.name) then returned && part.carrier.description.name == "Array"
+        else then true
+      })
+      value uses: type_parameter_usages(map(part.carrier.arguments,
+        argument => if argument.value_handle != null
+          then type_parameter_handle(argument, target, returned, from_class, seen [part.handle])
+          else type_parameter_parts(argument, target, returned, from_class, seen [part.handle])))
+      value { known: uses.known, uses: if multiple then uses.uses uses.uses else uses.uses }
+    }
+    any(part.traits, trait => contains(["structural", "callable"], trait))
+      && !any(part.traits, trait => contains(["constructible", "intersection"], trait)) then type_parameter_object(part, target, from_class, seen)
+    any(part.traits, trait => contains(["structural", "callable", "constructible", "intersection"], trait)) then { known: false, uses: [] }
+    else then { known: true, uses: [] }
+  }
 fn type_parameter_arm(parts, target, returned, from_class, seen) =
   if any(parts, part => part.carrier.description.kind == "parameter")
     && any(parts, part => contains(part.traits, "structural")) then { known: false, uses: [] }
@@ -119,12 +122,12 @@ fn type_parameter_signature(signature, target, from_class, result_type, declarat
   value parameters: type_parameter_parameters(signature, target, from_class, declaration)
   value receiver: if signature.has_receiver == false then { known: true, uses: [] }
     else type_parameter_value(signature.receiver, target, false, from_class)
-  value result: if result_type is ts_type_keyword && result_type.text == "unknown"
-    then { known: true, uses: [] }
-    else if declaration != null && result_type is ts_type_predicate && result_type.type != null
-      then type_parameter_value(value_constituents(result_type.type.node), target, true, from_class)
-    else if inferred_result != null then type_parameter_handle(inferred_result, target, true, from_class, [])
-    else type_parameter_written(result_type, signature.result, target, true, from_class)
+  value result: when {
+    result_type is ts_type_keyword && result_type.text == "unknown" then { known: true, uses: [] }
+    declaration != null && result_type is ts_type_predicate && result_type.type != null then type_parameter_value(value_constituents(result_type.type.node), target, true, from_class)
+    inferred_result != null then type_parameter_handle(inferred_result, target, true, from_class, [])
+    else then type_parameter_written(result_type, signature.result, target, true, from_class)
+  }
   value uses: type_parameter_usages([parameters, receiver, result])
   value {
     known: signature.receiver_known && signature.result_known && uses.known,
@@ -190,10 +193,12 @@ fn type_parameter_reference_uses(reference, result) =
     then [true, true] else [true]
 fn type_parameter_return_owner(n) = {
   value child: last(walk(n, item =>
-    if item is (ts_function, ts_arrow, ts_method) then null
-    else if item.parent == null then null
-    else if item.parent is (ts_function, ts_arrow, ts_method) then null
-    else item.parent.node))
+    when {
+      item is (ts_function, ts_arrow, ts_method) then null
+      item.parent == null then null
+      item.parent is (ts_function, ts_arrow, ts_method) then null
+      else then item.parent.node
+    }))
   value if child == null || child.parent == null then null else child.parent.node
 }
 fn type_parameter_result_layer(result, target) = {
@@ -219,10 +224,12 @@ fn type_parameter_inferred_usage(n, target, returns) = {
     # parameter) yields a concrete member type, never an indexed `T[K]`.
     value if value is ts_member && !usage.known then { known: true, uses: [] } else usage
   })
-  value if !known then { known: false, uses: [] }
-    else if result != null then type_parameter_result_layer(result, target)
-    else if any(states, state => !state.known) then { known: false, uses: [] }
-    else type_parameter_usages(states)
+  value when {
+    !known then { known: false, uses: [] }
+    result != null then type_parameter_result_layer(result, target)
+    any(states, state => !state.known) then { known: false, uses: [] }
+    else then type_parameter_usages(states)
+  }
 }
 fn type_parameter_written_usage(n, references, result, target, returns, queries) = {
   value result_references: if result == null then [] else filter(references, reference =>

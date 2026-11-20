@@ -55,12 +55,23 @@ in ts_colon let layout_annotation_optional = token(node, "before").text == "?"
 }
 @macro layout_annotation_policy {
   let annotation_category = parent.layout_annotation_category
-  let annotation_policy = if annotation_category == "variable" then overrides.variable else if annotation_category == "property" then overrides.property else if annotation_category == "parameter" then overrides.parameter else if annotation_category == "returnType" then overrides.returnType else overrides.colon
+  let annotation_policy = when {
+    annotation_category == "variable" then overrides.variable
+    annotation_category == "property" then overrides.property
+    annotation_category == "parameter" then overrides.parameter
+    annotation_category == "returnType" then overrides.returnType
+    else then overrides.colon
+  }
   when annotation_policy != "ignore"
   let annotation_colon_before = overrides.colon.before.nonempty ?? before
   let annotation_colon_after = overrides.colon.after.nonempty ?? after
   let annotation_optional = layout_annotation_optional && overrides.questionMark != "ignore"
-  let annotation_label = if !annotation_optional then ":" else if starts_with(parent.optional, "+") then "+?:" else if starts_with(parent.optional, "-") then "-?:" else "?:"
+  let annotation_label = when {
+    !annotation_optional then ":"
+    starts_with(parent.optional, "+") then "+?:"
+    starts_with(parent.optional, "-") then "-?:"
+    else then "?:"
+  }
   let annotation_before = if annotation_optional then overrides.questionMark.before.nonempty ?? annotation_colon_before else annotation_policy.before.nonempty ?? annotation_colon_before
   let annotation_after = annotation_policy.after.nonempty ?? annotation_colon_after
 }

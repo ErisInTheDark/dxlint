@@ -98,10 +98,13 @@ fn enum_annotation_target(context) = {
     value returned: parent is ts_return && entry.site == parent.argument.node
       || parent is ts_arrow && entry.site == parent.body.node
     value owner: if returned then return_value_owner(entry.site) else null
-    value annotation: if parent is (ts_parameter, ts_declarator, ts_class_property)
-        && (entry.site == parent.init.node || entry.site == parent.name.node) then parent.type.node
-      else if parent is (ts_as, ts_type_assertion) && parent.type.node.text != "const" then parent.type.node
-      else if returned then owner.return_type.node else null
+    value annotation: when {
+      parent is (ts_parameter, ts_declarator, ts_class_property)
+          && (entry.site == parent.init.node || entry.site == parent.name.node) then parent.type.node
+      parent is (ts_as, ts_type_assertion) && parent.type.node.text != "const" then parent.type.node
+      returned then owner.return_type.node
+      else then null
+    }
     value target: if returned && annotation != null && contains([] owner.modifier, "async")
       then ts_awaited_value(annotation, annotation) else annotation
     value {target: target, path: entry.path}
@@ -132,12 +135,15 @@ fn enum_policy(site, source) = {
       then if source == last(source.parent.property.nodes) then source.parent.node else null
     else source
   value expected: if context != null then value_expected(context) else null
-  value target: if site is ts_update || site is ts_assignment && site.enum_mutation then source
-    else if site is (ts_as, ts_type_assertion) then site.type.node
-    else if site.type != null then site.type.node
-    else if site is ts_index then enum_index_target(site)
-    else if context != null && expected.present == true then value_expected_handle(context)
-    else if context != null then enum_annotation_target(context) else null
+  value target: when {
+    site is ts_update || site is ts_assignment && site.enum_mutation then source
+    site is (ts_as, ts_type_assertion) then site.type.node
+    site.type != null then site.type.node
+    site is ts_index then enum_index_target(site)
+    context != null && expected.present == true then value_expected_handle(context)
+    context != null then enum_annotation_target(context)
+    else then null
+  }
   value owner: if source is ts_return.argument || source is ts_arrow.body then return_value_owner(source) else null
   value asynchronous: owner != null && contains([] owner.modifier, "async")
   value receiver_handle: if asynchronous && target != null then ts_awaited_value(target, target) else target
@@ -174,28 +180,34 @@ fn enum_names_text(contexts) = {
 
 fn enum_declaration_owner(n) = {
   value parent: n.parent.node
-  value if parent == null then null
-    else if parent is (ts_declarator, ts_class_property) then parent
-    else if parent is (ts_conditional, ts_logical) then enum_declaration_owner(parent)
-    else null
+  value when {
+    parent == null then null
+    parent is (ts_declarator, ts_class_property) then parent
+    parent is (ts_conditional, ts_logical) then enum_declaration_owner(parent)
+    else then null
+  }
 }
 fn enum_report_site(n) = if n not ts_property then n else {
   value object: n.parent.node
   value declared: enum_declaration_owner(object)
-  value if declared == null then n
-    else if declared is ts_class_property then declared
-    else if declared.init.node != object then declared
-    else n
+  value when {
+    declared == null then n
+    declared is ts_class_property then declared
+    declared.init.node != object then declared
+    else then n
+  }
 }
 
 group enum_transfer ts_declarator, ts_parameter, ts_class_property, ts_assignment, ts_assignment_pattern, ts_property, ts_as, ts_type_assertion, ts_update
 in enum_transfer let enum_mutation = is ts_update || is ts_assignment && !contains(["=", "&&=", "&=", "??=", "^=", "|=", "||="], node.operator)
 in enum_transfer let enum_value =
-  if is (ts_declarator, ts_parameter, ts_class_property) then init.node
-  else if is (ts_assignment, ts_assignment_pattern) then (if enum_mutation then left.node else right.node)
-  else if is (ts_as, ts_type_assertion) then expression.node
-  else if is ts_update then argument.node
-  else value.node ?? key.node
+  when {
+    is (ts_declarator, ts_parameter, ts_class_property) then init.node
+    is (ts_assignment, ts_assignment_pattern) then (if enum_mutation then left.node else right.node)
+    is (ts_as, ts_type_assertion) then expression.node
+    is ts_update then argument.node
+    else then value.node ?? key.node
+  }
 in enum_transfer let enum_contexts = enum_policy(node, enum_value)
 in enum_transfer let enum_selected_contexts = enum_contexts
 in enum_transfer let enum_reports = enum_value != null && len(enum_contexts) > 0 && (enum_mutation || unparenthesised_node(enum_value) not (ts_object, ts_array)) && (if enum_mutation then ts_value_has_enum(enum_value) else any(enum_selected_contexts, context => enum_context_bad(context)))

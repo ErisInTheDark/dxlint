@@ -22,38 +22,48 @@ in naming_name_node let naming_name = if is ts_private_name then re_replace(text
 # Resolve the written field on its signature; dynamic `.type` reads the type fact.
 in ts_property_signature let naming_type_member_context = if type is ts_function_type then "type-method" else "type-property"
 in naming_name_node let naming_context = if naming_owner == null then null else if naming_binding then (
-  if naming_owner is ts_declarator then "variable"
-  else if naming_owner is ts_parameter then if any([] naming_owner.modifier, m => contains(["public", "protected", "private", "readonly"], m)) then "parameter-property" else "parameter"
-  else if naming_owner is ts_function then "function"
-  else if naming_owner is ts_class then "class"
-  else if naming_owner is ts_interface then "interface"
-  else if naming_owner is ts_type_alias then "type-alias"
-  else if naming_owner is ts_enum then "enum"
-  else if naming_owner is ts_type_parameter then "type-parameter"
-  else if naming_owner is ts_import || naming_owner is ts_import_specifier && naming_owner.imported == "default" then "import"
-  else null
+  when {
+    naming_owner is ts_declarator then "variable"
+    naming_owner is ts_parameter then (if any([] naming_owner.modifier, m => contains(["public", "protected", "private", "readonly"], m)) then "parameter-property" else "parameter")
+    naming_owner is ts_function then "function"
+    naming_owner is ts_class then "class"
+    naming_owner is ts_interface then "interface"
+    naming_owner is ts_type_alias then "type-alias"
+    naming_owner is ts_enum then "enum"
+    naming_owner is ts_type_parameter then "type-parameter"
+    naming_owner is ts_import || naming_owner is ts_import_specifier && naming_owner.imported == "default" then "import"
+    else then null
+  }
 ) else (
-  if naming_owner is ts_enum_member then "enum-member"
-  else if naming_owner is ts_method then
-    if contains(["get", "set"], naming_owner.kind) then "classic-accessor"
-    else if naming_owner.parent is ts_class then if naming_name == "constructor" then null else "class-method"
-    else "object-method"
-  else if naming_owner is ts_class_property then
-    if contains([] naming_owner.modifier, "accessor") then "auto-accessor"
-    else if naming_owner.init is (ts_function, ts_arrow) then "class-method" else "class-property"
-  else if naming_owner is ts_property then if naming_owner.value is (ts_function, ts_arrow) then "object-method" else "object-property"
-  else if naming_owner is ts_method_signature then "type-method"
-  else if naming_owner is ts_property_signature then naming_owner.naming_type_member_context
-  else null
+  when {
+    naming_owner is ts_enum_member then "enum-member"
+    naming_owner is ts_method then when {
+        contains(["get", "set"], naming_owner.kind) then "classic-accessor"
+        naming_owner.parent is ts_class then (if naming_name == "constructor" then null else "class-method")
+        else then "object-method"
+      }
+    naming_owner is ts_class_property then when {
+        contains([] naming_owner.modifier, "accessor") then "auto-accessor"
+        naming_owner.init is (ts_function, ts_arrow) then "class-method"
+        else then "class-property"
+      }
+    naming_owner is ts_property then (if naming_owner.value is (ts_function, ts_arrow) then "object-method" else "object-property")
+    naming_owner is ts_method_signature then "type-method"
+    naming_owner is ts_property_signature then naming_owner.naming_type_member_context
+    else then null
+  }
 )
 in naming_name_node let naming_requires_quotes = naming_member && !re_test(naming_name, /^[\p{Alphabetic}_$][\p{Alphabetic}\p{N}_$]*$/)
 in naming_name_node let naming_convention_checked = naming_context != null
 
 fn naming_underscore_required(policy) = if policy == "requireDouble" then 2 else if policy == "require" then 1 else 0
 fn naming_underscore_trim(count, policy) = (
-  if contains(["requireDouble", "allowDouble"], policy) && count >= 2 then 2
-  else if policy == "allowSingleOrDouble" then min(count, 2)
-  else if contains(["require", "allow"], policy) then min(count, 1) else 0
+  when {
+    contains(["requireDouble", "allowDouble"], policy) && count >= 2 then 2
+    policy == "allowSingleOrDouble" then min(count, 2)
+    contains(["require", "allow"], policy) then min(count, 1)
+    else then 0
+  }
 )
 fn naming_underscore(name, policy, trailing) = {
   value { value result: if trailing then /_+$/ else /^_+/; value re_find(name, result); nonempty } ?? ""
@@ -103,24 +113,28 @@ fn naming_prefix_failure(quotes, settings, step) = (
   else { value step.name; step_2: naming_affix settings.suffix true; value naming_suffix_failure(quotes, settings, step_2) }
 )
 fn naming_suffix_failure(quotes, settings, step) = (
-  if step.error then {kind: "suffix", settings: settings}
-  else if type_of(settings.customRegex) == "str" && re_test(step.name, settings.customRegex) != (settings.customMatch.nonempty ?? true) then {kind: "custom", settings: settings}
-  else if len(settings.formats) > 0 && (quotes || !any(settings.formats, format => naming_format(step.name, format))) then {kind: "format", settings: settings, processed: step.name}
-  else null
+  when {
+    step.error then {kind: "suffix", settings: settings}
+    type_of(settings.customRegex) == "str" && re_test(step.name, settings.customRegex) != (settings.customMatch.nonempty ?? true) then {kind: "custom", settings: settings}
+    len(settings.formats) > 0 && (quotes || !any(settings.formats, format => naming_format(step.name, format))) then {kind: "format", settings: settings, processed: step.name}
+    else then null
+  }
 )
 fn naming_site(n) = if n.parent is ts_parameter then { start: n.offset, end: n.parent.end_offset }
   else if n.parent is ts_declarator && n.parent.type != null then { start: n.offset, end: n.parent.type.end_offset }
   else n
 fn naming_message(name, failure) = "name `" name "` " (
-  if failure.kind == "leading" || failure.kind == "trailing" then {
-    value result: if failure.kind == "leading" then "leadingUnderscore" else "trailingUnderscore"
-    value get(failure.settings, result)
-    naming_underscore_message failure.kind
+  when {
+    failure.kind == "leading" || failure.kind == "trailing" then {
+      value result: if failure.kind == "leading" then "leadingUnderscore" else "trailingUnderscore"
+      value get(failure.settings, result)
+      naming_underscore_message failure.kind
+    }
+    failure.kind == "prefix" then "must have one of the following prefixes: " join(failure.settings.prefix, ", ")
+    failure.kind == "suffix" then "must have one of the following suffixes: " join(failure.settings.suffix, ", ")
+    failure.kind == "custom" then "must " (if failure.settings.customMatch.nonempty ?? true then "match" else "not match") " the RegExp: /" replace(failure.settings.customRegex, "/", "\\/") "/u"
+    else then (if name != failure.processed then "trimmed as `" failure.processed "` " else "") "must match one of the following formats: " join(failure.settings.formats, ", ")
   }
-  else if failure.kind == "prefix" then "must have one of the following prefixes: " join(failure.settings.prefix, ", ")
-  else if failure.kind == "suffix" then "must have one of the following suffixes: " join(failure.settings.suffix, ", ")
-  else if failure.kind == "custom" then "must " (if failure.settings.customMatch.nonempty ?? true then "match" else "not match") " the RegExp: /" replace(failure.settings.customRegex, "/", "\\/") "/u"
-  else (if name != failure.processed then "trimmed as `" failure.processed "` " else "") "must match one of the following formats: " join(failure.settings.formats, ", ")
 )
 fn naming_underscore_message(policy, side) = if policy == "forbid" then "must not have a " side " underscore." else "must have " (if naming_underscore_required(policy) == 2 then "two" else "one") " " side " underscore(s)."
 

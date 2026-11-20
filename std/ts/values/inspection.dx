@@ -77,15 +77,17 @@ fn ts_value_print_part(part) = {
   value joined_elements: { value elements; join ", " }
   value scalar: find(["any", "unknown", "void", "null", "undefined", "string", "number", "boolean", "bigint", "symbol", "object"], trait => contains(part.traits, trait))
   value literal: part.identity.kind == "value" && part.identity_known
-  value if carrier.description.kind == "tuple" then (if part.product.readonly then "readonly " else "") "[" joined "]"
-    else if carrier.description.kind == "array" then (if part.product.readonly then "readonly " else "") joined_elements "[]"
-    else if carrier.description.kind == "named" then carrier.description.name (if len(args) == 0 then "" else "<" joined ">")
-    else if carrier.description.kind == "parameter" then carrier.description.name
-    else if scalar == "symbol" && part.identity_known && part.identity != null && part.identity.kind != "value" then "unique symbol"
-    else if literal && scalar == "string" then ts_value_string(part.identity.value)
-    else if literal && scalar == "bigint" then part.identity.value.value "n"
-    else if literal && (scalar == "number" || scalar == "boolean") then "" part.identity.value
-    else scalar ?? "unknown"
+  value when {
+    carrier.description.kind == "tuple" then (if part.product.readonly then "readonly " else "") "[" joined "]"
+    carrier.description.kind == "array" then (if part.product.readonly then "readonly " else "") joined_elements "[]"
+    carrier.description.kind == "named" then carrier.description.name (if len(args) == 0 then "" else "<" joined ">")
+    carrier.description.kind == "parameter" then carrier.description.name
+    scalar == "symbol" && part.identity_known && part.identity != null && part.identity.kind != "value" then "unique symbol"
+    literal && scalar == "string" then ts_value_string(part.identity.value)
+    literal && scalar == "bigint" then part.identity.value.value "n"
+    literal && (scalar == "number" || scalar == "boolean") then "" part.identity.value
+    else then scalar ?? "unknown"
+  }
 }
 fn ts_value_print_arm(arm) = {
   value labels: map(arm, part => {
@@ -104,9 +106,12 @@ fn ts_value_print(parts) = if parts == null then "unknown" else if len(parts) ==
 }
 fn ts_value_print_member(edge, seen) = {
   value key: edge.member.key
-  value name: if type_of(key) == "num" then "" key
-    else if type_of(key) != "str" then null
-    else if re_test(key, /^[$A-Za-z_][$A-Za-z_0-9]*$/) then key else ts_value_string(key)
+  value name: when {
+    type_of(key) == "num" then "" key
+    type_of(key) != "str" then null
+    re_test(key, /^[$A-Za-z_][$A-Za-z_0-9]*$/) then key
+    else then ts_value_string(key)
+  }
   value prefix: if any(edge.member.sources, source => contains(source.flags, "readonly")) then "readonly " else ""
   value optional: if edge.member.optional then "?" else ""
   value result: ts_value_print_handle_seen(edge.handle, seen)
@@ -133,11 +138,13 @@ fn ts_value_print_handle_part(part, seen) = {
   value children: if structural then value_children(part.handle, true, []) else null
   value members: map(children ?? [], edge => ts_value_print_member(edge, seen))
   value callable: ts_value_print_callable(part, seen)
-  value if callable != null then callable
-    else if !structural then ts_value_print(value_constituents(part.handle))
-    else if children == null then "unknown"
-    else if count(children) == 0 then "{{}}"
-    else "{{ " {value members; join " "} " }}"
+  value when {
+    callable != null then callable
+    !structural then ts_value_print(value_constituents(part.handle))
+    children == null then "unknown"
+    count(children) == 0 then "{{}}"
+    else then "{{ " {value members; join " "} " }}"
+  }
 }
 fn ts_value_print_handle_arm(arm, seen, n) = if count(arm.parts) == 0 then "unknown" else {
   value printed: map(arm.parts, part => {
@@ -217,10 +224,12 @@ fn ts_value_builtin_part(part, n, names) = {
     value site: {file: carrier.file, node: carrier.node}
     value matched: carrier != null && globals != null && contains(globals, site)
     value origin: if matched then declaration_origin(n, site) else null
-    value if !part.carrier_known || globals == null then null
-      else if !matched then false
-      else if origin == null then null
-      else origin.kind == "library"
+    value when {
+      !part.carrier_known || globals == null then null
+      !matched then false
+      origin == null then null
+      else then origin.kind == "library"
+    }
   })
   value if any(states, state => state == true) then true
     else if any(states, state => state == null) then null
@@ -255,12 +264,14 @@ fn ts_value_builtin_value_ancestor(part, n, names) = {
   value states: flat_map(ancestry.parts, item => map(canonical.parts, target => {
     value matched: item.carrier != null && target.carrier != null
       && item.carrier.file == target.carrier.file && item.carrier.node == target.carrier.node
-    value if !item.carrier_known || !target.carrier_known then null
-      else if !matched then false
-      else if contains(target.uncertain_traits, "constructible") then null
-      else if !contains(target.traits, "constructible") then true
-      else if contains(item.uncertain_traits, "constructible") then null
-      else contains(item.traits, "constructible")
+    value when {
+      !item.carrier_known || !target.carrier_known then null
+      !matched then false
+      contains(target.uncertain_traits, "constructible") then null
+      !contains(target.traits, "constructible") then true
+      contains(item.uncertain_traits, "constructible") then null
+      else then contains(item.traits, "constructible")
+    }
   }))
   value if any(states, state => state == true) then true
     else if !ancestry.complete || !canonical.complete || any(states, state => state == null) then null

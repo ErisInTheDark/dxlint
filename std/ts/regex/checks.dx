@@ -36,27 +36,30 @@ fn regexp_group_error(nodes, entry) = {
   value name: regexp_group_name(nodes, entry)
   value flags: slice(open, 2, -1)
   value duplicate: { value ["i", "m", "s"]; filter (flag) re_count(flags, flag) > 1; first }
-  value if starts_with(entry.text, "(?<") && !starts_with(entry.text, "(?<=") && !starts_with(entry.text, "(?<!")
-    && (open == "(" || regexp_name(name) == null) then { message: "Invalid capture group name", offset: entry.start }
-    else if open == "(" && starts_with(entry.text, "(?") then { message: "Invalid group", offset: entry.start }
-    else if duplicate != null then { message: "Duplicated flag '" duplicate "'", offset: entry.start }
-    else if starts_with(open, "(?") && ends_with(open, ":") && open != "(?:" && re_count(flags, /-/) > 1 then { message: "Invalid group", offset: entry.start }
-    else if open == "(?-:" then { message: "Invalid empty flags", offset: entry.start }
-    else if len(entry.fields.close) == 0 then { message: "Unterminated group", offset: entry.end }
-    else null
+  value when {
+    starts_with(entry.text, "(?<") && !starts_with(entry.text, "(?<=") && !starts_with(entry.text, "(?<!")
+      && (open == "(" || regexp_name(name) == null) then { message: "Invalid capture group name", offset: entry.start }
+    open == "(" && starts_with(entry.text, "(?") then { message: "Invalid group", offset: entry.start }
+    duplicate != null then { message: "Duplicated flag '" duplicate "'", offset: entry.start }
+    starts_with(open, "(?") && ends_with(open, ":") && open != "(?:" && re_count(flags, /-/) > 1 then { message: "Invalid group", offset: entry.start }
+    open == "(?-:" then { message: "Invalid empty flags", offset: entry.start }
+    len(entry.fields.close) == 0 then { message: "Unterminated group", offset: entry.end }
+    else then null
+  }
 }
 fn regexp_escape_error(nodes, input, entry) = {
   value raw: entry.text
   value unicode: regexp_unicode(input)
   value in_class: unicode && regexp_in_class(nodes, entry)
   value sets: contains(input.flags, "v")
-  value if raw == "\\" && (unicode || byte_char(input.text, entry.end) != "c") then { message: "\\ at end of pattern", offset: entry.end }
-    else if !unicode then null
-    else if starts_with(raw, "\\u") && (!re_test(raw, /^\\u(?:[0-9a-fA-F]{4}|[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\{[0-9a-fA-F]+\})$/)
+  value when {
+    raw == "\\" && (unicode || byte_char(input.text, entry.end) != "c") then { message: "\\ at end of pattern", offset: entry.end }
+    !unicode then null
+    starts_with(raw, "\\u") && (!re_test(raw, /^\\u(?:[0-9a-fA-F]{4}|[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\{[0-9a-fA-F]+\})$/)
       || js_string_parts('"' raw '"') == null) then { message: "Invalid unicode escape", offset: entry.end }
-    else if starts_with(raw, "\\x") && !re_test(raw, /^\\x[0-9a-fA-F]{2}$/) then { message: "Invalid escape", offset: entry.end }
-    else if starts_with(raw, "\\c") && !re_test(raw, /^\\c[A-Za-z]$/) then { message: if in_class then "Invalid class escape" else "Invalid unicode escape", offset: entry.end }
-    else if re_test(raw, /^\\[pP]/) then {
+    starts_with(raw, "\\x") && !re_test(raw, /^\\x[0-9a-fA-F]{2}$/) then { message: "Invalid escape", offset: entry.end }
+    starts_with(raw, "\\c") && !re_test(raw, /^\\c[A-Za-z]$/) then { message: if in_class then "Invalid class escape" else "Invalid unicode escape", offset: entry.end }
+    re_test(raw, /^\\[pP]/) then {
       value property: slice(raw, 3, -1)
       value valid: starts_with(raw, "\\p{{") || starts_with(raw, "\\P{{")
       value if !valid || !ends_with(raw, "}}") || !regexp_property_valid(property, sets)
@@ -64,16 +67,18 @@ fn regexp_escape_error(nodes, input, entry) = {
         message: if in_class then "Invalid property name in character class" else "Invalid property name", offset: entry.end
       } else null
     }
-    else if re_test(raw, /^\\[0-9]/) && (in_class || starts_with(raw, "\\0") && byte_char(input.text, entry.end) ~ /[0-9]/)
+    re_test(raw, /^\\[0-9]/) && (in_class || starts_with(raw, "\\0") && byte_char(input.text, entry.end) ~ /[0-9]/)
       && raw != "\\0" then { message: if in_class then "Invalid class escape" else "Invalid escape", offset: entry.end }
-    else if raw == "\\0" && byte_char(input.text, entry.end) ~ /[0-9]/ then { message: if in_class then "Invalid class escape" else "Invalid escape", offset: entry.end }
-    else if re_test(raw, /^\\[1-9]/) && !in_class || starts_with(raw, "\\k") && !in_class then null
-    else if re_test(raw, /^\\[bBdDsSwWntrfv0]$/) then null
-    else if starts_with(raw, "\\u") || starts_with(raw, "\\x") || starts_with(raw, "\\c") then null
-    else if !re_test(raw, /^\\[\^$\\.*+?()\[\]{}|\/]$/) && !(in_class && raw == "\\-")
+    raw == "\\0" && byte_char(input.text, entry.end) ~ /[0-9]/ then { message: if in_class then "Invalid class escape" else "Invalid escape", offset: entry.end }
+    re_test(raw, /^\\[1-9]/) && !in_class || starts_with(raw, "\\k") && !in_class then null
+    re_test(raw, /^\\[bBdDsSwWntrfv0]$/) then null
+    starts_with(raw, "\\u") || starts_with(raw, "\\x") || starts_with(raw, "\\c") then null
+    !re_test(raw, /^\\[\^$\\.*+?()\[\]{}|\/]$/) && !(in_class && raw == "\\-")
       && !(sets && in_class && re_test(raw, /^\\[&!#%,:;<=>@`~]$/)) then {
       message: if in_class then "Invalid class escape" else "Invalid escape", offset: entry.end
-    } else null
+    }
+    else then null
+  }
 }
 fn regexp_atom_point(nodes, input, entry) = if regexp_kind(nodes, input, entry) != "character" then null else {
   value units: regexp_character_units(input, entry)
@@ -98,18 +103,21 @@ fn regexp_class_strings(nodes, input, entry) = {
   value items: regexp_field(nodes, entry, "item")
   value operators: filter(items, item => item.kind == "regexp_set_operator")
   value operands: filter(items, item => item.kind != "regexp_set_operator")
-  value strings: map(operands, operand => if operand.kind == "regexp_class" then regexp_class_strings(nodes, input, operand)
-    else if operand.kind == "regexp_string_disjunction" then {
+  value strings: map(operands, operand => when {
+    operand.kind == "regexp_class" then regexp_class_strings(nodes, input, operand)
+    operand.kind == "regexp_string_disjunction" then {
       value alternatives: regexp_field(nodes, operand, "alternative")
       value any(alternatives, alternative => {
         value parts: regexp_field(nodes, alternative, "item")
         value len(parts) != 1
       })
     }
-    else if operand.kind == "regexp_escape" && starts_with(operand.text, "\\p{{") then {
+    operand.kind == "regexp_escape" && starts_with(operand.text, "\\p{{") then {
       value property: slice(operand.text, 3, -1)
       value regexp_string_property(property)
-    } else false)
+    }
+    else then false
+  })
   value if first(operators).text == "&&" then all(strings, value => value == true)
     else if first(operators).text == "--" then first(strings) == true else any(strings, value => value == true)
 }
@@ -118,17 +126,20 @@ fn regexp_class_error(nodes, input, entry) = {
   value items: regexp_field(nodes, entry, "item")
   value operators: filter(items, item => item.kind == "regexp_set_operator")
   value operands: filter(items, item => item.kind != "regexp_set_operator")
-  value if len(entry.fields.close) == 0 then { message: "Unterminated character class", offset: entry.end }
-    else if sets && len(operators) > 0 && (first(operands).kind == "regexp_range" || any(operators, operator => operator.text != first(operators).text)) then {
+  value when {
+    len(entry.fields.close) == 0 then { message: "Unterminated character class", offset: entry.end }
+    sets && len(operators) > 0 && (first(operands).kind == "regexp_range" || any(operators, operator => operator.text != first(operators).text)) then {
       message: "Invalid set operation in character class", offset: entry.end
     }
-    else if sets && len(operators) > 0 && (len(operands) != len(operators) + 1 || first(items).kind == "regexp_set_operator"
+    sets && len(operators) > 0 && (len(operands) != len(operators) + 1 || first(items).kind == "regexp_set_operator"
       || last(items).kind == "regexp_set_operator" || any(operands, operand => operand.kind == "regexp_range")) then {
       message: "Invalid character in character class", offset: entry.end
     }
-    else if sets && regexp_field_text(nodes, entry, "negate") == "^" && regexp_class_strings(nodes, input, entry) then {
+    sets && regexp_field_text(nodes, entry, "negate") == "^" && regexp_class_strings(nodes, input, entry) then {
       message: "Negated character class may contain strings", offset: entry.end
-    } else null
+    }
+    else then null
+  }
 }
 fn regexp_range_error(nodes, input, entry) = {
   value from: { value regexp_field(nodes, entry, "from"); first }
@@ -145,15 +156,20 @@ fn regexp_character_error(nodes, input, entry) = if !regexp_unicode(input)
   || !contains("{{}}]&!#$%*+,.:;<=>?@^`~()[/-|", entry.text) then null else {
   value raw: entry.text
   value in_class: regexp_in_class(nodes, entry)
-  value if !in_class && regexp_unicode(input) && contains(["{{", "}}", "]"], raw) then {
-    message: "Lone quantifier brackets", offset: entry.start
-  } else if in_class && contains(input.flags, "v") && contains(["(", ")", "[", "{{", "}}", "/", "-", "|"], raw) then {
-    message: "Invalid character in character class", offset: entry.start
-  } else if in_class && contains(input.flags, "v") && contains("&!#$%*+,.:;<=>?@^`~", raw)
-    && (byte_char(input.text, entry.end) == raw || any(nodes, operator => operator.kind == "regexp_set_operator"
-      && operator.end == entry.start && ends_with(operator.text, raw))) then {
-    message: "Invalid character in character class", offset: entry.start
-  } else null
+  value when {
+    !in_class && regexp_unicode(input) && contains(["{{", "}}", "]"], raw) then {
+      message: "Lone quantifier brackets", offset: entry.start
+    }
+    in_class && contains(input.flags, "v") && contains(["(", ")", "[", "{{", "}}", "/", "-", "|"], raw) then {
+      message: "Invalid character in character class", offset: entry.start
+    }
+    in_class && contains(input.flags, "v") && contains("&!#$%*+,.:;<=>?@^`~", raw)
+      && (byte_char(input.text, entry.end) == raw || any(nodes, operator => operator.kind == "regexp_set_operator"
+        && operator.end == entry.start && ends_with(operator.text, raw))) then {
+      message: "Invalid character in character class", offset: entry.start
+    }
+    else then null
+  }
 }
 fn regexp_backreference_targets(nodes, input, entry) = {
   value groups: regexp_groups(nodes)
@@ -179,18 +195,21 @@ fn regexp_backreference_error(nodes, input, entry) = {
       message: if starts_with(raw, "\\k") then "Invalid named capture referenced" else "Invalid escape", offset: byte_len(input.text)
     } else null
 }
-fn regexp_entry_error(nodes, input, entry) = if entry.kind == "regexp_group" then regexp_group_error(nodes, entry)
-  else if entry.kind == "regexp_escape" then {
+fn regexp_entry_error(nodes, input, entry) = when {
+  entry.kind == "regexp_group" then regexp_group_error(nodes, entry)
+  entry.kind == "regexp_escape" then {
     value error: regexp_escape_error(nodes, input, entry)
     value if error != null then error else if regexp_escape_kind(nodes, input, entry) == "backreference" then regexp_backreference_error(nodes, input, entry) else null
   }
-  else if entry.kind == "regexp_quantifier" then regexp_quantifier_error(nodes, input, entry)
-  else if entry.kind == "regexp_class" then regexp_class_error(nodes, input, entry)
-  else if entry.kind == "regexp_range" then regexp_range_error(nodes, input, entry)
-  else if entry.kind == "regexp_character" then regexp_character_error(nodes, input, entry)
-  else if entry.kind == "regexp_invalid" then {
+  entry.kind == "regexp_quantifier" then regexp_quantifier_error(nodes, input, entry)
+  entry.kind == "regexp_class" then regexp_class_error(nodes, input, entry)
+  entry.kind == "regexp_range" then regexp_range_error(nodes, input, entry)
+  entry.kind == "regexp_character" then regexp_character_error(nodes, input, entry)
+  entry.kind == "regexp_invalid" then {
     message: if entry.text == ")" then "Unmatched ')'" else "Nothing to repeat", offset: entry.start
-  } else null
+  }
+  else then null
+}
 fn regexp_error(nodes, input) = {
   value root: find(nodes, entry => entry.parent == null)
   value entries: filter(regexp_ordered(nodes, root.id), entry => entry.kind != "TEXT")

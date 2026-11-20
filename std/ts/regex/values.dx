@@ -95,12 +95,15 @@ fn regexp_input(n) = if n is ts_regex then regexp_literal_input(n, null)
     value flag_args: drop(args, 1)
     value flag_argument: first(flag_args)
     value flags: if flag_argument == null then "" else ts_runtime_string(flag_argument)
-    value if pattern == null then null
-      else if pattern is ts_regex then if flag_argument == null then null else regexp_literal_input(pattern, { value: flags })
-      else if pattern is (ts_string, ts_template) then {
+    value when {
+      pattern == null then null
+      pattern is ts_regex then (if flag_argument == null then null else regexp_literal_input(pattern, { value: flags }))
+      pattern is (ts_string, ts_template) then {
         value literal: regexp_string_input(pattern, flags)
         value if literal != null then literal else regexp_computed_input(pattern, flags)
-      } else regexp_computed_input(pattern, flags)
+      }
+      else then regexp_computed_input(pattern, flags)
+    }
   }
 fn regexp_parse(n, input, unicode, sets) = if input == null then null else {
   value initial: syntax_tree(n, "regexp_syntax", {
@@ -163,38 +166,41 @@ fn regexp_escape_kind(nodes, input, entry) = {
   value raw: entry.text
   value in_class: regexp_in_class(nodes, entry)
   value unicode: regexp_unicode(input)
-  value if !in_class && contains(["\\b", "\\B"], raw) then "assertion"
-    else if re_test(raw, /^\\[dDsSwW]$/) || unicode && re_test(raw, /^\\[pP]/) then "character_set"
-    else if !in_class && re_test(raw, /^\\[1-9][0-9]*$/) then {
+  value when {
+    !in_class && contains(["\\b", "\\B"], raw) then "assertion"
+    re_test(raw, /^\\[dDsSwW]$/) || unicode && re_test(raw, /^\\[pP]/) then "character_set"
+    !in_class && re_test(raw, /^\\[1-9][0-9]*$/) then {
       value number: { value raw; slice 1; num }
       value if unicode || number <= len(regexp_groups(nodes)) then "backreference" else "character"
     }
-    else if !in_class && starts_with(raw, "\\k") && (unicode || {
+    !in_class && starts_with(raw, "\\k") && (unicode || {
       value groups: regexp_groups(nodes)
       value any(groups, group => regexp_group_name(nodes, group) != null)
     }) then "backreference"
-    else "character"
+    else then "character"
+  }
 }
 fn regexp_character_units(input, entry) = {
   value raw: entry.text
-  value if raw == "\\" then [{ value: 92 }]
-  else if re_test(raw, /^\\[\r\n\u{2028}\u{2029}]$/) then {
-    value identity: slice(raw, 1)
-    value regexp_units(identity)
-  }
-  else if entry.kind == "regexp_character" then
-    if input.units == null then regexp_units(raw) else filter(input.units, unit => unit.offset >= entry.offset && unit.end_offset <= entry.end_offset)
-  else if re_test(raw, /^\\c[A-Za-z0-9_]$/) then {
-    value character: slice(raw, -1)
-    value units: regexp_units(character)
-    value [{ value: first(units).value % 32 }]
-  }
-  else {
-    value quoted: '"' raw '"'
-    value decoded: js_string_parts(quoted)
-    value if decoded != null then decoded.units else {
+  value when {
+    raw == "\\" then [{ value: 92 }]
+    re_test(raw, /^\\[\r\n\u{2028}\u{2029}]$/) then {
       value identity: slice(raw, 1)
       value regexp_units(identity)
+    }
+    entry.kind == "regexp_character" then (if input.units == null then regexp_units(raw) else filter(input.units, unit => unit.offset >= entry.offset && unit.end_offset <= entry.end_offset))
+    re_test(raw, /^\\c[A-Za-z0-9_]$/) then {
+      value character: slice(raw, -1)
+      value units: regexp_units(character)
+      value [{ value: first(units).value % 32 }]
+    }
+    else then {
+      value quoted: '"' raw '"'
+      value decoded: js_string_parts(quoted)
+      value if decoded != null then decoded.units else {
+        value identity: slice(raw, 1)
+        value regexp_units(identity)
+      }
     }
   }
 }
@@ -214,13 +220,15 @@ fn regexp_character(value) = if value == null || value >= 55296 && value <= 5734
   value literal: '"\\u{{' hex '}}"'
   value js_string(literal)
 }
-fn regexp_kind(nodes, input, entry) = if entry.kind == "regexp_group" then regexp_group_kind(nodes, entry)
-  else if entry.kind == "regexp_escape" then regexp_escape_kind(nodes, input, entry)
-  else if entry.kind == "regexp_class" then "class"
-  else if entry.kind == "regexp_range" then "class_range"
-  else if entry.kind == "regexp_string_disjunction" then "string_disjunction"
-  else if entry.kind == "regexp_set" then "character_set"
-  else slice(entry.kind, 7)
+fn regexp_kind(nodes, input, entry) = when {
+  entry.kind == "regexp_group" then regexp_group_kind(nodes, entry)
+  entry.kind == "regexp_escape" then regexp_escape_kind(nodes, input, entry)
+  entry.kind == "regexp_class" then "class"
+  entry.kind == "regexp_range" then "class_range"
+  entry.kind == "regexp_string_disjunction" then "string_disjunction"
+  entry.kind == "regexp_set" then "character_set"
+  else then slice(entry.kind, 7)
+}
 fn regexp_flat_range(nodes, input, entry) = entry.kind == "regexp_range" && !regexp_unicode(input) && {
   value from: { value regexp_field(nodes, entry, "from"); first }
   value to: { value regexp_field(nodes, entry, "to"); first }
@@ -261,8 +269,9 @@ fn regexp_decimal_tail(nodes, input, entry) = if entry.kind != "regexp_escape" |
   value point: regexp_point(units)
   value len(units) > 1 && point <= 65535
 }
-fn regexp_view_ids(nodes, input, entry) = if entry.kind == "TEXT" || entry.kind == "regexp_set_operator" then []
-  else if entry.kind == "regexp_string_alternative" || regexp_flat_range(nodes, input, entry) then {
+fn regexp_view_ids(nodes, input, entry) = when {
+  entry.kind == "TEXT" || entry.kind == "regexp_set_operator" then []
+  entry.kind == "regexp_string_alternative" || regexp_flat_range(nodes, input, entry) then {
     value parts: map(entry.children, id => {
       value child: regexp_record(nodes, id)
       value regexp_view_ids(nodes, input, child)
@@ -270,12 +279,14 @@ fn regexp_view_ids(nodes, input, entry) = if entry.kind == "TEXT" || entry.kind 
     value ids: flat(parts)
     value dash: str(entry.id) ":dash"
     value if entry.kind == "regexp_range" then concat(ids, [dash]) else ids
-  } else if entry.kind == "regexp_quantifier" then {
+  }
+  entry.kind == "regexp_quantifier" then {
     value element: { value regexp_field(nodes, entry, "element"); first }
     value parts: regexp_view_ids(nodes, input, element)
     value prefix: if regexp_decimal_tail(nodes, input, element) then regexp_initial(parts) else []
     value concat(prefix, [entry.id])
-  } else if entry.kind == "regexp_range" then {
+  }
+  entry.kind == "regexp_range" then {
     value from: { value regexp_field(nodes, entry, "from"); first }
     value to: { value regexp_field(nodes, entry, "to"); first }
     value a: regexp_view_ids(nodes, input, from)
@@ -284,9 +295,12 @@ fn regexp_view_ids(nodes, input, entry) = if entry.kind == "TEXT" || entry.kind 
     value b_prefix: regexp_initial(b)
     value prefix: concat(a_prefix, b_prefix)
     value concat(prefix, [entry.id])
-  } else if regexp_kind(nodes, input, entry) != "character" then [entry.id] else {
+  }
+  regexp_kind(nodes, input, entry) != "character" then [entry.id]
+  else then {
     value parts: regexp_character_parts(nodes, input, entry)
     value map(parts, part => part.id)
+}
 }
 fn regexp_view_children(nodes, input, entry) = if entry.kind == "regexp_quantifier" then {
   value element: { value regexp_field(nodes, entry, "element"); first }

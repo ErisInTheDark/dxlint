@@ -5,7 +5,7 @@ Report a rule's `when` that tests the file's extension with `ends_with(file, ".x
 | | |
 | --- | --- |
 | Needs types | no |
-| Fix | none |
+| Fix | autofix |
 | Rulesets | none |
 
 ## Enable
@@ -30,3 +30,5 @@ in ts_arrow rule implicit-sugar warn "..." {
   when count(parameter.nodes) == 1
 }
 ```
+
+The fix rewrites a rule's own `when` line whose other conditions `&&` joins; a line with `||`, a rule that already has `files`, or a test elsewhere stays reported only.

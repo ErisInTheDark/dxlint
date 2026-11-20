@@ -74,6 +74,3 @@ in dx_code {
 }
 in dx_rule.name rule rule-names warn "rule names are kebab-case" fix as kebab_case(text)
 in dx_matcher.name rule matcher-names warn "matcher names are snake_case" fix as snake_case(text)
-
-# std still writes its long `if ... else if` chains; they move to `when { }` arms in a pass of their own.
-rule dx-when-arms off

@@ -6,12 +6,13 @@ fn regexp_nonglobal(n) = {
   value bare: collection_value_node(n)
   value input: bare.regexp_input
   value flags_argument: regexp_at(bare.argument.nodes, 1)
-  value if input != null then type_of(input.flags) == "str" && !contains(input.flags, "g")
-    else if type_of(ts_runtime_string(bare)) == "str" then true
-    else if bare is (ts_call, ts_new) && bare.callee is ts_identifier && bare.callee.text == "RegExp" then
-      flags_argument == null || type_of(ts_runtime_string(flags_argument)) == "str" && !contains(ts_runtime_string(flags_argument), "g")
+  value when {
+    input != null then type_of(input.flags) == "str" && !contains(input.flags, "g")
+    type_of(ts_runtime_string(bare)) == "str" then true
+    bare is (ts_call, ts_new) && bare.callee is ts_identifier && bare.callee.text == "RegExp" then flags_argument == null || type_of(ts_runtime_string(flags_argument)) == "str" && !contains(ts_runtime_string(flags_argument), "g")
       || type_of(ts_runtime_number(flags_argument)) == "num" || flags_argument is ts_identifier && flags_argument.text == "undefined" && flags_argument.declaration == null
-    else false
+    else then false
+  }
 }
 fn regexp_exec_argument(n) = {
   value arms: value_constituents(n)
@@ -29,24 +30,30 @@ fn regexp_match_exec_offset(n) = {
   value arguments: n.argument.nodes
   value argument: first(arguments)
   value bare: unparenthesised_node(argument)
-  value if n not ts_call || len(arguments) != 1 || !collection_method(method, "match")
-    || !(method.object.node always string) || !regexp_nonglobal(argument) then null
-    else if bare is ts_string then {
+  value when {
+    n not ts_call || len(arguments) != 1 || !collection_method(method, "match")
+      || !(method.object.node always string) || !regexp_nonglobal(argument) then null
+    bare is ts_string then {
       value input: regexp_string_input(bare, "")
       value if input != null && regexp_mode_error(n, input, "") == null then method.property.offset ?? method.index.offset else null
-    } else if regexp_exec_argument(argument) then method.property.offset ?? method.index.offset else null
+    }
+    regexp_exec_argument(argument) then method.property.offset ?? method.index.offset
+    else then null
+  }
 }
 in ts_call let regexp_match_exec_offset = regexp_match_exec_offset(node)
 
 fn regexp_exec_literal(text) = {
   value characters: split(text, "")
   value escaped: fold(characters, { text: "", escaped: false }, (state, character) => {
-    text: state.text (if character == "/" && !state.escaped then "\\/"
-      else if character == "\n" then (if state.escaped then "n" else "\\n")
-      else if character == "\r" then (if state.escaped then "r" else "\\r")
-      else if character == "\u{2028}" then (if state.escaped then "u2028" else "\\u2028")
-      else if character == "\u{2029}" then (if state.escaped then "u2029" else "\\u2029")
-      else character),
+    text: state.text (when {
+      character == "/" && !state.escaped then "\\/"
+      character == "\n" then (if state.escaped then "n" else "\\n")
+      character == "\r" then (if state.escaped then "r" else "\\r")
+      character == "\u{2028}" then (if state.escaped then "u2028" else "\\u2028")
+      character == "\u{2029}" then (if state.escaped then "u2029" else "\\u2029")
+      else then character
+    }),
     escaped: character == "\\" && !state.escaped
   })
   value "/" (if escaped.text == "" then "(?:)" else escaped.text) "/"

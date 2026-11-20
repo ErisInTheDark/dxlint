@@ -9,9 +9,14 @@ define {
 fn word_list(xs) = if count(xs) == 1 then first(xs) else { value xs; slice 0 -1; join ', ' } " and " last(xs)
 in ts_program let import_decorator_metadata = ts_compiler_option(node, "experimentalDecorators") == true && ts_compiler_option(node, "emitDecoratorMetadata") == true && { value descendants(ts_decorator); count } > 0
 in ts_identifier {
-  let import_use = if value_uses != null && value_uses > 0 then "value"
-    else if scoping_program.ts_usage_jsx_present && ts_usage_jsx_used(name_binding(node), scoping_program) then "value"
-    else if uses == null then null else if uses == 0 then "unused" else if value_uses == 0 then "type" else "value"
+  let import_use = when {
+    value_uses != null && value_uses > 0 then "value"
+    scoping_program.ts_usage_jsx_present && ts_usage_jsx_used(name_binding(node), scoping_program) then "value"
+    uses == null then null
+    uses == 0 then "unused"
+    value_uses == 0 then "type"
+    else then "value"
+  }
   let type_only_name = if import_use == "type" then '"' text '"' else null
 }
 in ts_import_specifier {
@@ -111,18 +116,20 @@ fn import_split_edits(source, n, style) = {
     (if default_type then (if all_type then [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] else [import_default_remove(source, n)]) else []))
   value edits
 }
-fn import_policy_edits(source, n, style, preference) = if preference == "no-type-imports" then [import_remove_type(source, n)]
-  else if n.namespace != null && n.default_import == null then import_whole_edits(source, n)
-  else if n.default_import != null && count(n.specifier) == 0 && n.namespace == null then {
+fn import_policy_edits(source, n, style, preference) = when {
+  preference == "no-type-imports" then [import_remove_type(source, n)]
+  n.namespace != null && n.default_import == null then import_whole_edits(source, n)
+  n.default_import != null && count(n.specifier) == 0 && n.namespace == null then {
     value edits: import_whole_edits(source, n)
     value edits (if n.import_named_open != null then [{ start: n.default_import.token_neighbours.after.start, end: n.import_named_close.end, text: "" }] else [])
   }
-  else if style == "inline-type-imports" && (n.default_import == null || n.default_import.import_use != "type") && n.namespace == null then {
+  style == "inline-type-imports" && (n.default_import == null || n.default_import.import_use != "type") && n.namespace == null then {
     value moving: filter(n.specifier.nodes, item => item.import_use == "type")
     value import_inline_edits(moving)
   }
-  else if n.default_import == null && n.namespace == null && all(n.specifier.nodes, item => item.import_use == "type") then import_whole_edits(source, n)
-  else import_split_edits(source, n, style)
+  n.default_import == null && n.namespace == null && all(n.specifier.nodes, item => item.import_use == "type") then import_whole_edits(source, n)
+  else then import_split_edits(source, n, style)
+}
 fn import_policy_fix(source, n, style, preference) =
   if preference == "type-imports" && n.import_has_attributes then null else {
     value edits: import_policy_edits(source, n, style, preference)

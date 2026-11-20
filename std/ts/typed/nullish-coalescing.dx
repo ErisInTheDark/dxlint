@@ -34,14 +34,14 @@ fn nullish_comparisons(n) = {
   value if direct != null then direct else if n is ts_logical && contains(["&&", "||"], n.operator) then {
     value a: { value n.left.node; unparenthesised_node; nullish_comparison }
     value b: { value n.right.node; unparenthesised_node; nullish_comparison }
-    value if a == null || b == null
-      || { value a.operands; all (part) logical_nullish(part) != null }
-      || { value b.operands; all (part) logical_nullish(part) != null } then null
-      else if n.operator == "||" && contains(["==", "==="], a.operator) && contains(["==", "==="], b.operator)
-        then { operator: if a.operator == "==" || b.operator == "==" then "==" else "===", operands: a.operands b.operands }
-      else if n.operator == "&&" && contains(["!=", "!=="], a.operator) && contains(["!=", "!=="], b.operator)
-        then { operator: if a.operator == "!=" || b.operator == "!=" then "!=" else "!==", operands: a.operands b.operands }
-      else null
+    value when {
+      a == null || b == null
+        || { value a.operands; all (part) logical_nullish(part) != null }
+        || { value b.operands; all (part) logical_nullish(part) != null } then null
+      n.operator == "||" && contains(["==", "==="], a.operator) && contains(["==", "==="], b.operator) then { operator: if a.operator == "==" || b.operator == "==" then "==" else "===", operands: a.operands b.operands }
+      n.operator == "&&" && contains(["!=", "!=="], a.operator) && contains(["!=", "!=="], b.operator) then { operator: if a.operator == "!=" || b.operator == "!=" then "!=" else "!==", operands: a.operands b.operands }
+      else then null
+    }
   } else null
 }
 fn nullish_replacement(test, branch) = {
@@ -54,30 +54,33 @@ fn nullish_replacement(test, branch) = {
     value checks_null: { value comparison.operands; any (part) logical_nullish(part) == false }
     value checks_undefined: { value comparison.operands; any (part) logical_nullish(part) == true }
     value uncovered: if checks_null then "undefined" else "null"
-    value if subject == null || !(checks_null || checks_undefined)
-      || !{ value comparison.operands; all (part) logical_nullish(part) != null || nullish_same_reference(part, branch) }
-      then null
-      else if checks_null && checks_undefined || contains(["==", "!="], comparison.operator)
-        then { subject: subject, truthiness: false }
-      else if nullish_unknown(subject) || ts_value_has_trait(subject, uncovered) == true
-        then null else { subject: subject, truthiness: false }
+    value when {
+      subject == null || !(checks_null || checks_undefined)
+        || !{ value comparison.operands; all (part) logical_nullish(part) != null || nullish_same_reference(part, branch) } then null
+      checks_null && checks_undefined || contains(["==", "!="], comparison.operator) then { subject: subject, truthiness: false }
+      nullish_unknown(subject) || ts_value_has_trait(subject, uncovered) == true then null
+      else then { subject: subject, truthiness: false }
+    }
   }
 }
-fn nullish_subject(n) = if n is ts_logical && n.operator == "||" || n is ts_assignment && n.operator == "||="
-  then { subject: n.left.node, truthiness: true, kind: if n is ts_assignment then "assignment" else "logical" }
-  else if n is ts_conditional then {
+fn nullish_subject(n) = when {
+  n is ts_logical && n.operator == "||" || n is ts_assignment && n.operator == "||=" then { subject: n.left.node, truthiness: true, kind: if n is ts_assignment then "assignment" else "logical" }
+  n is ts_conditional then {
     value test: unparenthesised_node(n.test.node)
     value branch: if contains(["!", "==", "===", "||"], test.operator) then n.alternate.node else n.consequent.node
     value replacement: nullish_replacement(test, branch)
     value if replacement == null then null else { subject: replacement.subject, truthiness: replacement.truthiness, kind: "ternary" }
-  } else if n is ts_if && n.alternate == null then {
+  }
+  n is ts_if && n.alternate == null then {
     value body: logical_if_body(n)
     value assignment: unparenthesised_node(body.expression.node)
     value test: unparenthesised_node(n.test.node)
     value replacement: if body is ts_expression_statement && assignment is ts_assignment && contains(["=", "||=", "??="], assignment.operator)
       && contains(["!", "==", "===", "||"], test.operator) then nullish_replacement(test, assignment.left.node) else null
     value if replacement == null then null else { subject: replacement.subject, truthiness: replacement.truthiness, kind: "if" }
-  } else null
+  }
+  else then null
+}
 fn nullish_context_chain(n, boolean) = {
   value n
   walk (current) if current.parent is ts_parenthesized || current.parent is ts_logical
@@ -143,7 +146,12 @@ in nullish_coalescing_expression rule es-prefer-nullish-coalescing {
   when !replacement.truthiness || !(ignoreConditionalTests && replacement.conditional || ignoreBooleanCoercion && replacement.boolean || ignoreMixedLogicalExpressions && replacement.mixed)
   when !replacement.truthiness || !(replacement.unknown && ignoreUnknown || ts_value_has_trait(replacement.subject, "bigint") == true && ignoreBigint || ts_value_has_trait(replacement.subject, "boolean") == true && ignoreBoolean || ts_value_has_trait(replacement.subject, "number") == true && ignoreNumber || ts_value_has_trait(replacement.subject, "string") == true && ignoreString)
   report at replacement.report
-  warn if replacement.kind == "ternary" then "Prefer using nullish coalescing operator (`??`) instead of a ternary expression, as it is simpler to read." else if replacement.kind == "if" then "Prefer using nullish coalescing operator (`??=`) instead of an assignment expression, as it is simpler to read." else if replacement.kind == "assignment" then "Prefer using nullish coalescing operator (`??=`) instead of a logical assignment (`||=`), as it is a safer operator." else "Prefer using nullish coalescing operator (`??`) instead of a logical or (`||`), as it is a safer operator."
+  warn when {
+    replacement.kind == "ternary" then "Prefer using nullish coalescing operator (`??`) instead of a ternary expression, as it is simpler to read."
+    replacement.kind == "if" then "Prefer using nullish coalescing operator (`??=`) instead of an assignment expression, as it is simpler to read."
+    replacement.kind == "assignment" then "Prefer using nullish coalescing operator (`??=`) instead of a logical assignment (`||=`), as it is a safer operator."
+    else then "Prefer using nullish coalescing operator (`??`) instead of a logical or (`||`), as it is a safer operator."
+  }
 }
 
 }

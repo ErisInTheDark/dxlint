@@ -54,29 +54,32 @@ fn string_boundary_comparison(n, needle) = {
   value arguments: access.args
   value first: first(arguments)
   value last: last(arguments)
-  value if access == null
-    || !(contains(["indexOf", "lastIndexOf", "index", "charAt"], access.method) && len(arguments) == 1
-      || contains(["slice", "substring"], access.method) && contains([1, 2], len(arguments))) then null
-  else if !string_boundary_receiver(access.receiver, access.optional) then null
-  else if access.method == "indexOf" && len(arguments) == 1 && ts_runtime_number(needle) == 0 then {
-    kind: "start", receiver: access.receiver, needle: first, optional: access.optional, safe: true
+  value when {
+    access == null
+      || !(contains(["indexOf", "lastIndexOf", "index", "charAt"], access.method) && len(arguments) == 1
+        || contains(["slice", "substring"], access.method) && contains([1, 2], len(arguments))) then null
+    !string_boundary_receiver(access.receiver, access.optional) then null
+    access.method == "indexOf" && len(arguments) == 1 && ts_runtime_number(needle) == 0 then {
+      kind: "start", receiver: access.receiver, needle: first, optional: access.optional, safe: true
+    }
+    access.method == "lastIndexOf" && len(arguments) == 1 && string_boundary_tail(needle, access.receiver, first) then {
+      kind: "end", receiver: access.receiver, needle: first, optional: access.optional, safe: true
+    }
+    contains(["index", "charAt"], access.method) && len(arguments) == 1 && (ts_runtime_number(first) == 0 || string_boundary_last_character(first, access.receiver)) then {
+      kind: if ts_runtime_number(first) == 0 then "start" else "end",
+      receiver: access.receiver, needle: unparenthesised_node(needle), optional: access.optional,
+      safe: ts_runtime_string(needle) != null && utf16_len(ts_runtime_string(needle)) == 1
+    }
+    contains(["slice", "substring"], access.method) && len(arguments) == 2 && ts_runtime_number(first) == 0 && string_boundary_length(last, needle) then {
+      kind: "start", receiver: access.receiver, needle: unparenthesised_node(needle), optional: access.optional, safe: true
+    }
+    contains(["slice", "substring"], access.method) && (len(arguments) == 1 && (string_boundary_negative_length(first, needle) || string_boundary_tail(first, access.receiver, needle))
+      || len(arguments) == 2 && string_boundary_tail(first, access.receiver, needle) && string_boundary_length_member(last, access.receiver)) then {
+      kind: "end", receiver: access.receiver, needle: unparenthesised_node(needle), optional: access.optional,
+      safe: access.method != "substring" || !string_boundary_negative_length(first, needle)
+    }
+    else then null
   }
-  else if access.method == "lastIndexOf" && len(arguments) == 1 && string_boundary_tail(needle, access.receiver, first) then {
-    kind: "end", receiver: access.receiver, needle: first, optional: access.optional, safe: true
-  }
-  else if contains(["index", "charAt"], access.method) && len(arguments) == 1 && (ts_runtime_number(first) == 0 || string_boundary_last_character(first, access.receiver)) then {
-    kind: if ts_runtime_number(first) == 0 then "start" else "end",
-    receiver: access.receiver, needle: unparenthesised_node(needle), optional: access.optional,
-    safe: ts_runtime_string(needle) != null && utf16_len(ts_runtime_string(needle)) == 1
-  }
-  else if contains(["slice", "substring"], access.method) && len(arguments) == 2 && ts_runtime_number(first) == 0 && string_boundary_length(last, needle) then {
-    kind: "start", receiver: access.receiver, needle: unparenthesised_node(needle), optional: access.optional, safe: true
-  }
-  else if contains(["slice", "substring"], access.method) && (len(arguments) == 1 && (string_boundary_negative_length(first, needle) || string_boundary_tail(first, access.receiver, needle))
-    || len(arguments) == 2 && string_boundary_tail(first, access.receiver, needle) && string_boundary_length_member(last, access.receiver)) then {
-    kind: "end", receiver: access.receiver, needle: unparenthesised_node(needle), optional: access.optional,
-    safe: access.method != "substring" || !string_boundary_negative_length(first, needle)
-  } else null
 }
 
 fn string_boundary_regex(n) = {

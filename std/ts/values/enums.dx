@@ -4,11 +4,12 @@ define {
 fn ts_value_has_enum(n) = any(value_constituents(n) ?? [], arm => any(arm, part => contains(part.traits, "enum")))
 fn ts_value_enum_literal(n) = {
   value bare: unparenthesised_node(n)
-  value if bare is ts_number then bare.ts_value_number
-    else if bare is ts_string then js_string(bare.text)
-    else if bare is ts_unary && bare.operator == "-" && bare.argument is ts_number
-      then -bare.argument.ts_value_number
-    else null
+  value when {
+    bare is ts_number then bare.ts_value_number
+    bare is ts_string then js_string(bare.text)
+    bare is ts_unary && bare.operator == "-" && bare.argument is ts_number then -bare.argument.ts_value_number
+    else then null
+  }
 }
 fn ts_value_enum_prior(n) = {
   value bare: unparenthesised_node(n.init.node)
@@ -25,9 +26,12 @@ in ts_enum {
       value { index: 0, literal: null }
       walk (state) if state.index >= len(members) then null else {
         value member: get(members, state.index)
-        value literal: if member.init != null then ts_value_enum_literal(member.init.node)
-          else if state.index == 0 then 0
-          else if type_of(state.literal) == "num" then state.literal + 1 else null
+        value literal: when {
+          member.init != null then ts_value_enum_literal(member.init.node)
+          state.index == 0 then 0
+          type_of(state.literal) == "num" then state.literal + 1
+          else then null
+        }
         value { index: state.index + 1, literal: literal }
       }
       drop 1
@@ -41,10 +45,12 @@ in ts_enum {
   # A uniform (all number or all string) enum type is one value; it spells
   # out its members only where they are enumerated (mapped keys, case arms).
   # A mixed one stays the union of its members.
-  let ts_value_enum_backing = if count(member.nodes) == 0 then "number"
-    else if all(member.nodes, item => item.ts_value_enum_kind == "number") then "number"
-    else if all(member.nodes, item => item.ts_value_enum_kind == "string") then "string"
-    else null
+  let ts_value_enum_backing = when {
+    count(member.nodes) == 0 then "number"
+    all(member.nodes, item => item.ts_value_enum_kind == "number") then "number"
+    all(member.nodes, item => item.ts_value_enum_kind == "string") then "string"
+    else then null
+  }
   let ts_value_enum_numeric = any(member.nodes, item => item.ts_value_enum_kind == "number")
   # A numeric member's value is also an ordinal key of the object, mapping back
   # to its name; string members have no reverse mapping. The reverse map is
@@ -71,10 +77,12 @@ in ts_namespace {
 }
 in ts_enum_member {
   declares member name keyed ts_value_key(it) in nearest statics hoisted
-  let ts_value_enum_literal = if init != null then ts_value_enum_literal(init.node)
-    else if node_ordinal(node) == 0 then 0
-    else if parent.ts_value_enum_plain then node_ordinal(node)
-    else get(parent.ts_value_enum_literals, node_ordinal(node))
+  let ts_value_enum_literal = when {
+    init != null then ts_value_enum_literal(init.node)
+    node_ordinal(node) == 0 then 0
+    parent.ts_value_enum_plain then node_ordinal(node)
+    else then get(parent.ts_value_enum_literals, node_ordinal(node))
+  }
   let ts_value_enum_prior = ts_value_enum_prior(node)
   let ts_value_enum_kind = when {
     type_of(ts_value_enum_literal) == "num" then "number"

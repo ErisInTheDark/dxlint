@@ -12,11 +12,13 @@ in ts_identifier let is_real_global = global == "readonly" || global == "writabl
 @macro is_write (access == "write" || access == "read_write")
 
 in ts_node let problem_expression_value_used =
-  if parent == null || is (ts_expression_statement.expression, ts_for.init, ts_for.update) then false
-  else if is (ts_parenthesized.expression, ts_as.expression, ts_satisfies.expression, ts_non_null.expression, ts_type_assertion.expression, ts_instantiation.expression) then parent.problem_expression_value_used
-  else if is ts_sequence.expression then index == count(parent.expression) - 1 && parent.problem_expression_value_used
-  else if is (ts_logical.right, ts_conditional.consequent, ts_conditional.alternate) then parent.problem_expression_value_used
-  else if is ts_unary.argument && parent.operator == "void" then false
-  else true
+  when {
+    parent == null || is (ts_expression_statement.expression, ts_for.init, ts_for.update) then false
+    is (ts_parenthesized.expression, ts_as.expression, ts_satisfies.expression, ts_non_null.expression, ts_type_assertion.expression, ts_instantiation.expression) then parent.problem_expression_value_used
+    is ts_sequence.expression then index == count(parent.expression) - 1 && parent.problem_expression_value_used
+    is (ts_logical.right, ts_conditional.consequent, ts_conditional.alternate) then parent.problem_expression_value_used
+    is ts_unary.argument && parent.operator == "void" then false
+    else then true
+  }
 
 }

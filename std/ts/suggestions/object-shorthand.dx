@@ -45,10 +45,12 @@ in ts_property, ts_method let shorthand_member = shorthand_member_info(node)
 in ts_object let shorthand_consistency = {
   value members: filter(map(property.nodes, member => member.shorthand_member), member => member != null)
   value concise: { value members; filter (member) member.concise; count }
-  value if write_site != null then null
-    else if concise > 0 && concise < count(members) then "mixed"
-    else if concise == 0 && count(members) > 0 && all(members, member => member.redundant) then "redundant"
-    else null
+  value when {
+    write_site != null then null
+    concise > 0 && concise < count(members) then "mixed"
+    concise == 0 && count(members) > 0 && all(members, member => member.redundant) then "redundant"
+    else then null
+  }
 }
 
 fn shorthand_modifiers(n) =

@@ -57,6 +57,7 @@ Rust linter; rules in `.dx` (docs/advanced.md). Binary `dxlint`.
 - new std module or ruleset: add its file (and the docs table entry)
 - std rules and their layers live in `define { }`; library layers parse only while needed (`engine/prune.rs`), so a needed layer's parents and pattern references must stay reachable
 - with every rule on (`rule *`), std must build without errors (`engine/tests.rs` checks)
+- default `.dx` rules (`dx-*` in `std/dx/`, on in every config) each have a fix, so `dxlint --fix` cleans any project; a fix may skip shapes it can't rewrite safely (still reported), never a whole rule. std and rules pass every one (self-lint)
 - Rust reads the filesystem only through `crates/dx-core/src/reads.rs` (self-lint enforces); shared project answers keep their `Reads` (`Cached`); directory searches go through a registered `Discovery`. Else `.dxcache` replays stale results
 - lint output depends only on file text, config tokens and recorded reads
 - units (other files' views) have no nodes inside `opaque` bodies (`engine/units.rs`): a language's `opaque` item promises no rule or fact needs them from another file

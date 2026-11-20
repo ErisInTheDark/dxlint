@@ -80,11 +80,13 @@ fn ts_usage_statement(n) = if n is (ts_function, ts_class) then ts_declared_stat
   else n is ts_statement
 fn ts_usage_storable_result(n, rhs) = {
   value parent: ts_usage_parent(n)
-  value if !scoping_within(parent, rhs) then false
-    else if parent is ts_sequence && unparenthesised_node(last(parent.expression.nodes)) != n then false
-    else if parent is (ts_call, ts_new) then unparenthesised_node(parent.callee.node) != n
-    else if parent is (ts_assignment, ts_tagged_template, ts_yield) || ts_usage_statement(parent) then true
-    else null
+  value when {
+    !scoping_within(parent, rhs) then false
+    parent is ts_sequence && unparenthesised_node(last(parent.expression.nodes)) != n then false
+    parent is (ts_call, ts_new) then unparenthesised_node(parent.callee.node) != n
+    parent is (ts_assignment, ts_tagged_template, ts_yield) || ts_usage_statement(parent) then true
+    else then null
+  }
 }
 fn ts_usage_storable_path(n, rhs) = {
   value terminal: {
@@ -145,10 +147,12 @@ fn ts_usage_own_nodes(sites, typed) = {
   flat_map (site) {
     value parent: site.parent.node
     value init: unparenthesised_node(parent.init.node)
-    value if site is ts_function.name then [parent]
-      else if site is ts_declarator.name && init is (ts_function, ts_arrow) then [init]
-      else if typed && parent is (ts_interface, ts_type_alias, ts_namespace, ts_enum) then [parent]
-      else []
+    value when {
+      site is ts_function.name then [parent]
+      site is ts_declarator.name && init is (ts_function, ts_arrow) then [init]
+      typed && parent is (ts_interface, ts_type_alias, ts_namespace, ts_enum) then [parent]
+      else then []
+    }
   }
 }
 fn ts_usage_exports_override(body) = any([] body.body.nodes, statement => statement is ts_export_assignment
@@ -352,20 +356,19 @@ fn ts_usage_import_removal(source, n, pattern) = {
     value whole: all(bindings, binding => ts_usage_import_removable(binding, pattern))
     value all_named: count(named) > 0
       && all(named, specifier => ts_usage_import_removable(ts_usage_import_name(specifier), pattern))
-    value if whole then ts_usage_import_line(source, statement)
-      else if item is ts_import_specifier && all_named && statement.default_import != null
-      then { start: statement.default_import.token_neighbours.after.start, end: statement.import_named_close.end }
-      else if item is ts_import_specifier then {
+    value when {
+      whole then ts_usage_import_line(source, statement)
+      item is ts_import_specifier && all_named && statement.default_import != null then { start: statement.default_import.token_neighbours.after.start, end: statement.import_named_close.end }
+      item is ts_import_specifier then {
         value before: item.token_neighbours.before
         value after: item.token_neighbours.after
         value { start: if before.text == "," then before.start else item.offset,
           end: if before.text != "," && after.text == "," then after.end else item.end_offset }
       }
-      else if item == statement.namespace.node && statement.default_import != null
-      then { start: statement.default_import.token_neighbours.after.start, end: item.end_offset }
-      else if item == statement.default_import.node && item.token_neighbours.after.text == ","
-      then { start: item.offset, end: item.token_neighbours.after.end }
-      else null
+      item == statement.namespace.node && statement.default_import != null then { start: statement.default_import.token_neighbours.after.start, end: item.end_offset }
+      item == statement.default_import.node && item.token_neighbours.after.text == "," then { start: item.offset, end: item.token_neighbours.after.end }
+      else then null
+    }
   }
 }
 in ts_program let unused_globals = {

@@ -3,8 +3,21 @@ import .ts/javascript
 
 define {
 
-fn backreference_reason(kind) = (if kind == "nested" then "from within that group" else if kind == "forward" then "which appears later in the pattern" else if kind == "backward" then "which appears before in the same lookbehind" else if kind == "disjunctive" then "which is in another alternative" else "which is in a negative lookaround")
-fn misleading_message(kind) = (if kind == "surrogatePairWithoutUFlag" then "Unexpected surrogate pair in character class. Use 'u' flag." else if kind == "surrogatePair" then "Unexpected surrogate pair in character class." else if kind == "combiningClass" then "Unexpected combined character in character class." else if kind == "emojiModifier" then "Unexpected modified Emoji in character class." else if kind == "regionalIndicatorSymbol" then "Unexpected national flag in character class." else "Unexpected joined character sequence in character class.")
+fn backreference_reason(kind) = (when {
+  kind == "nested" then "from within that group"
+  kind == "forward" then "which appears later in the pattern"
+  kind == "backward" then "which appears before in the same lookbehind"
+  kind == "disjunctive" then "which is in another alternative"
+  else then "which is in a negative lookaround"
+})
+fn misleading_message(kind) = (when {
+  kind == "surrogatePairWithoutUFlag" then "Unexpected surrogate pair in character class. Use 'u' flag."
+  kind == "surrogatePair" then "Unexpected surrogate pair in character class."
+  kind == "combiningClass" then "Unexpected combined character in character class."
+  kind == "emojiModifier" then "Unexpected modified Emoji in character class."
+  kind == "regionalIndicatorSymbol" then "Unexpected national flag in character class."
+  else then "Unexpected joined character sequence in character class."
+})
 
 in ts_regex rule es-no-empty-character-class {
   when contains(text, "[")

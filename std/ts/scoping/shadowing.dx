@@ -29,10 +29,12 @@ fn scoping_redeclaration_context(n) = {
       value duplicate: any(sites, site => site.offset < n.offset)
       value merge_report: if !typed || !duplicate then false else {
         value kinds: map(sites, site => site.scoping_site_kind)
-        value category: if all(kinds, kind => contains(["class", "interface", "namespace"], kind)) then "class"
-          else if all(kinds, kind => contains(["function", "namespace"], kind)) then "function"
-          else if all(kinds, kind => contains(["enum", "namespace"], kind)) then "enum"
-          else null
+        value category: when {
+          all(kinds, kind => contains(["class", "interface", "namespace"], kind)) then "class"
+          all(kinds, kind => contains(["function", "namespace"], kind)) then "function"
+          all(kinds, kind => contains(["enum", "namespace"], kind)) then "enum"
+          else then null
+        }
         value merge_all: all(kinds, kind => kind == "interface") || all(kinds, kind => kind == "namespace")
         value if merge_all then false else if category != null
           then n.scoping_site_kind == category && any(sites, site => site.offset < n.offset && site.scoping_site_kind == category)
@@ -95,11 +97,13 @@ fn scoping_shadow_initializer_children(n) =
 fn scoping_shadow_initializer(n, outer) = {
   value outer
   walk (current) scoping_shadow_initializer_children(current)
-  map (current) if current is (ts_declarator, ts_parameter) then current.init.node
-    else if current is ts_assignment_pattern then current.right.node
-    else if current is ts_pattern_property && current.value is ts_assignment_pattern then current.value.right.node
-    else if current is ts_variable_declaration && current.parent is (ts_for_in, ts_for_of) then current.parent.right.node
-    else null
+  map (current) when {
+    current is (ts_declarator, ts_parameter) then current.init.node
+    current is ts_assignment_pattern then current.right.node
+    current is ts_pattern_property && current.value is ts_assignment_pattern then current.value.right.node
+    current is ts_variable_declaration && current.parent is (ts_for_in, ts_for_of) then current.parent.right.node
+    else then null
+  }
   filter (init) scoping_within(n, init)
   first
 }
@@ -115,11 +119,12 @@ fn scoping_shadow_callback(n, outer, init) = {
     value result: {
       value scopes
       fold ({ started: false, parent: null }) (state, candidate)
-        if state.parent != null then state
-        else if candidate.id == scope.id then { started: true, parent: null }
-        else if state.started && candidate.owner != scope.owner && scoping_value_scope(candidate)
-          then { started: true, parent: candidate }
-        else state
+        when {
+          state.parent != null then state
+          candidate.id == scope.id then { started: true, parent: null }
+          state.started && candidate.owner != scope.owner && scoping_value_scope(candidate) then { started: true, parent: candidate }
+          else then state
+        }
     }
     value result.parent
   }

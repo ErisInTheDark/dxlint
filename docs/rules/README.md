@@ -11,13 +11,13 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 
 | Rule | What it reports | Types | Fix | Ruleset | Parity |
 | --- | --- | --- | --- | --- | --- |
-| [dx-concat-join](dx-concat-join.md) | Report nested `concat` calls: lists join side by side. |  |  |  |  |
+| [dx-concat-join](dx-concat-join.md) | Report nested `concat` calls: lists join side by side. |  | autofix |  |  |
 | [dx-count-null](dx-count-null.md) | Report `count([] x)`: `count` already counts null as 0 and a single value as 1. |  | autofix |  |  |
-| [dx-files-clause](dx-files-clause.md) | Report a rule's `when` that tests the file's extension with `ends_with(file, ".x")`: a `files "*.x"` clause says the same, and other files are skipped before they are parsed. |  |  |  |  |
+| [dx-files-clause](dx-files-clause.md) | Report a rule's `when` that tests the file's extension with `ends_with(file, ".x")`: a `files "*.x"` clause says the same, and other files are skipped before they are parsed. |  | autofix |  |  |
 | [dx-let-equals](dx-let-equals.md) | Require `=` between a `let`'s name and its value, as `fn` and `option` defaults write it. |  | autofix |  |  |
 | [dx-lines](dx-lines.md) | Report text split into lines by hand (`split(re_replace(x, "\r\n", "\n"), "\n")`): `lines(x)` splits on any line ending. |  | autofix |  |  |
-| [dx-pipeline-calls](dx-pipeline-calls.md) | Report collection calls nested inside each other (`count(filter(`, `map(filter(`, `join(map(`, `any(map(`, `first(filter(`): a pipeline reads top to bottom, and `find` is the first item that passes. |  |  |  |  |
-| [dx-when-arms](dx-when-arms.md) | Report `if ... |  |  |  |  |
+| [dx-pipeline-calls](dx-pipeline-calls.md) | Report collection calls nested inside each other (`count(filter(`, `map(filter(`, `join(map(`, `any(map(`, `first(filter(`): a pipeline reads top to bottom, and `find` is the first item that passes. |  | autofix |  |  |
+| [dx-when-arms](dx-when-arms.md) | Report `if`/`else if` chains of three or more conditions: `when { }` arms, one per line, read as a table. |  | autofix |  |  |
 | [es-accessor-pairs](es-accessor-pairs.md) | Reports properties with a setter but no getter. |  |  |  | 100% |
 | [es-adjacent-overload-signatures](es-adjacent-overload-signatures.md) | Requires overload signatures for the same function or method to be next to each other. |  |  | style | 100% |
 | [es-array-bracket-spacing](es-array-bracket-spacing.md) | Enforces spaces inside array brackets, including destructuring patterns. |  | autofix | formatting |  |

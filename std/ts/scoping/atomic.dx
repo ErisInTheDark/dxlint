@@ -1,11 +1,12 @@
 define {
 
 in ts_node let scoping_atomic_target =
-  if is ts_assignment.left then { owner: parent.node, property: false }
-  else if is ts_parenthesized.expression then parent.scoping_atomic_target
-  else if is (ts_member.object, ts_index.object) && parent.scoping_atomic_target != null
-    then { owner: parent.scoping_atomic_target.owner, property: true }
-  else null
+  when {
+    is ts_assignment.left then { owner: parent.node, property: false }
+    is ts_parenthesized.expression then parent.scoping_atomic_target
+    is (ts_member.object, ts_index.object) && parent.scoping_atomic_target != null then { owner: parent.scoping_atomic_target.owner, property: true }
+    else then null
+  }
 fn scoping_atomic_binding(assignment, reference) = {
   value target: reference.scoping_atomic_target
   value references: scoping_binding_references(reference)

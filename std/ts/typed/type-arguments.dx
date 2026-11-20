@@ -3,9 +3,12 @@ import .ts/assertions
 
 define {
 
-fn type_argument_target(n) = unparenthesised_node(if n is ts_class then n.extends.node
-  else if n is (ts_type_reference, ts_jsx_opening) then n.name.node
-  else if n is ts_tagged_template then n.tag.node else n.callee.node)
+fn type_argument_target(n) = unparenthesised_node(when {
+  n is ts_class then n.extends.node
+  n is (ts_type_reference, ts_jsx_opening) then n.name.node
+  n is ts_tagged_template then n.tag.node
+  else then n.callee.node
+})
 fn type_argument_local(n) = {
   value target: type_argument_target(n)
   value binding: if target is ts_identifier then name_binding(target) else null
@@ -19,15 +22,16 @@ fn type_argument_local(n) = {
   value declarator: find(candidates, owner => owner is ts_declarator && owner.type != null)
   value construct: if declarator != null then first(declarator.type.descendants(ts_call_signature)) else null
   value owner: if binding != null then binding.node.parent else null
-  value if target is (ts_function, ts_arrow, ts_class) then target
-    else if chosen != null then chosen
-    else if construct != null && count(construct.type_parameter.nodes) > 0 then construct
-    else if count(candidates) != 1 then null
-    else if owner is (ts_function, ts_class, ts_interface, ts_type_alias) then owner
-    else if owner is ts_declarator && owner.type == null && owner.parent.kind == "const"
-      && unparenthesised_node(owner.init.node) is (ts_function, ts_arrow, ts_class)
-      then unparenthesised_node(owner.init.node)
-    else null
+  value when {
+    target is (ts_function, ts_arrow, ts_class) then target
+    chosen != null then chosen
+    construct != null && count(construct.type_parameter.nodes) > 0 then construct
+    count(candidates) != 1 then null
+    owner is (ts_function, ts_class, ts_interface, ts_type_alias) then owner
+    owner is ts_declarator && owner.type == null && owner.parent.kind == "const"
+      && unparenthesised_node(owner.init.node) is (ts_function, ts_arrow, ts_class) then unparenthesised_node(owner.init.node)
+    else then null
+  }
 }
 # Names from another module stand for a declaration site: follow imports and
 # re-exports rather than only the local binding.
@@ -177,10 +181,12 @@ fn type_argument_same_carriers(ca, cb) = count(ca) == 1 && count(cb) == 1 && {
 fn type_argument_same_handles(a, b) = {
   value ca: value_constituents(a)
   value cb: value_constituents(b)
-  value if ca == null || cb == null then false
-    else if type_argument_special(ca) || type_argument_special(cb) then ca == cb
-    else if value_same(a, b) == true then true
-    else type_argument_equivalent(a, b, 0)
+  value when {
+    ca == null || cb == null then false
+    type_argument_special(ca) || type_argument_special(cb) then ca == cb
+    value_same(a, b) == true then true
+    else then type_argument_equivalent(a, b, 0)
+  }
 }
 fn type_argument_enum_type(parts) = if parts != null && count(parts) == 1 then {
   value carriers: type_argument_enum_carriers(parts)
@@ -195,12 +201,14 @@ fn type_argument_same_widened(n, argument) = {
   value ca: value_constituents(n)
   value cb: value_widened(argument)
   value raw: value_constituents(argument)
-  value if ca == null || cb == null then false
-    else if type_argument_special(ca) || type_argument_special(cb) then ca == cb
-    else if type_argument_numeric_widened_same(ca, cb) then true
-    else if type_argument_enum_value(raw, type_argument_enum_type(ca)) then true
-    else value_accepts(n, argument, "value", "widened") == true
+  value when {
+    ca == null || cb == null then false
+    type_argument_special(ca) || type_argument_special(cb) then ca == cb
+    type_argument_numeric_widened_same(ca, cb) then true
+    type_argument_enum_value(raw, type_argument_enum_type(ca)) then true
+    else then value_accepts(n, argument, "value", "widened") == true
       && value_accepts(argument, n, "widened", "value") == true
+  }
 }
 fn type_argument_same(n, other, widened) = if widened then {
   value source: value_union(n, [])
@@ -250,13 +258,15 @@ fn type_argument_mentions(n, parameter, formal) = {
   value text: if annotation != null then site_text(n, annotation).text else null
   value text != null && contains(split({ value text; re_replace /[^A-Za-z0-9_$]+/ ' ' }, " "), formal.name)
 }
-fn type_argument_parameter_sites(n, site, signature) = if signature != null then
-    map(signature.parameters ?? [], parameter => parameter.site)
-  else if site == null then []
-  else if site.kind == "ts_class" then {
+fn type_argument_parameter_sites(n, site, signature) = when {
+  signature != null then map(signature.parameters ?? [], parameter => parameter.site)
+  site == null then []
+  site.kind == "ts_class" then {
     value constructor: find(site_field(n, site, "member") ?? [], member => member.name == "constructor")
     value if constructor != null then site_field(n, constructor, "parameter") ?? [] else []
-  } else site_field(n, site, "parameter") ?? []
+  }
+  else then site_field(n, site, "parameter") ?? []
+}
 # Only a lone type argument can go: TypeScript wants every one without a
 # default once any is written.
 fn type_argument_inferred(n, site, signature, formal) = count(n.parent.type_argument.nodes) == 1 && {
@@ -288,11 +298,13 @@ fn type_argument_redundancy(n) = {
   value defaults: if formal != null then site_field(owner, formal, "default") else null
   value default_site: if defaults != null && count(defaults) == 1 then first(defaults) else null
   value default: if default_site != null then declaration_value(owner, default_site) else null
-  value if last(arguments) != n then null
-    else if default != null && type_argument_same(n, default, false) && !type_argument_infers(n, site, signature, formal)
+  value when {
+    last(arguments) != n then null
+    default != null && type_argument_same(n, default, false) && !type_argument_infers(n, site, signature, formal)
       && (!type_argument_unresolved(n) || type_argument_written_same(n, default_site)) then "default"
-    else if formal != null && type_argument_inferred(n, site, signature, formal) then "inferred"
-    else null
+    formal != null && type_argument_inferred(n, site, signature, formal) then "inferred"
+    else then null
+  }
 }
 fn reduce_type_argument_fresh(initializer, annotation) = {
   value bare: unparenthesised_node(initializer)

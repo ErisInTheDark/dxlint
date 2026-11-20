@@ -60,49 +60,59 @@ fn readonly_parameter_deferred_branches(source) = if source is ts_conditional_ty
   value if body.kind != "ts_conditional_type" then []
     else map(flat_map(["consequent", "alternate"], field => site_field(source, body, field) ?? []), site => declaration_value(source, site))
 }
-fn readonly_parameter_step(entry, settings) = if entry.kind == "source" then {
-  value arms: value_parts(entry.source)
-  value deferred: if arms == null && entry.root then readonly_parameter_deferred_branches(entry.source) else []
-  value skipped: entry.root && count(arms) > 0 && all(arms, arm => readonly_parameter_branded(arm))
-  value {
-    answer: if arms == null && count(deferred) == 0 then null else true,
-    children: if count(deferred) > 0 then map(deferred, branch => {kind: "source", source: branch, root: false})
-      else if skipped then [] else map(arms ?? [], arm => {kind: "arm", arm: arm}),
+fn readonly_parameter_step(entry, settings) = when {
+  entry.kind == "source" then {
+    value arms: value_parts(entry.source)
+    value deferred: if arms == null && entry.root then readonly_parameter_deferred_branches(entry.source) else []
+    value skipped: entry.root && count(arms) > 0 && all(arms, arm => readonly_parameter_branded(arm))
+    value {
+      answer: if arms == null && count(deferred) == 0 then null else true,
+      children: if count(deferred) > 0 then map(deferred, branch => {kind: "source", source: branch, root: false})
+        else if skipped then [] else map(arms ?? [], arm => {kind: "arm", arm: arm}),
+    }
   }
-} else if entry.kind == "edge" then {
-  value edge: entry.edge
-  value writable: edge.member != null && !any(edge.member.sources, source => contains(source.flags, "readonly")
-    || contains(source.flags, "private") || settings.methods && contains(source.flags, "method"))
-  value {answer: !writable, children: if writable then [] else [{kind: "source", source: edge.handle, root: false}]}
-} else if entry.kind == "part" then {
-  value part: entry.part
-  value branch: if readonly_parameter_marker(part) then {answer: true, children: []}
-    else if contains(part.traits, "error") then {answer: null, children: []}
-    else if readonly_parameter_array(part) then
-      if part.carrier.description.name == "Array" then {answer: false, children: []}
-      else readonly_parameter_children(part.handle, false, map(part.carrier.arguments, (argument, index) => index), false)
-    else if part.product != null then
-      if part.product.readonly then readonly_parameter_children(part.handle, true, [], true)
-      else {answer: false, children: []}
-    else readonly_parameter_children(part.handle, true, [], false)
-  value {answer: if branch.answer == false then false else if readonly_parameter_uncertain(part) then null else branch.answer,
-    children: branch.children}
-} else {
-  value arm: entry.arm
-  value allowed: !any(arm.parts, part => contains(part.traits, "error"))
-    && any(arm.parts, part => readonly_parameter_allowed(part, settings))
-  value branch: if allowed then {answer: true, children: []}
-    else if any(arm.parts, part => contains(part.traits, "error")) then {answer: null, children: []}
-    else if any(arm.parts, part => part.carrier.description.kind == "parameter")
-        && !any(arm.parts, part => readonly_parameter_marker(part))
-      || all(arm.parts, part => readonly_parameter_scalar(part)) then {answer: true, children: []}
-    else if any(arm.parts, part => readonly_parameter_indexer_mutable(part)) then {answer: false, children: []}
-    else if any(arm.parts, part => readonly_parameter_array(part) || part.product != null) then
-      {answer: true, children: map(arm.parts, part => {kind: "part", part: part})}
-    else readonly_parameter_children(arm.handle, true, [], false)
-  value {answer: if allowed then true else if branch.answer == false then false
-      else if any(arm.parts, part => readonly_parameter_uncertain(part)) then null else branch.answer,
-    children: branch.children}
+  entry.kind == "edge" then {
+    value edge: entry.edge
+    value writable: edge.member != null && !any(edge.member.sources, source => contains(source.flags, "readonly")
+      || contains(source.flags, "private") || settings.methods && contains(source.flags, "method"))
+    value {answer: !writable, children: if writable then [] else [{kind: "source", source: edge.handle, root: false}]}
+  }
+  entry.kind == "part" then {
+    value part: entry.part
+    value branch: when {
+      readonly_parameter_marker(part) then {answer: true, children: []}
+      contains(part.traits, "error") then {answer: null, children: []}
+      readonly_parameter_array(part) then (if part.carrier.description.name == "Array" then {answer: false, children: []}
+        else readonly_parameter_children(part.handle, false, map(part.carrier.arguments, (argument, index) => index), false))
+      part.product != null then (if part.product.readonly then readonly_parameter_children(part.handle, true, [], true)
+        else {answer: false, children: []})
+      else then readonly_parameter_children(part.handle, true, [], false)
+    }
+    value {answer: if branch.answer == false then false else if readonly_parameter_uncertain(part) then null else branch.answer,
+      children: branch.children}
+  }
+  else then {
+    value arm: entry.arm
+    value allowed: !any(arm.parts, part => contains(part.traits, "error"))
+      && any(arm.parts, part => readonly_parameter_allowed(part, settings))
+    value branch: when {
+      allowed then {answer: true, children: []}
+      any(arm.parts, part => contains(part.traits, "error")) then {answer: null, children: []}
+      any(arm.parts, part => part.carrier.description.kind == "parameter")
+          && !any(arm.parts, part => readonly_parameter_marker(part))
+        || all(arm.parts, part => readonly_parameter_scalar(part)) then {answer: true, children: []}
+      any(arm.parts, part => readonly_parameter_indexer_mutable(part)) then {answer: false, children: []}
+      any(arm.parts, part => readonly_parameter_array(part) || part.product != null) then {answer: true, children: map(arm.parts, part => {kind: "part", part: part})}
+      else then readonly_parameter_children(arm.handle, true, [], false)
+    }
+    value {answer: when {
+      allowed then true
+      branch.answer == false then false
+      any(arm.parts, part => readonly_parameter_uncertain(part)) then null
+      else then branch.answer
+    },
+      children: branch.children}
+  }
 }
 fn readonly_parameter_has_mutable(source, methods, allow) = {
   value settings: {node: source, methods: methods, allow: allow,

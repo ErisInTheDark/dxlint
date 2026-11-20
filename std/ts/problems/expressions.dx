@@ -26,7 +26,13 @@ in ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test
 }
 in ts_assignment rule es-no-cond-assign:always {
   default option mode "except-parens" | "always" = "except-parens"
-  let where = if conditional_ancestor is ts_if then "an 'if' statement" else if conditional_ancestor is ts_while then "a 'while' statement" else if conditional_ancestor is ts_do_while then "a 'do...while' statement" else if conditional_ancestor is ts_for then "a 'for' statement" else "ConditionalExpression"
+  let where = when {
+    conditional_ancestor is ts_if then "an 'if' statement"
+    conditional_ancestor is ts_while then "a 'while' statement"
+    conditional_ancestor is ts_do_while then "a 'do...while' statement"
+    conditional_ancestor is ts_for then "a 'for' statement"
+    else then "ConditionalExpression"
+  }
   when mode == "always" && conditional_ancestor != null
   warn "Unexpected assignment within {where}."
 }
@@ -79,25 +85,26 @@ in ts_parenthesized let is_global_undefined = expression.is_global_undefined == 
 fn problem_self_assignment_pairs(a, b) = {
   value left: unparenthesised_node(a)
   value right: unparenthesised_node(b)
-  value if left == null || right == null then []
-    else if left is (ts_array, ts_array_pattern) && right is ts_array then {
+  value when {
+    left == null || right == null then []
+    left is (ts_array, ts_array_pattern) && right is ts_array then {
       value items: right.element.nodes
       value last: find(items, item => item is ts_spread).index ?? (count(items) - 1)
       value left.element.nodes
       zip items (target, value) { left: target, right: value }
       take_while (pair, i) i <= last && !(pair.left is (ts_spread, ts_rest) && i < count(items) - 1)
     }
-    else if left is (ts_spread, ts_rest) && right is ts_spread then [{left: left.argument.node, right: right.argument.node}]
-    else if left is (ts_object, ts_object_pattern) && right is ts_object then {
+    left is (ts_spread, ts_rest) && right is ts_spread then [{left: left.argument.node, right: right.argument.node}]
+    left is (ts_object, ts_object_pattern) && right is ts_object then {
       value spread: find_last(right.property.nodes, property => property is ts_spread)
       value items: { value right.property.nodes; slice (if spread == null then 0 else spread.index + 1) }
       value left.property.nodes
       flat_map (target) map(items, value => {left: target, right: value})
     }
-    else if left is (ts_property, ts_pattern_property) && right is ts_property && (right.kind == null || right.kind == "init")
-      && left.static_name != null && left.static_name == right.static_name then
-        [{left: left.value.node ?? left.key.node, right: right.value.node ?? right.key.node}]
-    else []
+    left is (ts_property, ts_pattern_property) && right is ts_property && (right.kind == null || right.kind == "init")
+      && left.static_name != null && left.static_name == right.static_name then [{left: left.value.node ?? left.key.node, right: right.value.node ?? right.key.node}]
+    else then []
+  }
 }
 fn problem_self_assignments(a, b) = {
   value {left: a, right: b, path: ""}
@@ -132,11 +139,13 @@ in ts_binary, ts_logical rule es-no-constant-binary-expression {
   let c = constant_comparison
   when c != null || constant_relation_checked && constant_relation
   report at if c != null then c.node else node
-  warn if c == null then "Unexpected constant relational comparison. Both sides of the `{operator}` are literal values."
-    else if c.kind == "constantShortCircuit" then "Unexpected constant {c.detail} on the left-hand side of a `{operator}` expression."
-    else if c.kind == "constantBinaryOperand" then "Unexpected constant binary expression. Compares constantly with the {c.detail}-hand side of the `{operator}`."
-    else if c.kind == "alwaysNew" then "Unexpected comparison to newly constructed object. These two values can never be equal."
-    else "Unexpected comparison of two newly constructed objects. These two values can never be equal."
+  warn when {
+    c == null then "Unexpected constant relational comparison. Both sides of the `{operator}` are literal values."
+    c.kind == "constantShortCircuit" then "Unexpected constant {c.detail} on the left-hand side of a `{operator}` expression."
+    c.kind == "constantBinaryOperand" then "Unexpected constant binary expression. Compares constantly with the {c.detail}-hand side of the `{operator}`."
+    c.kind == "alwaysNew" then "Unexpected comparison to newly constructed object. These two values can never be equal."
+    else then "Unexpected comparison of two newly constructed objects. These two values can never be equal."
+  }
 }
 
 # `!a in b`: the `!` applies to `a` alone.

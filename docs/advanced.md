@@ -928,15 +928,15 @@ std follows these, and a project's `.dx` reads best when it does too.
 - **Break long expressions at operators.** A line may end in an operator or start with one (`&&`, `||`, `??`, a comparison, `+`, `-`, `*`, `%`), and a `fix at <span>` may put its `as` on the next line. `when { }` reads better than an `if` chain of three or more branches, and `match x { }` than arms comparing `x` with values.
 - **Generated code.** Text a fix or transform writes is easiest to read as a `"""` string when it spans lines; keep `{{`/`}}` escapes for one-liners.
 
-The `dx-*` rules point these out in every project ([imports](#imports-and-macros)):
+The `dx-*` rules point these out in every project ([imports](#imports-and-macros)), and each one fixes, so `dxlint --fix` rewrites a project's `.dx`. A fix leaves alone a shape it can't rewrite safely (a comment inside a condition, a lambda with several parameters...), which stays reported:
 
 | rule | finds | fix |
 | --- | --- | --- |
 | `dx-let-equals` | `let name value` without `=` | adds `= ` |
-| `dx-pipeline-calls` | `join(map(`, `any(map(`, `count(filter(`, `map(filter(`, `first(filter(` | |
-| `dx-concat-join` | `concat(concat(` | |
-| `dx-when-arms` | three or more conditions in one `if ... else if` chain | |
-| `dx-files-clause` | a rule's `when` testing `ends_with(file, ".x")` | |
+| `dx-pipeline-calls` | `join(map(`, `any(map(`, `count(filter(`, `map(filter(`, `first(filter(` | a pipeline; `find(xs, f)`, `any(xs, f)` |
+| `dx-concat-join` | `concat(concat(` | `([] a b c)` |
+| `dx-when-arms` | three or more conditions in one `if ... else if` chain | `when { }` arms, one per line |
+| `dx-files-clause` | a rule's `when` testing `ends_with(file, ".x")` | `files "*.x"` |
 | `dx-lines` | `split(re_replace(x, "\r\n", "\n"), "\n")` | `lines(x)` |
 | `dx-count-null` | `count([] x)` | `count(x)` |
 

@@ -86,12 +86,12 @@ fn ts_await_warning_site(n) = function_head_site(n)
 fn ts_await_function_name(n) = {
   value name: n.function_name ?? "async function"
   value holder: outer_parenthesised_node(n).parent.node
-  value if !n.ts_usage_typed then name
-    else if n.name == null && holder is ts_declarator && holder.name is ts_identifier
-      then name " '" holder.name.text "'"
-    else if n is ts_method && n.key is ts_string && js_string(n.key.text) == ""
-      then re_replace(name, / ''$/, "")
-    else name
+  value when {
+    !n.ts_usage_typed then name
+    n.name == null && holder is ts_declarator && holder.name is ts_identifier then name " '" holder.name.text "'"
+    n is ts_method && n.key is ts_string && js_string(n.key.text) == "" then re_replace(name, / ''$/, "")
+    else then name
+  }
 }
 
 fn ts_awaitable_result(n) = n != null
@@ -104,15 +104,18 @@ fn ts_await_nonthenable_element(handle) = {
 }
 fn ts_await_iterable_elements(part, n) = {
   value shape: ts_value_array_part(part, n)
-  value if shape.tuple then value_children(part.handle, true, [])
-    else if shape.array then value_children(part.handle, false, [0])
-    else if part.carrier == null then [] else {
+  value when {
+    shape.tuple then value_children(part.handle, true, [])
+    shape.array then value_children(part.handle, false, [0])
+    part.carrier == null then []
+    else then {
       value ancestry: ts_value_ancestry(part)
       value bases: filter(ancestry.parts, base => base.carrier.description.kind == "named"
         && contains(["Iterable", "IterableIterator", "Generator", "Set", "ReadonlySet"], base.carrier.description.name)
         && ts_value_builtin_part(base, n, [base.carrier.description.name]) == true)
       value flat_map(bases, base => value_children(base.handle, false, [0]) ?? [])
     }
+  }
 }
 fn ts_await_nonawaitable_iterable(n) = {
   value arms: value_parts(n)

@@ -5,11 +5,13 @@ fn scoping_loop_immediate(function) = function is (ts_function, ts_arrow)
   && scoping_receiver_immediate(function) != null
   && count(function.name.references) == 0
 in ts_node let scoping_loop_context =
-  if parent is (ts_while, ts_do_while) then parent.node
-  else if parent is ts_for then if is ts_for.init then parent.scoping_loop_context else parent.node
-  else if parent is (ts_for_in, ts_for_of) then if is (ts_for_in.right, ts_for_of.right) then parent.scoping_loop_context else parent.node
-  else if parent is ts_function_like && !scoping_loop_immediate(parent.node) then null
-  else parent.scoping_loop_context
+  when {
+    parent is (ts_while, ts_do_while) then parent.node
+    parent is ts_for then (if is ts_for.init then parent.scoping_loop_context else parent.node)
+    parent is (ts_for_in, ts_for_of) then (if is (ts_for_in.right, ts_for_of.right) then parent.scoping_loop_context else parent.node)
+    parent is ts_function_like && !scoping_loop_immediate(parent.node) then null
+    else then parent.scoping_loop_context
+  }
 fn scoping_loop_unsafe(function, loop, reference) = {
   value declaration: reference.declaration.node
   value kind: reference.reference_kind

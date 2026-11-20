@@ -29,17 +29,19 @@ in ts_non_null.expression rule es-no-non-null-asserted-optional-chain:paren {
 # Each optional chain whose `undefined` the node would trip on, at the chain.
 fn problem_optional_pattern(n) = unparenthesised_node(n) is (ts_array, ts_array_pattern, ts_object, ts_object_pattern)
 fn problem_optional_operand(n) =
-  if n is ts_assignment && n.operator == "=" && problem_optional_pattern(n.left.node)
-    || n is ts_assignment_pattern && problem_optional_pattern(n.left.node) then n.right.node
-  else if n is (ts_declarator, ts_parameter) && problem_optional_pattern(n.name.node) then n.init.node
-  else if n is ts_class then n.extends.node
-  else if n is ts_call && n.optional == null || n is ts_new then n.callee.node
-  else if n is (ts_member, ts_index) && n.optional == null then n.object.node
-  else if n is ts_tagged_template then n.tag.node
-  else if n is ts_for_of || n is ts_binary && contains(["in", "instanceof"], n.operator) then n.right.node
-  else if n is ts_spread && n.parent not ts_object || n is ts_yield && n.operator == "*" then n.argument.node
-  else if n is ts_with then n.object.node
-  else null
+  when {
+    n is ts_assignment && n.operator == "=" && problem_optional_pattern(n.left.node)
+      || n is ts_assignment_pattern && problem_optional_pattern(n.left.node) then n.right.node
+    n is (ts_declarator, ts_parameter) && problem_optional_pattern(n.name.node) then n.init.node
+    n is ts_class then n.extends.node
+    n is ts_call && n.optional == null || n is ts_new then n.callee.node
+    n is (ts_member, ts_index) && n.optional == null then n.object.node
+    n is ts_tagged_template then n.tag.node
+    n is ts_for_of || n is ts_binary && contains(["in", "instanceof"], n.operator) then n.right.node
+    n is ts_spread && n.parent not ts_object || n is ts_yield && n.operator == "*" then n.argument.node
+    n is ts_with then n.object.node
+    else then null
+  }
 fn problem_optional_root(n) = {
   value n
   walk (current) if current is (ts_member.object, ts_index.object, ts_call.callee, ts_non_null.expression)

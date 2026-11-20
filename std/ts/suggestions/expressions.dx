@@ -111,56 +111,61 @@ fn suggestion_implicit_coercion(source, n) = {
   value argument: unparenthesised_node(n.argument.node)
   value left: unparenthesised_node(n.left.node)
   value right: unparenthesised_node(n.right.node)
-  value if n is ts_unary then when {
-    contains(["!", "-"], n.operator) && argument is ts_unary && "{argument.operator}" == "{n.operator}" then {
-      value inner: argument.argument.node
-      value if n.operator == "!" then {kind: "boolean", operator: "!!", recommendation: "Boolean(" suggestion_coercion_operand(inner) ")"}
-        else if !suggestion_coercion_numeric(inner) then {kind: "number", operator: "- -", recommendation: "Number(" suggestion_coercion_operand(inner) ")"}
+  value when {
+    n is ts_unary then when {
+      contains(["!", "-"], n.operator) && argument is ts_unary && "{argument.operator}" == "{n.operator}" then {
+        value inner: argument.argument.node
+        value if n.operator == "!" then {kind: "boolean", operator: "!!", recommendation: "Boolean(" suggestion_coercion_operand(inner) ")"}
+          else if !suggestion_coercion_numeric(inner) then {kind: "number", operator: "- -", recommendation: "Number(" suggestion_coercion_operand(inner) ")"}
+          else null
+      }
+      n.operator == "+" && !suggestion_coercion_numeric(argument) then {
+        kind: "number", operator: "+", recommendation: "Number(" suggestion_coercion_operand(argument) ")"
+      }
+      n.operator == "~" && argument is ts_call then {
+        value raw_callee: argument.callee.node
+        value callee: unparenthesised_node(raw_callee)
+        value optional: argument.optional == "?." || raw_callee not ts_parenthesized && callee.optional == "?."
+        value if contains(["indexOf", "lastIndexOf"], callee.static_name) then {
+          kind: "boolean", operator: "~", recommendation: argument.text (if optional then " >= 0" else " !== -1")
+        } else null
+      }
+      else then null
+    }
+    n is (ts_binary, ts_assignment) then when {
+      n.operator == "*" then {
+        value fraction: suggestion_coercion_one(right) && n is ts_binary.left && n.parent.operator == "/"
+        value operand: find([right, left], item => item not ts_binary && !suggestion_coercion_numeric(item))
+        value if !fraction && (suggestion_coercion_one(left) || suggestion_coercion_one(right)) && operand != null
+          then {kind: "number", operator: "*", recommendation: "Number(" suggestion_coercion_operand(operand) ")"}
+          else null
+      }
+      n.operator == "-" && right is ts_number && js_number(right.literal_value) == 0 && !suggestion_coercion_numeric(left) then {
+        kind: "number", operator: "-", recommendation: "Number(" suggestion_coercion_operand(left) ")"
+      }
+      n.operator == "+" && (suggestion_coercion_empty(left) && !suggestion_coercion_string(right)
+        || suggestion_coercion_empty(right) && !suggestion_coercion_string(left)) then {
+        value operand: if suggestion_coercion_empty(left) then right else left
+        value {kind: "string", operator: "+", recommendation: "String(" suggestion_coercion_operand(operand) ")"}
+      }
+      n.operator == "+=" && suggestion_coercion_empty(right) then {
+        kind: "string", operator: "+", recommendation: left.text " = String(" left.text ")"
+      }
+      else then null
+    }
+    n is ts_template && n.parent not ts_tagged_template && count(n.expression) == 1 then {
+      value expression: first(n.expression.nodes)
+      value prefix: trim_end(byte_slice(source, n.offset + 1, expression.offset))
+      value suffix: trim_start(byte_slice(source, expression.end_offset, n.end_offset - 1))
+      value head: js_string_parts("`" slice(prefix, 0, -2) "`")
+      value tail: js_string_parts("`" slice(suffix, 1) "`")
+      value if !suggestion_coercion_string(expression) && ends_with(prefix, "${{") && starts_with(suffix, "}}")
+        && head != null && tail != null && head.text == "" && tail.text == ""
+        then {kind: "template", operator: "", recommendation: "String(" suggestion_coercion_operand(expression) ")"}
         else null
     }
-    n.operator == "+" && !suggestion_coercion_numeric(argument) then {
-      kind: "number", operator: "+", recommendation: "Number(" suggestion_coercion_operand(argument) ")"
-    }
-    n.operator == "~" && argument is ts_call then {
-      value raw_callee: argument.callee.node
-      value callee: unparenthesised_node(raw_callee)
-      value optional: argument.optional == "?." || raw_callee not ts_parenthesized && callee.optional == "?."
-      value if contains(["indexOf", "lastIndexOf"], callee.static_name) then {
-        kind: "boolean", operator: "~", recommendation: argument.text (if optional then " >= 0" else " !== -1")
-      } else null
-    }
     else then null
-  } else if n is (ts_binary, ts_assignment) then when {
-    n.operator == "*" then {
-      value fraction: suggestion_coercion_one(right) && n is ts_binary.left && n.parent.operator == "/"
-      value operand: find([right, left], item => item not ts_binary && !suggestion_coercion_numeric(item))
-      value if !fraction && (suggestion_coercion_one(left) || suggestion_coercion_one(right)) && operand != null
-        then {kind: "number", operator: "*", recommendation: "Number(" suggestion_coercion_operand(operand) ")"}
-        else null
-    }
-    n.operator == "-" && right is ts_number && js_number(right.literal_value) == 0 && !suggestion_coercion_numeric(left) then {
-      kind: "number", operator: "-", recommendation: "Number(" suggestion_coercion_operand(left) ")"
-    }
-    n.operator == "+" && (suggestion_coercion_empty(left) && !suggestion_coercion_string(right)
-      || suggestion_coercion_empty(right) && !suggestion_coercion_string(left)) then {
-      value operand: if suggestion_coercion_empty(left) then right else left
-      value {kind: "string", operator: "+", recommendation: "String(" suggestion_coercion_operand(operand) ")"}
-    }
-    n.operator == "+=" && suggestion_coercion_empty(right) then {
-      kind: "string", operator: "+", recommendation: left.text " = String(" left.text ")"
-    }
-    else then null
-  } else if n is ts_template && n.parent not ts_tagged_template && count(n.expression) == 1 then {
-    value expression: first(n.expression.nodes)
-    value prefix: trim_end(byte_slice(source, n.offset + 1, expression.offset))
-    value suffix: trim_start(byte_slice(source, expression.end_offset, n.end_offset - 1))
-    value head: js_string_parts("`" slice(prefix, 0, -2) "`")
-    value tail: js_string_parts("`" slice(suffix, 1) "`")
-    value if !suggestion_coercion_string(expression) && ends_with(prefix, "${{") && starts_with(suffix, "}}")
-      && head != null && tail != null && head.text == "" && tail.text == ""
-      then {kind: "template", operator: "", recommendation: "String(" suggestion_coercion_operand(expression) ")"}
-      else null
-  } else null
+  }
 }
 
 in ts_unary, ts_binary, ts_assignment, ts_template rule es-no-implicit-coercion {

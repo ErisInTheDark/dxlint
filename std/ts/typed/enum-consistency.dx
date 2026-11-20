@@ -20,10 +20,13 @@ fn enum_consistency_group(n) = {
 }
 fn enum_consistency_kind(member) = {
   value init: member.init.node
-  value if init == null then "number"
-    else if init is (ts_string, ts_template) then "string"
-    else if init is (ts_boolean, ts_null, ts_regex, ts_bigint) then null
-    else if init always string then "string" else "number"
+  value when {
+    init == null then "number"
+    init is (ts_string, ts_template) then "string"
+    init is (ts_boolean, ts_null, ts_regex, ts_bigint) then null
+    init always string then "string"
+    else then "number"
+  }
 }
 fn enum_consistency_import(n) = {
   value root: enum_consistency_root(n)

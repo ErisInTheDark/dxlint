@@ -74,13 +74,15 @@ fn regexp_backreference_problem(nodes, reference, group) = {
     first
   }
   value backward: look != null && (starts_with(look.text, "(?<=") || starts_with(look.text, "(?<!"))
-  value if any(reference_path, parent => parent.id == group.id) then "nested"
-    else if last(cut).kind == "regexp_alternative" then "disjunctive"
-    else if !backward && reference.end <= group.start then "forward"
-    else if backward && group.end <= reference.start then "backward"
-    else if any(cut, parent => parent.kind == "regexp_group"
+  value when {
+    any(reference_path, parent => parent.id == group.id) then "nested"
+    last(cut).kind == "regexp_alternative" then "disjunctive"
+    !backward && reference.end <= group.start then "forward"
+    backward && group.end <= reference.start then "backward"
+    any(cut, parent => parent.kind == "regexp_group"
       && (starts_with(parent.text, "(?!") || starts_with(parent.text, "(?<!"))) then "intoNegativeLookaround"
-    else null
+    else then null
+  }
 }
 fn regexp_backreferences(nodes, input) = {
   value references: filter(nodes, entry => entry.kind == "regexp_escape"

@@ -108,9 +108,12 @@ fn return_value_finding(n) = {
   value async_target: asynchronous && owner.return_type != null && owner.return_type.node could thenable
   value target_handle: if promise && owner.return_type == null && expected.present == true
     then value_expected_handle(source) else null
-  value target_awaited_handle: if !promise && !async_target || receiver == null then null
-    else if owner.return_type != null then ts_awaited_value(owner.return_type.node, owner.return_type.node)
-    else if target_handle != null then ts_awaited_value(target_handle, target_handle) else null
+  value target_awaited_handle: when {
+    !promise && !async_target || receiver == null then null
+    owner.return_type != null then ts_awaited_value(owner.return_type.node, owner.return_type.node)
+    target_handle != null then ts_awaited_value(target_handle, target_handle)
+    else then null
+  }
   value target_awaited: if target_awaited_handle != null then value_constituents(target_awaited_handle) else null
   value mode: when {
     ts_value_category(sender) != null then "value"
@@ -125,13 +128,15 @@ fn return_value_finding(n) = {
       || owner.return_type != null && ts_value_trait(target_awaited, "any"))
     || mode == "array" && assignment_array(receiver, source)
       && (ts_value_trait(target_element, "unknown") || owner.return_type != null && ts_value_trait(target_element, "any"))
-  value if !known || sender == null || allowed || source == null
-    || async_target && target_awaited == null
-    || promise && (awaited == null || receiver != null && target_awaited == null)
-    || mode == "promise" && !asynchronous then null
-    else if mode != "generic" then assignment_finding(n, mode, sender, receiver, assignment_this_any(source, n))
-    else if !assignment_empty_map(source) && assignment_unsafe(sender, receiver, source)
-      then assignment_finding(n, mode, sender, receiver, false) else null
+  value when {
+    !known || sender == null || allowed || source == null
+      || async_target && target_awaited == null
+      || promise && (awaited == null || receiver != null && target_awaited == null)
+      || mode == "promise" && !asynchronous then null
+    mode != "generic" then assignment_finding(n, mode, sender, receiver, assignment_this_any(source, n))
+    !assignment_empty_map(source) && assignment_unsafe(sender, receiver, source) then assignment_finding(n, mode, sender, receiver, false)
+    else then null
+  }
 }
 in ts_call, ts_new, ts_tagged_template { let argument_value_transfers = argument_value_findings(node) }
 in ts_node { let return_value_transfer = return_value_finding(node) }

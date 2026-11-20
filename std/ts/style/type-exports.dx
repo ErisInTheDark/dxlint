@@ -30,26 +30,31 @@ in ts_export {
   let export_star = operator == "*" && export_module != null && all(export_module, item => item.classes.value == false)
 }
 fn export_specifier_text(item) = if item.export_alias != null then item.local.text " as " item.export_alias.text else item.local.text
-fn export_policy_text(source, n, inline) = if n.operator == "*" then {
-  value edits: [{ start: n.operator.offset, end: n.operator.offset, text: "type " }]
-  value expression_fix_edits(n.text, n.offset, edits)
-} else if count(n.export_values) == 0 then {
-  value removals: map(n.export_inline, item => import_remove_type(source, item))
-  value edits: [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] removals
-  value expression_fix_edits(n.text, n.offset, edits)
-} else if inline then {
-  value edits: map(n.export_types, item => { start: item.offset, end: item.offset, text: "type " })
-  value expression_fix_edits(n.text, n.offset, edits)
-} else {
-  value open: { value overlapping(ts_open_brace, n.first_token.end, n.end_offset); first }
-  value close: open.paired_token
-  value types: { value n.export_types n.export_inline; map (item) export_specifier_text(item); join ", " }
-  value values: { value n.export_values; map (item) export_specifier_text(item); join ", " }
-  value edits: [{ start: open.end_offset, end: close.start, text: " " values " " }]
-  value body: expression_fix_edits(n.text, n.offset, edits)
-  value source_suffix: if n.from != null then " from '" n.from.literal_value.value "'" else ""
-  value newline: if contains(source, "\r\n") then "\r\n" else "\n"
-  value "export type {{ " types " }}" source_suffix ";" newline body
+fn export_policy_text(source, n, inline) = when {
+  n.operator == "*" then {
+    value edits: [{ start: n.operator.offset, end: n.operator.offset, text: "type " }]
+    value expression_fix_edits(n.text, n.offset, edits)
+  }
+  count(n.export_values) == 0 then {
+    value removals: map(n.export_inline, item => import_remove_type(source, item))
+    value edits: [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] removals
+    value expression_fix_edits(n.text, n.offset, edits)
+  }
+  inline then {
+    value edits: map(n.export_types, item => { start: item.offset, end: item.offset, text: "type " })
+    value expression_fix_edits(n.text, n.offset, edits)
+  }
+  else then {
+    value open: { value overlapping(ts_open_brace, n.first_token.end, n.end_offset); first }
+    value close: open.paired_token
+    value types: { value n.export_types n.export_inline; map (item) export_specifier_text(item); join ", " }
+    value values: { value n.export_values; map (item) export_specifier_text(item); join ", " }
+    value edits: [{ start: open.end_offset, end: close.start, text: " " values " " }]
+    value body: expression_fix_edits(n.text, n.offset, edits)
+    value source_suffix: if n.from != null then " from '" n.from.literal_value.value "'" else ""
+    value newline: if contains(source, "\r\n") then "\r\n" else "\n"
+    value "export type {{ " types " }}" source_suffix ";" newline body
+  }
 }
 in ts_export rule es-consistent-type-exports {
   option fixMixedExportsWithInlineTypeSpecifier boolean = false "Use inline type specifiers in mixed exports."

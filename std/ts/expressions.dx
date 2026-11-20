@@ -40,12 +40,14 @@ fn boolean_cast_operand(n, negation) = {
 fn boolean_cast_empty_target(n) = { value n; walk (current) if current.parent is ts_parenthesized then current.parent.node else null; last }
 fn boolean_cast_fix(source, n, info) =
   if !info.negation && count(n.argument.node) == 0 then
-    if boolean_cast_empty_target(n).parent is ts_unary && boolean_cast_empty_target(n).parent.operator == "!" then
-      if { value boolean_cast_empty_target(n).parent.node; expression_fix_clean } then {
-        target: boolean_cast_empty_target(n).parent.node,
-        text: { value boolean_cast_empty_target(n).parent.node; expression_fix_edges "true" }
-      } else null
-    else if expression_fix_clean(n) then { target: n, text: expression_fix_edges(n, "false") } else null
+    when {
+      boolean_cast_empty_target(n).parent is ts_unary && boolean_cast_empty_target(n).parent.operator == "!" then (if { value boolean_cast_empty_target(n).parent.node; expression_fix_clean } then {
+          target: boolean_cast_empty_target(n).parent.node,
+          text: { value boolean_cast_empty_target(n).parent.node; expression_fix_edges "true" }
+        } else null)
+      expression_fix_clean(n) then { target: n, text: expression_fix_edges(n, "false") }
+      else then null
+    }
   else if !expression_fix_clean(n) || !info.negation && (count(n.argument.node) != 1 || first(n.argument.nodes) is ts_spread) then null
   else {
     value operand: boolean_cast_operand(n, info.negation)
@@ -143,12 +145,17 @@ fn logical_nullish_comparison(n, op) = if n is ts_binary && "{n.operator}" == "{
   value logical_nullish_reference(reference_2, value_3)
 } else null
 fn logical_nullish_pair(a, b) = if a != null && b != null && a.undefined != b.undefined && logical_same_reference(a.reference, b.reference) then a else null
-fn logical_boolean_existence(n, negated) = if logical_reference(n) then { reference: n, operator: if negated then "||" else "&&" } else if n is ts_unary && n.operator == "!" && { value n.argument.node; unparenthesised_node; logical_reference } then { reference: unparenthesised_node(n.argument.node), operator: "&&" } else if n is ts_call && n.global_callee == "Boolean" && count(n.argument.node) == 1 && {
-  value n.argument.node
-  first
-  unparenthesised_node
-  logical_reference
-} then { reference: { value n.argument.node; first; unparenthesised_node }, operator: if negated then "||" else "&&" } else null
+fn logical_boolean_existence(n, negated) = when {
+  logical_reference(n) then { reference: n, operator: if negated then "||" else "&&" }
+  n is ts_unary && n.operator == "!" && { value n.argument.node; unparenthesised_node; logical_reference } then { reference: unparenthesised_node(n.argument.node), operator: "&&" }
+  n is ts_call && n.global_callee == "Boolean" && count(n.argument.node) == 1 && {
+    value n.argument.node
+    first
+    unparenthesised_node
+    logical_reference
+  } then { reference: { value n.argument.node; first; unparenthesised_node }, operator: if negated then "||" else "&&" }
+  else then null
+}
 fn logical_existence(n) = {
   value if n is ts_unary && n.operator == "!" then n.argument.node else n
   unparenthesised_node
@@ -176,20 +183,26 @@ fn logical_if_value(existence, body) = if existence != null && body is ts_expres
   assignment: unparenthesised_node
   value logical_expression_value(existence.reference, assignment, existence.operator, "if")
 } else null
-fn logical_assignment_info(n) = if n is ts_assignment && contains(["&&=", "||=", "??="], n.operator) then { kind: "shorthand", operator: n.operator } else if n is ts_assignment && n.operator == "=" then { value n.right.node; value_2: unparenthesised_node; value logical_assignment_value(n.left.node, value_2) } else if n is ts_logical then {
-  value n.left.node
-  reference: unparenthesised_node
-  value n.right.node
-  assignment: unparenthesised_node
-  value logical_expression_value(reference, assignment, n.operator, "logical")
-} else if n is ts_if && n.alternate == null then {
-  value n.test.node
-  unparenthesised_node
-  existence: logical_existence
-  value n
-  body: logical_if_body
-  value logical_if_value(existence, body)
-} else null
+fn logical_assignment_info(n) = when {
+  n is ts_assignment && contains(["&&=", "||=", "??="], n.operator) then { kind: "shorthand", operator: n.operator }
+  n is ts_assignment && n.operator == "=" then { value n.right.node; value_2: unparenthesised_node; value logical_assignment_value(n.left.node, value_2) }
+  n is ts_logical then {
+    value n.left.node
+    reference: unparenthesised_node
+    value n.right.node
+    assignment: unparenthesised_node
+    value logical_expression_value(reference, assignment, n.operator, "logical")
+  }
+  n is ts_if && n.alternate == null then {
+    value n.test.node
+    unparenthesised_node
+    existence: logical_existence
+    value n
+    body: logical_if_body
+    value logical_if_value(existence, body)
+  }
+  else then null
+}
 fn logical_fix_root(n) = {
   value n
   walk (current) current.parent.node
@@ -233,9 +246,10 @@ fn logical_fix_if(source, n, body, assignment, existence) =
   else (byte_slice(source, body.offset, assignment.operator.offset) existence.operator "="
     byte_slice(source, assignment.operator.end_offset, body.end_offset)
     (if n.consequent is ts_block && !{ value body.text; trim_end; ends_with ";" } then ";" else ""))
-fn logical_assignment_fix(source, n, info) = if !expression_fix_clean(n) then null
-  else if info.kind == "shorthand" then logical_fix_expand(source, n)
-  else if info.kind == "assignment" then {
+fn logical_assignment_fix(source, n, info) = when {
+  !expression_fix_clean(n) then null
+  info.kind == "shorthand" then logical_fix_expand(source, n)
+  info.kind == "assignment" then {
     value n.right.node
     value_2: unparenthesised_node
     value n.right.node
@@ -243,8 +257,8 @@ fn logical_assignment_fix(source, n, info) = if !expression_fix_clean(n) then nu
     first: logical_leftmost
     value logical_fix_assignment(source, n, value_2, first)
   }
-  else if info.kind == "logical" then { value n.right.node; assignment: unparenthesised_node; value logical_fix_expression(source, n, assignment) }
-  else {
+  info.kind == "logical" then { value n.right.node; assignment: unparenthesised_node; value logical_fix_expression(source, n, assignment) }
+  else then {
     value n
     body: logical_if_body
     value logical_if_body(n).expression.node
@@ -254,6 +268,7 @@ fn logical_assignment_fix(source, n, info) = if !expression_fix_clean(n) then nu
     existence: logical_existence
     value logical_fix_if(source, n, body, assignment_2, existence)
   }
+}
 
 in ts_assignment, ts_logical, ts_if rule es-logical-assignment-operators {
   default option mode ("always" | "never") = "always" "logical assignment policy"
@@ -263,7 +278,12 @@ in ts_assignment, ts_logical, ts_if rule es-logical-assignment-operators {
   when logical_info != null
   when if mode == "never" then logical_info.kind == "shorthand" else logical_info.kind != "shorthand"
   let logical_text = logical_assignment_fix(source, node, logical_info)
-  warn if mode == "never" then "Unexpected logical operator assignment ({logical_info.operator}) shorthand." else if logical_info.kind == "assignment" then "Assignment (=) can be replaced with operator assignment ({logical_info.operator})." else if logical_info.kind == "logical" then "Logical expression can be replaced with an assignment ({logical_info.operator})." else "'if' statement can be replaced with a logical operator assignment with operator {logical_info.operator}."
+  warn when {
+    mode == "never" then "Unexpected logical operator assignment ({logical_info.operator}) shorthand."
+    logical_info.kind == "assignment" then "Assignment (=) can be replaced with operator assignment ({logical_info.operator})."
+    logical_info.kind == "logical" then "Logical expression can be replaced with an assignment ({logical_info.operator})."
+    else then "'if' statement can be replaced with a logical operator assignment with operator {logical_info.operator}."
+  }
   fix if logical_text != null as logical_text
 }
 

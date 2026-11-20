@@ -56,13 +56,14 @@ fn concatenation_template(source, n, before, after) = {
 }
 fn concatenation_text(source, n, before, after) = {
   value bare: unparenthesised_node(n)
-  value if bare is ts_string then {
-      value raw: slice(bare.text, 1, -1)
-      value quote: slice(bare.text, 0, 1)
-      value "`" template_literal_raw(raw, [quote]) "`"
-    }
-    else if bare is ts_template then concatenation_template(source, bare, before, after)
-    else if bare.string_addition == true then {
+  value when {
+    bare is ts_string then {
+        value raw: slice(bare.text, 1, -1)
+        value quote: slice(bare.text, 0, 1)
+        value "`" template_literal_raw(raw, [quote]) "`"
+      }
+    bare is ts_template then concatenation_template(source, bare, before, after)
+    bare.string_addition == true then {
       value left: unparenthesised_node(bare.left.node)
       value right: unparenthesised_node(bare.right.node)
       value leading: concatenation_gap(source, left.end_offset, bare.operator.offset)
@@ -82,7 +83,8 @@ fn concatenation_text(source, n, before, after) = {
         value left_text leading "+" trailing right_text
       }
     }
-    else "`${{" (before ?? "") bare.text (after ?? "") "}}`"
+    else then "`${{" (before ?? "") bare.text (after ?? "") "}}`"
+  }
 }
 fn concatenation_fix(source, n) = if concatenation_legacy_escape(n) then null else {
   value statement: expression_fix_statement(n)

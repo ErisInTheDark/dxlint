@@ -48,20 +48,22 @@ fn expression_fix_before_nodes(n) = if n.token_neighbours.before == null then []
   else overlapping(ts_node, n.token_neighbours.before.start, n.token_neighbours.before.end)
 fn expression_fix_declaration(n) = n.parent is (ts_program, ts_block, ts_export, ts_case, ts_if, ts_labeled, ts_while, ts_do_while, ts_for, ts_for_in, ts_for_of)
 fn expression_fix_asi(n, before, owners, replacement) =
-  if before == null || { value [":", ";", "{{", "=>", "++", "--"]; contains before.text } then false
-  else if starts_with(replacement, "[") && any(owners, owner => owner is ts_as && owner.end_offset == before.end) then false
-  else if any(owners, owner => owner is ts_interface && owner.end_offset == before.end) then false
-  else if any(owners, owner => owner is ts_type_alias && owner.end_offset == before.end) then null
-  else if before.text == ")" then !any(owners, owner =>
-    owner is ts_do_while && owner.end_offset == before.end
-    || owner is ts_if && owner.consequent.offset >= before.end
-    || owner is (ts_for, ts_for_in, ts_for_of, ts_while, ts_with) && owner.body.offset >= before.end)
-  else if before.text == "}}" then any(owners, owner => owner.end_offset == before.end
-    && (owner is (ts_object, ts_arrow) || owner is (ts_function, ts_class) && !expression_fix_declaration(owner)))
-  else if any(owners, owner => owner.end_offset == before.end && owner is (ts_break, ts_continue, ts_debugger, ts_return, ts_yield)
-    || owner is ts_declarator && owner.init == null && owner.name.end_offset == before.end
-    || owner is (ts_import, ts_export) && owner.from.end_offset == before.end) then false
-  else if before.text == "else" && n.parent is ts_if || before.text == "do" && n.parent is ts_do_while then false
-  else true
+  when {
+    before == null || { value [":", ";", "{{", "=>", "++", "--"]; contains before.text } then false
+    starts_with(replacement, "[") && any(owners, owner => owner is ts_as && owner.end_offset == before.end) then false
+    any(owners, owner => owner is ts_interface && owner.end_offset == before.end) then false
+    any(owners, owner => owner is ts_type_alias && owner.end_offset == before.end) then null
+    before.text == ")" then !any(owners, owner =>
+      owner is ts_do_while && owner.end_offset == before.end
+      || owner is ts_if && owner.consequent.offset >= before.end
+      || owner is (ts_for, ts_for_in, ts_for_of, ts_while, ts_with) && owner.body.offset >= before.end)
+    before.text == "}}" then any(owners, owner => owner.end_offset == before.end
+      && (owner is (ts_object, ts_arrow) || owner is (ts_function, ts_class) && !expression_fix_declaration(owner)))
+    any(owners, owner => owner.end_offset == before.end && owner is (ts_break, ts_continue, ts_debugger, ts_return, ts_yield)
+      || owner is ts_declarator && owner.init == null && owner.name.end_offset == before.end
+      || owner is (ts_import, ts_export) && owner.from.end_offset == before.end) then false
+    before.text == "else" && n.parent is ts_if || before.text == "do" && n.parent is ts_do_while then false
+    else then true
+  }
 
 }

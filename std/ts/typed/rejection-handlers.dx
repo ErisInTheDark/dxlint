@@ -58,13 +58,15 @@ fn rejection_findings(call) = {
       value parameter: first(function.parameter.nodes)
       value declared: if parameter == null then null else parameter.type.node
       value type: if parameter == null then null else rejection_parameter_type(function, parameter)
-      value safe: if type != null then ts_value_trait(type, "unknown")
-        else if declared == null then true
-        else if parameter.name is ts_rest && declared is ts_tuple_type then {
+      value safe: when {
+        type != null then ts_value_trait(type, "unknown")
+        declared == null then true
+        parameter.name is ts_rest && declared is ts_tuple_type then {
           value first_element: first(declared.element.nodes)
           value first_element != null && first_element.type is ts_type_keyword && first_element.type.text == "unknown"
         }
-        else declared is ts_type_keyword && declared.text == "unknown"
+        else then declared is ts_type_keyword && declared.text == "unknown"
+      }
       value if parameter == null || safe then [] else [{
         offset: parameter.offset, end: parameter.end_offset, method: selection.method,
         pattern: when {

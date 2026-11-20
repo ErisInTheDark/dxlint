@@ -18,11 +18,13 @@ fn indent_numeric(mode) = if type_of(mode) == "num" then mode else 1
 fn indent_variable_mode(owner, mode, vars, lets, consts, using) =
   if owner not ts_variable_declaration then mode
   else owner.indent_declaration_offset.nonempty ?? {
-    value (if owner.kind.text == "var" then vars
-    else if owner.kind.text == "let" then lets
-    else if owner.kind.text == "const" then consts
-    else if owner.kind.text == "using" || owner.kind.text == "await using" then using
-    else null)
+    value (when {
+      owner.kind.text == "var" then vars
+      owner.kind.text == "let" then lets
+      owner.kind.text == "const" then consts
+      owner.kind.text == "using" || owner.kind.text == "await using" then using
+      else then null
+    })
     nonempty
   } ?? mode
 fn indent_steps(unit, levels) = {
@@ -33,13 +35,15 @@ fn indent_steps(unit, levels) = {
   value repeat(byte_slice, round)
 }
 fn indent_declaration_level(owner, style, mode) =
-  if !owner.indent_multiline_declaration then 0
-  else if style != "first" then indent_numeric(style)
-  else if mode == 0 then 0
-  else {
-    value result: position(owner.indent_first_item.first_token.start).js_column - 1 - len(owner.indent)
-    value result_2: if mode == "tab" then 1 else mode
-    value divide(result, result_2)
+  when {
+    !owner.indent_multiline_declaration then 0
+    style != "first" then indent_numeric(style)
+    mode == 0 then 0
+    else then {
+      value result: position(owner.indent_first_item.first_token.start).js_column - 1 - len(owner.indent)
+      value result_2: if mode == "tab" then 1 else mode
+      value divide(result, result_2)
+    }
   }
 fn indent_function_offset(owner, policy, declaration, expression) =
   policy.nonempty ?? if owner is ts_function && owner.parent is (ts_program, ts_block, ts_export) then declaration else expression
@@ -52,10 +56,12 @@ fn indent_attribute_expected(item, unit) =
     value indent_steps(unit, levels)
   }
 fn indent_expected(item, unit) =
-  if item == null then null
-  else if item is indent_attribute_parts then indent_attribute_expected(item, unit)
-  else if item is ts_import_attributes.close then indent_native_expected(item.parent.indent_attribute_anchor, unit)
-  else indent_native_expected(item, unit)
+  when {
+    item == null then null
+    item is indent_attribute_parts then indent_attribute_expected(item, unit)
+    item is ts_import_attributes.close then indent_native_expected(item.parent.indent_attribute_anchor, unit)
+    else then indent_native_expected(item, unit)
+  }
 fn indent_attribute_node(at) =
   { value overlapping(ts_import_attributes.close, at, at + 1); first; nonempty } ?? {
     value overlapping(indent_attribute_parts, at, at + 1)
@@ -129,13 +135,15 @@ fn indent_template_code_anchor(owner, at, mode, tab_width, closing) =
   if { value owner; indent_template_parts at; indent_template_relative } then indent_template_anchor(owner, at, mode, tab_width)
   else { value owner; indent_template_parts at; indent_template_literal mode tab_width closing }
 fn indent_list_mode(item, call, declaration, expression, array, object, imports, variable) =
-  if item is (ts_call.argument, ts_new.argument, ts_import_call.argument) then item.parent.indent_arguments_offset.nonempty ?? call
-  else if item is (ts_function.parameter, ts_arrow.parameter, ts_method.parameter) then indent_function_offset(item.parent, item.parent.indent_parameters_offset, declaration, expression)
-  else if item is (ts_array.element, ts_array_pattern.element, ts_tuple_type.element) then array
-  else if item is (ts_object.property, ts_object_pattern.property) then object
-  else if item is ts_import.specifier then imports
-  else if item is ts_variable_declaration.declaration then variable
-  else 1
+  when {
+    item is (ts_call.argument, ts_new.argument, ts_import_call.argument) then item.parent.indent_arguments_offset.nonempty ?? call
+    item is (ts_function.parameter, ts_arrow.parameter, ts_method.parameter) then indent_function_offset(item.parent, item.parent.indent_parameters_offset, declaration, expression)
+    item is (ts_array.element, ts_array_pattern.element, ts_tuple_type.element) then array
+    item is (ts_object.property, ts_object_pattern.property) then object
+    item is ts_import.specifier then imports
+    item is ts_variable_declaration.declaration then variable
+    else then 1
+  }
 fn indent_flat_ternary(owner, statement) = position(owner.test.offset).js_line == position(owner.consequent.offset).js_line && position(owner.offset).js_line != position(statement.offset).js_line
 fn indent_ternary_level(branch, flat, offsets, statement) =
   if flat && indent_flat_ternary(branch.parent, statement) then 0
@@ -145,19 +153,23 @@ fn indent_ternary_anchor_level(branch, flat, offsets, statement) =
   if branch is ts_conditional.alternate && position(branch.parent.consequent.last_token.end).js_line == position(branch.first_token.start).js_line then 0
   else { value result: indent_ternary_level(branch, flat, offsets, statement) - 1; value max(0, result) }
 fn indent_comment_after(policy, unit, variable) =
-  if policy == null then null
-  else if policy.range then indent_expected(policy.next, unit)
-  else if !policy.after.indent_tail_unchecked then indent_expected(policy.after, unit)
-  else if position(policy.after.offset).js_line != position(policy.comment.offset).js_line then policy.after.indent
-  else indent_expected(policy.after.parent.node, unit) {
-    value levels: if policy.after.parent is ts_variable_declaration then indent_numeric(variable) else 1
-    value indent_steps(unit, levels)
+  when {
+    policy == null then null
+    policy.range then indent_expected(policy.next, unit)
+    !policy.after.indent_tail_unchecked then indent_expected(policy.after, unit)
+    position(policy.after.offset).js_line != position(policy.comment.offset).js_line then policy.after.indent
+    else then indent_expected(policy.after.parent.node, unit) {
+      value levels: if policy.after.parent is ts_variable_declaration then indent_numeric(variable) else 1
+      value indent_steps(unit, levels)
+    }
   }
 fn indent_comment_wanted(policy, after, unit, switch_mode) =
-  if policy == null then null
-  else if policy.empty_switch then indent_expected(policy.switch.indent_switch_open, unit) indent_steps(unit, switch_mode)
-  else if policy.range || policy.comment != null && policy.after is ts_semicolon then after
-  else null
+  when {
+    policy == null then null
+    policy.empty_switch then indent_expected(policy.switch.indent_switch_open, unit) indent_steps(unit, switch_mode)
+    policy.range || policy.comment != null && policy.after is ts_semicolon then after
+    else then null
+  }
 
 in indent_calls let indent_items = argument.nodes
 in ts_function, ts_arrow, ts_method let indent_items = parameter.nodes
@@ -193,11 +205,13 @@ in ts_import_attributes let indent_attribute_anchor = if position(indent_attribu
 } else indent_attribute_line_node
 in indent_calls let indent_call_tail = indent_callee_tail(node.callee.node)
 in indent_calls let indent_call_anchor =
-  if node.callee == null then offset
-  else if node.callee is ts_tagged_template then node.callee.quasi.token_neighbours.before.start
-  else if node.optional != null then node.optional.offset
-  else if node_at(indent_call_tail.last_token.start) is (ts_close_paren, ts_close_bracket, ts_close_brace) then { value node_at(indent_call_tail.last_token.start).paired_token.start; nonempty } ?? indent_call_tail.offset
-  else indent_call_tail.last_token.start
+  when {
+    node.callee == null then offset
+    node.callee is ts_tagged_template then node.callee.quasi.token_neighbours.before.start
+    node.optional != null then node.optional.offset
+    node_at(indent_call_tail.last_token.start) is (ts_close_paren, ts_close_bracket, ts_close_brace) then { value node_at(indent_call_tail.last_token.start).paired_token.start; nonempty } ?? indent_call_tail.offset
+    else then indent_call_tail.last_token.start
+  }
 
 in ts_expression_statement, ts_variable_declaration let indent_outer_context = parent is ts_program
 in ts_call, ts_parenthesized, ts_assignment, ts_logical, ts_sequence, ts_declarator let indent_outer_context = parent.indent_outer_context == true
@@ -419,16 +433,28 @@ in ts_line rule es-indent {
     filter (item) position(item.offset).js_line < position(aligned_first.first_token.start).js_line
     first
   }
-  let aligned_anchor = if aligned_first == null then "" else if aligned_quasi != null then indent_expected(aligned_quasi, unit) else if position(aligned_first.first_token.start).js_line == position(aligned_first.parent.offset).js_line then list_item.parent_indent else indent_expected(aligned_first, unit)
+  let aligned_anchor = when {
+    aligned_first == null then ""
+    aligned_quasi != null then indent_expected(aligned_quasi, unit)
+    position(aligned_first.first_token.start).js_line == position(aligned_first.parent.offset).js_line then list_item.parent_indent
+    else then indent_expected(aligned_first, unit)
+  }
   let aligned_column = if aligned_quasi == null then len(aligned_first.indent) else position(aligned_quasi.offset).js_column - 1
   let comment_wanted = if comment_policy == null then null else indent_comment_wanted(comment_policy, after_wanted, unit, switchCase)
   let attribute_node = indent_attribute_node(first_offset)
   # Raw JSX text uses the tag line's actual indentation, not virtual code-token offsets.
-  let wanted = if jsx_text != null then jsx_text.parent.indent unit else if jsx_member != null then indent_expected(jsx_member.indent_jsx_closing_anchor, unit) { value memberExpression; levels: indent_numeric; value indent_steps(unit, levels) } else if type_of(comment_wanted) != "null" then comment_wanted else if attribute_node != null then indent_expected(attribute_node, unit) else if aligned_first != null then aligned_anchor {
-    value result: if mode == "tab" then "\t" else " "
-    value result_2: position(aligned_first.first_token.start).js_column - 1 - aligned_column
-    value repeat(result, result_2)
-  } else indent_anchor indent_steps(unit, indent_level)
+  let wanted = when {
+    jsx_text != null then jsx_text.parent.indent unit
+    jsx_member != null then indent_expected(jsx_member.indent_jsx_closing_anchor, unit) { value memberExpression; levels: indent_numeric; value indent_steps(unit, levels) }
+    type_of(comment_wanted) != "null" then comment_wanted
+    attribute_node != null then indent_expected(attribute_node, unit)
+    aligned_first != null then aligned_anchor {
+      value result: if mode == "tab" then "\t" else " "
+      value result_2: position(aligned_first.first_token.start).js_column - 1 - aligned_column
+      value repeat(result, result_2)
+    }
+    else then indent_anchor indent_steps(unit, indent_level)
+  }
   when indent != wanted
   let spaces = { value indent; replace "\t" ""; len }
   let tabs = { value indent; replace " " ""; len }

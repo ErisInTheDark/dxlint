@@ -1,10 +1,110 @@
 # `.dx` style: shapes that read better another way (docs/advanced.md,
 # "Writing readable .dx"). Every config turns these on (its prelude);
-# `import rules:dx-off` turns them off.
+# `import rules:dx-off` turns them off. Every rule here has a fix
+# (AGENTS.md): a fix skips shapes it can't rewrite safely, never a rule.
 
 # Only `.dx` files: a rule another language's files could not meet would
 # still make them build every pattern layer.
 @macro dx_files files "*.dx" ".dx"
+
+# What fixes look past: a container's nested brackets, strings, comments
+# and regexes. Matchers here look ahead at brackets instead of consuming
+# them, so every bracket stays a node.
+group dx_nested dx_parentheses, dx_brackets, dx_braces, dx_comment, dx_block_string, dx_string, dx_single_string, dx_regex
+group dx_strings dx_block_string, dx_string, dx_single_string
+
+# `from..to` of a container with its nested items masked by `_` (same
+# bytes), so a fix finds only the container's own words, operators, commas
+# and line breaks.
+fn dx_masked(source, container, from, to) = splice(byte_slice(source, from, to), from, {
+  value overlapping(dx_nested, from, to)
+  filter (n) n.parent.node == container && n.offset >= from && n.end_offset <= to
+  map (n) { start: n.offset, end: n.end_offset, text: repeat("_", n.end_offset - n.offset) }
+})
+fn dx_inner_start(c) = if c is (dx_parentheses, dx_brackets, dx_braces) then c.offset + 1 else c.offset
+fn dx_inner_end(c) = if c is (dx_parentheses, dx_brackets, dx_braces) then c.end_offset - 1 else c.end_offset
+fn dx_text(source, span) = if span == null then null else trim(byte_slice(source, span.start, span.end))
+fn dx_one_line(source, c, span) = span != null && !contains(dx_masked(source, c, span.start, span.end), "\n")
+fn dx_indent(source, at) = re_find(re_find(byte_slice(source, 0, at), /[^\n]*$/), /^[ \t]*/)
+# The bracket a matched name calls (it ends right at its `(`).
+fn dx_call(at) = find(overlapping(dx_parentheses, at, at + 1), p => p.offset == at)
+
+# A bracket's top-level arguments, as `{start, end}` spans between commas.
+fn dx_args(source, p) = {
+  value re_matches(dx_masked(source, p, p.offset + 1, p.end_offset - 1), /,/)
+  map (m) p.offset + 1 + m.offset
+  then (commas) zip(concat([p.offset + 1], map(commas, c => c + 1)), concat(commas, [p.end_offset - 1]))
+  map (pair) { start: get(pair, 0), end: get(pair, 1) }
+}
+
+# `x => body` on one line: its parameter and body (bracketed when the body
+# holds a bare `if`, which would run on into the next pipeline step).
+fn dx_lambda(source, c, span) = dx_lambda_masked(source, span, if dx_one_line(source, c, span) then dx_masked(source, c, span.start, span.end) else null)
+fn dx_lambda_masked(source, span, masked) = dx_lambda_parts(source, span, masked, re_find(masked ?? "", /^[ \t]*[a-z][a-z0-9_]*[ \t]*=>[ \t]*/))
+fn dx_lambda_parts(source, span, masked, head) = if masked == null || head == null then null else { param: re_find(head, /[a-z][a-z0-9_]*/), body: dx_bare_if(byte_slice(masked, byte_len(head)), trim(byte_slice(source, span.start + byte_len(head), span.end))) }
+fn dx_bare_if(masked, text) = if re_test(masked, /\b(?:if|then|else)\b/) then "({text})" else text
+fn dx_join_step(source, c, span, n) = when {
+  n == 1 then "join"
+  n == 2 && dx_one_line(source, c, span) then "join {dx_text(source, span)}"
+}
+fn dx_map_step(lambda, n) = if n == 2 && lambda != null then "map ({lambda.param}) {lambda.body}" else null
+
+# A nest of `concat` calls as its flat list of parts, each `{start, end,
+# container}`; null when a call doesn't take exactly two.
+fn dx_concat_parts(source, call) = dx_concat_level(source, call, dx_args(source, call))
+fn dx_concat_level(source, call, args) = when {
+  len(args) != 2 then null
+  re_test(dx_masked(source, call, get(args, 0).start, get(args, 0).end), /^[ \t\n]*concat_+[ \t\n]*$/) then dx_concat_more(dx_concat_parts(source, find(overlapping(dx_parentheses, get(args, 0).start, get(args, 0).end), p => p.parent.node == call)), dx_part(get(args, 1), call))
+  else then [dx_part(get(args, 0), call), dx_part(get(args, 1), call)]
+}
+fn dx_concat_more(parts, part) = if parts == null then null else concat(parts, [part])
+fn dx_part(span, container) = { start: span.start, end: span.end, container: container }
+# A part as a join operand: names, calls, lists and strings stand alone;
+# anything else (an operator, a `{` block, which ends a join) is bracketed.
+fn dx_join_part(source, part) = if re_test(dx_masked(source, part.container, part.start, part.end), /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_.]*_*|_+)[ \t]*$/) && !starts_with(dx_text(source, part), "{{") then dx_text(source, part) else "({dx_text(source, part)})"
+
+# The text between two `else if`s continues one expression: no blank line,
+# and no line starting another clause, step or item.
+fn dx_continues(between) = !re_test(between, /\n[ \t]*\r?\n/) && !{
+  value lines(between)
+  drop 1
+  any (line) re_test(line, /^[ \t]*[a-z@]/) && !re_test(line, /^[ \t]*(?:else|then)\b/)
+}
+# Members named like keywords (`o.if`) masked too.
+fn dx_unmember(masked) = {
+  value masked
+  re_replace /\.if\b/ ".__"
+  re_replace /\.(?:then|else)\b/ ".____"
+}
+# A chain's keywords as letters (`if then else`: `i t e`); an `else` with
+# `if` after it on its line is `E`, so a chain reads `itEitEit...e`.
+fn dx_letter(source, word, next) = if word.text == "else" && next.text == "if" && re_test(byte_slice(source, word.at + 4, next.at), /^[ \t]+$/) then "E" else slice(word.text, 0, 1)
+# How far a chain's last value runs in the masked text after its `else`:
+# its line, and lines an operator continues (as the parser reads them), up
+# to a `,` or `;` (the next record field, argument or pipeline step).
+fn dx_value_length(rest) = {
+  value split(re_find(rest, /^[^,;]*/), "\n")
+  then (rows) fold(drop(rows, 1), { size: byte_len(first(rows)), last: first(rows), open: true }, (s, row) => dx_value_row(s, row))
+  then (s) byte_len(trim_end(byte_slice(rest, 0, s.size)))
+}
+fn dx_value_row(s, row) = if s.open && (re_test(row, /^[ \t]*(?:&&|\|\||\?\?|==|!=|<=|>=|<|>|~|\+|-|\*|%|is[ \t])/) || re_test(s.last, /(?:&&|\|\||\?\?|==|!=|<=|>=|<|>|~|\+|-|\*|%|,|=>)[ \t]*$/)) then { size: s.size + 1 + byte_len(row), last: row, open: true } else { size: s.size, last: s.last, open: false }
+fn dx_arm(word_if, word_then, word_else) = { condition: { start: word_if.at + 2, end: word_then.at }, value: { start: word_then.at + 4, end: word_else.at }, line: word_if.at }
+# A condition or value of a chain, its line breaks moved by `delta` columns
+# with the arm (none inside strings, whose text they are).
+fn dx_piece(source, span, delta) = trim(splice(byte_slice(source, span.start, span.end), span.start, {
+  value splice(byte_slice(source, span.start, span.end), span.start, {
+    value overlapping(dx_strings, span.start, span.end)
+    filter (n) n.offset >= span.start && n.end_offset <= span.end
+    map (n) { start: n.offset, end: n.end_offset, text: repeat("_", n.end_offset - n.offset) }
+  })
+  then (unstrung) re_matches(unstrung, /\n[ \t]*/)
+  map (m) { start: span.start + m.offset, end: span.start + m.end_offset, text: if delta >= 0 then m.text repeat(" ", delta) else "\n" slice(m.text, 1 - delta) }
+}))
+# A value, bracketed when it holds a bare `if` (whose `else` on a later line
+# would read as an arm).
+fn dx_value_piece(source, masked, from, span, delta) = dx_bare_if(dx_unmember(byte_slice(masked, span.start - from, span.end - from)), dx_piece(source, span, delta))
+# How far an arm moves: from its keyword line's indent to one step in.
+fn dx_delta(source, indent, at) = byte_len(indent) + 2 - byte_len(dx_indent(source, at))
 
 define {
   in dx_code match dx_bare_let /(?<![^\n])[ \t]*(?:override[ \t]+)?(?:in[ \t][^#"\n]*[ \t])?let[ \t]+[a-z_][a-z0-9_]*[ \t]+(?!=)/
@@ -14,57 +114,156 @@ define {
     fix as text "= "
   }
 
-  in dx_code match dx_nested_collection_call /\b(?:join|any)\([ \t]*map\(|\b(?:count|map|first)\([ \t]*filter\(/
-  in dx_nested_collection_call rule dx-pipeline-calls warn "`{text}...` reads inside out: {advice}." {
+  in dx_code match dx_nested_collection_call /\b(?:join|any)(?=\([ \t]*map\()|\b(?:count|map|first)(?=\([ \t]*filter\()/
+  in dx_nested_collection_call rule dx-pipeline-calls warn "`{text}({inner}(...` reads inside out: {advice}." {
     @dx_files
-    let outer = re_find(text, /^[a-z]+/)
-    let inner = re_replace(re_find(text, /\([ \t]*[a-z]+/), /^\([ \t]*/, "")
-    let advice = match outer {
+    let inner = if text in ["join", "any"] then "map" else "filter"
+    let advice = match text {
       "first" then "`find(xs, x => ...)` gives the first item that passes"
-      else then "write it as a pipeline, `{{ value xs; {inner} (x) ...; {outer} }}`"
+      "any" then "`any(xs, x => ...)` tests each item itself"
+      else then "write it as a pipeline, `{{ value xs; {inner} (x) ...; {text} }}`"
     }
+    let call = dx_call(end_offset)
+    let outer_args = dx_args(source, call)
+    let lead = first(outer_args)
+    let inner_call = find(overlapping(dx_parentheses, lead.start, lead.end), p => p.parent.node == call)
+    let inner_args = if inner_call != null && re_test(dx_masked(source, call, lead.start, lead.end), /^[ \t\n]*[a-z]+_+[ \t\n]*$/) then dx_args(source, inner_call) else []
+    let list = get(inner_args, 0)
+    let step = dx_lambda(source, inner_call, get(inner_args, 1))
+    let last_step = match text {
+      "count" then if len(outer_args) == 1 then "count" else null
+      "join" then dx_join_step(source, call, get(outer_args, 1), len(outer_args))
+      "map" then dx_map_step(dx_lambda(source, call, get(outer_args, 1)), len(outer_args))
+    }
+    let renamed = if text == "first" then "find" else "any"
+    let rewrite = when {
+      len(inner_args) != 2 then null
+      text in ["first", "any"] then if len(outer_args) == 1 then "{renamed}(" byte_slice(source, inner_call.offset + 1, inner_call.end_offset - 1) ")" else null
+      step == null || last_step == null || !dx_one_line(source, inner_call, list) then null
+      else then "{{ value {dx_text(source, list)}; {inner} ({step.param}) {step.body}; {last_step} }}"
+    }
+    fix at { start: offset, end: call.end_offset } if rewrite != null as rewrite
   }
 
-  in dx_code match dx_nested_concat /\bconcat\([ \t]*concat\(/
-  in dx_nested_concat rule dx-concat-join warn "Lists join side by side: write `a b c` instead of nested `concat`." {
+  in dx_code match dx_nested_concat /\bconcat(?=\([ \t]*concat\()/
+  in dx_nested_concat rule dx-concat-join warn "Lists join side by side: write `[] a b c` instead of nested `concat`." {
     @dx_files
+    # The outermost call of a nest reports: its fix flattens the whole nest.
+    when !(parent is dx_parentheses && any(overlapping(dx_nested_concat, parent.offset - 1, parent.offset), c => c.end_offset == parent.offset))
+    let call = dx_call(end_offset)
+    let parts = dx_concat_parts(source, call)
+    let flat = parts != null && !any(parts, p => contains(dx_masked(source, p.container, p.start, p.end), "\n"))
+    let joined = {
+      value parts ?? []
+      map (p) dx_join_part(source, p)
+      join " "
+    }
+    let lead = if starts_with(joined, "[") then "" else "[] "
+    fix at { start: offset, end: call.end_offset } if flat as "(" lead joined ")"
   }
 
   in dx_code match dx_else_if /\belse[ \t]+if\b/
   in dx_else_if rule dx-when-arms warn "Three or more conditions in one `if ... else if` chain: write `when {{ condition then value }}` arms, one per line." {
     @dx_files
+    # Reported once per chain, from its first `else if` (one that another
+    # `else if` continues): the fix rewrites the whole chain.
     let earlier = {
       value overlapping(dx_else_if, 0, offset)
-      filter (e) e.end_offset <= offset
+      filter (e) e.end_offset <= offset && e.parent.node == parent.node
       last
     }
-    when earlier != null
-    let between = byte_slice(source, earlier.end_offset, offset)
-    # The lines between them continue one expression: no blank line, and no
-    # line starting another clause, step or item.
-    when !re_test(between, /\n[ \t]*\r?\n/)
-    when !{
-      value lines(between)
-      drop 1
-      any (line) re_test(line, /^[ \t]*[a-z_@]/) && !re_test(line, /^[ \t]*(?:else|then)\b/)
+    let later = {
+      value overlapping(dx_else_if, end_offset, parent.end_offset)
+      filter (e) e.offset >= end_offset && e.parent.node == parent.node
+      first
     }
+    let from = dx_inner_start(parent.node)
+    let masked = dx_masked(source, parent.node, from, dx_inner_end(parent.node))
+    when earlier == null || !dx_continues(byte_slice(masked, earlier.end_offset - from, offset - from))
+    when later != null && dx_continues(byte_slice(masked, end_offset - from, later.offset - from))
+    let words = map(re_matches(dx_unmember(masked), /\b(?:if|then|else)\b/), m => { text: m.text, at: from + m.offset })
+    let letters = {
+      value zip(words, concat(drop(words, 1), [{ text: "", at: 0 }]))
+      map (pair) dx_letter(source, get(pair, 0), get(pair, 1))
+      join
+    }
+    # The chain holding this `else if`; a value may hold a whole
+    # `if ... then ... else` of its own (`ite`).
+    let here = index_of(map(words, w => w.at), offset)
+    let found = find(re_matches(letters, /it(?:ite)*(?:Eit(?:ite)*)+e/), m => m.offset <= here && here < m.end_offset)
+    let ahead = if found == null then [] else drop(words, found.offset)
+    let shape = if found == null then null else found.text
+    let parts = re_matches(shape ?? "", /^it|Eit|ite|e$/)
+    let arm_parts = filter(parts, t => t.text != "ite" && t.text != "e")
+    let ifs = map(arm_parts, t => get(ahead, t.offset + (if t.text == "Eit" then 1 else 0)))
+    let thens = map(arm_parts, t => get(ahead, t.offset + (if t.text == "Eit" then 2 else 1)))
+    let elses = {
+      value parts
+      filter (t) t.text == "Eit" || t.text == "e"
+      map (t) get(ahead, t.offset)
+    }
+    let head = if shape == null then offset else (first(ifs)).at
+    let tail = if shape == null then end_offset else (last(elses)).at + 4
+    let finish = tail + dx_value_length(byte_slice(masked, tail - from))
+    let arms = {
+      value zip(zip(ifs, thens), elses)
+      map (t) dx_arm(get(get(t, 0), 0), get(get(t, 0), 1), get(t, 1))
+    }
+    let last_value = { start: tail, end: finish }
+    let spans = concat({ value arms; map (a) [a.condition, a.value]; flat }, [last_value])
+    # Inside `when { }` a line starting with `-` or `is` starts the next arm,
+    # and a comment in a condition would swallow its `then`.
+    let safe = shape != null
+      && !any(spans, s => re_test(byte_slice(masked, s.start - from, s.end - from), /\n[ \t]*(?:-|is\b)/))
+      && !any(arms, a => any(overlapping(dx_comment, a.condition.start, a.condition.end), c => c.parent.node == parent.node))
+    let indent = dx_indent(source, head)
+    let rows = concat({
+      value arms
+      map (a) "{dx_piece(source, a.condition, dx_delta(source, indent, a.line))} then {dx_value_piece(source, masked, from, a.value, dx_delta(source, indent, a.line))}"
+    }, ["else then {dx_value_piece(source, masked, from, last_value, dx_delta(source, indent, tail))}"])
+    # Not in a macro body: an argument starting a `when` arm doesn't parse
+    # there yet.
+    let in_macro = re_test(re_find(byte_slice(source, 0, head), /[^\n]*$/), /^[ \t]*@macro\b/)
+    let rewrite = if safe && !in_macro then "when {{\n{indent}  " join(rows, "\n{indent}  ") "\n{indent}}}" else null
+    report at { start: head, end: if shape == null then end_offset else head + 2 }
+    fix at { start: head, end: finish } if rewrite != null as rewrite
   }
 
-  in dx_code match dx_file_extension_when /\bwhen\b[^\n]*\bends_with\(file,[ \t]*"[^"\n]*"\)/
+  in dx_code match dx_file_extension_when /\bwhen\b(?=[^\n]*\bends_with\(file,[ \t]*"[^"\n]*"\))/
   in dx_file_extension_when rule dx-files-clause warn "Use `files \"*{extension}\"`: other files are skipped before they are parsed." {
     @dx_files
-    let extension = re_replace(re_find(text, /ends_with\(file,[ \t]*"[^"\n]*"/), /^[^"]*"|"$/, "")
+    let line = trim_end(re_find(byte_slice(source, offset), /^[^\n]*/))
+    let extension = re_replace(re_find(line, /ends_with\(file,[ \t]*"[^"\n]*"/), /^[^"]*"|"$/, "")
+    # Only a rule's own `when` line, all of whose other conditions `&&` joins.
+    let clause = first(re_matches(line, /^when[ \t]+ends_with\(file,[ \t]*"[^"\n*?\[\]{}!]*"\)[ \t]*(?:&&[ \t]*([^\n]*))?$/))
+    let rest = if clause == null then null else get(clause.groups, 0)
+    let rest_masked = if rest == null then "" else byte_slice(dx_masked(source, parent.node, offset, offset + byte_len(line)), byte_len(line) - byte_len(rest))
+    let owned = clause != null
+      && parent is dx_braces
+      && re_test(re_find(byte_slice(source, 0, offset), /[^\n]*$/), /^[ \t]*$/)
+      && re_test(re_find(byte_slice(source, 0, parent.offset), /[^\n]*$/), /\brule\b/)
+      && !re_test(dx_masked(source, parent.node, parent.offset + 1, parent.end_offset - 1), /(?:^|\n)[ \t]*files\b/)
+      && !re_test(rest_masked, /\|\||\?\?|(?:&&|==|!=|<=|>=|<|>|~|\+|-|\*|%)[ \t]*$/)
+      && !re_test(byte_slice(source, offset + byte_len(line)), /^[ \t]*\r?\n[ \t]*(?:&&|\|\||\?\?|==|!=|<=|>=|<|>|~|\+|-|\*|%|is[ \t])/)
+    let files_line = "files \"*{extension}\""
+    report at { start: offset, end: offset + byte_len(line) }
+    fix at { start: offset, end: offset + byte_len(line) } if owned as (if rest == null then files_line else "{files_line}\n{dx_indent(source, offset)}when {rest}")
   }
 
-  in dx_code match dx_split_lines /\bsplit\([ \t]*re_replace\([^()\n]*,[ \t]*"\\r\\n",[ \t]*"\\n"\),[ \t]*"\\n"\)/
+  in dx_code match dx_split_lines /\bsplit(?=\([ \t]*re_replace\([^()\n]*,[ \t]*"\\r\\n",[ \t]*"\\n"\),[ \t]*"\\n"\))/
   in dx_split_lines rule dx-lines warn "`lines(text)` splits on any line ending." {
     @dx_files
-    fix as "lines(" re_replace(text, /^split\([ \t]*re_replace\(([^(),\n]*),[\s\S]*$/, "$1") ")"
+    let call = dx_call(end_offset)
+    report at { start: offset, end: call.end_offset }
+    fix at { start: offset, end: call.end_offset } as "lines(" re_replace(byte_slice(source, call.offset + 1, call.end_offset), /^[ \t]*re_replace\(([^(),\n]*),[\s\S]*$/, "$1") ")"
   }
 
-  in dx_code match dx_count_null_list /\bcount\(\[\][ \t]+/
+  in dx_code match dx_count_null_list /\bcount(?=\(\[\][ \t]+)/
   in dx_count_null_list rule dx-count-null warn "`count` already counts null as 0: drop the `[]`." {
     @dx_files
-    fix as "count("
+    let call = dx_call(end_offset)
+    let gap_end = call.offset + 3 + byte_len(re_find(byte_slice(source, call.offset + 3, call.end_offset), /^[ \t]+/))
+    report at { start: offset, end: gap_end }
+    fix at { start: call.offset + 1, end: gap_end } as ""
   }
 }

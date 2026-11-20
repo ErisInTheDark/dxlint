@@ -89,7 +89,12 @@ fn assertion_const_scalar(n) = {
 fn assertion_call(n) = {
   value n
   unparenthesised_node
-  walk (current) if current is ts_await then unparenthesised_node(current.argument.node) else if current is ts_non_null then unparenthesised_node(current.expression.node) else if current is ts_sequence then { value current.expression.nodes; last; unparenthesised_node } else null
+  walk (current) when {
+    current is ts_await then unparenthesised_node(current.argument.node)
+    current is ts_non_null then unparenthesised_node(current.expression.node)
+    current is ts_sequence then { value current.expression.nodes; last; unparenthesised_node }
+    else then null
+  }
   last
 }
 fn assertion_generic_call(n) = {
@@ -97,10 +102,12 @@ fn assertion_generic_call(n) = {
   value callee: unparenthesised_node(call.callee.node)
   value binding: if callee is ts_identifier then name_binding(callee) else null
   value declaration: binding.node.parent.node
-  value target: if callee is (ts_function, ts_arrow) then callee
-    else if count(binding.declarations) == 1 && declaration is ts_function then declaration
-    else if count(binding.declarations) == 1 && declaration is ts_declarator && declaration.type == null
-      then unparenthesised_node(declaration.init.node) else null
+  value target: when {
+    callee is (ts_function, ts_arrow) then callee
+    count(binding.declarations) == 1 && declaration is ts_function then declaration
+    count(binding.declarations) == 1 && declaration is ts_declarator && declaration.type == null then unparenthesised_node(declaration.init.node)
+    else then null
+  }
   value if call not ts_call || call.type_argument != null then false
     else if target is (ts_function, ts_arrow) then count(target.type_parameter) > 0 else {
       value alternatives: value_signatures(callee)
@@ -190,14 +197,15 @@ fn assertion_unsafe_narrowing(n) = {
   value source_parameter: assertion_type_parameter(declaration.type.node)
   value source_constraint: assertion_parameter_constraint(source_parameter)
   value label: if parameter != null then parameter.name.text else ts_value_print_handle(n.type.node)
-  value if !assertion_relation_parts_known(source) || !assertion_relation_parts_known(target)
-    || accepted == true || parameter != null && assertion_parameter_present(source, parameter) then null
-    else if parameter != null && constraint.unconstrained then {kind: "unconstrained", label: label}
-    else if parameter != null && value_accepts(constraint.type, n.expression.node, "value", "value") == true
-      then {kind: "constraint", label: label}
-    else if accepted == false || source_parameter != null && source_constraint.unconstrained
+  value when {
+    !assertion_relation_parts_known(source) || !assertion_relation_parts_known(target)
+      || accepted == true || parameter != null && assertion_parameter_present(source, parameter) then null
+    parameter != null && constraint.unconstrained then {kind: "unconstrained", label: label}
+    parameter != null && value_accepts(constraint.type, n.expression.node, "value", "value") == true then {kind: "constraint", label: label}
+    accepted == false || source_parameter != null && source_constraint.unconstrained
       && assertion_parts_known(target) then {kind: "narrow", label: label}
-    else null
+    else then null
+  }
 }
 fn assertion_subject(n, ignored) = {
   value n.expression.node
@@ -266,11 +274,13 @@ fn assertion_property_receiver(n) = {
   value object: if property is ts_property then property.parent.node else null
   value parent: if object is ts_object then object.parent.node else null
   value expected: if object is ts_object then value_expected_handle(object) else null
-  value if parent is (ts_as, ts_type_assertion, ts_satisfies) then true
-    else if parent is ts_call && parent.parent.node is ts_satisfies then true
-    else if object is ts_object && expected == null then true
-    else if property is ts_property && assertion_union_narrowing(n) then true
-    else false
+  value when {
+    parent is (ts_as, ts_type_assertion, ts_satisfies) then true
+    parent is ts_call && parent.parent.node is ts_satisfies then true
+    object is ts_object && expected == null then true
+    property is ts_property && assertion_union_narrowing(n) then true
+    else then false
+  }
 }
 # Selecting one arm of a union receiver keeps meaning; widening a whole union does not.
 fn assertion_union_narrowing(n) = {
@@ -351,18 +361,20 @@ fn assertion_declared_same(n) = {
 }
 fn assertion_context_skipped(n) = {
   value parent: n.parent.node
-  value if assertion_parts_contain_any(value_trait_parts(n.type.node, ["any"])) then parent is ts_logical || assertion_generic_context(n)
-    else if n.expression.node is ts_template && count(n.expression.node.expression.nodes) > 0 then true
-    else if n.expression.node is ts_array then true
-    else if n.type.node is ts_union && (n.expression.node is ts_null || n.expression.node is ts_identifier && n.expression.node.text == "undefined") then true
-    else if assertion_enum_literal(n) then true
-    else if assertion_generic_skip(n) then true
-    else if assertion_property_receiver(n) then true
-    else if assertion_overloaded_argument(n) then true
-    else if parent is (ts_as, ts_type_assertion, ts_spread, ts_satisfies) then true
-    else if parent is ts_assignment && parent.operator != "=" && parent.right.offset == n.offset then true
-    else if parent is ts_assignment && parent.right.offset == n.offset && parent.parent not ts_expression_statement then true
-    else false
+  value when {
+    assertion_parts_contain_any(value_trait_parts(n.type.node, ["any"])) then parent is ts_logical || assertion_generic_context(n)
+    n.expression.node is ts_template && count(n.expression.node.expression.nodes) > 0 then true
+    n.expression.node is ts_array then true
+    n.type.node is ts_union && (n.expression.node is ts_null || n.expression.node is ts_identifier && n.expression.node.text == "undefined") then true
+    assertion_enum_literal(n) then true
+    assertion_generic_skip(n) then true
+    assertion_property_receiver(n) then true
+    assertion_overloaded_argument(n) then true
+    parent is (ts_as, ts_type_assertion, ts_spread, ts_satisfies) then true
+    parent is ts_assignment && parent.operator != "=" && parent.right.offset == n.offset then true
+    parent is ts_assignment && parent.right.offset == n.offset && parent.parent not ts_expression_statement then true
+    else then false
+  }
 }
 # An asserted type with generic methods (`method<T>(v: T): T`) the operand's
 # don't match keeps the assertion (TypeScript ESLint's genericsMismatch).
@@ -400,20 +412,22 @@ fn assertion_check(n, ignored, check_const) = {
   value generic_widened: !literal_const && subject is ts_call && assertion_parts_known(annotation)
     && all(annotation, arm => all(arm.parts, part => part.identity_known && part.identity == null && part.carrier == null))
     && assertion_generic_call(subject) == true && ts_value_print(value_widened(subject)) == ts_value_print(value_constituents(n.type.node))
-  value same: if literal_const then assertion_same_handles(operand, annotation) == true
-    else if empty_never || generic_widened then true
-    else if assertion_context_identity(n) == true then true
-    else if assertion_error_identity(n) == true then true
-    else if assertion_non_nullable_identity(n, subject) == true then true
-    else if assertion_parts_known(operand) && assertion_parts_known(annotation)
+  value same: when {
+    literal_const then assertion_same_handles(operand, annotation) == true
+    empty_never || generic_widened then true
+    assertion_context_identity(n) == true then true
+    assertion_error_identity(n) == true then true
+    assertion_non_nullable_identity(n, subject) == true then true
+    assertion_parts_known(operand) && assertion_parts_known(annotation)
       && (assertion_same_scalar_type(subject, n.type.node) || assertion_same_optional_type(subject, n.type.node)) then n.expression.node is ts_template || !assertion_conceptual_literal(n) || assertion_literal_preserved(n)
-    else assertion_parts_known(operand) && assertion_parts_known(annotation)
+    else then assertion_parts_known(operand) && assertion_parts_known(annotation)
       && !assertion_conceptual_literal(n)
       && !assertion_parts_deep_contain_any(operand, 4) && !assertion_parts_deep_contain_any(annotation, 4)
       && (assertion_same_value(subject, n.type.node)
         || (subject not (ts_object, ts_array) || assertion_context_identity(n) == true)
           && (assertion_named_unchanged(n, subject) && assertion_same_shape(subject, n.type.node)
             || assertion_same_properties(subject, n.type.node)))
+  }
   value generic: assertion_generic_call(subject)
   value literal_preserved: !any(annotation ?? [], arm => any(arm.parts, part =>
     part.identity_known && part.identity.kind == "value")) || assertion_literal_preserved(n)

@@ -35,13 +35,15 @@ fn wrap_break(text) = if re_test(text, /[\n\r\u{2028}\u{2029}]/) then 1 else 0
 # Line breaks between the parts an operator joins (one per gap), never inside a bracketed child; with `around`, also
 # between an arrow's `=>` and its body.
 fn wrap_line_breaks(source, n, around) =
-  if n is structure_binary then wrap_break(byte_slice(source, n.left.end_offset, n.right.offset)) + wrap_line_breaks(source, n.left.node, around) + wrap_line_breaks(source, n.right.node, around)
-  else if n is structure_member then wrap_break(n.structure_chain_info.gap ?? "") + wrap_line_breaks(source, n.object.node, around)
-  else if n is ts_call then wrap_line_breaks(source, n.callee.node, around)
-  else if n is (ts_as, ts_satisfies, ts_non_null) then wrap_line_breaks(source, n.expression.node, around)
-  else if n is (ts_unary, ts_await) then wrap_line_breaks(source, n.argument.node, around)
-  else if around && n is ts_arrow then wrap_break(byte_slice(source, n.operator.end_offset, n.body.offset)) + wrap_line_breaks(source, n.body.node, around)
-  else 0
+  when {
+    n is structure_binary then wrap_break(byte_slice(source, n.left.end_offset, n.right.offset)) + wrap_line_breaks(source, n.left.node, around) + wrap_line_breaks(source, n.right.node, around)
+    n is structure_member then wrap_break(n.structure_chain_info.gap ?? "") + wrap_line_breaks(source, n.object.node, around)
+    n is ts_call then wrap_line_breaks(source, n.callee.node, around)
+    n is (ts_as, ts_satisfies, ts_non_null) then wrap_line_breaks(source, n.expression.node, around)
+    n is (ts_unary, ts_await) then wrap_line_breaks(source, n.argument.node, around)
+    around && n is ts_arrow then wrap_break(byte_slice(source, n.operator.end_offset, n.body.offset)) + wrap_line_breaks(source, n.body.node, around)
+    else then 0
+  }
 # An operand of an expression `wrap_line_breaks` looks into.
 fn wrap_joined(n, around) =
   n.parent is (ts_binary, ts_logical, ts_as, ts_satisfies, ts_non_null, ts_unary, ts_await)
@@ -104,11 +106,14 @@ in ts_node let structure_parens_has_in = node.operator == "in"
 in ts_call let structure_parens_iife = (callee.structure_iife_callee).direct == true && !(callee.structure_iife_callee).wrapped
 in ts_node let structure_parens_prototype = if is ts_call then (callee.structure_iife_callee).prototype == true || (callee.structure_unwrapped).structure_parens_prototype == true
   else if is structure_member then (object.structure_unwrapped).structure_parens_prototype == true else false
-in ts_node let structure_parens_leading_child = if is (ts_call, ts_new) then callee.node
-  else if is structure_member then object.node
-  else if is (structure_binary, ts_assignment) then left.node
-  else if is ts_conditional then test.node
-  else if is (ts_sequence, ts_as, ts_satisfies, ts_non_null) then first(expression.nodes) else null
+in ts_node let structure_parens_leading_child = when {
+  is (ts_call, ts_new) then callee.node
+  is structure_member then object.node
+  is (structure_binary, ts_assignment) then left.node
+  is ts_conditional then test.node
+  is (ts_sequence, ts_as, ts_satisfies, ts_non_null) then first(expression.nodes)
+  else then null
+}
 in ts_node let structure_parens_leading_object = is ts_object
   || structure_parens_leading_child != null && structure_parens_leading_child.offset == offset
   && structure_parens_leading_child not ts_parenthesized && structure_parens_leading_child.structure_parens_leading_object == true
@@ -136,57 +141,60 @@ fn structure_parens_enclosed_in(child) = child.parent is (ts_array, ts_object, t
 
 fn structure_parens_need(required) = if required then 1 else 0
 fn structure_parens_required(source, p, inner, outer) =
-  if p is structure_binary then {
-    value p.operator == "??" && contains(["&&", "||"], inner.operator) || contains(["&&", "||"], p.operator) && inner.operator == "??"
-    || inner is structure_assertion || outer is ts_node.left && p.operator == "**" && inner is (ts_unary, ts_await)
-    || inner.precedence < p.precedence || inner.precedence == p.precedence && (outer is ts_node.right) != (p.operator == "**")
-    structure_parens_need
+  when {
+    p is structure_binary then {
+      value p.operator == "??" && contains(["&&", "||"], inner.operator) || contains(["&&", "||"], p.operator) && inner.operator == "??"
+      || inner is structure_assertion || outer is ts_node.left && p.operator == "**" && inner is (ts_unary, ts_await)
+      || inner.precedence < p.precedence || inner.precedence == p.precedence && (outer is ts_node.right) != (p.operator == "**")
+      structure_parens_need
+    }
+    p is ts_conditional then {
+      value inner is structure_assertion || inner.precedence < (if outer is ts_node.test then 4 else 1)
+      structure_parens_need
+    }
+    outer is (ts_call.callee, ts_new.callee) then {
+      value p is ts_call && inner is ts_function
+      || inner.precedence < (if p is ts_new && p.callee.end_offset == p.end_offset then 18 else 19) || inner.structure_parens_optional
+      || p is ts_new && inner.structure_parens_has_call
+      structure_parens_need
+    }
+    p is (ts_call, ts_new, ts_import_call, ts_jsx_expression) then structure_parens_need(inner.precedence < 1)
+    outer is (ts_member.object, ts_index.object) then (if inner is ts_regex then null else {
+      value inner is ts_number && p is ts_member && re_test(inner.text, /^[0-9_]+$/) && !re_test(inner.text, /^0[0-7]+$/)
+      || inner.structure_parens_optional && p.optional == null || inner.precedence < 19
+      || p.structure_parens_new_receiver != null && inner.structure_parens_has_call
+      structure_parens_need
+    })
+    p is structure_member then 0
+    p is ts_arrow then (if inner is structure_assertion then null else structure_parens_need(inner.structure_parens_leading_object == true || inner.precedence < 1))
+    outer is ts_declarator.init then (if inner is ts_regex then null else structure_parens_need(inner.precedence < 1))
+    p is (ts_return, ts_throw, ts_yield) then (if inner is ts_regex && p is ts_return then null else {
+      value { value source; byte_slice p.offset inner.offset; re_test /[\n\r\u{2028}\u{2029}]/ } || p is ts_yield && inner.precedence < 1
+      structure_parens_need
+    })
+    p is (ts_expression_statement, ts_export_assignment) then structure_parens_need(inner.structure_parens_hazard || inner.structure_parens_iife)
+    p is (ts_if, ts_while, ts_do_while, ts_switch, ts_with, ts_case) then (if p is ts_case && inner is structure_assertion then null else 0)
+    outer is ts_export.expression then structure_parens_need(inner.precedence < 1)
+    p is ts_for then (if inner is structure_assertion && outer not ts_for.init then null else structure_parens_need(outer is ts_for.init && inner.structure_parens_has_in))
+    p is ts_for_in then 0
+    p is ts_for_of then structure_parens_need(outer is ts_for_of.right && inner.precedence < 1)
+    outer is ts_assignment.left then (if inner not (ts_identifier, structure_member) then null else structure_parens_need(
+      inner is ts_identifier && (p.right.structure_unwrapped) is (ts_function, ts_class, ts_arrow) && (p.right.structure_unwrapped).name == null))
+    p is ts_spread && inner is structure_assertion then null
+    p is (ts_assignment, ts_assignment_pattern, ts_array, ts_spread, ts_property, ts_class_property, ts_parameter, ts_computed_key) then structure_parens_need(inner.precedence < 1)
+    p is (ts_unary, ts_await) then structure_parens_need(inner.precedence < 15)
+    p is ts_update then structure_parens_need(inner.precedence < 17)
+    p is (ts_sequence, ts_type_alias, ts_parenthesized_type, ts_template) then 0
+    outer is ts_tagged_template.tag then structure_parens_need(inner.precedence < 19 || inner.structure_parens_optional)
+    outer is ts_class.extends then structure_parens_need(inner.precedence < 19)
+    outer is ts_enum_member.init then structure_parens_need(inner.precedence < 1)
+    p is ts_array_type then structure_parens_need(inner.precedence < 20)
+    p is ts_type_operator then structure_parens_need(inner.precedence < p.precedence)
+    p is (ts_union, ts_intersection) then structure_parens_need(inner.precedence < p.precedence)
+    outer is (ts_type_assertion.expression, ts_as.expression, ts_satisfies.expression) then structure_parens_need(inner.precedence < 15)
+    outer is (ts_node.type, ts_node.return_type) then 0
+    else then null
   }
-  else if p is ts_conditional then {
-    value inner is structure_assertion || inner.precedence < (if outer is ts_node.test then 4 else 1)
-    structure_parens_need
-  }
-  else if outer is (ts_call.callee, ts_new.callee) then {
-    value p is ts_call && inner is ts_function
-    || inner.precedence < (if p is ts_new && p.callee.end_offset == p.end_offset then 18 else 19) || inner.structure_parens_optional
-    || p is ts_new && inner.structure_parens_has_call
-    structure_parens_need
-  }
-  else if p is (ts_call, ts_new, ts_import_call, ts_jsx_expression) then structure_parens_need(inner.precedence < 1)
-  else if outer is (ts_member.object, ts_index.object) then (if inner is ts_regex then null else {
-    value inner is ts_number && p is ts_member && re_test(inner.text, /^[0-9_]+$/) && !re_test(inner.text, /^0[0-7]+$/)
-    || inner.structure_parens_optional && p.optional == null || inner.precedence < 19
-    || p.structure_parens_new_receiver != null && inner.structure_parens_has_call
-    structure_parens_need
-  })
-  else if p is structure_member then 0
-  else if p is ts_arrow then (if inner is structure_assertion then null else structure_parens_need(inner.structure_parens_leading_object == true || inner.precedence < 1))
-  else if outer is ts_declarator.init then (if inner is ts_regex then null else structure_parens_need(inner.precedence < 1))
-  else if p is (ts_return, ts_throw, ts_yield) then (if inner is ts_regex && p is ts_return then null else {
-    value { value source; byte_slice p.offset inner.offset; re_test /[\n\r\u{2028}\u{2029}]/ } || p is ts_yield && inner.precedence < 1
-    structure_parens_need
-  })
-  else if p is (ts_expression_statement, ts_export_assignment) then structure_parens_need(inner.structure_parens_hazard || inner.structure_parens_iife)
-  else if p is (ts_if, ts_while, ts_do_while, ts_switch, ts_with, ts_case) then (if p is ts_case && inner is structure_assertion then null else 0)
-  else if outer is ts_export.expression then structure_parens_need(inner.precedence < 1)
-  else if p is ts_for then (if inner is structure_assertion && outer not ts_for.init then null else structure_parens_need(outer is ts_for.init && inner.structure_parens_has_in))
-  else if p is ts_for_in then 0
-  else if p is ts_for_of then structure_parens_need(outer is ts_for_of.right && inner.precedence < 1)
-  else if outer is ts_assignment.left then (if inner not (ts_identifier, structure_member) then null else structure_parens_need(
-    inner is ts_identifier && (p.right.structure_unwrapped) is (ts_function, ts_class, ts_arrow) && (p.right.structure_unwrapped).name == null))
-  else if p is ts_spread && inner is structure_assertion then null
-  else if p is (ts_assignment, ts_assignment_pattern, ts_array, ts_spread, ts_property, ts_class_property, ts_parameter, ts_computed_key) then structure_parens_need(inner.precedence < 1)
-  else if p is (ts_unary, ts_await) then structure_parens_need(inner.precedence < 15)
-  else if p is ts_update then structure_parens_need(inner.precedence < 17)
-  else if p is (ts_sequence, ts_type_alias, ts_parenthesized_type, ts_template) then 0
-  else if outer is ts_tagged_template.tag then structure_parens_need(inner.precedence < 19 || inner.structure_parens_optional)
-  else if outer is ts_class.extends then structure_parens_need(inner.precedence < 19)
-  else if outer is ts_enum_member.init then structure_parens_need(inner.precedence < 1)
-  else if p is ts_array_type then structure_parens_need(inner.precedence < 20)
-  else if p is ts_type_operator then structure_parens_need(inner.precedence < p.precedence)
-  else if p is (ts_union, ts_intersection) then structure_parens_need(inner.precedence < p.precedence)
-  else if outer is (ts_type_assertion.expression, ts_as.expression, ts_satisfies.expression) then structure_parens_need(inner.precedence < 15)
-  else if outer is (ts_node.type, ts_node.return_type) then 0 else null
 
 # Removing a delimiter must not join identifiers, operators or comment openers.
 fn structure_boundary_uncertain(left, right) = left != "" && right != ""

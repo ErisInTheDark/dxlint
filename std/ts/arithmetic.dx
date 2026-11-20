@@ -19,10 +19,12 @@ fn arithmetic_type_name(n) = {
   value written: ts_value_print_written(n)
   value parts: value_constituents(n)
   value primitive: arithmetic_parameter_primitive(parts)
-  value if written != null then written
-    else if primitive != null then primitive
-    else if ts_value_print_literal_parts(parts) then ts_value_print(value_widened(n) ?? parts)
-    else ts_value_print_handle(n)
+  value when {
+    written != null then written
+    primitive != null then primitive
+    ts_value_print_literal_parts(parts) then ts_value_print(value_widened(n) ?? parts)
+    else then ts_value_print_handle(n)
+  }
 }
 fn arithmetic_has_type(arms, kinds) = any(arms, arm =>
   any(arm.parts, part => any(kinds, kind => contains(part.traits, kind))))

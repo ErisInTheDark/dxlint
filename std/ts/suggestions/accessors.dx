@@ -2,8 +2,12 @@ define {
 
 fn accessor_scope(n) = {
   value owner: n.parent.node
-  value if owner is ts_object then "object" else if owner is ts_class then "class"
-    else if owner is (ts_interface, ts_type_literal) then "type" else null
+  value when {
+    owner is ts_object then "object"
+    owner is ts_class then "class"
+    owner is (ts_interface, ts_type_literal) then "type"
+    else then null
+  }
 }
 fn accessor_display_name(n) = {
   value label: n.function_name ?? {

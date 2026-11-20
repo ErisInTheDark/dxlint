@@ -40,14 +40,17 @@ fn unbound_pattern_sources(n) = {
     else if current.node is ts_pattern_property.value then
       {node: current.node.parent.parent.node, path: [current.node.parent.static_name] current.path}
     else null
-  flat_map (current) if current.node is (ts_declarator.name, ts_parameter.name) then {
-    value owner: current.node.parent
-    value annotated: owner.type.node ?? owner.node
-    value declared: unbound_source(owner.init.node, current.path, owner is ts_declarator)
-    value declared unbound_source(annotated, current.path, false)
-  } else if current.node is ts_assignment.left then unbound_source(current.node.parent.right.node, current.path, true)
-    else if current.node is ts_assignment_pattern.left then unbound_source(current.node.parent.right.node, current.path, false)
-    else []
+  flat_map (current) when {
+    current.node is (ts_declarator.name, ts_parameter.name) then {
+      value owner: current.node.parent
+      value annotated: owner.type.node ?? owner.node
+      value declared: unbound_source(owner.init.node, current.path, owner is ts_declarator)
+      value declared unbound_source(annotated, current.path, false)
+    }
+    current.node is ts_assignment.left then unbound_source(current.node.parent.right.node, current.path, true)
+    current.node is ts_assignment_pattern.left then unbound_source(current.node.parent.right.node, current.path, false)
+    else then []
+  }
 }
 
 fn unbound_profiles(n, path) = {
@@ -104,10 +107,14 @@ fn unbound_global(n, key) = {
   value globals: if listed then global_declarations(n, n.text, "value") else []
   value identity: if listed then declaration_identity(n) else null
   value origins: map(globals ?? [], site => declaration_origin(n, site))
-  value if !listed then false else if globals == null || identity == null then null
-    else if !contains(globals, identity) then false
-    else if any(origins, origin => contains(["library", "package"], origin.kind)) then true
-    else if any(origins, origin => origin == null) then null else false
+  value when {
+    !listed then false
+    globals == null || identity == null then null
+    !contains(globals, identity) then false
+    any(origins, origin => contains(["library", "package"], origin.kind)) then true
+    any(origins, origin => origin == null) then null
+    else then false
+  }
 }
 
 fn unbound_danger(arm, key, ignore_static) = {
@@ -128,9 +135,12 @@ fn unbound_warning(danger) = {
 
 in ts_member, ts_index, ts_pattern_property.key, ts_property.key, ts_computed_key.expression rule es-unbound-method {
   option ignoreStatic boolean = false "Allow extracting static methods"
-  let pattern_property = if is ts_pattern_property.key then parent.node
-    else if is ts_property.key && parent.parent is ts_assignment.left then parent.node
-    else if is ts_computed_key.expression && parent.parent is ts_pattern_property then parent.parent.node else null
+  let pattern_property = when {
+    is ts_pattern_property.key then parent.node
+    is ts_property.key && parent.parent is ts_assignment.left then parent.node
+    is ts_computed_key.expression && parent.parent is ts_pattern_property then parent.parent.node
+    else then null
+  }
   let pattern = pattern_property != null
   when pattern || is (ts_member, ts_index)
   when if pattern then is ts_identifier && !unbound_type_only(node) else !unbound_safe_use(node)

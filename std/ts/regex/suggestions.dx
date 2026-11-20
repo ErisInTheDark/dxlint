@@ -36,16 +36,19 @@ fn regexp_regex_escape_necessary(nodes, input, entry) = {
   value character: regexp_character(point)
   value allowed: if cls == null then "\\bcdDfnpPrsStvwWxu0123456789]^/.$*+?[{{}}|()Bk"
     else if sets then "\\bcdDfnpPrsStvwWxu0123456789]q/[{{}}|()-" else "\\bcdDfnpPrsStvwWxu0123456789]"
-  value if character == null || !regexp_unicode(input) && point > 65535 || entry.text != "\\" character || contains(allowed, character) then true
-    else if cls == null then false
-    else if character == "^" && cls.start + 1 == entry.start then true
-    else if !sets && character == "-" && cls.start + 1 != entry.start && entry.end != cls.end - 1 then true
-    else if sets && contains("!#$%&*+,.:;<=>?@^`~", character) then {
+  value when {
+    character == null || !regexp_unicode(input) && point > 65535 || entry.text != "\\" character || contains(allowed, character) then true
+    cls == null then false
+    character == "^" && cls.start + 1 == entry.start then true
+    !sets && character == "-" && cls.start + 1 != entry.start && entry.end != cls.end - 1 then true
+    sets && contains("!#$%&*+,.:;<=>?@^`~", character) then {
       value previous: byte_char(input.text, entry.start - 1)
       value next: byte_char(input.text, entry.end)
       value negate: regexp_field_text(nodes, cls, "negate") == "^"
       value next == character || previous == character && (character != "^" || !negate || cls.start + 1 < entry.start - 1)
-    } else false
+    }
+    else then false
+  }
 }
 fn regexp_regex_useless_escapes(n) = if n.regexp_error != null || n.regexp_tree.ok != true then [] else {
   value input: n.regexp_input

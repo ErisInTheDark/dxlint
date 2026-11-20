@@ -28,21 +28,26 @@ in ts_index let problem_multiline_opener = if optional == null then opener.ts_op
 in ts_call.problem_multiline_opener, ts_index.problem_multiline_opener, ts_tagged_template.quasi, ts_binary.operator rule es-no-unexpected-multiline {
   when is (ts_open_paren, ts_open_angle, ts_open_bracket, ts_template) || text == "/"
   when re_test(byte_slice(source, token(node, "before").end ?? offset, offset), /[\r\n\u{2028}\u{2029}]/)
-  let multiline_kind = if parent is ts_call && parent.optional == null && count(parent.argument) > 0
-      && (is ts_open_paren && count(parent.type_argument) == 0 || is ts_open_angle && count(parent.type_argument) > 0) then "function"
-    else if is ts_open_bracket && parent is ts_index && parent.optional == null then "property"
-    else if is ts_tagged_template.quasi then "taggedTemplate"
-    else if is ts_binary.operator && text == "/" && parent is ts_binary.left && parent.operator == "/" && parent.parent.operator == "/" then {
+  let multiline_kind = when {
+    parent is ts_call && parent.optional == null && count(parent.argument) > 0
+        && (is ts_open_paren && count(parent.type_argument) == 0 || is ts_open_angle && count(parent.type_argument) > 0) then "function"
+    is ts_open_bracket && parent is ts_index && parent.optional == null then "property"
+    is ts_tagged_template.quasi then "taggedTemplate"
+    is ts_binary.operator && text == "/" && parent is ts_binary.left && parent.operator == "/" && parent.parent.operator == "/" then {
       value flags: parent.parent.right.first_token
       value slash: parent.parent.right.token_neighbours.before
       value if flags is ts_identifier && flags.text ~ /^[dgimsuvy]+$/ && slash.text == "/" && slash.end == flags.start then "division" else null
-    } else null
+    }
+    else then null
+  }
   when multiline_kind != null
   report at { start: offset, end: offset + 1 }
-  warn if multiline_kind == "function" then "Unexpected newline between function and ( of function call."
-    else if multiline_kind == "property" then "Unexpected newline between object and [ of property access."
-    else if multiline_kind == "taggedTemplate" then "Unexpected newline between template tag and template literal."
-    else "Unexpected newline between numerator and division operator."
+  warn when {
+    multiline_kind == "function" then "Unexpected newline between function and ( of function call."
+    multiline_kind == "property" then "Unexpected newline between object and [ of property access."
+    multiline_kind == "taggedTemplate" then "Unexpected newline between template tag and template literal."
+    else then "Unexpected newline between numerator and division operator."
+  }
 }
 
 }

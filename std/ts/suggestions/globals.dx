@@ -24,17 +24,21 @@ fn ts_global_alias(n) = {
   value if n not ts_identifier || declaration not ts_declarator.name || writes then null else declarator.init.node
 }
 fn ts_global_value_compute(n) =
-  if n is (ts_parenthesized, ts_non_null, ts_as, ts_satisfies, ts_type_assertion) then n.expression.global_value
-  else if n is ts_identifier then
-    if contains(["readonly", "writable"], n.global) then n.text
-    else if contains(["const", "let", "var"], n.declaration.parent.parent.kind) then {
-      value alias: ts_global_alias(n)
-      value alias.global_value
-    } else null
-  else if n is ts_conditional then n.consequent.global_value ?? n.alternate.global_value
-  else if n is ts_logical then n.left.global_value ?? n.right.global_value
-  else if n is (ts_member, ts_index) && contains(["globalThis", "global", "self", "window"], n.object.global_value) then n.static_name
-  else null
+  when {
+    n is (ts_parenthesized, ts_non_null, ts_as, ts_satisfies, ts_type_assertion) then n.expression.global_value
+    n is ts_identifier then when {
+        contains(["readonly", "writable"], n.global) then n.text
+        contains(["const", "let", "var"], n.declaration.parent.parent.kind) then {
+          value alias: ts_global_alias(n)
+          value alias.global_value
+        }
+        else then null
+      }
+    n is ts_conditional then n.consequent.global_value ?? n.alternate.global_value
+    n is ts_logical then n.left.global_value ?? n.right.global_value
+    n is (ts_member, ts_index) && contains(["globalThis", "global", "self", "window"], n.object.global_value) then n.static_name
+    else then null
+  }
 in ts_node let global_value = ts_global_value_compute(node)
 
 in ts_program let ts_global_written = {
@@ -117,19 +121,20 @@ fn ts_global_default_receiver(function) = {
   value factory: object is ts_identifier && object.text == "Array"
     && contains(["from", "fromAsync"], callee.static_name)
   value callback_receiver: scoping_receiver_callback(parent, current, factory)
-  value if scoping_receiver_uppercase(function.name.node)
-      || any([] function.parameter.nodes, parameter => parameter.name == "this") then false
-    else if parent is (ts_property, ts_class_property) then current not (ts_property.value, ts_class_property.init)
-    else if parent is (ts_assignment, ts_assignment_pattern) then
-      left not (ts_member, ts_index) && !(anonymous && scoping_receiver_uppercase(parent.left.node))
-    else if parent is ts_declarator || current is ts_parameter.init then
-      !anonymous || !scoping_receiver_uppercase(parent.name.node)
-    else if parent is (ts_member, ts_index) then {
+  value when {
+    scoping_receiver_uppercase(function.name.node)
+        || any([] function.parameter.nodes, parameter => parameter.name == "this") then false
+    parent is (ts_property, ts_class_property) then current not (ts_property.value, ts_class_property.init)
+    parent is (ts_assignment, ts_assignment_pattern) then left not (ts_member, ts_index) && !(anonymous && scoping_receiver_uppercase(parent.left.node))
+    parent is ts_declarator || current is ts_parameter.init then !anonymous || !scoping_receiver_uppercase(parent.name.node)
+    parent is (ts_member, ts_index) then {
       value call: if parent.parent is ts_call && parent.parent.callee.node == parent then parent.parent.node else null
       value receiver: first([] call.argument.nodes)
       value !(contains(["bind", "call", "apply"], parent.static_name)
         && current is (ts_member.object, ts_index.object) && receiver != null && !scoping_receiver_nullish(receiver))
-    } else parent not ts_call || callback_receiver == null || scoping_receiver_nullish(callback_receiver)
+    }
+    else then parent not ts_call || callback_receiver == null || scoping_receiver_nullish(callback_receiver)
+  }
 }
 in ts_program let ts_global_this = {
   value source_type: ts_source_type(node)

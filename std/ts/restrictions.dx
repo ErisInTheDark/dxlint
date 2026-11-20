@@ -257,7 +257,12 @@ in ts_import_specifier, ts_import.default_import, ts_import.namespace, ts_export
   @each entry in patterns
   when @restriction_import_pattern_matches(entry) && !(entry.allowTypeImports && (info.type || info.all_type)) && (entry.importNames != null && (info.name == "*" || contains(entry.importNames, info.name)) || entry.importNamePattern != null && (info.name == "*" || js_re_test(info.name, entry.importNamePattern, "u")) || entry.allowImportNames != null && !contains(entry.allowImportNames, info.name) || entry.allowImportNamePattern != null && (info.name == "*" || !js_re_test(info.name, entry.allowImportNamePattern, "u")))
   report at { start: info.offset, end: info.end }
-  warn (if info.name == "*" then "* import is invalid because " (if entry.allowImportNames != null then "only " @restriction_import_list(entry.allowImportNames) " from '{info.source}' " @restriction_import_plural(entry.allowImportNames) " allowed." else if entry.allowImportNamePattern != null then "only imports that match the pattern '/{entry.allowImportNamePattern}/u' from '{info.source}' are allowed." else if entry.importNamePattern != null && entry.importNames == null then "import name matching '/{entry.importNamePattern}/u' pattern from '{info.source}' is restricted from being used." else @restriction_import_list(entry.importNames) " from '{info.source}' " @restriction_import_plural(entry.importNames) " restricted from being used by a pattern.") else "'{info.name}' import from '{info.source}' is restricted" (if entry.allowImportNames != null then " because only " @restriction_import_list(entry.allowImportNames) " " @restriction_import_plural(entry.allowImportNames) " allowed." else if entry.allowImportNamePattern != null then " because only imports that match the pattern '/{entry.allowImportNamePattern}/u' are allowed from '{info.source}'." else " from being used by a pattern.")) @restriction_import_custom(entry)
+  warn (if info.name == "*" then "* import is invalid because " (when {
+    entry.allowImportNames != null then "only " @restriction_import_list(entry.allowImportNames) " from '{info.source}' " @restriction_import_plural(entry.allowImportNames) " allowed."
+    entry.allowImportNamePattern != null then "only imports that match the pattern '/{entry.allowImportNamePattern}/u' from '{info.source}' are allowed."
+    entry.importNamePattern != null && entry.importNames == null then "import name matching '/{entry.importNamePattern}/u' pattern from '{info.source}' is restricted from being used."
+    else then @restriction_import_list(entry.importNames) " from '{info.source}' " @restriction_import_plural(entry.importNames) " restricted from being used by a pattern."
+  }) else "'{info.name}' import from '{info.source}' is restricted" (if entry.allowImportNames != null then " because only " @restriction_import_list(entry.allowImportNames) " " @restriction_import_plural(entry.allowImportNames) " allowed." else if entry.allowImportNamePattern != null then " because only imports that match the pattern '/{entry.allowImportNamePattern}/u' are allowed from '{info.source}'." else " from being used by a pattern.")) @restriction_import_custom(entry)
 }
 
 in ts_identifier let restriction_numeric_identifier = true
@@ -318,16 +323,31 @@ in ts_import_specifier let restriction_declaration_local = local.nonempty ?? imp
 in ts_export_specifier let restriction_declaration_local = local
 in ts_import {
   let restriction_declaration_export = false
-  let restriction_declaration_category = if count(specifier) > 0 then "named" else if namespace != null then "namespace" else if default_import != null then "default" else "side"
+  let restriction_declaration_category = when {
+    count(specifier) > 0 then "named"
+    namespace != null then "namespace"
+    default_import != null then "default"
+    else then "side"
+  }
   let restriction_declaration_count = count(specifier) + (if namespace != null then 1 else 0) + (if default_import != null then 1 else 0)
-  let restriction_declaration_syntax = if restriction_declaration_count == 0 then "none" else if namespace != null && default_import == null then "all" else if restriction_declaration_count == 1 then "single" else "multiple"
+  let restriction_declaration_syntax = when {
+    restriction_declaration_count == 0 then "none"
+    namespace != null && default_import == null then "all"
+    restriction_declaration_count == 1 then "single"
+    else then "multiple"
+  }
   let restriction_declaration_local = default_import.nonempty ?? namespace.nonempty ?? { value [] specifier.restriction_declaration_local; first; nonempty } ?? ""
 }
 in ts_export {
   let restriction_declaration_export = true
   let restriction_declaration_category = if count(specifier) > 0 then "named" else if namespace != null then "namespace" else "all"
   let restriction_declaration_count = count(specifier) + (if namespace != null then 1 else 0)
-  let restriction_declaration_syntax = if restriction_declaration_count == 0 then "none" else if namespace != null then "all" else if restriction_declaration_count == 1 then "single" else "multiple"
+  let restriction_declaration_syntax = when {
+    restriction_declaration_count == 0 then "none"
+    namespace != null then "all"
+    restriction_declaration_count == 1 then "single"
+    else then "multiple"
+  }
   let restriction_declaration_local = namespace.nonempty ?? { value [] specifier.restriction_declaration_local; first; nonempty } ?? ""
 }
 in ts_import, ts_export let restriction_declaration_entry = if from == null then null else {
@@ -343,7 +363,12 @@ in ts_program let restriction_declarations = {
   map (declaration) declaration.restriction_declaration_entry
   filter (entry) entry != null
 }
-in ts_import let sort_imports_rank = if restriction_declaration_syntax == "none" then 0 else if restriction_declaration_syntax == "all" then 1 else if restriction_declaration_syntax == "multiple" then 2 else 3
+in ts_import let sort_imports_rank = when {
+  restriction_declaration_syntax == "none" then 0
+  restriction_declaration_syntax == "all" then 1
+  restriction_declaration_syntax == "multiple" then 2
+  else then 3
+}
 fn restriction_sorted_items(items, ordered) = {
   value final_item: last(items)
   value items
@@ -560,7 +585,13 @@ in ts_program let restriction_program_span = if count(body.nodes) == 0 then { st
 fn restriction_branch_total(branch, extra, child_totals) = (if branch then 1 else 0) + (if extra == true then 1 else 0) + sum(child_totals)
 in ts_node {
   let restriction_metric_boundary = is (ts_function_like, ts_static_block) || is ts_class_property.init
-  let restriction_flow_branch = is restriction_flow_control || (if is ts_parameter then restriction_parameter_branch == true else if is ts_try then restriction_catch_branch == true else if is ts_assignment then restriction_assignment_branch == true else if is (ts_member, ts_index, ts_call) then restriction_optional_branch == true else false)
+  let restriction_flow_branch = is restriction_flow_control || (when {
+    is ts_parameter then restriction_parameter_branch == true
+    is ts_try then restriction_catch_branch == true
+    is ts_assignment then restriction_assignment_branch == true
+    is (ts_member, ts_index, ts_call) then restriction_optional_branch == true
+    else then false
+  })
   let restriction_statement_owner = if parent.node == null then null else if parent.restriction_metric_boundary then parent.node else parent.restriction_statement_owner
   let restriction_subtree_classic = restriction_branch_total(restriction_flow_branch, restriction_case_branch, children.restriction_classic_contribution)
   let restriction_classic_contribution = if restriction_metric_boundary then 0 else restriction_branch_total(restriction_flow_branch, restriction_case_branch, children.restriction_classic_contribution)
@@ -737,7 +768,19 @@ in ts_identifier, ts_private_name {
   let restriction_name_assignment = is ts_member.property && parent.write_site != null && parent.restriction_name_mutation
   let restriction_name_renamed = is ts_import_specifier.imported && parent.local != null || is ts_export_specifier.local && parent.restriction_name_export_alias && parent.restriction_name_reexport
   let restriction_name_property = is ts_node.key && (if restriction_name_pattern then !restriction_name_alias || restriction_name_same else parent is ts_property) || restriction_name_assignment
-  let restriction_name_length = if parent is (ts_declarator, ts_parameter) then is (ts_declarator.name, ts_parameter.name) else if parent is ts_assignment_pattern then is ts_assignment_pattern.left else if restriction_name_pattern then (if is ts_node.key then !restriction_name_alias || restriction_name_same else !restriction_name_same) else if parent is ts_property then is ts_property.key else if parent is ts_import_specifier then is ts_import_specifier.local && (parent.imported.static_name.nonempty ?? "{parent.imported}") != restriction_identifier_name else if parent is ts_import then is (ts_import.default_import, ts_import.namespace) else if parent is (ts_function, ts_arrow, ts_method, ts_class_property, ts_rest, ts_array_pattern) then true else if parent is ts_class then parent.restriction_name_declaration else if parent is ts_try then is ts_try.parameter else if parent is ts_member then restriction_name_assignment else false
+  let restriction_name_length = when {
+    parent is (ts_declarator, ts_parameter) then is (ts_declarator.name, ts_parameter.name)
+    parent is ts_assignment_pattern then is ts_assignment_pattern.left
+    restriction_name_pattern then (if is ts_node.key then !restriction_name_alias || restriction_name_same else !restriction_name_same)
+    parent is ts_property then is ts_property.key
+    parent is ts_import_specifier then is ts_import_specifier.local && (parent.imported.static_name.nonempty ?? "{parent.imported}") != restriction_identifier_name
+    parent is ts_import then is (ts_import.default_import, ts_import.namespace)
+    parent is (ts_function, ts_arrow, ts_method, ts_class_property, ts_rest, ts_array_pattern) then true
+    parent is ts_class then parent.restriction_name_declaration
+    parent is ts_try then is ts_try.parameter
+    parent is ts_member then restriction_name_assignment
+    else then false
+  }
 }
 in ts_identifier, ts_private_name rule es-id-denylist {
   option names string[] = [] "restricted identifiers"
@@ -760,16 +803,19 @@ in ts_identifier, ts_private_name rule es-id-length {
   warn if amount < min then "Identifier name '{text}' is too short (< {min})." else "Identifier name '{text}' is too long (> {max})."
 }
 in ts_identifier, ts_private_name {
-  let restriction_name_match_context = if is ts_private_name then (if parent is ts_class_property then "field" else "always")
-    else if parent is ts_member then (if is ts_member.object || restriction_name_assignment then "property" else null)
-    else if restriction_name_pattern then (if restriction_name_alias then null else "destructuring")
-    else if is ts_property.key then "property"
-    else if parent is ts_assignment_pattern then (if is ts_assignment_pattern.left then "default_property" else null)
-    else if parent is ts_import_specifier then (if is ts_import_specifier.local || is ts_import_specifier.imported && parent.local == null then "import" else null)
-    else if parent is ts_import then (if is (ts_import.default_import, ts_import.namespace) then "import" else null)
-    else if parent is ts_class_property then "field"
-    else if parent is (ts_call, ts_new, ts_meta_property) then null
-    else if parent is (ts_function, ts_declarator) then "declaration" else "reference"
+  let restriction_name_match_context = when {
+    is ts_private_name then (if parent is ts_class_property then "field" else "always")
+    parent is ts_member then (if is ts_member.object || restriction_name_assignment then "property" else null)
+    restriction_name_pattern then (if restriction_name_alias then null else "destructuring")
+    is ts_property.key then "property"
+    parent is ts_assignment_pattern then (if is ts_assignment_pattern.left then "default_property" else null)
+    parent is ts_import_specifier then (if is ts_import_specifier.local || is ts_import_specifier.imported && parent.local == null then "import" else null)
+    parent is ts_import then (if is (ts_import.default_import, ts_import.namespace) then "import" else null)
+    parent is ts_class_property then "field"
+    parent is (ts_call, ts_new, ts_meta_property) then null
+    parent is (ts_function, ts_declarator) then "declaration"
+    else then "reference"
+  }
   let id_match_checked = contains(["always", "destructuring", "import", "declaration", "reference"], restriction_name_match_context)
 }
 in ts_identifier, ts_private_name rule es-id-match {

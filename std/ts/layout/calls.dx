@@ -16,7 +16,12 @@ in ts_open_paren rule es-space-before-function-paren {
   when !(parent is ts_function && !function_named && contains(parent.modifier, "*"))
   when parent not ts_arrow || token_neighbours.before.text == "async"
   when parent not ts_try || parent.parameter != null
-  let paren_mode = if parent is ts_try then catch.nonempty ?? style else if parent is ts_arrow then asyncArrow.nonempty ?? style else if function_named then named.nonempty ?? style else anonymous.nonempty ?? style
+  let paren_mode = when {
+    parent is ts_try then catch.nonempty ?? style
+    parent is ts_arrow then asyncArrow.nonempty ?? style
+    function_named then named.nonempty ?? style
+    else then anonymous.nonempty ?? style
+  }
   when paren_mode != "ignore" && !(paren_mode == "always" && !function_named && parent.type_parameter != null)
   when space_before.spaced != (paren_mode == "always")
   report at if space_before.spaced then { start: space_before.start, end: offset } else { start: offset, end: offset + 1 }

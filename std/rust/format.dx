@@ -298,8 +298,13 @@ group rs_strings_and_comments rs_line_comment, rs_block_comment, rs_string, rs_r
 @macro rs_allowed_indents (if @is_comment then @acceptable [@next_indent] (if @previous_line_code != "" then [@previous_indent] else []) else @acceptable)
 @macro expected_indent ({ value @acceptable; first })
 
-@macro describe_indent(whitespace) (if whitespace == "" then "none" else if !contains(whitespace, " ") then { value whitespace; len; str } " tab(s)" else if !contains(whitespace, "\t") then { value whitespace; len; str } " spaces" else "a mix of tabs and spaces")
-in rs_line rule rs-indent warn "Expected indentation of { { value expected_indent: @expected_indent; value @describe_indent(expected_indent) } }, found { { value line_indent: @line_indent; value @describe_indent(line_indent) } }." {
+fn describe_indent(whitespace) = when {
+  whitespace == "" then "none"
+  !contains(whitespace, " ") then { value whitespace; len; str } " tab(s)"
+  !contains(whitespace, "\t") then { value whitespace; len; str } " spaces"
+  else then "a mix of tabs and spaces"
+}
+in rs_line rule rs-indent warn "Expected indentation of { { value expected_indent: @expected_indent; value describe_indent(expected_indent) } }, found { { value line_indent: @line_indent; value describe_indent(line_indent) } }." {
   option unit "auto" | string = "auto" "one level of indentation, or \"auto\" (tabs if the code around uses them, else 4 spaces)"
   indent in parentheses, brackets, braces
   report change

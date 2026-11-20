@@ -18,7 +18,13 @@ in ts_identifier let primitive_inference = if contains(["Infinity", "NaN"], text
 in ts_call let primitive_inference = if callee is ts_identifier then primitive_call_types(callee) else []
 in ts_new let primitive_inference = if callee == "RegExp" then ["RegExp"] else []
 in ts_number, ts_string, ts_bigint, ts_boolean, ts_null, ts_regex, ts_template, ts_identifier, ts_call, ts_new let primitive_direct = primitive_inference
-in ts_unary let primitive_inference = if operator == "!" then ["boolean"] else if operator == "void" then ["undefined"] else if operator == "-" then filter(argument.primitive_direct, t => contains(["bigint", "number"], t)) else if operator == "+" && contains(argument.primitive_direct, "number") then ["number"] else []
+in ts_unary let primitive_inference = when {
+  operator == "!" then ["boolean"]
+  operator == "void" then ["undefined"]
+  operator == "-" then filter(argument.primitive_direct, t => contains(["bigint", "number"], t))
+  operator == "+" && contains(argument.primitive_direct, "number") then ["number"]
+  else then []
+}
 in ts_parenthesized forward primitive_inference, primitive_direct from expression
 in ts_declarator, ts_class_property, ts_parameter let inferred_annotation = if type != null && contains(init.primitive_inference, type) then type else null
 # `readonly` (and optional) properties keep their annotation: it widens.

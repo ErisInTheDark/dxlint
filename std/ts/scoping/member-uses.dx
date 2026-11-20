@@ -61,14 +61,15 @@ fn member_usage_receiver(access) = {
   value binding: if object is ts_identifier then name_binding(object) else null
   value declaration: binding.node.parent.node
   value named: member_usage_named_class(object, access)
-  value if object is ts_this then member_usage_this(access)
-    else if named != null then { class: named, static: true }
-    else if declaration is ts_declarator then
-      if declaration.init is ts_this
+  value when {
+    object is ts_this then member_usage_this(access)
+    named != null then { class: named, static: true }
+    declaration is ts_declarator then (if declaration.init is ts_this
         && all(name_references(object), reference => reference.name_write_owner == null || reference.name_write_owner == declaration)
-        then member_usage_this(access) else null
-    else if declaration is ts_parameter then member_usage_annotation(declaration.type.node, access)
-    else null
+        then member_usage_this(access) else null)
+    declaration is ts_parameter then member_usage_annotation(declaration.type.node, access)
+    else then null
+  }
 }
 fn member_usage_hash_owner(access) = {
   value owners: walk(access, item => item.parent.node)

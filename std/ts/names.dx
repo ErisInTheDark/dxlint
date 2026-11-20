@@ -139,21 +139,23 @@ in ts_decorator let ts_name_decorator_method = when {
 }
 in ts_identifier {
   let ts_name_outside_method = containing(ts_decorator).ts_name_decorator_method
-  let ts_name_resolution = if is (ts_member.property, ts_method.key, ts_class_property.key, ts_property_signature.key, ts_method_signature.key,
-      ts_enum_member.name, ts_pattern_property.key, ts_import_specifier.imported, ts_export_specifier.local,
-      ts_export_specifier.exported, ts_labeled.label, ts_break.label, ts_continue.label, ts_jsx_attribute.name,
-      ts_tuple_member.name, ts_qualified_name.right, ts_type_parameter.name, ts_type_alias.name,
-      ts_interface.name, ts_import.default_import, ts_import.namespace, ts_export.namespace, ts_import_specifier.local, ts_import_equals.name)
-    || is ts_property.key && parent.value != null && !parent.flow_shorthand_default
-    # `[key: string]: T` names nothing.
-    || is ts_parameter.name && parent is ts_index_signature.parameter then null
-    else if ts_name_outside_method != null then "outside"
+  let ts_name_resolution = when {
+    # Names that only name themselves, and `[key: string]: T`, resolve nothing.
+    is (ts_member.property, ts_method.key, ts_class_property.key, ts_property_signature.key, ts_method_signature.key,
+        ts_enum_member.name, ts_pattern_property.key, ts_import_specifier.imported, ts_export_specifier.local,
+        ts_export_specifier.exported, ts_labeled.label, ts_break.label, ts_continue.label, ts_jsx_attribute.name,
+        ts_tuple_member.name, ts_qualified_name.right, ts_type_parameter.name, ts_type_alias.name,
+        ts_interface.name, ts_import.default_import, ts_import.namespace, ts_export.namespace, ts_import_specifier.local, ts_import_equals.name)
+      || is ts_property.key && parent.value != null && !parent.flow_shorthand_default
+      || is ts_parameter.name && parent is ts_index_signature.parameter then null
+    ts_name_outside_method != null then "outside"
     # `import X = A.B`, `export = A.B`: `A` names a namespace in every meaning.
-    else if is ts_member.object && ts_name_entity_path(parent.node) then "entity"
+    is ts_member.object && ts_name_entity_path(parent.node) then "entity"
     # A computed key inside type syntax reads like `typeof`: type-only
     # imports count.
-    else if ts_name_type_key then "query"
-    else "value"
+    ts_name_type_key then "query"
+    else then "value"
+  }
   when ts_name_resolution == "outside" { resolves value outside ts_name_outside_method }
   when ts_name_resolution == "value" { resolves value }
   when ts_name_resolution == "query" { resolves query }

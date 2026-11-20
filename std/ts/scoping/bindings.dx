@@ -5,16 +5,18 @@ fn scoping_within(inner, outer) = inner != null && outer != null
 in ts_node let scoping_program = parent.scoping_program
 in ts_program let scoping_program = node
 in ts_node let scoping_site_kind =
-  if is ts_function then "function"
-  else if is ts_class then "class"
-  else if is ts_interface then "interface"
-  else if is ts_enum then "enum"
-  else if is ts_namespace then "namespace"
-  else if is ts_type_alias then "type"
-  else if is ts_parameter then "parameter"
-  else if is ts_type_parameter then "type_parameter"
-  else if is (ts_import, ts_import_specifier) then "import"
-  else parent.scoping_site_kind
+  when {
+    is ts_function then "function"
+    is ts_class then "class"
+    is ts_interface then "interface"
+    is ts_enum then "enum"
+    is ts_namespace then "namespace"
+    is ts_type_alias then "type"
+    is ts_parameter then "parameter"
+    is ts_type_parameter then "type_parameter"
+    is (ts_import, ts_import_specifier) then "import"
+    else then parent.scoping_site_kind
+  }
 in ts_variable_declaration let scoping_site_kind = kind
 in ts_node let scoping_declaration_scopes = name_scopes(node, "declaration")
 in ts_identifier let scoping_lexical_declaration = ts_name_declared
@@ -99,15 +101,17 @@ fn scoping_definition_separate(reference, boundary) = {
       || current is ts_class_property.init && !contains([] current.parent.modifier, "static"))
 }
 fn scoping_definition_initializes(reference, owner) =
-  if owner is (ts_assignment_pattern, ts_parameter) then scoping_within(reference, owner.right.node ?? owner.init.node)
-  else if owner is ts_pattern_property then owner.value is ts_assignment_pattern
-    && scoping_within(reference, owner.value.right.node)
-  else if owner is ts_declarator then scoping_within(reference, owner.init.node)
-    || owner.parent.parent is (ts_for_in, ts_for_of) && scoping_within(reference, owner.parent.parent.right.node)
-  else if owner is ts_class then scoping_within(reference, owner) && !any([] owner.member.nodes, member =>
-    member is ts_static_block && scoping_within(reference, member)
-    || member is ts_class_property && contains([] member.modifier, "static") && scoping_within(reference, member.init.node))
-  else false
+  when {
+    owner is (ts_assignment_pattern, ts_parameter) then scoping_within(reference, owner.right.node ?? owner.init.node)
+    owner is ts_pattern_property then owner.value is ts_assignment_pattern
+      && scoping_within(reference, owner.value.right.node)
+    owner is ts_declarator then scoping_within(reference, owner.init.node)
+      || owner.parent.parent is (ts_for_in, ts_for_of) && scoping_within(reference, owner.parent.parent.right.node)
+    owner is ts_class then scoping_within(reference, owner) && !any([] owner.member.nodes, member =>
+      member is ts_static_block && scoping_within(reference, member)
+      || member is ts_class_property && contains([] member.modifier, "static") && scoping_within(reference, member.init.node))
+    else then false
+  }
 fn scoping_definition_context(reference) = if reference.reference_kind == null then null else {
   value declaration: reference.declaration.node
   value scope: first(declaration.scoping_declaration_scopes)

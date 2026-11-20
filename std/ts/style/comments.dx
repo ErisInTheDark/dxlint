@@ -15,14 +15,16 @@ fn linter_comment_edit(source, n) = {
   value standalone: re_test(prefix, /^[ \t]*$/) && re_test(tail, /^[ \t]*$/)
   value trimmed_prefix: re_replace(prefix, /[ \t]+$/, "")
   # Inline multiline comments can carry ASI-significant line breaks.
-  value if standalone then { start: line_start, end: n.end_offset + byte_len(tail) + newline, text: "" }
-    else if n is ts_line_comment then { start: line_start + byte_len(trimmed_prefix), end: n.end_offset, text: "" }
-    else if re_test(n.text, /[\r\n]/) then null
-    else {
+  value when {
+    standalone then { start: line_start, end: n.end_offset + byte_len(tail) + newline, text: "" }
+    n is ts_line_comment then { start: line_start + byte_len(trimmed_prefix), end: n.end_offset, text: "" }
+    re_test(n.text, /[\r\n]/) then null
+    else then {
       start: n.offset,
       end: n.end_offset,
       text: if re_test(prefix, /\S$/) && re_test(tail, /^\S/) && !re_test(tail, /^[;,)}\]]/) then " " else ""
     }
+  }
 }
 # Patterns read the whole comment, `//` or `/* */` included: ESLint takes its
 # config comments (`/* eslint ... */`, `/* global x */`) from block comments only.
@@ -60,8 +62,12 @@ fn eslint_suppression(source, n, content, renames) = {
   value names: { value ids; map (id) " " eslint_rule_name(id, renames); join }
   value word: get({ disable: "dxlint-ignore-start", enable: "dxlint-ignore-end" }, kind ?? "")
     ?? (if kind == "disable-next-line" && alone || kind == "disable-line" && !alone then "dxlint-ignore" else null)
-  value if kind == "disable-next-line" && !alone then "keep"
-    else if word == null then null else if n is ts_line_comment then "// " word names else "/* " word names " */"
+  value when {
+    kind == "disable-next-line" && !alone then "keep"
+    word == null then null
+    n is ts_line_comment then "// " word names
+    else then "/* " word names " */"
+  }
 }
 
 # An ESLint rule id as dxlint names it: the plugin goes (`@typescript-eslint/`,

@@ -54,11 +54,13 @@ fn structure_iterable_members(arms, lookup) = {
   value states: map(zip(arms, lookup.alternatives ?? map(arms, arm => null)), pair => {
     value arm: first(pair)
     value member: last(pair)
-    value if arm.builtin || member.matched == true && any(member.sources, source => source.kind == "named") then true
-      else if arm.unresolved then null
-      else if arm.absent then false
-      else if lookup == null then structure_iterable_inventory(arm.handle)
-      else false
+    value when {
+      arm.builtin || member.matched == true && any(member.sources, source => source.kind == "named") then true
+      arm.unresolved then null
+      arm.absent then false
+      lookup == null then structure_iterable_inventory(arm.handle)
+      else then false
+    }
   })
   value if any(states, state => state == false) then false
     else if all(states, state => state == true) then true
@@ -112,8 +114,12 @@ fn structure_property_info(subject, key) = {
     declared: declared,
     named: any(lookups, lookup => any(lookup.alternatives, alternative =>
       any(alternative.sources, source => source.kind == "named"))),
-    visibility: if !declared then null else if contains(flags, "private_access") then "private"
-      else if contains(flags, "protected_access") then "protected" else "public",
+    visibility: when {
+      !declared then null
+      contains(flags, "private_access") then "private"
+      contains(flags, "protected_access") then "protected"
+      else then "public"
+    },
   }
 }
 
@@ -240,7 +246,14 @@ fn structure_declaration_split(declarations, kind, exported, source) = {
 
 fn structure_declaration_findings(info, settings, source) = {
   value kind: info.kind
-  value common: if type_of(settings) == "str" then settings else if kind == "var" then settings.var else if kind == "let" then settings.let else if kind == "const" then settings.const else if kind == "using" then settings.using else settings.awaitUsing
+  value common: when {
+    type_of(settings) == "str" then settings
+    kind == "var" then settings.var
+    kind == "let" then settings.let
+    kind == "const" then settings.const
+    kind == "using" then settings.using
+    else then settings.awaitUsing
+  }
   value init_mode: settings.initialized.nonempty ?? common
   value uninit_mode: settings.uninitialized.nonempty ?? common
   value counts: info.counts
@@ -256,8 +269,20 @@ fn structure_declaration_findings(info, settings, source) = {
   value previous_counts: if init_mode == "consecutive" || uninit_mode == "consecutive" || joining
     then structure_declaration_previous(info.node) else null
   value consecutive: previous_counts != null && !((counts.requires + previous_counts.requires > 0) && (total + previous_counts.initialized + previous_counts.uninitialized > counts.requires + previous_counts.requires))
-  value consecutive_message: if !consecutive then null else if init_mode == "consecutive" && uninit_mode == "consecutive" then "Combine this with the previous '" kind "' statement." else if init_mode == "consecutive" && counts.initialized > 0 && previous_counts.initialized > 0 then "Combine this with the previous '" kind "' statement with initialized variables." else if uninit_mode == "consecutive" && counts.uninitialized > 0 && previous_counts.uninitialized > 0 then "Combine this with the previous '" kind "' statement with uninitialized variables." else null
-  value split_message: if total < 2 || info.for_init then null else if init_mode == "never" && uninit_mode == "never" then "Split '" kind "' declarations into multiple statements." else if init_mode == "never" && counts.initialized > 0 then "Split initialized '" kind "' declarations into multiple statements." else if uninit_mode == "never" && counts.uninitialized > 0 then "Split uninitialized '" kind "' declarations into multiple statements." else null
+  value consecutive_message: when {
+    !consecutive then null
+    init_mode == "consecutive" && uninit_mode == "consecutive" then "Combine this with the previous '" kind "' statement."
+    init_mode == "consecutive" && counts.initialized > 0 && previous_counts.initialized > 0 then "Combine this with the previous '" kind "' statement with initialized variables."
+    uninit_mode == "consecutive" && counts.uninitialized > 0 && previous_counts.uninitialized > 0 then "Combine this with the previous '" kind "' statement with uninitialized variables."
+    else then null
+  }
+  value split_message: when {
+    total < 2 || info.for_init then null
+    init_mode == "never" && uninit_mode == "never" then "Split '" kind "' declarations into multiple statements."
+    init_mode == "never" && counts.initialized > 0 then "Split initialized '" kind "' declarations into multiple statements."
+    uninit_mode == "never" && counts.uninitialized > 0 then "Split uninitialized '" kind "' declarations into multiple statements."
+    else then null
+  }
   value join_fix: if previous_counts != null && (consecutive_message != null || joining)
     then structure_declaration_join(info.node, source) else null
   value split_parent: if info.node.parent is ts_export then info.node.parent.parent.node else info.node.parent.node
@@ -717,7 +742,12 @@ in ts_binary.operator, ts_logical.operator, ts_assignment.operator, ts_equals, t
   let operator_after_comment = { value overlapping(ts_comment, end_offset, space_after.end); first }
   let operator_fix = structure_operator_fix(space_before, space_after, operator_next, policy, text, operator_before_comment, operator_after_comment)
   fix at operator_fix if operator_fix != null as operator_fix.text
-  warn if operator_before_break && operator_after_break then "Bad line breaking before and after '{text}'." else if policy == "before" then "'{text}' should be placed at the beginning of the line." else if policy == "after" then "'{text}' should be placed at the end of the line." else "There should be no line break before or after '{text}'."
+  warn when {
+    operator_before_break && operator_after_break then "Bad line breaking before and after '{text}'."
+    policy == "before" then "'{text}' should be placed at the beginning of the line."
+    policy == "after" then "'{text}' should be placed at the end of the line."
+    else then "There should be no line break before or after '{text}'."
+  }
 }
 
 group core_ts_list ts_array, ts_array_pattern, ts_object, ts_object_pattern, ts_function, ts_arrow,
@@ -948,9 +978,20 @@ in ts_arrow rule es-no-confusing-arrow {
 in ts_if.consequent, ts_if.alternate, ts_while.body, ts_do_while.body, ts_for.body, ts_for_in.body, ts_for_of.body rule es-nonblock-statement-body-position {
   default option mode "beside" | "below" | "any" = "beside"
   option overrides { if?: "beside" | "below" | "any"; else?: "beside" | "below" | "any"; while?: "beside" | "below" | "any"; do?: "beside" | "below" | "any"; for?: "beside" | "below" | "any" } = {} "position by statement"
-  let kind = if parent is ts_if then (if is ts_if.alternate then "else" else "if") else if parent is ts_while then "while" else if parent is ts_do_while then "do" else "for"
+  let kind = when {
+    parent is ts_if then (if is ts_if.alternate then "else" else "if")
+    parent is ts_while then "while"
+    parent is ts_do_while then "do"
+    else then "for"
+  }
   let style = {
-    value (if kind == "if" then overrides.if else if kind == "else" then overrides.else else if kind == "while" then overrides.while else if kind == "do" then overrides.do else overrides.for)
+    value (when {
+      kind == "if" then overrides.if
+      kind == "else" then overrides.else
+      kind == "while" then overrides.while
+      kind == "do" then overrides.do
+      else then overrides.for
+    })
     nonempty
   } ?? mode
   let broken = space_before.line_break

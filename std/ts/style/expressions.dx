@@ -105,15 +105,21 @@ in ts_jsx_element, ts_jsx_fragment let statement_effect = { kind: "jsx" }
 in ts_parenthesized, ts_as, ts_type_assertion, ts_non_null, ts_instantiation forward statement_effect from expression
 fn expression_allowed(shape, short, ternary, tagged, jsx, sequences) = {
   value shape
-  walk (part) if part.kind == "logical" && short then part.right
-    else if part.kind == "conditional" && ternary then [part.left, part.right]
-    else if part.kind == "sequence" && sequences then part.items else []
-  all (part) if type_of(part) == "bool" then part
-    else if part.kind == "logical" then short
-    else if part.kind == "conditional" then ternary
-    else if part.kind == "sequence" then sequences
-    else if part.kind == "tagged" then tagged
-    else if part.kind == "jsx" then !jsx else true
+  walk (part) when {
+    part.kind == "logical" && short then part.right
+    part.kind == "conditional" && ternary then [part.left, part.right]
+    part.kind == "sequence" && sequences then part.items
+    else then []
+  }
+  all (part) when {
+    type_of(part) == "bool" then part
+    part.kind == "logical" then short
+    part.kind == "conditional" then ternary
+    part.kind == "sequence" then sequences
+    part.kind == "tagged" then tagged
+    part.kind == "jsx" then !jsx
+    else then true
+  }
 }
 in ts_expression_statement rule es-no-unused-expressions {
   option allowShortCircuit boolean = false "Allow effectful short circuit expressions."

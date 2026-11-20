@@ -49,13 +49,15 @@ fn ts_value_key(key) = if key is ts_identifier && !contains(key.text, "\\") then
   value literal: if key is ts_computed_key then key.expression.node else key
   value allowed: key not ts_computed_key || literal is (ts_string, ts_number, ts_bigint, ts_boolean, ts_null)
     || literal is ts_template && count(literal.expression.nodes) == 0
-  value if !allowed then null
-    else if literal is ts_string then js_string(literal.text)
-    else if literal is ts_template && count(literal.expression.nodes) == 0 then js_string_parts(literal.text).text
-    else if literal is ts_number then "" literal.ts_value_number
-    else if literal is ts_bigint then js_bigint(literal.text)
-    else if literal is ts_identifier && !contains(literal.text, "\\") then literal.text
-    else { value "\"" literal.text "\""; js_string }
+  value when {
+    !allowed then null
+    literal is ts_string then js_string(literal.text)
+    literal is ts_template && count(literal.expression.nodes) == 0 then js_string_parts(literal.text).text
+    literal is ts_number then "" literal.ts_value_number
+    literal is ts_bigint then js_bigint(literal.text)
+    literal is ts_identifier && !contains(literal.text, "\\") then literal.text
+    else then { value "\"" literal.text "\""; js_string }
+  }
 }
 fn ts_value_static(modifiers) = any(modifiers, modifier => modifier.text == "static")
 fn ts_value_negated_bigint(text) = {
@@ -211,34 +213,42 @@ fn ts_value_logical_choice(n) = {
       then current.expression.node else null
     last
   }
-  value if left is ts_new && n.operator == "&&" then n.right.node
-    else if left is ts_new && contains(["||", "??"], n.operator) then n.left.node
-    else if n.operator == "||" && n.left always falsy then n.right.node
-    else if n.operator == "||" && n.left always truthy then n.left.node
-    else if n.operator == "&&" && n.left always falsy then n.left.node
-    else if n.operator == "&&" && n.left always truthy then n.right.node
-    else if n.operator == "??" && n.left always nullable then n.right.node
-    else if n.operator == "??" && !(n.left could nullable) then n.left.node else null
+  value when {
+    left is ts_new && n.operator == "&&" then n.right.node
+    left is ts_new && contains(["||", "??"], n.operator) then n.left.node
+    n.operator == "||" && n.left always falsy then n.right.node
+    n.operator == "||" && n.left always truthy then n.left.node
+    n.operator == "&&" && n.left always falsy then n.left.node
+    n.operator == "&&" && n.left always truthy then n.right.node
+    n.operator == "??" && n.left always nullable then n.right.node
+    n.operator == "??" && !(n.left could nullable) then n.left.node
+    else then null
+  }
 }
 fn ts_value_fresh_step(bare, part) = {
-  value if bare is (ts_number, ts_string, ts_boolean, ts_bigint) then {valid: true, children: []}
-  else if bare is ts_unary && (bare.operator == "-" || bare.operator == "+") then {valid: true, children: [bare.argument.node]}
-  else if bare is ts_identifier then {
-    value declaration: bare.scope_declaration.parent.node
-    value valid: declaration is ts_declarator && declaration.type == null && declaration.parent.kind == "const"
-    value {valid: valid, children: if valid then [declaration.init.node] else []}
-  } else if bare is ts_conditional then {
-    value branches: filter([bare.consequent.node, bare.alternate.node], branch => ts_value_literal_branch(branch, part))
-    value {valid: len(branches) > 0, children: branches}
-  } else if bare is ts_logical then {
-    value chosen: ts_value_logical_choice(bare)
-    value if chosen != null then {valid: true, children: [chosen]} else {
-      value branches: filter([bare.left.node, bare.right.node], branch => ts_value_literal_branch(branch, part))
+  value when {
+    bare is (ts_number, ts_string, ts_boolean, ts_bigint) then {valid: true, children: []}
+    bare is ts_unary && (bare.operator == "-" || bare.operator == "+") then {valid: true, children: [bare.argument.node]}
+    bare is ts_identifier then {
+      value declaration: bare.scope_declaration.parent.node
+      value valid: declaration is ts_declarator && declaration.type == null && declaration.parent.kind == "const"
+      value {valid: valid, children: if valid then [declaration.init.node] else []}
+    }
+    bare is ts_conditional then {
+      value branches: filter([bare.consequent.node, bare.alternate.node], branch => ts_value_literal_branch(branch, part))
       value {valid: len(branches) > 0, children: branches}
     }
-  } else if bare is ts_sequence then {valid: true, children: [last(bare.expression.nodes)]}
-  else if bare is ts_satisfies then {valid: true, children: [bare.expression.node]}
-  else {valid: false, children: []}
+    bare is ts_logical then {
+      value chosen: ts_value_logical_choice(bare)
+      value if chosen != null then {valid: true, children: [chosen]} else {
+        value branches: filter([bare.left.node, bare.right.node], branch => ts_value_literal_branch(branch, part))
+        value {valid: len(branches) > 0, children: branches}
+      }
+    }
+    bare is ts_sequence then {valid: true, children: [last(bare.expression.nodes)]}
+    bare is ts_satisfies then {valid: true, children: [bare.expression.node]}
+    else then {valid: false, children: []}
+  }
 }
 fn ts_value_fresh_literal(n, part) = {
   value {node: unparenthesised_node(n), seen: []}
@@ -312,8 +322,12 @@ fn ts_value_nonthenable(n) = {
     # No arm has a `then` at all (not even through an indexer).
     value then_arms: value_lookup(n, "then").alternatives
     value absent: then_arms != null && count(then_arms) > 0 && all(then_arms, arm => arm.matched == false)
-    value if parts == null || len(parts) == 0 then null else if absent then true
-      else if !shape.known then null else !shape.thenable
+    value when {
+      parts == null || len(parts) == 0 then null
+      absent then true
+      !shape.known then null
+      else then !shape.thenable
+    }
   }
 }
 # Read from certain traits: `always any` stays unknown for an open type
@@ -628,11 +642,13 @@ in ts_assignment {
   when operator == "??=" { unwraps (left \ nullable) | right }
 }
 in ts_binary, ts_assignment {
-  let ts_value_numeric_kind = if contains([">>>", ">>>="], operator) then "number"
-    else if left always number || right always number then "number"
-    else if left always bigint && right always bigint then "bigint"
-    else if (left could bigint) != false && (right could bigint) != false then "both"
-    else "number"
+  let ts_value_numeric_kind = when {
+    contains([">>>", ">>>="], operator) then "number"
+    left always number || right always number then "number"
+    left always bigint && right always bigint then "bigint"
+    (left could bigint) != false && (right could bigint) != false then "both"
+    else then "number"
+  }
   when contains(["-", "*", "/", "%", "**", "&", "|", "^", "<<", ">>", ">>>",
     "-=", "*=", "/=", "%=", "**=", "&=", "|=", "^=", "<<=", ">>=", ">>>="], operator) {
     when ts_value_numeric_kind == "number" {
@@ -1149,15 +1165,19 @@ in ts_mapped_type {
   }
   let ts_value_mapped_member = if ts_value_mapped_modifiers != null
     then value_lookup(ts_value_mapped_modifiers, type_parameter.node) else null
-  optional when if optional != null then optional != "-?"
-    else if ts_value_mapped_modifiers == null then false
-    else if ts_value_mapped_member == null then null
-    else all(ts_value_mapped_member.alternatives, item => item.matched && item.required == false)
-  flag readonly when if modifier != null then modifier != "-readonly"
-    else if ts_value_mapped_modifiers == null then false
-    else if ts_value_mapped_member == null then null
-    else all(ts_value_mapped_member.alternatives, item => item.matched
+  optional when when {
+    optional != null then optional != "-?"
+    ts_value_mapped_modifiers == null then false
+    ts_value_mapped_member == null then null
+    else then all(ts_value_mapped_member.alternatives, item => item.matched && item.required == false)
+  }
+  flag readonly when when {
+    modifier != null then modifier != "-readonly"
+    ts_value_mapped_modifiers == null then false
+    ts_value_mapped_member == null then null
+    else then all(ts_value_mapped_member.alternatives, item => item.matched
       && all(item.sources, source => contains(source.flags, "readonly")))
+  }
   when optional != null && optional != "-?" {
     indexed keys type_parameter.constraint bind type_parameter using (type | trait undefined, nullable, falsy, nonthenable) in members
   }

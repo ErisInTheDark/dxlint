@@ -122,7 +122,12 @@ in ts_method let class_static_only = if class_constructor then !constructor_para
 in ts_class_property let class_static_only = is_static && !contains([] modifier, "abstract")
 in ts_index_signature let class_static_only = false
 in ts_static_block, ts_empty let class_static_only = true
-in ts_class let class_shape = if count(member) == 0 then "empty" else if all([] member.class_constructor_only, m => m == true) then "constructor" else if all([] member.class_static_only, m => type_of(m) == "null" || m == true) then "static" else null
+in ts_class let class_shape = when {
+  count(member) == 0 then "empty"
+  all([] member.class_constructor_only, m => m == true) then "constructor"
+  all([] member.class_static_only, m => type_of(m) == "null" || m == true) then "static"
+  else then null
+}
 in ts_class let no_extraneous_class_checked = true
 @macro extraneous_class_rule(rule-id, shape, message) {
   in ts_class rule rule-id {

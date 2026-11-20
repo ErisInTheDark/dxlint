@@ -5,7 +5,7 @@ Report collection calls nested inside each other (`count(filter(`, `map(filter(`
 | | |
 | --- | --- |
 | Needs types | no |
-| Fix | none |
+| Fix | autofix |
 | Rulesets | none |
 
 ## Enable
@@ -29,3 +29,5 @@ let readers = {
   count
 }
 ```
+
+The fix writes the pipeline on one line (`{ value references; filter (reference) ...; count }`), `first(filter(xs, f))` as `find(xs, f)` and `any(map(xs, f))` as `any(xs, f)`. A lambda with several parameters, or one spanning lines, stays reported only.

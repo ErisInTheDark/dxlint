@@ -76,10 +76,12 @@ in ts_function, ts_arrow, ts_method rule es-require-await {
 
 group promise_function_async_function ts_function, ts_arrow, ts_method
 in promise_function_async_function let promise_function_async_kind =
-  if is ts_arrow then "arrow"
-  else if is ts_method then if parent is ts_class then "method" else "expression"
-  else if parent is (ts_program, ts_block, ts_export, ts_case, ts_if, ts_labeled) then "declaration"
-  else "expression"
+  when {
+    is ts_arrow then "arrow"
+    is ts_method then (if parent is ts_class then "method" else "expression")
+    parent is (ts_program, ts_block, ts_export, ts_case, ts_if, ts_labeled) then "declaration"
+    else then "expression"
+  }
 in promise_function_async_function let promise_function_async_checked = true
 in ts_method let promise_function_async_exempt =
   contains(["get", "set"], kind)
@@ -159,12 +161,20 @@ in ts_call rule es-prefer-promise-reject-errors {
   warn "Expected the Promise rejection reason to be an Error."
 }
 
-fn stringification_union(states) = if count(states) == 0 then 0 else if any(states, state => state == null) then null
-  else if all(states, state => state == 2) then 2 else if all(states, state => state == 0) then 0 else 1
+fn stringification_union(states) = when {
+  count(states) == 0 then 0
+  any(states, state => state == null) then null
+  all(states, state => state == 2) then 2
+  all(states, state => state == 0) then 0
+  else then 1
+}
 # Elements are all stringified, so one certain element is enough; a union's arms are exclusive.
-fn stringification_elements(states) = if any(states, state => state == 2) then 2
-  else if any(states, state => state == null) then null
-  else if any(states, state => state == 1) then 1 else 0
+fn stringification_elements(states) = when {
+  any(states, state => state == 2) then 2
+  any(states, state => state == null) then null
+  any(states, state => state == 1) then 1
+  else then 0
+}
 fn stringification_member(n, handle, key) = {
   value roots: global_declarations(n, "Object", "type")
   value defaults: map(roots ?? [], root => value_lookup(declaration_value(n, root), key))
@@ -202,19 +212,24 @@ fn stringification_part(n, part, ignored, check_unknown, seen) = {
   value carrier: part.carrier
   value ignored_name: carrier != null && contains(ignored, carrier.description.name)
     || stringification_ignored_base(n, carrier, ignored)
-  value if primitive || ignored_name then 0
-    else if contains(part.traits, "unknown") || contains(part.traits, "parameter") then if check_unknown then 1 else 0
-    else if contains(["array", "tuple"], carrier.description.kind) then
-      stringification_elements(map(carrier.arguments, argument => stringification_certainty(n, argument, ignored, check_unknown, seen)))
-    else if !part.carrier_known then null else {
+  value when {
+    primitive || ignored_name then 0
+    contains(part.traits, "unknown") || contains(part.traits, "parameter") then (if check_unknown then 1 else 0)
+    contains(["array", "tuple"], carrier.description.kind) then stringification_elements(map(carrier.arguments, argument => stringification_certainty(n, argument, ignored, check_unknown, seen)))
+    !part.carrier_known then null
+    else then {
       value symbol: value_lookup(part.handle, ts_value_symbol_key(n, "toPrimitive"))
       value custom_symbol: symbol.alternatives != null
         && any(symbol.alternatives, arm => arm.matched && any(arm.sources, source => source.kind != "indexer"))
       value states: map(["toString", "toLocaleString", "valueOf"], key => stringification_member(n, part.handle, key))
-      value if custom_symbol || any(states, state => state == 0) then 0
-        else if symbol.alternatives == null || any(states, state => state == null) then null
-        else if any(states, state => state == 2) then 2 else null
+      value when {
+        custom_symbol || any(states, state => state == 0) then 0
+        symbol.alternatives == null || any(states, state => state == null) then null
+        any(states, state => state == 2) then 2
+        else then null
+      }
     }
+  }
 }
 fn stringification_parts(arm) = {
   value concrete: filter(arm.parts, part => part.traits != ["intersection"])
@@ -226,9 +241,12 @@ fn stringification_certainty(n, handle, ignored, check_unknown, seen) = {
     value concrete: filter(stringification_parts(arm), part => part.traits != ["parameter"])
     value parts: if count(concrete) > 0 then concrete else arm.parts
     value states: map(parts, part => stringification_part(n, part, ignored, check_unknown, seen [handle]))
-    value if any(states, state => state == 0) then 0
-      else if any(states, state => state == null) then null
-      else if all(states, state => state == 1) then 1 else 2
+    value when {
+      any(states, state => state == 0) then 0
+      any(states, state => state == null) then null
+      all(states, state => state == 1) then 1
+      else then 2
+    }
   }))
 }
 fn stringification_join(n, ignored, check_unknown) = {
@@ -262,7 +280,12 @@ in ts_call, ts_binary, ts_assignment, ts_template rule es-no-base-to-string {
   let findings = map(stringification_subjects, subject => {
     node: subject.node,
     join: subject.join,
-    certainty: if stringification_ignored_alias(subject.node, ignoredTypeNames) then 0 else if subject.join then stringification_join(subject.node, ignoredTypeNames, checkUnknown) else if subject.node is ts_array && value_parts(subject.node) == null then stringification_literal_array(subject.node, ignoredTypeNames, checkUnknown) else stringification_certainty(subject.node, subject.node, ignoredTypeNames, checkUnknown, [])
+    certainty: when {
+      stringification_ignored_alias(subject.node, ignoredTypeNames) then 0
+      subject.join then stringification_join(subject.node, ignoredTypeNames, checkUnknown)
+      subject.node is ts_array && value_parts(subject.node) == null then stringification_literal_array(subject.node, ignoredTypeNames, checkUnknown)
+      else then stringification_certainty(subject.node, subject.node, ignoredTypeNames, checkUnknown, [])
+    }
   })
   each subject in findings {
     when subject.node != null && subject.node not (ts_literal, ts_spread)
@@ -425,7 +448,12 @@ in ts_declarator, ts_parameter, ts_class_property, ts_assignment, ts_assignment_
   }
 }
 
-fn unsafe_return_sender(transfer) = if transfer.error then "error" else if transfer.mode == "array" then "`any[]`" else if transfer.mode == "promise" then "`Promise<any>`" else "`any`"
+fn unsafe_return_sender(transfer) = when {
+  transfer.error then "error"
+  transfer.mode == "array" then "`any[]`"
+  transfer.mode == "promise" then "`Promise<any>`"
+  else then "`any`"
+}
 
 in ts_return, ts_arrow.body rule es-no-unsafe-return {
   when return_value_transfer != null && return_value_transfer.mode != "generic"
@@ -556,7 +584,13 @@ in ts_as, ts_type_assertion rule es-no-unsafe-type-assertion {
   let narrowing = if from_any || to_any then null else assertion_unsafe_narrowing(node)
   let label = if from_any then if ts_value_category(operand) == "error" then "error typed" else "`any`" else if to_any then if ts_value_category(annotation) == "error" then "error typed" else "`any`" else narrowing.label
   when from_any || to_any || narrowing != null && !re_test(label, /\bunknown\b/)
-  warn if from_any then "Unsafe assertion from {label} detected: consider using type guards or a safer assertion." else if to_any then "Unsafe assertion to {label} detected: consider using a more specific type to ensure safety." else if narrowing.kind == "narrow" then "Unsafe type assertion: type '{label}' is more narrow than the original type." else if narrowing.kind == "unconstrained" then "Unsafe type assertion: '{label}' could be instantiated with an arbitrary type which could be unrelated to the original type." else "Unsafe type assertion: the original type is assignable to the constraint of type '{label}', but '{label}' could be instantiated with a different subtype of its constraint."
+  warn when {
+    from_any then "Unsafe assertion from {label} detected: consider using type guards or a safer assertion."
+    to_any then "Unsafe assertion to {label} detected: consider using a more specific type to ensure safety."
+    narrowing.kind == "narrow" then "Unsafe type assertion: type '{label}' is more narrow than the original type."
+    narrowing.kind == "unconstrained" then "Unsafe type assertion: '{label}' could be instantiated with an arbitrary type which could be unrelated to the original type."
+    else then "Unsafe type assertion: the original type is assignable to the constraint of type '{label}', but '{label}' could be instantiated with a different subtype of its constraint."
+  }
 }
 
 in ts_member let object_string_array_type = ts_value_string_array(object.node)

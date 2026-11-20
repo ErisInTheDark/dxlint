@@ -99,9 +99,12 @@ fn deprecation_pattern_source(pattern) = {
     else if current is (ts_array_pattern.element, ts_array.element, ts_assignment_pattern.left, ts_parenthesized.expression)
       then current.parent.node else null)
   value root: last(path)
-  value source: if root is ts_declarator.name then root.parent.init.node
-    else if root is ts_parameter.name then root.parent.type.node ?? root.parent.init.node
-    else if root is ts_assignment.left then root.parent.right.node else null
+  value source: when {
+    root is ts_declarator.name then root.parent.init.node
+    root is ts_parameter.name then root.parent.type.node ?? root.parent.init.node
+    root is ts_assignment.left then root.parent.right.node
+    else then null
+  }
   value fold(reverse(path), source, (receiver, current) =>
     if current is (ts_pattern_property.value, ts_property.value) then
       value_lookup(receiver, ts_value_key(current.parent.key.node)).member
@@ -114,9 +117,12 @@ fn deprecation_symbols(n) = {
   value pattern: subject.deprecation_pattern_key
   value member: subject is (ts_member, ts_index) || pattern
   value binding: if member then null else name_binding(subject)
-  value key: if pattern then ts_value_key(subject)
-    else if subject is ts_index then subject.static_name ?? value_key(subject.index.node)
-    else if subject is ts_member then subject.static_name else binding.key
+  value key: when {
+    pattern then ts_value_key(subject)
+    subject is ts_index then subject.static_name ?? value_key(subject.index.node)
+    subject is ts_member then subject.static_name
+    else then binding.key
+  }
   value name: if type_of(key) == "str" then key else if subject is ts_index then ts_runtime_string(subject.index.node) else null
   value receiver: if pattern then deprecation_pattern_source(subject.parent.parent.node) else subject.object.node
   value lookup: if member && name != null then value_lookup(receiver, name) else null

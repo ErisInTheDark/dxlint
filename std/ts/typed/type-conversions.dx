@@ -65,11 +65,13 @@ fn conversion_operator(n) = if n is (ts_binary, ts_assignment) then {
   else null
 }
 fn type_conversion_site(n, start) = {
-  value end: if n is ts_call then (if n.callee is ts_identifier then n.callee.end_offset else n.end_offset)
-    else if n is ts_assignment then n.end_offset
-    else if n is ts_binary then (if start == n.offset then unparenthesised_node(n.right.node).offset else n.end_offset)
-    else if n.operator == "+" then n.operator.end_offset
-    else unparenthesised_node(n.argument.node).operator.end_offset
+  value end: when {
+    n is ts_call then (if n.callee is ts_identifier then n.callee.end_offset else n.end_offset)
+    n is ts_assignment then n.end_offset
+    n is ts_binary then (if start == n.offset then unparenthesised_node(n.right.node).offset else n.end_offset)
+    n.operator == "+" then n.operator.end_offset
+    else then unparenthesised_node(n.argument.node).operator.end_offset
+  }
   value { start: start, end: end }
 }
 

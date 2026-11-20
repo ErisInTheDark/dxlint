@@ -54,12 +54,15 @@ fn floating_promise_logical_leaves(n) =
   else [n.left.node, n.right.node]
 fn floating_promise_leaves(n, ignore_void) = {
   value unparenthesised_node(n)
-  walk (current) if current is ts_parenthesized then current.expression.node
-    else if current is ts_sequence then current.expression.nodes
-    else if current is ts_logical then floating_promise_logical_leaves(current)
-    else if current is ts_conditional then [current.consequent.node, current.alternate.node]
-    else if !ignore_void && current is ts_unary && current.operator == "void" then current.argument.node
-    else if current is ts_call && current.callee.node.static_name == "finally" then current.callee.node.object.node else null
+  walk (current) when {
+    current is ts_parenthesized then current.expression.node
+    current is ts_sequence then current.expression.nodes
+    current is ts_logical then floating_promise_logical_leaves(current)
+    current is ts_conditional then [current.consequent.node, current.alternate.node]
+    !ignore_void && current is ts_unary && current.operator == "void" then current.argument.node
+    current is ts_call && current.callee.node.static_name == "finally" then current.callee.node.object.node
+    else then null
+  }
   filter (part) part not (ts_parenthesized, ts_sequence, ts_logical, ts_conditional)
     && !(part is ts_call && part.callee.node.static_name == "finally")
     && !(!ignore_void && part is ts_unary && part.operator == "void")
@@ -105,9 +108,12 @@ fn floating_promise_unhandled(part) = if part is ts_call then {
 } else "promise"
 fn floating_promise_failure(n, check_thenables, ignore_void, safe_promises, safe_calls) = {
   value floating_promise_leaves(n, ignore_void)
-  map (part) if floating_promise_exempt(part, safe_promises, safe_calls) then null
-    else if floating_promise_is_array(part, check_thenables, safe_promises) then "array"
-    else if floating_promise_is_promise(part, check_thenables, safe_promises) then floating_promise_unhandled(part) else null
+  map (part) when {
+    floating_promise_exempt(part, safe_promises, safe_calls) then null
+    floating_promise_is_array(part, check_thenables, safe_promises) then "array"
+    floating_promise_is_promise(part, check_thenables, safe_promises) then floating_promise_unhandled(part)
+    else then null
+  }
   filter (failure) failure != null
   first
 }

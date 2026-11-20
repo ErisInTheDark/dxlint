@@ -69,16 +69,18 @@ fn assignment_destructure_step(entry, source) = {
     value array: assignment_array(sender, source)
     value element: first(carrier.arguments)
     value if receiver is (ts_array, ts_array_pattern) then
-      if array && ts_value_trait(element, "any") then
-        {finding: assignment_finding(receiver, "array", element, null, false), children: []}
-      else if carrier.description.kind == "tuple" then {
-        value items: receiver.element.nodes
-        value selected: filter(items, item => item not (ts_hole, ts_rest))
-        value {finding: null, children: map(selected, item => {
-          value position: index_of(items, item)
-          value {receiver: item, path: [] entry.path position, mode: "tuple"}
-        })}
-      } else {finding: null, children: []}
+      when {
+        array && ts_value_trait(element, "any") then {finding: assignment_finding(receiver, "array", element, null, false), children: []}
+        carrier.description.kind == "tuple" then {
+          value items: receiver.element.nodes
+          value selected: filter(items, item => item not (ts_hole, ts_rest))
+          value {finding: null, children: map(selected, item => {
+            value position: index_of(items, item)
+            value {receiver: item, path: [] entry.path position, mode: "tuple"}
+          })}
+        }
+        else then {finding: null, children: []}
+      }
     else if receiver is (ts_object, ts_object_pattern) && ts_value_category(sender) == null
         && !ts_value_trait(sender, "unknown") then {
       value properties: filter(receiver.property.nodes, property => property not ts_rest && ts_value_key(property.key.node) != null)
@@ -102,14 +104,20 @@ fn assignment_empty_map(source) = {
   value bare is ts_new && bare.callee is ts_identifier && bare.callee.text == "Map"
     && count(bare.argument.nodes) == 0 && count(bare.type_argument.nodes) == 0
 }
-fn assignment_receiver(n) = if n is (ts_declarator, ts_parameter) then n.name.node
-  else if n is (ts_class_property, ts_property) then n.key.node
-  else if n is (ts_assignment, ts_assignment_pattern) then n.left.node
-  else if n is ts_jsx_attribute then n.name.node else null
-fn assignment_sender(n) = if n is (ts_declarator, ts_parameter, ts_class_property) then n.init.node
-  else if n is (ts_assignment, ts_assignment_pattern) then n.right.node
-  else if n is ts_property then n.value.node ?? n.key.node
-  else if n is ts_jsx_attribute && n.value is ts_jsx_expression then n.value.expression.node else null
+fn assignment_receiver(n) = when {
+  n is (ts_declarator, ts_parameter) then n.name.node
+  n is (ts_class_property, ts_property) then n.key.node
+  n is (ts_assignment, ts_assignment_pattern) then n.left.node
+  n is ts_jsx_attribute then n.name.node
+  else then null
+}
+fn assignment_sender(n) = when {
+  n is (ts_declarator, ts_parameter, ts_class_property) then n.init.node
+  n is (ts_assignment, ts_assignment_pattern) then n.right.node
+  n is ts_property then n.value.node ?? n.key.node
+  n is ts_jsx_attribute && n.value is ts_jsx_expression then n.value.expression.node
+  else then null
+}
 fn assignment_transfers_value(n) = {
   value source: assignment_sender(n)
   value target: assignment_receiver(n)

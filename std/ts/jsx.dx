@@ -112,9 +112,14 @@ fn jsx_newline_text(text, remove) = {
     value parts
     fold ({ index: 0, text: "" }) (state, part) {
       index: state.index + 1,
-      text: state.text (if state.index == 0 then "" else if remove then {
-        value if state.index == len(parts) - 1 || contains(part, "\n") then "\n" else "\n\n"
-      } else if state.index == len(parts) - 1 then "\n\n" else "\n") part
+      text: state.text (when {
+        state.index == 0 then ""
+        remove then {
+          value if state.index == len(parts) - 1 || contains(part, "\n") then "\n" else "\n\n"
+        }
+        state.index == len(parts) - 1 then "\n\n"
+        else then "\n"
+      }) part
     }
   }
   value result.text
@@ -147,7 +152,18 @@ in ts_jsx_element let jsx_wrap_element = true
 in ts_parenthesized let jsx_wrap_element = expression.jsx_wrap_element == true
 in ts_jsx_expression let jsx_prop_expression = parent is ts_jsx_attribute
 in ts_parenthesized, ts_jsx_element, ts_jsx_fragment, ts_conditional {
-  let jsx_wrap_context = if parent is ts_parenthesized then parent.jsx_wrap_context else if is ts_declarator.init then "declaration" else if is ts_assignment.right then "assignment" else if is ts_return.argument then "return" else if is ts_arrow.body then "arrow" else if is ts_logical.right then "logical" else if is (ts_conditional.consequent, ts_conditional.alternate) then "condition" else if is ts_jsx_expression.expression && parent.jsx_prop_expression then "prop" else if jsx_wrap_element && is ts_property.value then "propertyValue" else null
+  let jsx_wrap_context = when {
+    parent is ts_parenthesized then parent.jsx_wrap_context
+    is ts_declarator.init then "declaration"
+    is ts_assignment.right then "assignment"
+    is ts_return.argument then "return"
+    is ts_arrow.body then "arrow"
+    is ts_logical.right then "logical"
+    is (ts_conditional.consequent, ts_conditional.alternate) then "condition"
+    is ts_jsx_expression.expression && parent.jsx_prop_expression then "prop"
+    jsx_wrap_element && is ts_property.value then "propertyValue"
+    else then null
+  }
   let jsx_wrap_fallback = if parent is ts_parenthesized then parent.jsx_wrap_fallback else if parent is ts_conditional then parent.jsx_wrap_context else null
   let jsx_call_argument = if parent is ts_parenthesized then parent.jsx_call_argument else is (ts_call.argument, ts_new.argument)
 }
@@ -155,26 +171,30 @@ fn jsx_wrap_edit(source, n, selected, parenthesized, opening, closing) = {
   value newline: selected == "parens-new-line"
   value before: n.token_neighbours.before
   value after: n.token_neighbours.after
-  value if parenthesized then {
-    start: n.offset, end: n.end_offset,
-    text: (if opening then "\n" else "") n.text (if closing then "\n" else "")
-  } else if !newline then { start: n.offset, end: n.end_offset, text: "(" n.text ")" }
-  else if before != null && position(before.end).js_line < position(n.offset).js_line then {
-    value comments: { value source; byte_slice before.end n.offset; trim }
-    value tab: starts_with(n.jsx_line_prefix, "\t")
-    value unit: if tab then "\t" else " "
-    value column: position(n.offset).js_column - 1
-    value tail_size: column - (if tab then 1 else 2)
-    value tail_column: max(0, tail_size)
-    value indent: repeat(unit, column)
-    value tail_indent: repeat(unit, tail_column)
-    value leading: trim(before.text) (if contains(["{{", "["], before.text) then "" else " ")
-    value {
-      start: before.start,
-      end: if after != null && contains([";", "}}"], after.text) then after.start else n.end_offset,
-      text: leading "(\n" indent comments (if comments != "" then "\n" indent else "") n.text "\n" tail_indent ")"
+  value when {
+    parenthesized then {
+      start: n.offset, end: n.end_offset,
+      text: (if opening then "\n" else "") n.text (if closing then "\n" else "")
     }
-  } else { start: n.offset, end: n.end_offset, text: "(\n" n.text "\n)" }
+    !newline then { start: n.offset, end: n.end_offset, text: "(" n.text ")" }
+    before != null && position(before.end).js_line < position(n.offset).js_line then {
+      value comments: { value source; byte_slice before.end n.offset; trim }
+      value tab: starts_with(n.jsx_line_prefix, "\t")
+      value unit: if tab then "\t" else " "
+      value column: position(n.offset).js_column - 1
+      value tail_size: column - (if tab then 1 else 2)
+      value tail_column: max(0, tail_size)
+      value indent: repeat(unit, column)
+      value tail_indent: repeat(unit, tail_column)
+      value leading: trim(before.text) (if contains(["{{", "["], before.text) then "" else " ")
+      value {
+        start: before.start,
+        end: if after != null && contains([";", "}}"], after.text) then after.start else n.end_offset,
+        text: leading "(\n" indent comments (if comments != "" then "\n" indent else "") n.text "\n" tail_indent ")"
+      }
+    }
+    else then { start: n.offset, end: n.end_offset, text: "(\n" n.text "\n)" }
+  }
 }
 in ts_jsx_element, ts_jsx_fragment rule es-jsx-wrap-multilines {
   option declaration jsx_wrap_mode = "parens" "variable initializer wrapping"
@@ -272,7 +292,12 @@ in ts_jsx_expression, ts_jsx_text, ts_string, ts_jsx_element, ts_jsx_fragment ru
   let spelling = if template then { value result: len(inner.text) - 1; value slice(inner.text, 1, result) } else inner.text
   let escape = contains(spelling, "\\") || jsx_presence_entities(spelling) != spelling || child && re_test(spelling, /[{}<>]/)
   let comment = jsx_presence_comments > 0
-  let removable = if element_value then true else if !comment && string then !escape && !contains(value, "/*") && (!attribute || !jsx_presence_whitespace(value)) && (attribute || !jsx_presence_edge(value)) && (child || !re_test(value, /['"]/)) else if !comment && template then !escape && !contains(spelling, "\n") && !jsx_presence_edge(spelling) && !re_test(value, /['"]/) else !comment && inner is (ts_jsx_element, ts_jsx_fragment)
+  let removable = when {
+    element_value then true
+    !comment && string then !escape && !contains(value, "/*") && (!attribute || !jsx_presence_whitespace(value)) && (attribute || !jsx_presence_edge(value)) && (child || !re_test(value, /['"]/))
+    !comment && template then !escape && !contains(spelling, "\n") && !jsx_presence_edge(spelling) && !re_test(value, /['"]/)
+    else then !comment && inner is (ts_jsx_element, ts_jsx_fragment)
+  }
   let adjacent = jsx_child_previous_content_expression || jsx_child_next_content_expression
   let space_expression = string && jsx_presence_whitespace(value)
   let unnecessary = removable && !(child && (adjacent || space_expression && (count(parent.body) == 1 || previous is ts_jsx_element || next is ts_jsx_element)))
@@ -282,7 +307,12 @@ in ts_jsx_expression, ts_jsx_text, ts_string, ts_jsx_element, ts_jsx_fragment ru
   when expression_node || element_value || is (ts_string, ts_jsx_text)
   when if element_value then (if expression_node then propElementValues == "never" else propElementValues != "ignore") else if expression_node then selected == "never" && unnecessary else selected == "always" && missing
   warn if expression_node then "Curly braces are unnecessary here." else "Need to wrap this literal in a JSX expression."
-  let replacement = if expression_node then jsx_presence_remove(inner, attribute) else if element_value then "{{" text "}}" else if attribute then { value jsx_presence_content(text); jsx_presence_wrap } else jsx_presence_text_fix(node)
+  let replacement = when {
+    expression_node then jsx_presence_remove(inner, attribute)
+    element_value then "{{" text "}}"
+    attribute then { value jsx_presence_content(text); jsx_presence_wrap }
+    else then jsx_presence_text_fix(node)
+  }
   # Single-line entity text is wrapped whole, matching @stylistic's fix; multi-line text keeps entities outside braces via jsx_presence_line_fix.
   let safe_literal = !re_test(text, /[\u{0}-\u{7}\u{b}\u{e}-\u{1f}]/) && (expression_node || element_value || !(attribute && jsx_break(text)))
   fix if safe_literal && !(element_value && !expression_node && propElementValues != "always") && expression_fix_retains_comments(node, replacement) as replacement
@@ -399,7 +429,14 @@ in ts_jsx_opening {
 in ts_open_angle, ts_close_angle, ts_punctuator {
   let jsx_tag_opening = parent is ts_jsx_opening
   let jsx_tag_self_slash = jsx_tag_opening && parent.parent is ts_jsx_element && parent.parent.closing == null && text == "/" && space_after.end == parent.end_offset - 1
-  let jsx_tag_kind = if parent not (ts_jsx_opening, ts_jsx_closing) || parent.parent not ts_jsx_element then null else if is ts_open_angle && offset == parent.offset then (if jsx_tag_opening then "afterOpening" else "closingSlash") else if !jsx_tag_opening && is ts_punctuator && text == "/" && space_before.start == parent.offset + 1 then "afterOpening" else if jsx_tag_self_slash then "closingSlash" else if is ts_close_angle && end_offset == parent.end_offset && (!jsx_tag_opening || parent.parent.closing != null) then "beforeClosing" else null
+  let jsx_tag_kind = when {
+    parent not (ts_jsx_opening, ts_jsx_closing) || parent.parent not ts_jsx_element then null
+    is ts_open_angle && offset == parent.offset then (if jsx_tag_opening then "afterOpening" else "closingSlash")
+    !jsx_tag_opening && is ts_punctuator && text == "/" && space_before.start == parent.offset + 1 then "afterOpening"
+    jsx_tag_self_slash then "closingSlash"
+    is ts_close_angle && end_offset == parent.end_offset && (!jsx_tag_opening || parent.parent.closing != null) then "beforeClosing"
+    else then null
+  }
   let jsx_tag_gap_after = is ts_open_angle || jsx_tag_kind == "afterOpening" || jsx_tag_self_slash
   let jsx_tag_gap = if jsx_tag_gap_after then space_after else space_before
   let jsx_tag_span = {start: parent.offset, end: parent.end_offset}
@@ -411,7 +448,12 @@ in ts_open_angle, ts_close_angle, ts_punctuator {
   option beforeClosing "always" | "proportional-always" | "never" | "allow" = "allow" "spacing before the closing bracket"
   let kind = if jsx_tag_before_self then "beforeSelfClosing" else jsx_tag_kind
   let gap = if jsx_tag_before_self then space_before else jsx_tag_gap
-  let policy = if kind == "closingSlash" then closingSlash else if kind == "beforeSelfClosing" then beforeSelfClosing else if kind == "afterOpening" then afterOpening else beforeClosing
+  let policy = when {
+    kind == "closingSlash" then closingSlash
+    kind == "beforeSelfClosing" then beforeSelfClosing
+    kind == "afterOpening" then afterOpening
+    else then beforeClosing
+  }
   let single = position(jsx_tag_span.start).js_line == position(jsx_tag_span.end).js_line
   let gap_newline = position(gap.start).js_line != position(gap.end).js_line
   let start_newline = if kind == "beforeClosing" && jsx_tag_opening && parent.jsx_tag_last_prop != null then position(parent.jsx_tag_last_prop.jsx_tag_last_token_start).js_line != position(offset).js_line else gap_newline
@@ -419,9 +461,22 @@ in ts_open_angle, ts_close_angle, ts_punctuator {
   let spaced = jsx_js_space(gap.text)
   when if jsx_tag_before_self then jsx_tag_self_slash else jsx_tag_kind != null
   when policy != "allow"
-  when if kind == "closingSlash" then spaced != (policy == "always") else if kind == "afterOpening" then spaced != (policy == "always") && !(policy == "allow-multiline" && gap_newline) else if needs_newline then true else if kind == "beforeSelfClosing" then !gap_newline && spaced != (policy != "never") else !start_newline && (if policy == "proportional-always" then jsx_tag_opening && spaced == single else spaced != (policy == "always"))
+  when when {
+    kind == "closingSlash" then spaced != (policy == "always")
+    kind == "afterOpening" then spaced != (policy == "always") && !(policy == "allow-multiline" && gap_newline)
+    needs_newline then true
+    kind == "beforeSelfClosing" then !gap_newline && spaced != (policy != "never")
+    else then !start_newline && (if policy == "proportional-always" then jsx_tag_opening && spaced == single else spaced != (policy == "always"))
+  }
   report at {start: gap.start, end: gap.end}
-  warn if kind == "closingSlash" then (if jsx_tag_self_slash then (if policy == "always" then "Whitespace is required between `/` and `>`; write `/ >`" else "Whitespace is forbidden between `/` and `>`; write `/>`") else (if policy == "always" then "Whitespace is required between `<` and `/`; write `< /`" else "Whitespace is forbidden between `<` and `/`; write `</`")) else if needs_newline then "A newline is required before closing bracket" else if kind == "afterOpening" then (if policy == "always" then "A space is required after opening bracket" else "A space is forbidden after opening bracket") else if policy == "never" then "A space is forbidden before closing bracket" else if kind == "beforeSelfClosing" then "A space is required before closing bracket" else "Whitespace is required before closing bracket"
+  warn when {
+    kind == "closingSlash" then (if jsx_tag_self_slash then (if policy == "always" then "Whitespace is required between `/` and `>`; write `/ >`" else "Whitespace is forbidden between `/` and `>`; write `/>`") else (if policy == "always" then "Whitespace is required between `<` and `/`; write `< /`" else "Whitespace is forbidden between `<` and `/`; write `</`"))
+    needs_newline then "A newline is required before closing bracket"
+    kind == "afterOpening" then (if policy == "always" then "A space is required after opening bracket" else "A space is forbidden after opening bracket")
+    policy == "never" then "A space is forbidden before closing bracket"
+    kind == "beforeSelfClosing" then "A space is required before closing bracket"
+    else then "Whitespace is required before closing bracket"
+  }
   # Single-line proportional closing gaps must shrink, not grow on every pass.
   let remove_gap = policy == "never" || policy == "allow-multiline" || policy == "proportional-always" && kind == "beforeClosing" && single
   let edit = { start: if remove_gap then gap.start else gap.end, end: gap.end }
@@ -447,7 +502,12 @@ in ts_jsx_opening let jsx_closing_bracket_location_enabled = true
   let here = position(offset)
   let opening = position(parent.offset)
   let selected = if last_prop == null then "after-tag" else if last_line == opening.js_line then "after-props" else mode
-  let aligned_column = if selected == "props-aligned" then position(last_prop.offset).js_column else if selected == "tag-aligned" then opening.js_column else if selected == "line-aligned" then jsx_indent(parent.jsx_line_prefix) + 1 else null
+  let aligned_column = when {
+    selected == "props-aligned" then position(last_prop.offset).js_column
+    selected == "tag-aligned" then opening.js_column
+    selected == "line-aligned" then jsx_indent(parent.jsx_line_prefix) + 1
+    else then null
+  }
   let aligned = if selected == "after-tag" then parent.jsx_tag_name_line == here.js_line else if selected == "after-props" then last_line == here.js_line else aligned_column == here.js_column && (selected != "tag-aligned" || starts_with(parent.jsx_line_prefix, "\t") == starts_with(jsx_line_prefix, "\t"))
   let fallback = !aligned && (contains(space_before.text, "/*") || contains(space_before.text, "//")) && contains(["after-tag", "after-props"], selected)
   let placement = if fallback then "line-aligned" else selected

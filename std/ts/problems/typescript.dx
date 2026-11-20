@@ -17,12 +17,14 @@ in ts_comment let ts_directive_description = if ts_pragma then re_replace(text, 
 # `@ts-nocheck` only counts before the first statement.
 in ts_comment let ts_directive_effective = ts_directive != "nocheck" || { value overlapping(ts_program); first }.first_token.start == null || offset < { value overlapping(ts_program); first }.first_token.start
 fn ts_directive_message(directive, description, mode, minimum, pattern) = (
-  if mode == "allow" then null
-  else if mode == "deny" && directive == "ignore" then "Use \"@ts-expect-error\" instead of \"@ts-ignore\", as \"@ts-ignore\" will do nothing if the following line is error-free."
-  else if mode == "deny" then "Do not use \"@ts-{directive}\" because it alters compilation errors."
-  else if { value description; trim; graphemes } < minimum then "Include a description after the \"@ts-{directive}\" directive to explain why the @ts-{directive} is necessary. The description must be {minimum} characters or longer."
-  else if pattern != null && !re_test(description, pattern) then "The description for the \"@ts-{directive}\" directive must match the {pattern} format."
-  else null
+  when {
+    mode == "allow" then null
+    mode == "deny" && directive == "ignore" then "Use \"@ts-expect-error\" instead of \"@ts-ignore\", as \"@ts-ignore\" will do nothing if the following line is error-free."
+    mode == "deny" then "Do not use \"@ts-{directive}\" because it alters compilation errors."
+    { value description; trim; graphemes } < minimum then "Include a description after the \"@ts-{directive}\" directive to explain why the @ts-{directive} is necessary. The description must be {minimum} characters or longer."
+    pattern != null && !re_test(description, pattern) then "The description for the \"@ts-{directive}\" directive must match the {pattern} format."
+    else then null
+  }
 )
 @macro ban_ts_directive(name, mode_default) {
   default option mode enum(allow, deny, require-description) = mode_default

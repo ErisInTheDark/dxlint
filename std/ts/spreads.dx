@@ -54,18 +54,21 @@ fn spread_builtin_type(n, arms, names) = any(arms, arm =>
   any(arm.parts, part => ts_value_builtin_ancestor(part, n, names) == true))
 fn spread_object_category(n) = {
   value arms: value_parts(n)
-  value if arms == null then null
-    else if spread_builtin_type(n, arms, ["Promise"]) then "promise"
-    else if spread_written_properties(n) != true && any(arms, arm => {
+  value when {
+    arms == null then null
+    spread_builtin_type(n, arms, ["Promise"]) then "promise"
+    spread_written_properties(n) != true && any(arms, arm => {
       value signatures: value_signatures(arm.handle)
       value signatures != null && any(signatures, headers => count(headers) > 0)
         && value_children(arm.handle, true, []) == []
     }) then "function"
-    else if spread_builtin_type(n, arms, ["Map", "ReadonlyMap", "WeakMap"]) then "map"
-    else if any(arms, arm => any(arm.parts, part => contains(["array", "tuple"], part.carrier.description.kind))) then "array"
-    else if !spread_string(n) && spread_iterable(n, arms) then "iterable"
-    else if spread_class_instance(n, arms) then "instance"
-    else if spread_class_value(n, arms) then "class" else null
+    spread_builtin_type(n, arms, ["Map", "ReadonlyMap", "WeakMap"]) then "map"
+    any(arms, arm => any(arm.parts, part => contains(["array", "tuple"], part.carrier.description.kind))) then "array"
+    !spread_string(n) && spread_iterable(n, arms) then "iterable"
+    spread_class_instance(n, arms) then "instance"
+    spread_class_value(n, arms) then "class"
+    else then null
+  }
 }
 in ts_spread, ts_jsx_spread_attribute let no_misused_spread_checked = true
 in ts_spread, ts_jsx_spread_attribute rule es-no-misused-spread {
@@ -78,20 +81,22 @@ in ts_spread, ts_jsx_spread_attribute rule es-no-misused-spread {
   let category = if object_spread then spread_object_category(subject) else if spread_string(subject) then "string" else null
   when category != null
   when no_misused_spread_checked
-  warn if category == "promise" then "Using the spread operator on Promise in an object can cause unexpected behavior. Did you forget to await the promise?"
-    else if category == "function" then "Using the spread operator on a function without additional properties can cause unexpected behavior. Did you forget to call the function?"
-    else if category == "map" then "Using the spread operator on a Map in an object will result in an empty object. Did you mean to use `Object.fromEntries(map)` instead?"
-    else if category == "array" then "Using the spread operator on an array in an object will result in a list of indices."
-    else if category == "iterable" then "Using the spread operator on an Iterable in an object can cause unexpected behavior."
-    else if category == "instance" then "Using the spread operator on class instances will lose their class prototype."
-    else if category == "class" then "Using the spread operator on class declarations will spread only their static properties, and will lose their class prototype."
-    else """
+  warn when {
+    category == "promise" then "Using the spread operator on Promise in an object can cause unexpected behavior. Did you forget to await the promise?"
+    category == "function" then "Using the spread operator on a function without additional properties can cause unexpected behavior. Did you forget to call the function?"
+    category == "map" then "Using the spread operator on a Map in an object will result in an empty object. Did you mean to use `Object.fromEntries(map)` instead?"
+    category == "array" then "Using the spread operator on an array in an object will result in a list of indices."
+    category == "iterable" then "Using the spread operator on an Iterable in an object can cause unexpected behavior."
+    category == "instance" then "Using the spread operator on class instances will lose their class prototype."
+    category == "class" then "Using the spread operator on class declarations will spread only their static properties, and will lose their class prototype."
+    else then """
 Using the spread operator on a string can mishandle special characters, as can `.split("")`.
 - `...` produces Unicode code points, which will decompose complex emojis into individual emojis
 - .split("") produces UTF-16 code units, which breaks rich characters in many languages
 Consider using `Intl.Segmenter` for locale-aware string decomposition.
 Otherwise, if you don't need to preserve emojis or other non-Ascii characters, disable this lint rule on this line or configure the 'allow' rule option.
 """
+  }
 }
 
 }

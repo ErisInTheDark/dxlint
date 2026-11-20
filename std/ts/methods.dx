@@ -37,16 +37,20 @@ fn collection_arrayish(n) = {
 
 fn collection_filter(n) = n != null && {
   value n
-  walk (item) if item is ts_parenthesized then item.expression.node
-    else if item is ts_sequence then last(item.expression.nodes)
-    else if item is ts_conditional then [item.consequent.node, item.alternate.node]
-    else null
-  all (item) if item is ts_parenthesized then item.expression.node != null
-    else if item is ts_sequence then count(item.expression.nodes) > 0
-    else if item is ts_conditional then item.consequent.node != null && item.alternate.node != null
-    else item is ts_call && item.optional == null
+  walk (item) when {
+    item is ts_parenthesized then item.expression.node
+    item is ts_sequence then last(item.expression.nodes)
+    item is ts_conditional then [item.consequent.node, item.alternate.node]
+    else then null
+  }
+  all (item) when {
+    item is ts_parenthesized then item.expression.node != null
+    item is ts_sequence then count(item.expression.nodes) > 0
+    item is ts_conditional then item.consequent.node != null && item.alternate.node != null
+    else then item is ts_call && item.optional == null
       && { value item.callee.node; unparenthesised_node; collection_method "filter" }
       && collection_arrayish(unparenthesised_node(item.callee.node).object.node)
+  }
 }
 
 fn collection_index_zero(v) = v != null && (contains(["string", "bigint"], v.type) && v.value == "0" || v.type == "number" && js_compare(v, 0) == 0)
