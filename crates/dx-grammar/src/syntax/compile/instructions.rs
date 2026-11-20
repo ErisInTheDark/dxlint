@@ -17,7 +17,8 @@ pub(crate) enum Instruction {
     Call { root: usize, power: u16 },
     Sequence(Span),
     Choice { items: Span, table: usize },
-    Repeat { inner: usize, min: u32, max: Option<u32> },
+    /// `recover`: a [`super::Program::recoveries`] index, read only while recovering.
+    Repeat { inner: usize, min: u32, max: Option<u32>, recover: Option<u32> },
     Flag { flag: u64, yes: usize, no: usize },
     Look { inner: usize, negative: bool },
     Probe { expression: usize, goal: Option<u16>, negative: bool },
@@ -84,7 +85,7 @@ pub(super) fn compile(program: &Program) -> Instructions {
                     Instruction::Choice { items: span, table: source }
                 } else { Instruction::Sequence(span) }
             }
-            Op::Repeat { inner, min, max } => Instruction::Repeat { inner: *inner, min: *min, max: *max },
+            Op::Repeat { inner, min, max, recover } => Instruction::Repeat { inner: *inner, min: *min, max: *max, recover: *recover },
             Op::Flag(flag, yes, no) => Instruction::Flag { flag: *flag, yes: *yes, no: *no },
             Op::Look(inner, negative) => match program.first[*inner].as_ref().and_then(|first| first.one) {
                 Some(probe) => Instruction::Probe { expression: probe.expression, goal: probe.goal, negative: *negative },

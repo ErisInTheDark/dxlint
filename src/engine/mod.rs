@@ -1159,9 +1159,14 @@ impl Linter {
         let mut pattern_tree = wants_layers;
         let mut fallback_active = None;
         if let Some((index, _)) = front {
-            let parsed = self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds });
+            let parsed = self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds, recover: true });
             match parsed {
                 Ok(parsed) => {
+                    // Only rules reading the tree lose anything in an unread stretch.
+                    for broken in parsed.broken.iter().filter(|_| wants_native) {
+                        out.push(engine_warning(broken.at as usize, unread_message(broken, text, &lines)));
+                    }
+                    let recovered = !parsed.broken.is_empty();
                     let mut tree = parsed.tree;
                     let lint_revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
                     let rules_started = std::time::Instant::now();
@@ -1172,7 +1177,7 @@ impl Linter {
                     let mut carries: Vec<_> = (0..groups.len()).map(|_| None).collect();
                     let mut dirty = crate::footprint::Dirty::default();
                     if programs.editor.is_some() {
-                        match self.editor_memory(programs, path).filter(|memory| memory.groups.len() == groups.len()) {
+                        match self.editor_memory(programs, path).filter(|memory| !recovered && memory.groups.len() == groups.len()) {
                             Some(memory) => {
                                 let edit = editing::changed_span(&memory.text, text);
                                 tree = tree.renumbered_after(&memory.tree, edit);
@@ -1232,6 +1237,9 @@ impl Linter {
                             }
                         });
                     }
+                    if recovered {
+                        self.offer_tree_fixes(&mut out);
+                    }
                     if tree.too_deep {
                         out.push(engine_warning(0, "nesting is too deep to follow; some structure in this file was skipped".into()));
                     }
@@ -1241,7 +1249,8 @@ impl Linter {
                     }
                     if let Some(memories) = &programs.editor {
                         let fit = kept.iter().all(|group| group.as_ref().is_some_and(|(_, reads)| !editing::overgrown(reads)));
-                        if fit && tree.regions().is_some() {
+                        // A recovered tree's error nodes are no base to carry an edit's lint from.
+                        if fit && !recovered && tree.regions().is_some() {
                             memories.keep(path.to_path_buf(), editing::FileMemory { text: text.into(), tree, revision: lint_revision, groups: kept });
                         }
                     }
@@ -1258,7 +1267,7 @@ impl Linter {
 
         if pattern_tree {
             let run = Run { active: fallback_active.as_deref().unwrap_or(&active), ..run };
-            let tree = self.parse(path, text, units::ParsePlan { lang, front: None, layers: true, overlays: &overlays, child_layers: false, tokens: &[] }).expect("pattern parse").tree;
+            let tree = self.parse(path, text, units::ParsePlan { lang, front: None, layers: true, overlays: &overlays, child_layers: false, tokens: &[], recover: false }).expect("pattern parse").tree;
             let rules_started = std::time::Instant::now();
             self.check_tree(&tree, &run, programs, None, &mut out, None, crate::footprint::Dirty::default());
             if tree.too_deep {
@@ -1275,6 +1284,29 @@ impl Linter {
         }
         Diagnostic::dedup(&mut out);
         out
+    }
+
+    /// On a tree read through recovery, fixes of rules that need the tree
+    /// are offered as suggestions, never applied by `--fix`: what they read
+    /// may stop at an unread region. Transforms keep theirs (mapping is
+    /// their output).
+    fn offer_tree_fixes(&self, found: &mut [Diagnostic]) {
+        for d in found.iter_mut().filter(|d| d.fix.is_some()) {
+            let tree_rule = self.rules.iter().any(|rule| rule.name == d.rule && rule.requires_native && !matches!(rule.kind, crate::config::ast::RuleKind::Transform));
+            if let Some(fix) = d.fix.take_if(|_| tree_rule) {
+                d.suggestions.insert(0, Suggestion { title: format!("Fix: {}", d.message), fix });
+            }
+        }
+    }
+
+    /// Whether `text` parses whole (no recovery) as `path`'s language;
+    /// `true` where no front end reads it.
+    pub fn parses(&self, path: &Path, text: &str) -> bool {
+        let rel = self.relative(path);
+        let Some(lang) = self.grammar.lang_for(&rel) else { return true };
+        let Some(front) = self.grammar.native_for(lang) else { return true };
+        let options: Vec<_> = self.language_options.values(lang, &rel).collect();
+        self.grammar.natives[front].frontend.parse(text, &rel, &options, false).is_ok()
     }
 
     /// The active rules split into masks to run side by side: one group
@@ -1753,6 +1785,14 @@ impl Meeting {
 /// hashed.
 pub(crate) fn pulls_hash(specifiers: &[String], joins: Option<bool>) -> u64 {
     reads::hash_bytes(format!("{joins:?}\n{}", specifiers.join("\n")).as_bytes())
+}
+
+/// What a recovering parse says about a region it could not read.
+fn unread_message(broken: &crate::grammar::frontend::Broken, text: &str, lines: &LineIndex) -> String {
+    let first = lines.line_of(broken.start as usize) + 1;
+    let last = lines.line_of((broken.end as usize).saturating_sub(1).max(broken.start as usize).min(text.len())) + 1;
+    let span = if first == last { format!("line {first}") } else { format!("lines {first}-{last}") };
+    format!("could not parse this: {}; {span} read as plain text", broken.message)
 }
 
 fn engine_warning(at: usize, message: String) -> Diagnostic {

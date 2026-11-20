@@ -57,6 +57,8 @@ enum State {
     Choice { items: Span, table: usize, selected: usize, failures: ChoiceFailures, cursor: Cursor, mark: u32 },
     Replay { items: Span, next: usize, record: Option<usize>, failures: ChoiceFailures, failure: super::Failure, mark: u32 },
     Repeat { inner: usize, min: u32, max: Option<u32>, count: u32, matched: Matched, mark: u32 },
+    /// A `recover` list's item, in a recovering run.
+    Recovering { inner: usize, recovery: u32, matched: Matched, mark: u32 },
     Look { negative: bool, mark: u32 },
     ScopeHeader { capture: u16, body: usize },
     ScopeBody(Matched),
@@ -157,7 +159,11 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                         let mark = run.mark();
                         choice(run, input, items, table, None, ChoiceFailures::new(run), mark, &mut frames)
                     }
-                    Instruction::Repeat { inner, min, max } => {
+                    Instruction::Repeat { inner, recover: Some(recovery), .. } if run.recover => {
+                        let matched = run.empty(input.pos);
+                        recovering(run, input, inner, recovery, matched, &mut frames)
+                    }
+                    Instruction::Repeat { inner, min, max, .. } => {
                         let matched = run.empty(input.pos);
                         if max == Some(0) || (min == 0 && !run.possible_start(inner, input.pos, input.context)) {
                             Next::Return(Ok(matched))
@@ -235,6 +241,18 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
                         Err(failure) if failure.committed || failure.fatal || count < min => Next::Return(Err(failure)),
                         Err(_) => { run.truncate(mark); Next::Return(Ok(matched)) }
                     },
+                    State::Recovering { inner, recovery, mut matched, mark } => match answer {
+                        Ok(child) if child.end > matched.end => {
+                            run.append(&mut matched, child);
+                            recovering(run, input, inner, recovery, matched, &mut frames)
+                        }
+                        Err(failure) if failure.fatal => Next::Return(Err(failure)),
+                        _ => {
+                            run.truncate(mark);
+                            if run.list_ends(recovery, matched.end, input.context) { Next::Return(Ok(matched)) }
+                            else { skipping(run, input, inner, recovery, matched, &mut frames) }
+                        }
+                    },
                     State::Look { negative, mark } => {
                         run.truncate(mark);
                         Next::Return(look(run, input.pos, negative, answer))
@@ -292,6 +310,24 @@ pub(super) fn evaluate(run: &mut Run<'_>, input: Input) -> Answer {
     run.scratch.execute.frames = frames;
     run.scratch.alternatives.clear();
     answer
+}
+
+/// A `recover` list's next step from `matched`: it ends where its list does,
+/// tries its item where one can start, and skips what none can read.
+fn recovering(run: &mut Run<'_>, input: Input, inner: usize, recovery: u32, matched: Matched, frames: &mut Vec<Frame>) -> Next {
+    if run.list_ends(recovery, matched.end, input.context) { return Next::Return(Ok(matched)) }
+    if !run.possible_start(inner, matched.end, input.context) { return skipping(run, input, inner, recovery, matched, frames) }
+    let child = input.child(inner, matched.end, input.power, input.scope);
+    frames.push(Frame { input, state: State::Recovering { inner, recovery, matched, mark: run.mark() } });
+    Next::Enter(child, false)
+}
+
+/// Skips a region the item could not read, then carries on.
+fn skipping(run: &mut Run<'_>, input: Input, inner: usize, recovery: u32, mut matched: Matched, frames: &mut Vec<Frame>) -> Next {
+    let region = run.skip(recovery, inner, matched.end, input.context);
+    if region.end <= matched.end { return Next::Return(Ok(matched)) }
+    run.append(&mut matched, region);
+    recovering(run, input, inner, recovery, matched, frames)
 }
 
 /// A scope header's values kept as `capture` for the body's `reuse`: logs

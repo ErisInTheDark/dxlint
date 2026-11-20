@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 use super::{CompiledParser, Context, Registration, TokenSpan, TriviaSpan};
 use dx_config::ast::ParserDecl;
-use crate::frontend::{FieldShape, FileInput, Frontend, Native, Parsed, Tokens};
+use crate::frontend::{Broken, FieldShape, FileInput, Frontend, Native, Parsed, Tokens};
 use dx_ir::value::Value;
 use crate::{Edge, Node, TEXT};
 
@@ -44,6 +44,11 @@ struct Spans {
     /// Only the gaps [`opens_token`] holds: no other gap can answer
     /// [`Native::inside_token`], and gaps never overlap.
     trivia: Box<[TriviaSpan]>,
+}
+
+/// What a failed parse expected, as a message.
+fn expected(labels: &[String]) -> String {
+    if labels.is_empty() { "unreadable syntax".into() } else { format!("expected {}", labels.join(" or ")) }
 }
 
 /// Whether trivia at `start` (a comment, not whitespace) counts as a token.
@@ -173,7 +178,7 @@ impl Frontend for DeclaredFrontend {
         shape
     }
 
-    fn parse(&self, text: &str, path: &Path, options: &[(&str, &Value<'static>)]) -> Result<Parsed, (u32, String)> {
+    fn parse(&self, text: &str, path: &Path, options: &[(&str, &Value<'static>)], recover: bool) -> Result<Parsed, (u32, String)> {
         let mut context = Context::default();
         for (flag, bit) in &self.option_flags {
             // Defaults come first, settings after: the last one holds.
@@ -184,11 +189,14 @@ impl Frontend for DeclaredFrontend {
         for (globs, bit) in &self.file_flags {
             if globs.matches(path) { context.flags |= 1 << bit; }
         }
-        let parsed = self.parser.parse_root(text, context, &self.registration)
-            .map_err(|failure| (failure.offset, format!("expected {}", failure.expected.join(" or "))))?;
+        let parsed = if recover { self.parser.parse_recovering(text, context, &self.registration) } else { self.parser.parse_root(text, context, &self.registration) }
+            .map_err(|failure| (failure.offset, expected(&failure.expected)))?;
         let trivia = parsed.trivia.into_iter().filter(|trivia| opens_token(text, trivia.start)).collect();
         let state: Arc<dyn Any + Send + Sync> = Arc::new(Spans { tokens: parsed.tokens.into_boxed_slice(), trivia });
-        Ok(Parsed { nodes: parsed.nodes, root: parsed.root, state: Some(state) })
+        let broken = parsed.broken.into_iter()
+            .map(|broken| Broken { start: broken.start, end: broken.end, at: broken.offset, message: expected(&broken.expected) })
+            .collect();
+        Ok(Parsed { nodes: parsed.nodes, root: parsed.root, state: Some(state), broken })
     }
 
     fn attach_tokens(&self, _text: &str, parsed: &mut Parsed, wanted: &[bool]) {

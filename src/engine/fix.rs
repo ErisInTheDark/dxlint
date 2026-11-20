@@ -1,6 +1,7 @@
 //! Applying fixes. Formatters are allowed to overlap (an outer node and a
 //! node inside it), so fixing runs in passes: apply every non-overlapping
-//! fix, lint again, repeat until nothing changes.
+//! fix, lint again, repeat until nothing changes. A pass never makes a text
+//! that parses stop parsing.
 
 use std::ops::Range;
 use std::path::Path;
@@ -167,6 +168,21 @@ impl Linter {
     pub fn fix(&self, path: &Path, text: &str) -> Fixed {
         self.run().fix(path, text)
     }
+
+    /// One fix pass: [`apply_fixes`], keeping a text that parses parsing.
+    /// When the pass breaks it, only the fixes that keep it parsing on their
+    /// own apply together, and none when even those break it.
+    pub fn fix_pass(&self, path: &Path, text: &str, diags: &[Diagnostic]) -> (String, usize) {
+        let (next, n) = apply_fixes(text, diags);
+        if n == 0 || self.parses(path, &next) || !self.parses(path, text) {
+            return (next, n);
+        }
+        let kept: Vec<Diagnostic> = diags.iter().filter(|d| d.fix.as_ref().is_some_and(|fix| !fix.edits.is_empty() && self.parses(path, &fix.apply(text)))).cloned().collect();
+        match apply_fixes(text, &kept) {
+            (next, n) if n > 0 && self.parses(path, &next) => (next, n),
+            _ => (text.to_owned(), 0),
+        }
+    }
 }
 
 impl super::LintRun<'_> {
@@ -179,7 +195,7 @@ impl super::LintRun<'_> {
         let mut applied = 0;
         for _ in 0..MAX_PASSES {
             let diags = run.lint(path, &current);
-            let (next, n) = apply_fixes(&current, &diags);
+            let (next, n) = run.linter.fix_pass(path, &current, &diags);
             if n == 0 || next == current {
                 return Fixed { text: current, applied, remaining: diags };
             }
@@ -229,6 +245,22 @@ mod tests {
         let diagnostics = linter.lint(Path::new("/root/file.t"), "abc");
         assert_eq!(diagnostics.len(), 2);
         assert_eq!(apply_fixes("abc", &diagnostics), ("abX".into(), 1));
+    }
+
+    #[test]
+    fn a_pass_never_makes_a_parsing_file_stop_parsing() {
+        let linter = crate::engine::tests::linter(r#"
+            import .ts
+            in ts_identifier rule breaks {
+                when text == "a"
+                warn "breaks"
+                fix as "a("
+            }
+            in ts_number rule lands warn "lands" fix as "2"
+        "#);
+        let fixed = linter.fix(Path::new("/root/file.ts"), "let a = 1;");
+        assert_eq!(fixed.text, "let a = 2;");
+        assert!(fixed.remaining.iter().any(|d| d.rule == "breaks"), "{:?}", fixed.remaining);
     }
 
     #[test]

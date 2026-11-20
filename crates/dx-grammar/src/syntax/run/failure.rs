@@ -71,6 +71,18 @@ impl Farthest {
         self.offset = 0;
         self.labels.clear();
     }
+
+    /// Where and what was expected at or after `from`, sorted, forgetting it
+    /// all: a recovered region reports its own failures, not earlier ones.
+    pub(super) fn take_from(&mut self, from: u32) -> Option<(u32, Vec<String>)> {
+        let found = (!self.labels.is_empty() && self.offset >= from).then(|| {
+            let mut expected: Vec<String> = self.labels.iter().map(|label| label.text().to_owned()).collect();
+            expected.sort_unstable();
+            (self.offset, expected)
+        });
+        self.clear();
+        found
+    }
 }
 
 impl Failure {

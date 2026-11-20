@@ -68,6 +68,7 @@ fn grammar(body: Expr) -> Definition {
         ],
         productions: vec![Production { name: "root".into(), body }],
         root: "root".into(),
+        pairs: Vec::new(),
     }
 }
 

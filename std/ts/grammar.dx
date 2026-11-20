@@ -63,6 +63,11 @@ parser ts in js {
   token close_angle ">" as ts_close_angle
   token punctuator /(?:\?\.|\?\?=?|={2,3}|=>|!={1,2}|!|\*\*=?|\*=|\*|&&=?|&=?|\|\|=?|\|=?|<<=?|<=|>>>=?|>>=?|>=|\+\+|\+=|\+|--|-=|-|%=|%|\^=|\^|\/=|\/|~|@|#)/ as ts_punctuator
   token type_punctuator /(?:\?\.|\?\?=?|={2,3}|=>|!={1,2}|!|\*\*=?|\*=|\*|&&=?|&=?|\|\|=?|\|=?|<<=?|<=|\+\+|\+=|\+|--|-=|-|%=|%|\^=|\^|\/=|\/|~|@|#)/ as ts_punctuator
+  # What code that does not parse is skipped as (`recover` lists below):
+  # regions stay balanced over these.
+  pair "(" ")"
+  pair "[" "]"
+  pair "{" "}"
 
   goal code {
     keyword word private_name bigint number string template template_head
@@ -89,8 +94,10 @@ parser ts in js {
     open_bracket close_bracket open_brace close_brace open_angle close_angle type_punctuator
   }
 
-  node ts_program { body: statement* }
-  node ts_block { body: statement* }
+  node ts_program { body: statement | ts_error* }
+  node ts_block { body: statement | ts_error* }
+  # Code a file that does not parse could not be read as (see `recover`).
+  node ts_error {}
   node ts_expression_statement { expression: expression }
   node ts_variable_declaration { kind: text, declaration: ts_declarator+, modifier?: text* }
   node ts_declarator { name: binding, type?: type_expression, init?: assignment }
@@ -101,7 +108,7 @@ parser ts in js {
   node ts_for_in { modifier?: text, left: expression | ts_variable_declaration, right: expression, body: statement }
   node ts_for_of { modifier?: text, left: expression | ts_variable_declaration, right: assignment, body: statement }
   node ts_switch { discriminant: expression, case?: ts_case* }
-  node ts_case { test?: expression, body?: statement* }
+  node ts_case { test?: expression, body?: statement | ts_error* }
   node ts_try { block: ts_block, kind?: text, parameter?: binding, type?: type_expression, handler?: ts_block, finalizer?: ts_block }
   node ts_return { argument?: expression }
   node ts_throw { argument?: expression }
@@ -115,11 +122,11 @@ parser ts in js {
   node ts_arrow { modifier?: text*, type_parameter?: ts_type_parameter*, parameter?: ts_parameter*, return_type?: return_type, operator: text, body: assignment | ts_block }
   node ts_parameter { decorator?: ts_decorator*, modifier?: text*, name: binding | ts_rest | ts_this, optional?: text, type?: type_expression, init?: assignment }
   node ts_decorator { expression: lhs_expression }
-  node ts_class { decorator?: ts_decorator*, modifier?: text*, name?: type_identifier, type_parameter?: ts_type_parameter*, extends?: lhs_expression, type_argument?: type_expression*, implements?: type_expression*, member?: class_member* }
+  node ts_class { decorator?: ts_decorator*, modifier?: text*, name?: type_identifier, type_parameter?: ts_type_parameter*, extends?: lhs_expression, type_argument?: type_expression*, implements?: type_expression*, member?: class_member | ts_error* }
   node ts_method { decorator?: ts_decorator*, modifier?: text*, kind?: text, key: property_key, optional?: text, type_parameter?: ts_type_parameter*, parameter?: ts_parameter*, return_type?: return_type, body?: ts_block }
   node ts_class_property { decorator?: ts_decorator*, modifier?: text*, kind?: text, key: property_key, optional?: text, type?: type_expression, init?: assignment }
   node ts_static_block { body: ts_block }
-  node ts_interface { modifier?: text*, name: type_identifier, type_parameter?: ts_type_parameter*, extends?: type_expression*, member?: type_member* }
+  node ts_interface { modifier?: text*, name: type_identifier, type_parameter?: ts_type_parameter*, extends?: type_expression*, member?: type_member | ts_error* }
   node ts_type_alias { modifier?: text*, name: type_identifier, type_parameter?: ts_type_parameter*, type: type_expression }
   node ts_enum { modifier?: text*, name: type_identifier, member?: ts_enum_member* }
   node ts_enum_member { name: property_key, init?: assignment }
@@ -196,7 +203,7 @@ parser ts in js {
   node ts_conditional_type { check: type_union, extends: type_expression, consequent: type_expression, alternate: type_expression }
   node ts_infer { type_parameter: ts_type_parameter }
   node ts_function_type { modifier?: text, kind?: text, type_parameter?: ts_type_parameter*, parameter?: ts_parameter*, return_type: return_type }
-  node ts_type_literal { member?: type_member* }
+  node ts_type_literal { member?: type_member | ts_error* }
   node ts_property_signature { modifier?: text, key: property_key, optional?: text, type?: type_expression }
   node ts_method_signature { modifier?: text, kind?: text, key: property_key, optional?: text, type_parameter?: ts_type_parameter*, parameter?: ts_parameter*, return_type?: return_type }
   node ts_call_signature { kind?: text, type_parameter?: ts_type_parameter*, parameter?: ts_parameter*, return_type?: return_type }
@@ -227,7 +234,7 @@ parser ts in js {
   node ts_keyword {}
   node ts_punctuator {}
 
-  root ts_program = body:statement* end
+  root ts_program = body:recover(statement, ts_error) end
   production statement = (
     ts_block | ts_empty | ts_if | ts_while | ts_do_while | ts_return | ts_throw |
     ts_break | ts_continue | ts_debugger | ts_with | ts_switch | ts_try |
@@ -235,7 +242,7 @@ parser ts in js {
     try(ts_import_equals) | try(ts_import) | try(ts_export_assignment) | decorated_export | ts_export |
     declaration | try(ts_labeled) | ts_expression_statement
   )
-  production ts_block = "{" cut body:statement* "}"
+  production ts_block = "{" cut body:recover(statement, before("}"), ts_error) "}"
   production ts_empty = ";"
   production ts_if = "if" cut "(" test:expression ")" consequent:statement ("else" alternate:statement)?
   production ts_while = "while" cut "(" test:expression ")" body:statement
@@ -251,7 +258,7 @@ parser ts in js {
   production ts_for_of = "for" (modifier:"await")? "(" left:set(no_in, for_initializer) "of" right:clear(no_in, assignment) ")" body:statement
   production ts_for = "for" cut (modifier:"await")? "(" (init:set(no_in, for_initializer))? ";" test:expression? ";" update:expression? ")" body:statement
   production ts_switch = "switch" cut "(" discriminant:expression ")" "{" case:ts_case* "}"
-  production ts_case = ("case" test:expression | "default") ":" body:(not(/case|default|\}/) statement)*
+  production ts_case = ("case" test:expression | "default") ":" body:recover(not(/case|default|\}/) statement, before("}", "case", "default"), ts_error)
   production ts_try = "try" cut block:ts_block (kind:"catch" ("(" parameter:binding (":" type:goal(types, type_expression))? ")")? handler:ts_block)? ("finally" finalizer:ts_block)?
   production ts_labeled = label:ts_identifier ":" cut body:statement
   production ts_variable_declaration = modifier:variable_modifier* @ts_parser_variable terminator(";", before("}"), newline, eof)
@@ -283,7 +290,7 @@ parser ts in js {
   production property_key = property_name | ts_string | ts_number | ts_bigint | ts_computed_key
   production ts_computed_key = "[" expression:goal(code, clear(no_in, assignment)) "]"
   production ts_property = (modifier:"async" same_line peek(accessor_next))? modifier:"*"? (kind:/get|set/ peek(accessor_next))? key:property_key (":" value:assignment | value:ts_assignment_pattern)?
-  production ts_assignment_pattern = "=" right:assignment
+  production ts_assignment_pattern = "=" right:clear(no_in, assignment)
   production ts_template = quasi:template | (quasi:template_head expression:clear(no_in, expression) (goal(template_parts, quasi:template_middle) expression:clear(no_in, expression))* goal(template_parts, quasi:template_tail))
   production ts_decorator = "@" expression:lhs_expression
   production ts_parameter = decorator:ts_decorator* (modifier:/public|private|protected|readonly|override/ same_line peek(property_key))* name:(ts_rest | ts_this | binding) (optional:"?")? (":" type:goal(types, type_expression))? ("=" init:goal(code, clear(no_in, assignment)))?
@@ -434,7 +441,7 @@ parser ts in js {
   production ts_tuple_member = @ts_parser_tuple_member
   production ts_mapped_type = "{" (modifier:(text(/[-+]/ "readonly") | /readonly/))? "[" type_parameter:emit(ts_type_parameter, name:type_identifier "in" constraint:type_expression) ("as" name:type_expression)? "]" (optional:(text(/[-+]/ "?") | text("?")))? (":" type:type_expression)? (";" | ",")? "}"
   production ts_type_literal = member:type_members
-  production type_members = "{" (type_member (";" | "," | terminator(";", before("}"), newline)))* "}"
+  production type_members = "{" recover(type_member (";" | "," | terminator(";", before("}"), newline)), before("}"), ts_error) "}"
   production type_member = try(ts_call_signature) | try(ts_index_signature) | try(ts_method_signature) | ts_property_signature
   production ts_call_signature = kind:"new"? @ts_parser_signature
   production ts_index_signature = (modifier:"readonly" same_line peek("["))? "[" parameter:emit(ts_parameter, name:type_identifier optional:"?"? ":" type:type_expression) ("," parameter:emit(ts_parameter, name:type_identifier optional:"?"? ":" type:type_expression))* "]" (":" type:type_expression)?
@@ -443,10 +450,10 @@ parser ts in js {
 
   production declaration = ts_function | ts_class | ts_interface | ts_type_alias | ts_enum | ts_namespace | ts_variable_declaration
   production accessor_next = type_identifier | ts_string | ts_number | ts_bigint | ts_private_name | /\[|\*|\{|#/
-  production ts_class = decorator:ts_decorator* @ts_parser_class_header "{" (";" | member:class_member)* "}"
+  production ts_class = decorator:ts_decorator* @ts_parser_class_header "{" recover(";" | member:class_member, before("}"), member:ts_error) "}"
   production decorated_export = emit(ts_export, scope(decorators, ts_decorator+,
     "export" kind:"default"? declaration:emit(ts_class,
-      decorator:reuse(decorators) @ts_parser_class_header "{" (";" | member:class_member)* "}"
+      decorator:reuse(decorators) @ts_parser_class_header "{" recover(";" | member:class_member, before("}"), member:ts_error) "}"
     )
   ))
   production class_member = try(ts_static_block) | try(class_index_signature) | try(class_method) | ts_class_property

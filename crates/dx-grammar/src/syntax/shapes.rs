@@ -62,6 +62,13 @@ impl Shapes<'_> {
             }
             Expr::Repeat { inner, .. } | Expr::Bind { inner, .. } | Expr::Context { inner, .. } | Expr::Try(inner) => self.output(inner, outputs, captures),
             Expr::Emit { kind, .. } => self.kind(kind),
+            // Unbound, the error node is one of the list's values.
+            Expr::Recover(recover) => {
+                let mut output = self.output(&recover.inner, outputs, captures)?;
+                let error = self.kind(&recover.kind)?;
+                if recover.field.is_none() { output.merge(error) }
+                Ok(output)
+            }
             Expr::Flag { yes, no, .. } => {
                 let mut output = self.output(yes, outputs, captures)?;
                 output.merge(self.output(no, outputs, captures)?);

@@ -99,6 +99,18 @@ pub struct Parsed {
     pub nodes: Vec<Node>,
     pub root: u32,
     pub state: Option<Arc<dyn Any + Send + Sync>>,
+    /// What a recovering parse could not read: empty when the file parses.
+    pub broken: Vec<Broken>,
+}
+
+/// A stretch of a file a recovering parse kept as an error node, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+    pub start: u32,
+    pub end: u32,
+    /// Where the parse failed, and what it expected there.
+    pub at: u32,
+    pub message: String,
 }
 
 /// One file's facts are built from these.
@@ -131,8 +143,10 @@ pub trait Frontend: Send + Sync {
     fn field_shape(&self, kind: u16, field: u16) -> FieldShape;
 
     /// Parses a file (`path` relative to the config) under its language's
-    /// options, or says where (byte offset) and why it could not.
-    fn parse(&self, text: &str, path: &Path, options: &[(&str, &Value<'static>)]) -> Result<Parsed, (u32, String)>;
+    /// options, or says where (byte offset) and why it could not. With
+    /// `recover`, a file that does not parse is read as far as its grammar
+    /// can recover, the rest left in [`Parsed::broken`].
+    fn parse(&self, text: &str, path: &Path, options: &[(&str, &Value<'static>)], recover: bool) -> Result<Parsed, (u32, String)>;
     /// Adds token nodes of the `wanted` kinds (by kind number).
     fn attach_tokens(&self, text: &str, parsed: &mut Parsed, wanted: &[bool]);
     /// The object of one parsed file.

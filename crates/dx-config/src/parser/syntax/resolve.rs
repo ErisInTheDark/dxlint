@@ -35,6 +35,7 @@ fn expression(body: &mut Expr, tokens: &[String], names: &HashSet<String>) -> Re
         Expr::Seq(items) | Expr::Choice(items) => for item in items { expression(item, tokens, names)?; },
         Expr::Repeat { inner, .. } | Expr::Bind { inner, .. } | Expr::Emit { inner, .. } |
         Expr::Context { inner, .. } | Expr::Look { inner, .. } | Expr::Try(inner) | Expr::Discard(inner) | Expr::Text(inner) => expression(inner, tokens, names)?,
+        Expr::Recover(recover) => expression(&mut recover.inner, tokens, names)?,
         Expr::Flag { yes, no, .. } => {
             expression(yes, tokens, names)?;
             expression(no, tokens, names)?;

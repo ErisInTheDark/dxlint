@@ -1,1 +1,0 @@
-onst good = 1;

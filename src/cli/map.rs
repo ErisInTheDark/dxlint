@@ -688,6 +688,24 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// One syntax error leaves the rest of a file mapped: only what does not
+    /// parse passes through as written, with a problem where it failed.
+    #[test]
+    fn a_file_that_does_not_parse_maps_what_does() {
+        let dir = dir("unparsed", CONFIG, "");
+        let wts = dir.join("a.wts").to_string_lossy().into_owned();
+        let text = "class A {\n\tstate x = 1;\n}\nfunction f() {\n\tconst y = ;\n\tg();\n}\nclass B {\n\tstate z = 2;\n\t(;\n\tstate w = 3;\n}\n";
+        let mapped = server(&dir, None, false).mapped(&wts, text).unwrap();
+        for getter in ["get x ()", "get z ()", "get w ()"] {
+            assert!(mapped.text.contains(getter), "{getter}: {}", mapped.text);
+        }
+        assert!(mapped.text.contains("\tconst y = ;\n\tg();\n") && mapped.text.contains("\t(;\n"), "{}", mapped.text);
+        let at: Vec<&str> = mapped.problems.iter().map(|problem| &text[problem.start..]).collect();
+        assert_eq!(at.len(), 2, "{:?}", mapped.problems);
+        assert!(at[0].starts_with(";\n\tg();") && at[1].starts_with("(;"), "{:?}", mapped.problems);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A transform its own `files` kept off a file can start applying there.
     #[test]
     fn widening_a_transforms_files_maps_afresh() {

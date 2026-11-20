@@ -51,6 +51,18 @@ pub struct Parsed {
     pub root: u32,
     pub tokens: Vec<TokenSpan>,
     pub trivia: Vec<TriviaSpan>,
+    /// Regions a recovering parse could not read, in text order: each one
+    /// is an error node of its `recover` list. Empty for a text that parses.
+    pub broken: Vec<Broken>,
+}
+
+/// A region `recover` skipped, and where and what the parser expected in it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Broken {
+    pub start: u32,
+    pub end: u32,
+    pub offset: u32,
+    pub expected: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -98,7 +110,18 @@ impl CompiledParser {
     }
 
     pub fn parse_root(&self, text: &str, context: Context, registration: &Registration) -> Result<Parsed, ParseError> {
-        let parsed = phases::phase("parse", || run::Run::new(self, text).parse(context, registration));
+        self.parse_with(text, context, registration, false)
+    }
+
+    /// [`Self::parse_root`], reading a text that does not parse through its
+    /// `recover` lists: what they skip becomes error nodes in
+    /// [`Parsed::broken`]. A failure no list recovers from fails as before.
+    pub fn parse_recovering(&self, text: &str, context: Context, registration: &Registration) -> Result<Parsed, ParseError> {
+        self.parse_with(text, context, registration, true)
+    }
+
+    fn parse_with(&self, text: &str, context: Context, registration: &Registration, recover: bool) -> Result<Parsed, ParseError> {
+        let parsed = phases::phase("parse", || run::Run::new(self, text).parse(context, registration, recover));
         phases::flush();
         parsed
     }

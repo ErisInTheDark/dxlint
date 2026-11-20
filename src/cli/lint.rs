@@ -11,7 +11,7 @@ use super::{load_for_lint, render, ConfigArg, Format, LintArgs, Output, Project,
 use crate::config::ast::Severity;
 use crate::config::source::normalize_path;
 use crate::engine::cache::{self, Cache};
-use crate::engine::{apply_fixes, Diagnostic, Edit, Fix, Linter, LintRun};
+use crate::engine::{Diagnostic, Edit, Fix, Linter, LintRun};
 use crate::line_index::LineIndex;
 use crate::engine::reads;
 
@@ -23,6 +23,8 @@ struct FileResult {
     text: String,
     diags: Vec<Diagnostic>,
     fixed: usize,
+    /// `--fix-preview`: the text after one fix pass.
+    preview: Option<String>,
 }
 
 enum Msg {
@@ -189,7 +191,7 @@ fn lint_order(queue: &[(u64, PathBuf)], threads: usize) -> Vec<usize> {
     order
 }
 
-fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &Path, fix: bool) -> Msg {
+fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &Path, fix: bool, preview: bool) -> Msg {
     // Another Workbench thread's file: reported, never rewritten.
     let fix = fix && !super::workbench::holds(path);
     let text = if let Some(text) = reads::buffer(path) {
@@ -198,7 +200,7 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
         match std::fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(t) => t,
-                Err(_) => return Msg::File(FileResult { path: path.to_path_buf(), text: String::new(), diags: Vec::new(), fixed: 0 }),
+                Err(_) => return Msg::File(FileResult { path: path.to_path_buf(), text: String::new(), diags: Vec::new(), fixed: 0, preview: None }),
             },
             Err(e) => return Msg::Error(path.to_path_buf(), e.to_string()),
         }
@@ -212,7 +214,7 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
     };
     if let Some(diags) = saved {
         if !fix || diags.iter().all(|d| d.fix.is_none()) {
-            return Msg::File(FileResult { path: path.to_path_buf(), text, diags, fixed: 0 });
+            return Msg::File(FileResult { path: path.to_path_buf(), text, diags, fixed: 0, preview: None });
         }
     }
     if !fix {
@@ -224,7 +226,8 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
             }
             None => run.lint(path, &text),
         };
-        return Msg::File(FileResult { path: path.to_path_buf(), text, diags, fixed: 0 });
+        let preview = preview.then(|| linter.fix_pass(path, &text, &diags).0);
+        return Msg::File(FileResult { path: path.to_path_buf(), text, diags, fixed: 0, preview });
     }
     let fixed = run.fix(path, &text);
     if fixed.applied > 0 && fixed.text != text {
@@ -232,7 +235,7 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
             return Msg::Error(path.to_path_buf(), format!("cannot write fixes: {e}"));
         }
     }
-    Msg::File(FileResult { path: path.to_path_buf(), text: fixed.text, diags: fixed.remaining, fixed: fixed.applied })
+    Msg::File(FileResult { path: path.to_path_buf(), text: fixed.text, diags: fixed.remaining, fixed: fixed.applied, preview: None })
 }
 
 pub(super) fn run(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Option<&Sources>) -> u8 {
@@ -560,6 +563,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             // File and rule workers share one budget, rather than multiplying it.
             linter.set_rule_jobs(jobs / threads);
             let linter = &*linter;
+            let preview = args.fix_preview;
             let run = linter.run().retiring();
             let working = std::sync::atomic::AtomicUsize::new(0);
             let done = std::sync::atomic::AtomicUsize::new(0);
@@ -590,7 +594,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                             if lanes.surplus(threads) { break }
                             let Some(&index) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
                             let (_, path) = &queue[index];
-                            if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache, path, fix)))).is_err() {
+                            if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache, path, fix, preview)))).is_err() {
                                 break;
                             }
                             done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -638,8 +642,8 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                                 let json = JsonDiag::new(&name, &r.text, &lines, d);
                                 let _ = writeln!(output.stdout, "{}", serde_json::to_string(&json).unwrap_or_default());
                             }
-                            if args.fix_preview {
-                                let json = JsonFixPreview { file: &name, kind: "fix-preview", text: apply_fixes(&r.text, &r.diags).0 };
+                            if let Some(text) = &r.preview {
+                                let json = JsonFixPreview { file: &name, kind: "fix-preview", text: text.clone() };
                                 let _ = writeln!(output.stdout, "{}", serde_json::to_string(&json).unwrap_or_default());
                             }
                         }

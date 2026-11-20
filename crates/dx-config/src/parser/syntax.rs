@@ -47,7 +47,7 @@ impl Parser<'_> {
             definition: Definition {
                 name: name.text.clone(), trivia: Vec::new(), line_break: Pat::Empty,
                 tokens: Vec::new(), goals: Vec::new(), flags: Vec::new(), nodes: Vec::new(),
-                productions: Vec::new(), root: String::new(),
+                productions: Vec::new(), root: String::new(), pairs: Vec::new(),
             },
             option_flags: Vec::new(), name_escapes: Vec::new(), file_flags: Vec::new(),
         };
@@ -190,6 +190,12 @@ impl Parser<'_> {
                         None => {}
                     }
                 }
+                (Tk::Ident, "pair") => {
+                    self.bump();
+                    if let Some(open) = self.syntax_terminal(1) {
+                        if let Some(close) = self.syntax_terminal(1) { definition.pairs.push((open, close)); }
+                    }
+                }
                 (Tk::Ident, "flag") => {
                     self.bump();
                     if let Some(flag) = self.ident("a flag name") {
@@ -243,7 +249,7 @@ impl Parser<'_> {
                 }
                 (Tk::Ident, _) if self.ts.expand(&mut self.errors) => continue,
                 _ => {
-                    self.errors.push(ConfigError::new(token.span, "parser items are token, trivia, line_break, name_escape, flag, goal, node, production and root"));
+                    self.errors.push(ConfigError::new(token.span, "parser items are token, trivia, line_break, name_escape, pair, flag, goal, node, production and root"));
                     self.bump();
                 }
             }

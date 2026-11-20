@@ -3,13 +3,13 @@
 use super::super::Parser;
 use crate::error::ConfigError;
 use crate::lexer::{decode_escapes, Tk};
-use dx_pattern::syntax::{ContextChange, Expr, TokenMatch};
+use dx_pattern::syntax::{ContextChange, Expr, Recover, TokenMatch};
 use dx_pattern::regex;
 
 impl Parser<'_> {
     pub(super) fn syntax_constructor_name(name: &str) -> bool {
         matches!(name, "emit" | "try" | "peek" | "not" | "discard" | "text" | "goal" | "set" |
-            "clear" | "if" | "same_text" | "call" | "terminator" | "scope" | "reuse")
+            "clear" | "if" | "same_text" | "call" | "terminator" | "scope" | "reuse" | "recover")
     }
 
     pub(super) fn syntax_expression(&mut self, depth: usize) -> Option<Expr> {
@@ -182,6 +182,10 @@ impl Parser<'_> {
                 Expr::Scope { capture, header, body }
             }
             "reuse" => Expr::Reuse(self.ident("a private capture name")?.text),
+            "recover" => {
+                let inner = self.syntax_expression(depth)?;
+                self.syntax_recover(inner, depth)?
+            }
             "terminator" => self.syntax_terminator(depth)?,
             _ => unreachable!(),
         };
@@ -210,7 +214,7 @@ impl Parser<'_> {
         }
     }
 
-    fn syntax_terminal(&mut self, depth: usize) -> Option<TokenMatch> {
+    pub(in crate::parser) fn syntax_terminal(&mut self, depth: usize) -> Option<TokenMatch> {
         match self.syntax_atom(depth, true)? {
             Expr::Token(token) => Some(token),
             Expr::Call { production, min_binding_power: 0 } => Some(TokenMatch { token: production, text: None, emit: None }),
@@ -229,16 +233,7 @@ impl Parser<'_> {
             match option.text.as_str() {
                 "newline" => newline = true,
                 "eof" => eof = true,
-                "before" => {
-                    self.expect(Tk::LParen, "`(` before boundary tokens")?;
-                    while self.syntax_peek(depth + 1).is_some_and(|token| token.kind != Tk::RParen) {
-                        before.push(self.syntax_terminal(depth + 1)?);
-                        if self.syntax_peek(depth + 1).is_some_and(|token| token.kind == Tk::Comma) {
-                            self.ts.next_raw();
-                        } else { break; }
-                    }
-                    self.expect(Tk::RParen, "`)` after boundary tokens")?;
-                }
+                "before" => before.extend(self.syntax_boundaries(depth)?),
                 _ => {
                     self.errors.push(ConfigError::new(option.span, "terminator conditions are before(...), newline and eof"));
                     return None;
@@ -246,5 +241,36 @@ impl Parser<'_> {
             }
         }
         Some(Expr::Terminator { explicit, before, newline, eof })
+    }
+
+    /// `(a, b, ...)` after `before`: tokens that end something without being read.
+    fn syntax_boundaries(&mut self, depth: usize) -> Option<Vec<TokenMatch>> {
+        let mut before = Vec::new();
+        self.expect(Tk::LParen, "`(` before boundary tokens")?;
+        while self.syntax_peek(depth + 1).is_some_and(|token| token.kind != Tk::RParen) {
+            before.push(self.syntax_terminal(depth + 1)?);
+            if self.syntax_peek(depth + 1).is_some_and(|token| token.kind == Tk::Comma) {
+                self.ts.next_raw();
+            } else { break; }
+        }
+        self.expect(Tk::RParen, "`)` after boundary tokens")?;
+        Some(before)
+    }
+
+    /// `recover(item, [before(...),] [field:]kind)`, after its item.
+    fn syntax_recover(&mut self, inner: Expr, depth: usize) -> Option<Expr> {
+        self.expect(Tk::Comma, "`,` before what ends the list or its error node")?;
+        let mut word = self.ident("`before(...)` or an error node kind")?;
+        let mut before = Vec::new();
+        if word.text == "before" && self.syntax_peek(depth).is_some_and(|token| token.kind == Tk::LParen) {
+            before = self.syntax_boundaries(depth)?;
+            self.expect(Tk::Comma, "`,` before the error node kind")?;
+            word = self.ident("an error node kind")?;
+        }
+        let (field, kind) = if self.syntax_peek(depth).is_some_and(|token| token.kind == Tk::Colon) {
+            self.ts.next_raw();
+            (Some(word.text), self.ident("an error node kind")?.text)
+        } else { (None, word.text) };
+        Some(Expr::Recover(Box::new(Recover { inner, before, kind, field })))
     }
 }

@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use super::{load_from_with, Output};
 use crate::engine::cache::{Cache, FILE_NAME};
-use crate::engine::{apply_fixes, Linter};
+use crate::engine::Linter;
 use crate::line_index::LineIndex;
 
 #[derive(Default, PartialEq, Eq)]
@@ -162,7 +162,7 @@ fn collect(linter: &Linter, files: &[PathBuf], cache: Option<&Cache>, warm: bool
         actual.diagnostics.extend(reports(&name, &text, &diagnostics, &local));
         actual.suggestions.extend(suggestions(&name, &text, &diagnostics));
         if diagnostics.iter().any(|diagnostic| diagnostic.fix.is_some()) {
-            actual.fix_preview.insert(relative.to_path_buf(), apply_fixes(&text, &diagnostics).0);
+            actual.fix_preview.insert(relative.to_path_buf(), linter.fix_pass(file, &text, &diagnostics).0);
         }
         let fixed = linter.fix(file, &text);
         let remaining = linter.lint(file, &fixed.text);

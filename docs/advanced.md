@@ -207,7 +207,8 @@ alone, so a rule on a whole statement that only adds `;` edits one character.
 With `report change` the diagnostic points at that edit too.
 
 Fixes that overlap are applied over several passes (re-linting in between),
-so nested rules compose.
+so nested rules compose. A pass never makes a file that parses stop parsing:
+fixes that would are left out and their problems stay reported.
 
 ## Option types
 
@@ -1246,6 +1247,18 @@ native toy
 - **`flag name`** is a context bit (`set(f, ...)`, `clear(f, ...)`, `if(f, yes, no)`, `if(f, yes)` failing while off); `flag jsx option` starts as the file's boolean language option `jsx`, so `files` blocks can turn syntax on for some files
 - **`native toy`** makes the parser its language's front end: it reads every file of `js`, its node kinds become layers, and the groups `toy_node` (every node kind) and `toy_code` (those holding code) list them
 
+**Recovering from syntax errors.** A list whose items may be broken says where it picks itself back up:
+
+```dx
+  pair "(" ")"                       # brackets a skipped stretch stays balanced over
+  pair "{" "}"
+  node toy_error {}
+  root toy_program = item:recover(sum, toy_error) end
+  production block = "{" cut body:recover(statement, before("}"), toy_error) "}"
+```
+
+`recover(item, [until,] kind)` reads `item*`. On a file that does not parse, an item that fails, or a stop where `until` (`before(...)` and/or `eof`, written as in `terminator`; default `eof`) does not hold, is skipped up to `until` or to the next line that could start an item (outside every `pair`, or no deeper than where the broken item began), and the skipped tokens become one `kind` node (`member:kind` binds it to a field). Files that parse never take this path. Each skipped stretch is one problem, "could not parse this: expected ...". Rules lint the rest of the file, transforms map it, and highlights colour it; fixes of rules that read the tree are offered as suggestions there, never applied by `--fix`.
+
 Pattern children inside a parser's node fill the gaps between its other children. Named-layer matchers search its whole text; pattern matchers attached to a language root search the whole file and sit under its program node. See [TypeScript syntax layers](ts.md#syntax-layers) for `native ts` and examples.
 
 #### Extending a parser
@@ -1414,8 +1427,10 @@ a compiler treats them as syntax errors, which can hide its other errors.
 
 `dxlint map item.wts` prints what a file maps to (several files get a
 `==> path <==` header each), problems to stderr with exit code 1; `--config`
-maps every file with one config instead of each file's nearest `.dx`. A
-config with errors maps nothing: they print to stderr and the exit code is 2;
+maps every file with one config instead of each file's nearest `.dx`. A file
+with syntax errors maps everything its grammar
+[recovers](#parsers) around, and the unreadable stretches as written, each with
+a problem. A config with errors maps nothing: they print to stderr and the exit code is 2;
 served requests (below) get an error reply instead.
 
 `dxlint map` with no files serves requests over stdin and stdout, one

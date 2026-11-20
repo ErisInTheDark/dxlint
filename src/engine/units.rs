@@ -10,6 +10,8 @@ pub(super) struct ParsedFile {
     pub tree: Tree,
     pub front: Option<usize>,
     pub state: Option<Arc<dyn Any + Send + Sync>>,
+    /// What a recovering parse ([`ParsePlan::recover`]) could not read.
+    pub broken: Vec<crate::grammar::frontend::Broken>,
 }
 
 pub(super) struct ParsePlan<'a> {
@@ -20,6 +22,9 @@ pub(super) struct ParsePlan<'a> {
     /// Child layers are built only under nodes where `overlays` wants one.
     pub child_layers: bool,
     pub tokens: &'a [bool],
+    /// Read a file that does not parse as far as its grammar recovers: only
+    /// a file's own lint does; other files' views of it stay unparsed.
+    pub recover: bool,
 }
 
 pub(super) struct Unit {
@@ -56,7 +61,7 @@ impl Linter {
     pub(super) fn unit_tree(&self, path: &Path, lang: usize, text: &str) -> Option<ParsedFile> {
         let front = self.grammar.native_for(lang);
         let tokens = front.and_then(|index| self.unit_token_kinds.get(index)).map_or(&[][..], Vec::as_slice);
-        let plan = ParsePlan { lang, front, layers: true, overlays: &self.unit_overlays, child_layers: self.unit_child_layers, tokens };
+        let plan = ParsePlan { lang, front, layers: true, overlays: &self.unit_overlays, child_layers: self.unit_child_layers, tokens, recover: false };
         self.parse(path, text, plan).ok()
     }
 
@@ -121,12 +126,12 @@ impl Linter {
             (key, key, path.display().to_string())
         });
         let started = std::time::Instant::now();
-        let (tree, state, native_done, tokens_done) = match plan.front {
+        let (tree, state, broken, native_done, tokens_done) = match plan.front {
             Some(index) => {
                 let front = &self.grammar.natives[index];
                 let rel = self.relative(path);
                 let options: Vec<_> = self.language_options.values(plan.lang, &rel).collect();
-                let mut parsed = front.frontend.parse(text, &rel, &options)?;
+                let mut parsed = front.frontend.parse(text, &rel, &options, plan.recover)?;
                 let native_done = std::time::Instant::now();
                 if plan.tokens.iter().any(|&wanted| wanted) {
                     front.frontend.attach_tokens(text, &mut parsed, plan.tokens);
@@ -138,11 +143,11 @@ impl Linter {
                 } else {
                     Tree::from_native(nodes, parsed.root)
                 };
-                (tree, parsed.state, native_done, tokens_done)
+                (tree, parsed.state, parsed.broken, native_done, tokens_done)
             }
             None => {
                 let tree = self.grammar.parse_tree_with(plan.lang, text, Some(plan.overlays), self.profile.as_ref());
-                (tree, None, started, started)
+                (tree, None, Vec::new(), started, started)
             }
         };
         let done = std::time::Instant::now();
@@ -152,7 +157,7 @@ impl Linter {
             Profile::add_time(&profile.token_nanos, tokens_done - native_done);
             Profile::add_time(&profile.layer_nanos, done - tokens_done);
         }
-        Ok(ParsedFile { tree, front: plan.front, state })
+        Ok(ParsedFile { tree, front: plan.front, state, broken })
     }
 
     /// Drops the units kept between runs; later lints load what they reach.

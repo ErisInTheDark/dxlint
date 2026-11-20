@@ -16,8 +16,9 @@ fn tree_hashes_from_env() {
     let loaded = dx_config::load_text("ruler", "import .ts\n", &Disk);
     let declaration = loaded.config.parsers.iter().find(|parser| parser.name.text == "ts").expect("std's ts parser");
     let parser = CompiledParser::compile(&declaration.definition).expect("compiles");
+    // Kinds by name, so a node kind added to the grammar shifts no hashes.
     let registration = Registration {
-        matchers: (0..parser.nodes().len() as u32).collect(),
+        matchers: parser.nodes().iter().map(|node| dx_core::reads::hash_bytes(node.name.as_bytes()) as u32).collect(),
         labels: parser.nodes().iter().map(|node| (0..node.fields.len() as u16).collect()).collect(),
         text_matcher: crate::TEXT,
     };
@@ -117,6 +118,77 @@ fn extensions_change_what_a_declared_parser_reads() {
     let misspelt = dx_config::load_text("grammar", &format!("{base}extend parser toy {{\n production item |= nmae\n}}"), &Disk);
     assert_eq!(misspelt.errors.len(), 1, "{:?}", misspelt.errors);
     assert!(CompiledParser::compile(&misspelt.config.parsers[0].definition).is_ok());
+}
+
+/// `recover` lists: a text that does not parse reads on past each region
+/// its list's item cannot read, as one error node; a text that parses
+/// never notices them.
+#[test]
+fn recover_lists_skip_what_they_cannot_read_and_carry_on() {
+    let loaded = dx_config::load_text("grammar", r#"
+        parser toy in js {
+            token word /[a-z]+/
+            token punctuation /[(){};]/
+            trivia /\s+/
+            line_break /[\r\n]/
+            goal code { word punctuation }
+            pair "(" ")"
+            pair "{" "}"
+            node toy_root { body: statement | toy_error* }
+            node toy_call { name: text, argument?: text* }
+            node toy_block { body: statement | toy_error* }
+            node toy_error {}
+            production statement = toy_block | toy_call
+            production toy_call = name:word "(" cut argument:word* ")" ";"
+            production toy_block = "{" cut body:recover(statement, before("}"), toy_error) "}"
+            root toy_root = body:recover(statement, toy_error) end
+        }
+    "#, &Disk);
+    assert!(loaded.errors.is_empty(), "{:?}", loaded.errors);
+    let parser = CompiledParser::compile(&loaded.config.parsers[0].definition).unwrap();
+    let registration = Registration {
+        matchers: (0..parser.nodes().len() as u32).collect(),
+        labels: parser.nodes().iter().map(|node| (0..node.fields.len() as u16).collect()).collect(),
+        text_matcher: crate::TEXT,
+    };
+    // Each node's kind and text, outermost first at each start.
+    let shape = |text: &str, parsed: &crate::syntax::Parsed| {
+        let mut nodes: Vec<_> = parsed.nodes.iter().filter(|node| node.matcher != crate::TEXT).collect();
+        nodes.sort_by_key(|node| (node.start, std::cmp::Reverse(node.end)));
+        nodes.iter().map(|node| format!("{} {}", parser.nodes()[node.matcher as usize].name, &text[node.start as usize..node.end as usize])).collect::<Vec<_>>()
+    };
+    let recovered = |text: &str| {
+        assert!(parser.parse_root(text, Context::default(), &registration).is_err(), "{text}");
+        let parsed = parser.parse_recovering(text, Context::default(), &registration).unwrap();
+        let errors: Vec<_> = shape(text, &parsed).into_iter().filter(|node| node.starts_with("toy_error")).collect();
+        (errors, shape(text, &parsed), parsed.broken)
+    };
+
+    let valid = "f(a);\n{ g(); }\n";
+    let strict = parser.parse_root(valid, Context::default(), &registration).unwrap();
+    let lenient = parser.parse_recovering(valid, Context::default(), &registration).unwrap();
+    assert_eq!((shape(valid, &strict), lenient.broken.len()), (shape(valid, &lenient), 0));
+
+    // A half-typed call: the next line no deeper gives up on its `(`.
+    let (errors, nodes, broken) = recovered("f(a;\ng();\n");
+    assert_eq!(errors, ["toy_error f(a;"]);
+    assert!(nodes.contains(&"toy_call g();".to_owned()), "{nodes:?}");
+    assert_eq!((broken[0].start, broken[0].end, broken[0].offset), (0, 4, 3));
+    assert!(broken[0].expected.contains(&")".to_owned()), "{:?}", broken[0].expected);
+
+    // Inside a block: the block's own `}` ends the region and the block.
+    let (errors, nodes, _) = recovered("{ f(; }\ng();\n");
+    assert_eq!(errors, ["toy_error f(;"]);
+    assert!(nodes.contains(&"toy_block { f(; }".to_owned()) && nodes.contains(&"toy_call g();".to_owned()), "{nodes:?}");
+
+    // What no item can start with, and a deeper line inside open brackets.
+    let (errors, _, broken) = recovered(") ;\nf(a,\n  b);\ng();\n");
+    assert_eq!(errors, ["toy_error ) ;", "toy_error f(a,\n  b);"]);
+    assert_eq!(broken.len(), 2);
+
+    // A block never closed is one region up to the end of the text.
+    let (errors, _, _) = recovered("g();\n{ f();\n");
+    assert_eq!(errors, ["toy_error { f();"]);
 }
 
 #[test]

@@ -13,6 +13,9 @@ pub struct Definition {
     pub nodes: Vec<Node>,
     pub productions: Vec<Production>,
     pub root: String,
+    /// Brackets (`pair open close`) a region skipped by `recover` stays
+    /// balanced over.
+    pub pairs: Vec<(TokenMatch, TokenMatch)>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +82,9 @@ pub enum Expr {
     Seq(Vec<Expr>),
     Choice(Vec<Expr>),
     Repeat { inner: Box<Expr>, min: u32, max: Option<u32> },
+    /// `recover(inner, until, kind)`: `inner*` that, in a file that does not
+    /// parse, skips what it cannot read as a `kind` node and carries on.
+    Recover(Box<Recover>),
     Bind { field: String, inner: Box<Expr> },
     Emit { kind: String, inner: Box<Expr> },
     Context { change: ContextChange, inner: Box<Expr> },
@@ -100,6 +106,16 @@ pub enum Expr {
     },
     End,
     Pratt(Precedence),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Recover {
+    pub inner: Expr,
+    /// The list ends before one of these tokens, or at the end of the text.
+    pub before: Vec<TokenMatch>,
+    /// The node a skipped region becomes, bound to `field` when given.
+    pub kind: String,
+    pub field: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]

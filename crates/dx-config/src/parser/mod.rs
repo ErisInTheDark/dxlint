@@ -43,7 +43,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 
 /// Other words items and clauses start with.
 const ITEM_WORDS: &[&str] = &[
-    "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "exclusive", "trait", "top", "dynamic",
+    "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
     "skip", "keys", "product", "apparent", "module_resolution", "decorate", "command", "severity", "default", "suggest", "requires",
     "by", "from", "not", "highlight", "transform",
 ];

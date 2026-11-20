@@ -74,6 +74,12 @@ fn visit(expression: &Expr, names: &mut Vec<String>) -> Result<Option<Uses>, Str
         }
         Expr::Bind { inner, .. } | Expr::Emit { inner, .. } | Expr::Context { inner, .. } |
         Expr::Try(inner) => visit(inner, names),
+        Expr::Recover(recover) => {
+            if visit(&recover.inner, names)?.is_some_and(|uses| !uses.is_empty()) {
+                return Err("private capture moves cannot be inside `recover`".into());
+            }
+            Ok(Some(Uses::new()))
+        }
         Expr::Discard(inner) | Expr::Text(inner) | Expr::Look { inner, .. } => {
             let uses = visit(inner, names)?;
             if uses.as_ref().is_some_and(|uses| !uses.is_empty()) {

@@ -180,6 +180,15 @@ mod tests {
     }
 
     #[test]
+    fn colours_outlive_a_syntax_error_between_them() {
+        let linter = crate::engine::tests::linter("import .ts\nin ts_number highlight numbers number\n");
+        let text = "let a = 1;\nlet b = ;\nlet c = 3;\n";
+        let found = linter.highlights(Path::new("/root/file.ts"), text);
+        let coloured: Vec<&str> = found.iter().map(|h| &text[h.start..h.end]).collect();
+        assert_eq!(coloured, ["1", "3"]);
+    }
+
+    #[test]
     fn inner_highlights_split_the_ones_around_them() {
         // `state quality = 1` as a property with `state` a keyword inside it.
         assert_eq!(flatten(vec![h(0, 17, "property"), h(0, 5, "keyword"), h(16, 17, "number")]), vec![

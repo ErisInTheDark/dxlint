@@ -173,7 +173,7 @@ fn derive(program: &Program, first: &[Option<First>], id: usize, op: &Op) -> Opt
             Some(result)
         }
         Op::Choice(items) => alternatives(first, items.iter().copied()),
-        Op::Repeat { inner, min, max } => {
+        Op::Repeat { inner, min, max, .. } => {
             if *max == Some(0) { return Some(First { nullable: true, ..First::default() }); }
             let mut result = first[*inner].clone()?;
             if *min == 0 {

@@ -9,6 +9,7 @@ mod log;
 mod pratt;
 mod failure;
 mod caches;
+mod recover;
 
 pub(super) use caches::Pool;
 
@@ -116,6 +117,9 @@ pub(super) struct Run<'a> {
     /// Collects what each failing match expected. Valid files never need
     /// it, so a parse runs without it and reruns with it only to report.
     diagnose: bool,
+    /// `recover` lists skip what they cannot read (a diagnosing run of a
+    /// text that failed, when the caller asked for recovery).
+    recover: bool,
 }
 
 #[derive(Default)]
@@ -133,6 +137,8 @@ struct Scratch {
     counts: Counts,
     /// The recursive executor gave up on nesting deeper than it recurses.
     too_deep: bool,
+    /// What `recover` lists skipped.
+    broken: Vec<super::Broken>,
 }
 
 /// Work counters a parse reports to phase profiling once it ends.
@@ -199,6 +205,7 @@ impl Scratch {
         self.alternatives.clear();
         self.farthest.clear();
         self.too_deep = false;
+        self.broken.clear();
     }
 }
 
@@ -220,14 +227,22 @@ impl<'a> Run<'a> {
         let program = &parser.program;
         let mut caches = parser.caches.lease(program);
         let scratch = std::mem::take(&mut caches.scratch);
-        Self { parser, program, text, caches, scratch, diagnose: false }
+        Self { parser, program, text, caches, scratch, diagnose: false, recover: false }
     }
 
-    pub fn parse(mut self, context: Context, registration: &Registration) -> Result<Parsed, ParseError> {
+    pub fn parse(mut self, context: Context, registration: &Registration, recover: bool) -> Result<Parsed, ParseError> {
         let result = self.parse_inner(context, registration);
         self.scratch.report();
         match result {
             Err(failure) if failure.from_matching() => {
+                if recover {
+                    self.scratch.clear();
+                    (self.diagnose, self.recover) = (true, true);
+                    let recovered = self.parse_inner(context, registration);
+                    self.scratch.report();
+                    if let Ok(parsed) = recovered { return Ok(parsed) }
+                    self.recover = false;
+                }
                 self.scratch.clear();
                 self.diagnose = true;
                 let result = self.parse_inner(context, registration);
@@ -258,11 +273,11 @@ impl<'a> Run<'a> {
         if let Some((start, end, line_break)) = tail.trivia(matched.end) {
             self.scratch.log.push(Item::Trivia { start, end, line_break });
         }
-        let Scratch { log, builder, .. } = &mut self.scratch;
+        let Scratch { log, builder, broken, .. } = &mut self.scratch;
         let (nodes, root, tokens, trivia) = super::phases::phase("materialize", || {
             builder.build(&log.items, self.program, self.text.len() as u32, registration, self.parser.nodes())
         })?;
-        Ok(Parsed { nodes, root, tokens, trivia })
+        Ok(Parsed { nodes, root, tokens, trivia, broken: std::mem::take(broken) })
     }
 
     /// `next`, which follows `target` in the log, joined to it.

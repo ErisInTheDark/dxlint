@@ -51,6 +51,9 @@ pub(super) struct Program {
     /// Per predicate: the sorted words it matches, when its language is
     /// those literals; else its DFA decides.
     pub predicate_words: Vec<Option<Box<[u32]>>>,
+    pub recoveries: Vec<Recovery>,
+    /// Brackets (open, close) skipped regions stay balanced over.
+    pub pairs: Vec<(Terminal, Terminal)>,
 }
 
 /// A token whose text is no grammar literal.
@@ -65,7 +68,8 @@ pub(super) enum Op {
     Call(usize, u16),
     Seq(Vec<usize>),
     Choice(Vec<usize>),
-    Repeat { inner: usize, min: u32, max: Option<u32> },
+    /// `recover`: an index into [`Program::recoveries`].
+    Repeat { inner: usize, min: u32, max: Option<u32>, recover: Option<u32> },
     Bind(u16, usize),
     Emit(u16, usize),
     Context { goal: Option<u16>, set: u64, clear: u64, inner: usize },
@@ -82,6 +86,14 @@ pub(super) enum Op {
     Terminator { explicit: Terminal, before: Vec<Terminal>, newline: bool, eof: bool },
     End,
     Pratt { atom: usize, prefix: Vec<Prefix>, rows: Vec<Row> },
+}
+
+/// How a `recover` list reads what it cannot parse.
+pub(super) struct Recovery {
+    /// The list ends before these, or at the end of the text.
+    pub before: Vec<Terminal>,
+    pub kind: u16,
+    pub field: Option<u16>,
 }
 
 #[derive(Clone)]
@@ -191,6 +203,7 @@ impl Program {
             token_first: definition.tokens.iter().map(|token| first_bytes(&token.pattern)).collect(), trivia_first,
             goal_changes: Vec::new(), goal_tokens: Vec::new(),
             words: FxHashMap::default(), worded: Vec::new(), predicate_words: Vec::new(),
+            recoveries: Vec::new(), pairs: Vec::new(),
         };
         for (tokens, _) in &mut program.goals { tokens.sort_unstable(); tokens.dedup(); }
         program.goal_tokens = program.goals.iter().map(|(tokens, _)| {
@@ -212,6 +225,10 @@ impl Program {
         for production in &definition.productions {
             let expression = program.expression(definition, &production.body)?;
             program.productions.push(expression);
+        }
+        for (open, close) in &definition.pairs {
+            let pair = (program.terminal(definition, open)?, program.terminal(definition, close)?);
+            program.pairs.push(pair);
         }
         program.worded = program.worded_kinds();
         let nullable = program.validate()?;
@@ -243,6 +260,8 @@ impl Program {
                 _ => {}
             }
         }
+        for recovery in &self.recoveries { recovery.before.iter().for_each(&mut mark); }
+        for (open, close) in &self.pairs { mark(open); mark(close); }
         worded
     }
 
@@ -309,7 +328,17 @@ impl Program {
                 if max.is_some_and(|max| max < *min) {
                     return Err("repetition maximum is less than minimum".into());
                 }
-                Op::Repeat { inner: self.expression(definition, inner)?, min: *min, max: *max }
+                Op::Repeat { inner: self.expression(definition, inner)?, min: *min, max: *max, recover: None }
+            }
+            Expr::Recover(recover) => {
+                let recovery = Recovery {
+                    before: recover.before.iter().map(|token| self.terminal(definition, token)).collect::<Result<_, _>>()?,
+                    kind: Self::kind(definition, &recover.kind)?,
+                    field: recover.field.as_deref().map(|name| self.field(name)).transpose()?,
+                };
+                let index = u32::try_from(self.recoveries.len()).map_err(|_| "too many `recover` lists")?;
+                self.recoveries.push(recovery);
+                Op::Repeat { inner: self.expression(definition, &recover.inner)?, min: 0, max: None, recover: Some(index) }
             }
             Expr::Bind { field, inner } => Op::Bind(self.field(field)?, self.expression(definition, inner)?),
             Expr::Emit { kind, inner } => Op::Emit(Self::kind(definition, kind)?, self.expression(definition, inner)?),

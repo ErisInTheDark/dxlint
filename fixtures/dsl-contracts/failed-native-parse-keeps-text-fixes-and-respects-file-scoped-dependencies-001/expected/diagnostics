@@ -1,2 +1,3 @@
+included.ts:1:1-1:17 structure#0 0
 included.ts:1:1-1:17 text#0 text
 included.ts:1:16-1:16 dxlint#error

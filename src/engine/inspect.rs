@@ -29,7 +29,7 @@ impl Linter {
             let front = &self.grammar.natives[index];
             let rel = self.relative(path);
             let options: Vec<_> = self.language_options.values(lang, &rel).collect();
-            if let Ok(parsed) = front.frontend.parse(text, &rel, &options) {
+            if let Ok(parsed) = front.frontend.parse(text, &rel, &options, false) {
                 let tree = Tree::from_native(front.remap(parsed.nodes), parsed.root);
                 let chain = self.layers_at(&tree, text, offset, &mut out);
                 if let Some(&node) = chain.first() {

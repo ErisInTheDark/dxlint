@@ -51,7 +51,7 @@ in ts_call layer calls match call_text /f/
     ] {
         let front = &grammar.natives[0];
         let jsx = Value::Bool(true);
-        let mut parsed = front.frontend.parse(source, Path::new("a.tsx"), &[("jsx", &jsx)]).unwrap();
+        let mut parsed = front.frontend.parse(source, Path::new("a.tsx"), &[("jsx", &jsx)], false).unwrap();
         let every = vec![true; front.frontend.kinds().len()];
         front.frontend.attach_tokens(source, &mut parsed, &every);
         let nodes = front.remap(parsed.nodes);

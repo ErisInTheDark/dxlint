@@ -52,7 +52,7 @@ fn enter(run: &mut Run<'_>, mut input: Input, production: bool, depth: u32) -> A
             Instruction::Call { root, power } => enter(run, input.child(root, input.pos, power, Scope::default()), true, depth),
             Instruction::Sequence(items) => sequence(run, input, items, depth),
             Instruction::Choice { items, table } => choice(run, input, items, table, depth),
-            Instruction::Repeat { inner, min, max } => repeat(run, input, inner, min, max, depth),
+            Instruction::Repeat { inner, min, max, .. } => repeat(run, input, inner, min, max, depth),
             Instruction::Flag { flag, yes, no } => {
                 enter(run, Input { expression: if input.context.flags & flag != 0 { yes } else { no }, ..input }, false, depth)
             }
