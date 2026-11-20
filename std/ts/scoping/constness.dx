@@ -1,6 +1,6 @@
 define {
 
-in ts_node let scoping_const_writer
+in ts_node let scoping_const_writer =
   if is (ts_assignment.left, ts_declarator.name) then parent.node
   else if is ts_assignment_pattern.left
     || parent is (ts_array, ts_array_pattern, ts_object, ts_object_pattern, ts_property, ts_pattern_property, ts_rest, ts_spread, ts_parenthesized)
@@ -58,7 +58,7 @@ fn scoping_const_group(host) = {
   filter (item) item != null && scoping_const_base(item)
   unique
 }
-in ts_identifier let scoping_const_state {
+in ts_identifier let scoping_const_state = {
   value candidate: scoping_const_candidate(node)
   value members: scoping_const_group(candidate.group)
   value states: map(members, member => scoping_const_candidate(member))

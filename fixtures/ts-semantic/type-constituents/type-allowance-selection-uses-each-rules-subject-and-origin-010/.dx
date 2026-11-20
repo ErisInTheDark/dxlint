@@ -1,6 +1,6 @@
 import .ts
 rule es-prefer-promise-reject-errors 
-override in ts_call let prefer_promise_reject_errors_checked false
+override in ts_call let prefer_promise_reject_errors_checked = false
 
 # Project inputs remain readable, but the original Rust test linted only this main file.
 ignore "node_modules/typescript/lib/lib.es5.d.ts"

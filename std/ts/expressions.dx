@@ -61,9 +61,9 @@ in ts_unary, ts_call rule es-no-extra-boolean-cast {
   option enforceForInnerExpressions boolean = false "check casts nested inside boolean expressions"
   option enforceForLogicalOperands boolean = false "check casts nested inside logical expressions"
   when if is ts_call then node.callee is ts_parenthesized || node.callee is ts_identifier && node.callee.text == "Boolean" else node.operator == "!"
-  let cast_info boolean_cast_info(node)
+  let cast_info = boolean_cast_info(node)
   when cast_info != null && (cast_info.mode == 0 || cast_info.mode == 1 && enforceForLogicalOperands || enforceForInnerExpressions)
-  let cast_fix boolean_cast_fix(source, node, cast_info)
+  let cast_fix = boolean_cast_fix(source, node, cast_info)
   warn if cast_info.negation then "Redundant double negation." else "Redundant Boolean call."
   fix at cast_fix.target if cast_fix != null as cast_fix.text
 }
@@ -118,7 +118,7 @@ fn exponentiation_fix(n) =
 in ts_call rule es-prefer-exponentiation-operator {
   when ts_global_method_candidate(node, "pow")
   when global_method_callee == "Math.pow"
-  let power_text exponentiation_fix(node)
+  let power_text = exponentiation_fix(node)
   warn "Use the '**' operator instead of 'Math.pow'."
   fix if power_text != null as power_text
 }
@@ -259,10 +259,10 @@ in ts_assignment, ts_logical, ts_if rule es-logical-assignment-operators {
   default option mode ("always" | "never") = "always" "logical assignment policy"
   option enforceForIfStatements boolean = false "include conditional assignments"
   when not ts_if || enforceForIfStatements
-  let logical_info logical_assignment_info(node)
+  let logical_info = logical_assignment_info(node)
   when logical_info != null
   when if mode == "never" then logical_info.kind == "shorthand" else logical_info.kind != "shorthand"
-  let logical_text logical_assignment_fix(source, node, logical_info)
+  let logical_text = logical_assignment_fix(source, node, logical_info)
   warn if mode == "never" then "Unexpected logical operator assignment ({logical_info.operator}) shorthand." else if logical_info.kind == "assignment" then "Assignment (=) can be replaced with operator assignment ({logical_info.operator})." else if logical_info.kind == "logical" then "Logical expression can be replaced with an assignment ({logical_info.operator})." else "'if' statement can be replaced with a logical operator assignment with operator {logical_info.operator}."
   fix if logical_text != null as logical_text
 }

@@ -55,7 +55,10 @@ fn regexp_string_input(n, flags) = {
         then "\\u" pad_start(regexp_hex(unit.value), 4, "0") else character
       value { text: text, spans: map(split(text, ""), character => span) }
     })
-    value { text: join(map(segments, segment => segment.text), ""), spans: flat(map(segments, segment => segment.spans)) }
+    value {
+      text: { value segments; map (segment) segment.text; join "" },
+      spans: flat_map(segments, segment => segment.spans),
+    }
   }
   value if decoded == null then null else {
     text: mapped.text, source: mapped.text, flags: flags,
@@ -77,8 +80,8 @@ fn regexp_initialised_binding(n) = {
   value declaration != null && declarator is ts_declarator && declarator.init != null
 }
 # Only a file that spells the name can alias the global; binding lookups stay off every other call.
-in ts_program let regexp_mentioned contains(source, "RegExp")
-in ts_call, ts_new let regexp_candidate {
+in ts_program let regexp_mentioned = contains(source, "RegExp")
+in ts_call, ts_new let regexp_candidate = {
   value callee: unparenthesised_node(node.callee.node)
   value callee is ts_identifier && (callee.text == "RegExp" || ts_program.regexp_mentioned && regexp_initialised_binding(callee))
     || callee is (ts_member, ts_index) && ts_global_method_name(callee) == "RegExp"
@@ -113,8 +116,8 @@ fn regexp_parse(n, input, unicode, sets) = if input == null then null else {
     })
   }
 }
-in regexp_site let regexp_input regexp_input(node)
-in regexp_site let regexp_tree {
+in regexp_site let regexp_input = regexp_input(node)
+in regexp_site let regexp_tree = {
   value unicode: contains(regexp_input.flags, "u")
   value sets: contains(regexp_input.flags, "v")
   value regexp_parse(node, regexp_input, unicode, sets)
@@ -129,8 +132,8 @@ fn regexp_traversal(nodes, id, after_children) = {
   map (item) item.entry
 }
 fn regexp_ordered(nodes, id) = regexp_traversal(nodes, id, [])
-in regexp_site let regexp_nodes if regexp_tree.ok then get(regexp_tree, "nodes") else null
-in regexp_site let regexp_view_nodes if regexp_tree.ok then regexp_view(regexp_nodes, regexp_input) else null
+in regexp_site let regexp_nodes = if regexp_tree.ok then get(regexp_tree, "nodes") else null
+in regexp_site let regexp_view_nodes = if regexp_tree.ok then regexp_view(regexp_nodes, regexp_input) else null
 
 fn regexp_at(values, index) = if index < 0 then null else get(values, index)
 fn regexp_field_text(nodes, entry, name) = {
@@ -361,7 +364,7 @@ fn regexp_view(nodes, input) = {
   value parts: map(entries, entry => regexp_view_entry(nodes, input, entry))
   value flat(parts)
 }
-in regexp_site let regexp_syntax if regexp_tree.ok && type_of(regexp_input.flags) == "str" && regex_flags_error(regexp_input.flags, "") == null
+in regexp_site let regexp_syntax = if regexp_tree.ok && type_of(regexp_input.flags) == "str" && regex_flags_error(regexp_input.flags, "") == null
   && regexp_error == null then regexp_view_nodes else null
 
 }

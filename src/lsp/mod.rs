@@ -699,7 +699,7 @@ impl Server {
                 rescan |= reached;
             }
         }
-        self.projects.publish_errors(&self.out);
+        self.projects.publish_errors(&self.out, &self.shared);
 
         // A broken config keeps its last good linter, so nothing to relint.
         if changed {

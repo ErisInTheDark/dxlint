@@ -7,8 +7,8 @@ define {
 
 group ts_usage_jsx ts_jsx_element, ts_jsx_fragment
 group ts_usage_iteration ts_for_in, ts_for_of
-in ts_program let ts_usage_jsx_present count(descendants(ts_usage_jsx)) > 0
-in ts_program let ts_usage_jsx_bindings if !ts_usage_jsx_present then [] else {
+in ts_program let ts_usage_jsx_present = count(descendants(ts_usage_jsx)) > 0
+in ts_program let ts_usage_jsx_bindings = if !ts_usage_jsx_present then [] else {
   value fragment: count(descendants(ts_jsx_fragment)) > 0
   value fragments: if fragment then [program_option(node, "jsxFragmentFactory") ?? "React.Fragment"] else []
   value [program_option(node, "jsxFactory") ?? "React.createElement"] fragments
@@ -19,7 +19,7 @@ in ts_program let ts_usage_jsx_bindings if !ts_usage_jsx_present then [] else {
 fn ts_usage_jsx_used(binding, program) = binding != null
   && binding.scope.id == last(program.scoping_lexical_scopes).id
   && contains(program.ts_usage_jsx_bindings, first(binding.declarations).text)
-in ts_program let ts_usage_return_bindings {
+in ts_program let ts_usage_return_bindings = {
   value descendants(ts_usage_iteration)
   filter (loop) {
     value body: loop.body.node
@@ -250,12 +250,12 @@ fn ts_usage_used(binding, sites, references, typed, variable, value_binding, dec
     value state.used
   }
 }
-in ts_identifier let ts_usage_binding name_binding(node)
-in ts_program let ts_usage_typed
+in ts_identifier let ts_usage_binding = name_binding(node)
+in ts_program let ts_usage_typed =
   !any([".js", ".jsx", ".mjs", ".cjs"], extension => ends_with(file, extension))
-in ts_program let ts_usage_declaration_file ts_usage_typed && contains(last(split(file, "/")), ".d.")
-in ts_node let ts_usage_typed scoping_program.ts_usage_typed
-in ts_node let ts_usage_declaration_file scoping_program.ts_usage_declaration_file
+in ts_program let ts_usage_declaration_file = ts_usage_typed && contains(last(split(file, "/")), ".d.")
+in ts_node let ts_usage_typed = scoping_program.ts_usage_typed
+in ts_node let ts_usage_declaration_file = scoping_program.ts_usage_declaration_file
 fn ts_usage_reference(n) = {
   node: n,
   read: contains(["read", "read_write", "type"], n.access),
@@ -285,7 +285,7 @@ fn ts_usage_summary(n) = if !n.scoping_lexical_declaration || n.parent is ts_qua
       classes: classes, own: own, variable: variable, used: used }
   }
 }
-in ts_identifier let ts_usage_summary ts_usage_summary(node)
+in ts_identifier let ts_usage_summary = ts_usage_summary(node)
 fn ts_usage_context(n) = {
   value summary: n.ts_usage_summary
   value if summary == null then null else {
@@ -322,7 +322,7 @@ fn ts_usage_context(n) = {
     }
   }
 }
-in ts_identifier let unused_var ts_usage_context(node)
+in ts_identifier let unused_var = ts_usage_context(node)
 fn ts_usage_ignored(n, pattern) = {
   value policy: if type_of(n.no_unused_vars_ignored) == "null" then pattern else n.no_unused_vars_ignored
   value if type_of(policy) == "bool" then policy
@@ -368,7 +368,7 @@ fn ts_usage_import_removal(source, n, pattern) = {
       else null
   }
 }
-in ts_program let unused_globals {
+in ts_program let unused_globals = {
   value program: node
   value script: ts_source_type(program) == "script"
   value root: last(scoping_lexical_scopes)

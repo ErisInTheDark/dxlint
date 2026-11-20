@@ -5,11 +5,11 @@ import .ts/values/inspection
 
 define {
 
-in ts_number, ts_string, ts_boolean, ts_bigint, ts_null, ts_regex let raw_literal_expression text
-in ts_parenthesized let raw_literal_expression expression.raw_literal_expression
-in ts_literal_type let literal_type_text value
-in ts_as, ts_type_assertion let use_const_assertion type.literal_type_text != null && type.literal_type_text == expression.raw_literal_expression
-in ts_declarator, ts_class_property let use_const_annotation type.literal_type_text != null && type.literal_type_text == init.raw_literal_expression
+in ts_number, ts_string, ts_boolean, ts_bigint, ts_null, ts_regex let raw_literal_expression = text
+in ts_parenthesized let raw_literal_expression = expression.raw_literal_expression
+in ts_literal_type let literal_type_text = value
+in ts_as, ts_type_assertion let use_const_assertion = type.literal_type_text != null && type.literal_type_text == expression.raw_literal_expression
+in ts_declarator, ts_class_property let use_const_annotation = type.literal_type_text != null && type.literal_type_text == init.raw_literal_expression
 in ts_as.type, ts_type_assertion.type rule es-prefer-as-const {
   when parent.use_const_assertion
   warn "Expected a `const` instead of a literal type assertion."
@@ -20,8 +20,8 @@ in ts_declarator.type, ts_class_property.type rule es-prefer-as-const:annotation
   warn "Expected a `const` assertion instead of a literal type annotation."
 }
 
-in ts_type_assertion let assertion_style_operand expression.node
-in ts_type_assertion let assertion_style_type type.text
+in ts_type_assertion let assertion_style_operand = expression.node
+in ts_type_assertion let assertion_style_type = type.text
 fn assertion_style_as(source, n) = {
   value operand: n.assertion_style_operand
   value operand_parens: operand.precedence < 10 || operand is ts_instantiation
@@ -39,22 +39,22 @@ fn assertion_style_as(source, n) = {
   value if replacement != null && expression_fix_retains_comments(n, replacement) then assertion_fix_output(n, replacement) else null
 }
 
-in ts_object let assertion_literal_kind "object"
-in ts_array let assertion_literal_kind "array"
-in ts_parenthesized let assertion_literal_kind expression.assertion_literal_kind
+in ts_object let assertion_literal_kind = "object"
+in ts_array let assertion_literal_kind = "array"
+in ts_parenthesized let assertion_literal_kind = expression.assertion_literal_kind
 in ts_as, ts_type_assertion rule es-consistent-type-assertions {
   option assertionStyle ("as" | "angle-bracket" | "never") = "as" "Preferred assertion syntax."
   when is ts_as && assertionStyle != "as" || is ts_type_assertion && assertionStyle != "angle-bracket"
   when !(assertionStyle == "never" && type == "const")
   warn if assertionStyle == "never" then "Do not use any type assertions." else if assertionStyle == "as" then "Use 'as {type}' instead of '<{type}>'." else "Use '<{type}>' instead of 'as {type}'."
-  let edit if assertionStyle == "as" then assertion_style_as(source, node) else null
+  let edit = if assertionStyle == "as" then assertion_style_as(source, node) else null
   fix at edit.target if edit != null as edit.text
 }
-in ts_template let tagged_substitution parent is ts_tagged_template
-in ts_as, ts_type_assertion, ts_parenthesized let assertion_argument_context if parent is ts_parenthesized then parent.assertion_argument_context else parent is (ts_new, ts_call, ts_throw, ts_assignment_pattern, ts_jsx_expression) || is ts_parameter.init || parent is ts_template && parent.tagged_substitution
+in ts_template let tagged_substitution = parent is ts_tagged_template
+in ts_as, ts_type_assertion, ts_parenthesized let assertion_argument_context = if parent is ts_parenthesized then parent.assertion_argument_context else parent is (ts_new, ts_call, ts_throw, ts_assignment_pattern, ts_jsx_expression) || is ts_parameter.init || parent is ts_template && parent.tagged_substitution
 in ts_as, ts_type_assertion {
-  let preferred_assertion_style if is ts_as then "as" else "angle-bracket"
-  let literal_assertion_eligible type != "any" && type != "unknown" && type != "const"
+  let preferred_assertion_style = if is ts_as then "as" else "angle-bracket"
+  let literal_assertion_eligible = type != "any" && type != "unknown" && type != "const"
 }
 in ts_as, ts_type_assertion rule es-consistent-type-assertions:object {
   option assertionStyle ("as" | "angle-bracket" | "never") = "as" "Preferred assertion syntax."
@@ -499,30 +499,30 @@ fn assertion_fix(source, n) = {
 in ts_as, ts_type_assertion rule es-no-unnecessary-type-assertion {
   option typesToIgnore string[] = [] "Ignore these written assertion types"
   option checkLiteralConstAssertions boolean = false "Check const assertions on literal values"
-  let check assertion_check(node, typesToIgnore, checkLiteralConstAssertions)
+  let check = assertion_check(node, typesToIgnore, checkLiteralConstAssertions)
   when check != null
-  let owner assertion_outer(node).parent.node
+  let owner = assertion_outer(node).parent.node
   when owner not (ts_as, ts_type_assertion) || assertion_check(owner, typesToIgnore, checkLiteralConstAssertions) == null
   warn if check.generic then "The type arguments for this generic call may be inferred from the assertion. Specify them explicitly instead." else if !check.contextual then "This assertion is unnecessary since it does not change the type of the expression." else "This assertion is unnecessary since the receiver accepts the original type of the expression."
-  let chain check.subject != unparenthesised_node(expression.node)
-  let base if expression_fix_retains_comments(check.raw_subject, check.subject.text) then check.subject else check.raw_subject
-  let body if !chain then assertion_fix_body(source, node) else {node: base, text: base.text}
-  let edit if check.generic || chain && !expression_fix_retains_comments(node, body.text) then null else assertion_fix_with_body(source, node, body)
+  let chain = check.subject != unparenthesised_node(expression.node)
+  let base = if expression_fix_retains_comments(check.raw_subject, check.subject.text) then check.subject else check.raw_subject
+  let body = if !chain then assertion_fix_body(source, node) else {node: base, text: base.text}
+  let edit = if check.generic || chain && !expression_fix_retains_comments(node, body.text) then null else assertion_fix_with_body(source, node, body)
   fix at edit.target if edit != null as edit.text
 }
 
 in ts_non_null rule es-no-unnecessary-type-assertion:non-null {
-  let outer assertion_outer(node)
-  let assignment outer.parent is ts_assignment && outer.parent.operator == "="
-  let target assignment && outer is ts_assignment.left
-  let unassigned { value expression.node; unparenthesised_node; assertion_unassigned }
-  let unchanged assertion_parts_non_null(value_parts(expression.node)) && !unassigned
-  let contextual !unassigned && assertion_receiver_known(value_parts(value_expected_handle(node)))
+  let outer = assertion_outer(node)
+  let assignment = outer.parent is ts_assignment && outer.parent.operator == "="
+  let target = assignment && outer is ts_assignment.left
+  let unassigned = { value expression.node; unparenthesised_node; assertion_unassigned }
+  let unchanged = assertion_parts_non_null(value_parts(expression.node)) && !unassigned
+  let contextual = !unassigned && assertion_receiver_known(value_parts(value_expected_handle(node)))
     && value_accepts(node, expression.node, "expected", "value") == true
-  let unchecked ts_compiler_option(node, "noUncheckedIndexedAccess") == true && unparenthesised_node(expression.node) is ts_index && condition_access(unparenthesised_node(expression.node)).from_index
+  let unchecked = ts_compiler_option(node, "noUncheckedIndexedAccess") == true && unparenthesised_node(expression.node) is ts_index && condition_access(unparenthesised_node(expression.node)).from_index
   when target || !assignment && !unchecked && (unchanged || contextual)
   warn if target || !unchanged then "This assertion is unnecessary since the receiver accepts the original type of the expression." else "This assertion is unnecessary since it does not change the type of the expression."
-  let edit assertion_fix(source, node)
+  let edit = assertion_fix(source, node)
   fix at edit.target if edit != null as edit.text
 }
 

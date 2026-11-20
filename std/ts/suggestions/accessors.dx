@@ -97,10 +97,10 @@ fn accessor_function_kind(n) = if n is ts_method && contains(["get", "set"], n.k
   value if holder != null && contains(["get", "set"], name) && accessor_return_descriptor(holder.parent.node) then name else null
 }
 
-in ts_method, ts_method_signature let accessor_pair accessor_pair_info(node)
-in ts_object let property_descriptor accessor_descriptor_info(node)
-in ts_function, ts_arrow, ts_method let accessor accessor_function_kind(node)
-in ts_node let enclosing_accessor {
+in ts_method, ts_method_signature let accessor_pair = accessor_pair_info(node)
+in ts_object let property_descriptor = accessor_descriptor_info(node)
+in ts_function, ts_arrow, ts_method let accessor = accessor_function_kind(node)
+in ts_node let enclosing_accessor = {
   value owner: { value walk(parent.node, ancestor => ancestor.parent.node); filter (ancestor) ancestor is (ts_function, ts_arrow, ts_method); first }
   value accessor_function_kind(owner)
 }
@@ -128,7 +128,7 @@ in ts_object rule es-accessor-pairs:descriptor {
 in ts_method, ts_method_signature rule es-grouped-accessor-pairs {
   default option mode ("anyOrder" | "getBeforeSet" | "setBeforeGet") = "anyOrder" "accessor order"
   option enforceForTSTypes boolean = false "check type accessors"
-  let group_info accessor_pair.grouping
+  let group_info = accessor_pair.grouping
   when accessor_pair.scope != "type" || enforceForTSTypes
   when group_info != null && (group_info.gap || mode == "getBeforeSet" && !group_info.getter_first || mode == "setBeforeGet" && group_info.getter_first)
   report at { start: offset, end: key.end_offset }

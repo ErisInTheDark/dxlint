@@ -64,18 +64,18 @@ in ts_identifier rule empty-namespace-binding {
 }
 in ts_identifier rule dotted-namespace-binding {
   when contains(["GlobalDot", "ExportDot", "AmbientDot"], text) && is ts_declarator.init
-  let classes name_classes(node, text, null, null)
+  let classes = name_classes(node, text, null, null)
   when classes.value != true || classes.type != true || classes.query != true
   warn "a dotted namespace lost its root binding classes"
 }
 in ts_program rule dotted-namespace-publications {
   when ends_with(file, "input.ts")
-  let global name_classes(node, "GlobalDot", null, null)
-  let exported name_classes(node, "ExportDot", "./exports", null)
-  let ambient name_classes(node, "AmbientDot", "ambient-namespaces", null)
-  let global_inner name_classes(node, "Inner", null, null)
-  let exported_inner name_classes(node, "Inner", "./exports", null)
-  let ambient_inner name_classes(node, "Inner", "ambient-namespaces", null)
+  let global = name_classes(node, "GlobalDot", null, null)
+  let exported = name_classes(node, "ExportDot", "./exports", null)
+  let ambient = name_classes(node, "AmbientDot", "ambient-namespaces", null)
+  let global_inner = name_classes(node, "Inner", null, null)
+  let exported_inner = name_classes(node, "Inner", "./exports", null)
+  let ambient_inner = name_classes(node, "Inner", "ambient-namespaces", null)
   when global.value != true || global.type != true || global.query != true
     || exported.value != true || exported.type != true || exported.query != true
     || ambient.value != true || ambient.type != true || ambient.query != true

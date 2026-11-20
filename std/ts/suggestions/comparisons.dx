@@ -9,14 +9,14 @@ fn comparison_literal(n) = {
   value bare is ts_literal || bare is ts_template && count(bare.expression) == 0
     || bare is ts_unary && bare.operator == "-" && unparenthesised_node(bare.argument.node) is (ts_number, ts_bigint)
 }
-in ts_binary let left_literal comparison_literal(left.node)
-in ts_binary let right_literal comparison_literal(right.node)
-in ts_binary let range_terms if !contains(["<", "<="], operator) then null else { left_key: left.reference_key, right_key: right.reference_key, left_literal: left_literal, right_literal: right_literal, left_value: left.literal_value, right_value: right.literal_value }
+in ts_binary let left_literal = comparison_literal(left.node)
+in ts_binary let right_literal = comparison_literal(right.node)
+in ts_binary let range_terms = if !contains(["<", "<="], operator) then null else { left_key: left.reference_key, right_key: right.reference_key, left_literal: left_literal, right_literal: right_literal, left_value: left.literal_value, right_value: right.literal_value }
 in ts_parenthesized forward range_terms from expression
 fn yoda_ordered(a_literal, a, b_literal, b) = if !a_literal && !b_literal then false else if !a_literal || !b_literal then true else a != null && b != null && js_compare(a, b) != null && js_compare(a, b) <= 0
 fn yoda_range_pair(a, b, op) = a != null && b != null && (if op == "&&" then a.right_key != null && a.right_key == b.left_key && yoda_ordered(a.left_literal, a.left_value, b.right_literal, b.right_value) else op == "||" && a.left_key != null && a.left_key == b.right_key && yoda_ordered(a.right_literal, a.right_value, b.left_literal, b.left_value))
-in ts_logical let logical_range (parent is ts_parenthesized || is (ts_if.test, ts_while.test, ts_do_while.test, ts_for.test)) && yoda_range_pair(left.range_terms, right.range_terms, operator)
-in ts_parenthesized let logical_range parent is ts_logical && parent.logical_range == true
+in ts_logical let logical_range = (parent is ts_parenthesized || is (ts_if.test, ts_while.test, ts_do_while.test, ts_for.test)) && yoda_range_pair(left.range_terms, right.range_terms, operator)
+in ts_parenthesized let logical_range = parent is ts_logical && parent.logical_range == true
 
 fn comparison_fix(source, n) = {
   value reversed: get({ "<": ">", "<=": ">=", ">": "<", ">=": "<=" }, n.operator) ?? n.operator

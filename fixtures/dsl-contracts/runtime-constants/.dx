@@ -2,14 +2,14 @@ import .ts
 
 in ts_call rule runtime-string {
   when callee.text == "stringValue"
-  let actual ts_runtime_string(first(argument.nodes))
+  let actual = ts_runtime_string(first(argument.nodes))
   when type_of(actual) == "str" && actual == js_string(last(argument.nodes).text)
   report at callee.node
   warn "Known runtime string."
 }
 in ts_call rule runtime-number {
   when callee.text == "numberValue"
-  let actual ts_runtime_number(first(argument.nodes))
+  let actual = ts_runtime_number(first(argument.nodes))
   when actual != null && actual == js_number(last(argument.nodes).text)
   report at callee.node
   warn "Known runtime number."

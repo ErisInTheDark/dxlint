@@ -50,6 +50,7 @@ pub struct Loaded {
 pub fn load_file(path: &Path, provider: &dyn SourceProvider) -> Loaded {
     let mut sources = SourceMap::default();
     let mut parser = parser::Parser::new(&mut sources, provider);
+    parser.parse_prelude();
     parser.parse_entry(path);
     let fingerprint = parser.finish();
     let (config, errors) = (std::mem::take(&mut parser.config), std::mem::take(&mut parser.errors));
@@ -75,6 +76,7 @@ pub fn load_tree(
     let root_dir = root.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut sources = SourceMap::default();
     let mut parser = parser::Parser::new(&mut sources, provider);
+    parser.parse_prelude();
     parser.parse_entry(&root);
     let ignores = dx_core::path_globs::PathGlobs::new(parser.config.ignores.iter().map(|(g, _)| g.as_str())).unwrap_or_default();
     let mut nested: Vec<PathBuf> = nested(&ignores).iter().map(|p| source::normalize_path(p))

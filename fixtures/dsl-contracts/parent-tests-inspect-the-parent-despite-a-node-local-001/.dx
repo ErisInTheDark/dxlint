@@ -13,7 +13,7 @@ in .t, paren {
             match word /[a-z]+/
             in .t, paren match word
             in paren, word rule selected {
-                let node if starts_with(text, "(") then { value descendants(word); first } else null
+                let node = if starts_with(text, "(") then { value descendants(word); first } else null
                 when parent is paren && !(parent is word)
                 warn "actual parent selected"
             }

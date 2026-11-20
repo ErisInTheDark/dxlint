@@ -3,10 +3,10 @@ import .ts/javascript
 import .ts/effects
 
 define {
-  in ts_member, ts_index let in_optional_chain optional != null || object.in_optional_chain == true
-  in ts_call let in_optional_chain optional != null || callee.in_optional_chain == true
-  in ts_non_null let in_optional_chain expression.in_optional_chain == true
-  in ts_parenthesized let wraps_optional_chain expression.in_optional_chain == true || expression.wraps_optional_chain == true
+  in ts_member, ts_index let in_optional_chain = optional != null || object.in_optional_chain == true
+  in ts_call let in_optional_chain = optional != null || callee.in_optional_chain == true
+  in ts_non_null let in_optional_chain = expression.in_optional_chain == true
+  in ts_parenthesized let wraps_optional_chain = expression.in_optional_chain == true || expression.wraps_optional_chain == true
 
   fn ts_calls_return_candidate(n) = {
     value bare: unparenthesised_node(n)
@@ -45,27 +45,27 @@ define {
     }
   }
 
-  in ts_class let calls_bodiless_methods filter(member.nodes, declaration => declaration is ts_method && declaration.body == null)
-  in ts_arrow, ts_function_type, ts_method_signature, ts_call_signature let calls_overload_implementation false
-  in ts_function let calls_overload_implementation node.body != null && any(name_binding(node.name.node).declarations, declaration =>
+  in ts_class let calls_bodiless_methods = filter(member.nodes, declaration => declaration is ts_method && declaration.body == null)
+  in ts_arrow, ts_function_type, ts_method_signature, ts_call_signature let calls_overload_implementation = false
+  in ts_function let calls_overload_implementation = node.body != null && any(name_binding(node.name.node).declarations, declaration =>
     declaration.parent.node is ts_function && declaration.parent.node.body == null)
-  in ts_method let calls_overload_implementation node.body != null && parent is ts_class && count(parent.calls_bodiless_methods) > 0
+  in ts_method let calls_overload_implementation = node.body != null && parent is ts_class && count(parent.calls_bodiless_methods) > 0
     && ts_value_key(key.node) != null
     && any(parent.calls_bodiless_methods, declaration => ts_value_key(declaration.key.node) == ts_value_key(key.node)
       && ts_value_static(declaration.modifier.nodes) == ts_value_static(modifier.nodes))
   in ts_function, ts_arrow, ts_method, ts_function_type, ts_method_signature, ts_call_signature {
     overloads infer last
-    let calls_receivers filter(parameter.nodes, p => p.name is ts_this || p.name is ts_identifier && p.name == "this")
-    let calls_parameters filter(parameter.nodes, p => !(p.name is ts_this || p.name is ts_identifier && p.name == "this"))
-    let calls_concise_result if node is ts_arrow && node.body not ts_block then node.body.node else null
-    let calls_inferred_widen if node is (ts_function, ts_arrow, ts_method) && node.body != null && return_type == null
+    let calls_receivers = filter(parameter.nodes, p => p.name is ts_this || p.name is ts_identifier && p.name == "this")
+    let calls_parameters = filter(parameter.nodes, p => !(p.name is ts_this || p.name is ts_identifier && p.name == "this"))
+    let calls_concise_result = if node is ts_arrow && node.body not ts_block then node.body.node else null
+    let calls_inferred_widen = if node is (ts_function, ts_arrow, ts_method) && node.body != null && return_type == null
       then ts_calls_widens_return(node) else false
-    let calls_generator_yields {
+    let calls_generator_yields = {
       value descendants(ts_yield)
       filter (yielded) ts_effects_function_owner(yielded) == node
     }
-    let calls_generator_delegates any(calls_generator_yields, yielded => yielded.operator == "*")
-    let calls_discards_result if return_type is ts_type_keyword then return_type.text == "void" else {
+    let calls_generator_delegates = any(calls_generator_yields, yielded => yielded.operator == "*")
+    let calls_discards_result = if return_type is ts_type_keyword then return_type.text == "void" else {
       # Asking for the one trait is much cheaper than building every constituent.
       value parts: if ts_value_has_trait(return_type.node, "void") == false then null else value_constituents(return_type.node)
       value parts != null && count(parts) > 0
@@ -119,7 +119,7 @@ define {
   }
 
   in ts_method {
-    let calls_constructor parent is ts_class && kind == null && !contains([] modifier, "static") && (
+    let calls_constructor = parent is ts_class && kind == null && !contains([] modifier, "static") && (
       key is ts_identifier && key == "constructor" || key is ts_string && js_string(key.text) == "constructor"
     )
     fits callable when kind != "get" && kind != "set" && !calls_constructor
@@ -141,7 +141,7 @@ define {
         || count(if construct then owner.calls_constructible_bases else owner.calls_callable_bases) > 0)
     })
   in ts_interface, ts_type_literal {
-    let calls_headers filter(member.nodes, h => h is ts_call_signature)
+    let calls_headers = filter(member.nodes, h => h is ts_call_signature)
     when count(calls_headers) > 0 { signatures calls_headers }
     fits callable when any(calls_headers, h => h.kind != "new")
     fits constructible when any(calls_headers, h => h.kind == "new")
@@ -150,15 +150,15 @@ define {
   # none (`Function`) makes nothing callable. Read off the bases' interface
   # declarations (syntax and names only: callability is asked constantly).
   in ts_interface {
-    let calls_callable_bases filter(extends.nodes, base => calls_base_declares(base, false))
-    let calls_constructible_bases filter(extends.nodes, base => calls_base_declares(base, true))
+    let calls_callable_bases = filter(extends.nodes, base => calls_base_declares(base, false))
+    let calls_constructible_bases = filter(extends.nodes, base => calls_base_declares(base, true))
     when count(calls_callable_bases) > 0 { signatures ...calls_callable_bases }
     when count(calls_constructible_bases) > 0 { signatures ...calls_constructible_bases }
     fits callable when count(calls_callable_bases) > 0
     fits constructible when count(calls_constructible_bases) > 0
   }
   in ts_class {
-    let calls_constructor_headers filter(member.nodes, h => h is ts_method && h.calls_constructor)
+    let calls_constructor_headers = filter(member.nodes, h => h is ts_method && h.calls_constructor)
     when count(calls_constructor_headers) > 0 { signatures calls_constructor_headers }
     when count(calls_constructor_headers) == 0 && extends == null {
       signature calls_constructor_headers returns scope members from it
@@ -177,7 +177,7 @@ define {
 
   # A spread array literal passes its elements (`f(...[1, cb])` is `f(1, cb)`).
   in ts_call, ts_new {
-    let calls_arguments flat_map(argument.nodes, item => if item is ts_spread && item.argument is ts_array
+    let calls_arguments = flat_map(argument.nodes, item => if item is ts_spread && item.argument is ts_array
       && !any(item.argument.element.nodes, element => element is ts_spread) then item.argument.element.nodes else [item])
   }
   in ts_call {
@@ -193,7 +193,7 @@ define {
   # `any`/`unknown`) before assignability.
   in ts_call, ts_new { overloads exact first }
   in ts_tagged_template {
-    let calls_arguments [] quasi.node quasi.expression.nodes
+    let calls_arguments = [] quasi.node quasi.expression.nodes
     calls tag with calls_arguments
   }
 
@@ -206,7 +206,7 @@ define {
   in ts_as, ts_type_assertion { in expression expects type }
   in ts_array { in element expects each (parent.expected \ nullable).[position] }
   in ts_method, ts_class_property, ts_property {
-    let calls_member_key if key is ts_computed_key then key.expression.node else ts_value_key(key.node)
+    let calls_member_key = if key is ts_computed_key then key.expression.node else ts_value_key(key.node)
     # A union context types a property by the alternatives that have it (TypeScript).
     when parent is ts_object || parent is ts_class && contains([] modifier, "static") {
       in it expects parent.expected.?[calls_member_key]
@@ -226,8 +226,8 @@ define {
   in ts_property { in value expects it.expected }
   # An intrinsic element (`<div>`, `<x-widget>`) takes `JSX.IntrinsicElements[tag]`.
   in ts_jsx_attribute {
-    let calls_jsx_key ts_value_key(name.node)
-    let calls_jsx_intrinsic if re_test(parent.name.text, /^[a-z]|-/) then parent.name.text else null
+    let calls_jsx_key = ts_value_key(name.node)
+    let calls_jsx_intrinsic = if re_test(parent.name.text, /^[a-z]|-/) then parent.name.text else null
     when calls_jsx_intrinsic == null { in value expects parent.name.first_parameter.[calls_jsx_key] }
     when calls_jsx_intrinsic != null {
       in value expects (scope namespace from instance "JSX" in type).["IntrinsicElements"].[calls_jsx_intrinsic].[calls_jsx_key]
@@ -238,7 +238,7 @@ define {
     when body not ts_block { in body expects return_type ?? it.expected.result }
   }
   in ts_return {
-    let calls_return_function ts_effects_function_owner(node)
+    let calls_return_function = ts_effects_function_owner(node)
     when calls_return_function is ts_method && calls_return_function.kind == "get" {
       in argument expects calls_return_function.return_type
     }
@@ -264,7 +264,7 @@ define {
     in right expects it.expected
   }
   in ts_sequence {
-    let calls_sequence_result last(expression.nodes)
+    let calls_sequence_result = last(expression.nodes)
     in calls_sequence_result expects it.expected
   }
   in ts_await {

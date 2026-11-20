@@ -121,7 +121,7 @@ in ts_parameter rule es-prefer-readonly-parameter-types {
   when !ignoreInferredTypes || type != null
   when type not ts_type_keyword
     || !contains(["any", "unknown", "undefined", "null", "void", "never", "boolean", "number", "string", "bigint", "symbol"], type.text)
-  let readonly_parameter_source type.node ?? init.node ?? node
+  let readonly_parameter_source = type.node ?? init.node ?? node
   when !readonly_parameter_annotation_allowed(type.node, allow)
   when readonly_parameter_has_mutable(readonly_parameter_source, treatMethodsAsReadonly, allow)
   report at { start: name.offset, end: end_offset }

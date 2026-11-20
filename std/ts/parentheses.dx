@@ -1,25 +1,25 @@
 # Expression/type parentheses and IIFE wrapping; structure imports this policy.
 define {
 
-in ts_call, ts_new, ts_import_call let structure_argument_count count(argument)
-in ts_function, ts_call let structure_iife_wrapped parent is ts_parenthesized
+in ts_call, ts_new, ts_import_call let structure_argument_count = count(argument)
+in ts_function, ts_call let structure_iife_wrapped = parent is ts_parenthesized
   || is (ts_if.test, ts_while.test, ts_do_while.test)
   || is ts_switch.discriminant
   || is ts_with.object
   || is (ts_call.argument, ts_new.argument, ts_import_call.argument) && parent.structure_argument_count == 1 && next_token is ts_close_paren
-in ts_function let structure_iife_callee { direct: true, prototype: false, wrapped: structure_iife_wrapped, node: node }
-in ts_parenthesized let structure_iife_callee expression.structure_iife_callee
-in ts_member, ts_index let structure_iife_callee if (object.structure_iife_callee).direct && contains(["call", "apply"], static_name) then { direct: false, prototype: true, wrapped: (object.structure_iife_callee).wrapped, node: (object.structure_iife_callee).node } else null
+in ts_function let structure_iife_callee = { direct: true, prototype: false, wrapped: structure_iife_wrapped, node: node }
+in ts_parenthesized let structure_iife_callee = expression.structure_iife_callee
+in ts_member, ts_index let structure_iife_callee = if (object.structure_iife_callee).direct && contains(["call", "apply"], static_name) then { direct: false, prototype: true, wrapped: (object.structure_iife_callee).wrapped, node: (object.structure_iife_callee).node } else null
 
 in ts_call rule es-wrap-iife {
   default option mode "outside" | "inside" | "any" = "outside"
   option functionPrototypeMethods boolean = false "include function call/apply invocations"
-  let info callee.structure_iife_callee
+  let info = callee.structure_iife_callee
   when info != null && (functionPrototypeMethods || !info.prototype)
   when !structure_iife_wrapped && !info.wrapped || mode == "inside" && !info.wrapped || mode == "outside" && !structure_iife_wrapped
-  let target if mode == "inside" then info.node else node
-  let closing if mode == "inside" then token_neighbours.after else info.node.token_neighbours.after
-  let edit if !structure_iife_wrapped && !info.wrapped then { start: target.offset, end: target.end_offset, text: "(" target.text ")" }
+  let target = if mode == "inside" then info.node else node
+  let closing = if mode == "inside" then token_neighbours.after else info.node.token_neighbours.after
+  let edit = if !structure_iife_wrapped && !info.wrapped then { start: target.offset, end: target.end_offset, text: "(" target.text ")" }
   else if mode == "inside" then (
     if parent is ts_parenthesized && parent not ts_new.callee then
       { start: info.node.end_offset, end: closing.end, text: ")" byte_slice(source, info.node.end_offset, closing.start) }
@@ -57,14 +57,14 @@ fn wrap_body_below(source, n, around) = around && n is ts_arrow && wrap_break(by
 in ts_binary, ts_logical, ts_member, ts_index, ts_call, ts_as, ts_satisfies, ts_non_null, ts_unary, ts_await, ts_arrow rule es-wrap-multiline-expression {
   option minLineBreaks int(1..) = 1 "line breaks between joined parts before it reports"
   option arrows "body" | "around" = "body" "wrap a multiline arrow's body, or the whole arrow"
-  let around arrows == "around"
+  let around = arrows == "around"
   when !wrap_joined(node, around) && !(parent is (ts_expression_statement, ts_parenthesized))
   # a statement's own parentheses already hold its test
   when !(is (ts_if.test, ts_while.test, ts_do_while.test, ts_switch.discriminant))
   when wrap_line_breaks(source, node, around) >= minLineBreaks
   when next_token != null && (!space_after.line_break || wrap_body_below(source, node, around))
-  let indent { value byte_slice(source, position(offset).js_line_start, offset); re_find /^[ \t]*/; nonempty } ?? ""
-  let wrap_end if wrap_body_below(source, node, around) then token(node, "after").start else end_offset
+  let indent = { value byte_slice(source, position(offset).js_line_start, offset); re_find /^[ \t]*/; nonempty } ?? ""
+  let wrap_end = if wrap_body_below(source, node, around) then token(node, "after").start else end_offset
   fix at { start: offset, end: wrap_end } as "(" text @newline indent ")"
   warn "Wrap this multiline expression in parentheses, with `)` on its own line."
 }
@@ -78,56 +78,56 @@ group structure_return_owner ts_return, ts_arrow, ts_function, ts_program
 group no_extra_parens_inner ts_node
 group no_extra_parens_spread_allowed
 
-in structure_parens let no_extra_parens_checked true
+in structure_parens let no_extra_parens_checked = true
 
-in ts_parenthesized let structure_parens_inner expression.node
-in ts_parenthesized_type let structure_parens_inner type.node
-in ts_node let structure_unwrapped if is structure_parens then structure_parens_inner.structure_unwrapped else node
-in structure_parens let structure_parens_outer if parent is structure_parens then parent.structure_parens_outer else node
-in structure_parens let no_extra_parens_owner {
+in ts_parenthesized let structure_parens_inner = expression.node
+in ts_parenthesized_type let structure_parens_inner = type.node
+in ts_node let structure_unwrapped = if is structure_parens then structure_parens_inner.structure_unwrapped else node
+in structure_parens let structure_parens_outer = if parent is structure_parens then parent.structure_parens_outer else node
+in structure_parens let no_extra_parens_owner = {
   value outer: structure_parens_outer
   value owner: outer.parent.node
   value if owner is ts_computed_key || outer is (ts_property.value, ts_pattern_property.value) && owner.parent is (ts_object, ts_object_pattern) then owner.parent.node else owner
 }
-in structure_parens let structure_parens_count if parent is structure_parens then 1 + parent.structure_parens_count else 1
-in ts_node let structure_parens_optional node.optional != null || is (structure_member, ts_call)
+in structure_parens let structure_parens_count = if parent is structure_parens then 1 + parent.structure_parens_count else 1
+in ts_node let structure_parens_optional = node.optional != null || is (structure_member, ts_call)
   && (if is ts_call then callee.structure_parens_optional else object.structure_parens_optional) == true
-in ts_node let structure_parens_has_call is (ts_call, ts_import_call)
+in ts_node let structure_parens_has_call = is (ts_call, ts_import_call)
   || is structure_member && object.structure_parens_has_call == true
   || is (ts_non_null, ts_parenthesized) && expression.structure_parens_has_call == true
   || is ts_tagged_template && tag.structure_parens_has_call == true
-in ts_node let structure_parens_has_in node.operator == "in"
+in ts_node let structure_parens_has_in = node.operator == "in"
   || any(children.nodes, child =>
     if child is structure_parens then structure_parens_required(source, child.parent.node, child.structure_parens_inner.structure_unwrapped, child) == 0
       && child.structure_parens_inner.structure_unwrapped.structure_parens_has_in == true
     else !structure_parens_enclosed_in(child) && child.structure_parens_has_in == true)
-in ts_call let structure_parens_iife (callee.structure_iife_callee).direct == true && !(callee.structure_iife_callee).wrapped
-in ts_node let structure_parens_prototype if is ts_call then (callee.structure_iife_callee).prototype == true || (callee.structure_unwrapped).structure_parens_prototype == true
+in ts_call let structure_parens_iife = (callee.structure_iife_callee).direct == true && !(callee.structure_iife_callee).wrapped
+in ts_node let structure_parens_prototype = if is ts_call then (callee.structure_iife_callee).prototype == true || (callee.structure_unwrapped).structure_parens_prototype == true
   else if is structure_member then (object.structure_unwrapped).structure_parens_prototype == true else false
-in ts_node let structure_parens_leading_child if is (ts_call, ts_new) then callee.node
+in ts_node let structure_parens_leading_child = if is (ts_call, ts_new) then callee.node
   else if is structure_member then object.node
   else if is (structure_binary, ts_assignment) then left.node
   else if is ts_conditional then test.node
   else if is (ts_sequence, ts_as, ts_satisfies, ts_non_null) then first(expression.nodes) else null
-in ts_node let structure_parens_leading_object is ts_object
+in ts_node let structure_parens_leading_object = is ts_object
   || structure_parens_leading_child != null && structure_parens_leading_child.offset == offset
   && structure_parens_leading_child not ts_parenthesized && structure_parens_leading_child.structure_parens_leading_object == true
-in ts_node let structure_parens_hazard is (ts_object, ts_function, ts_class)
+in ts_node let structure_parens_hazard = is (ts_object, ts_function, ts_class)
   || is ts_index && node.object == "let"
   || structure_parens_leading_child != null && structure_parens_leading_child not ts_parenthesized && structure_parens_leading_child.structure_parens_hazard == true
-in ts_node let structure_parens_leads is (ts_parenthesized.expression, ts_as.expression, ts_satisfies.expression, ts_non_null.expression,
+in ts_node let structure_parens_leads = is (ts_parenthesized.expression, ts_as.expression, ts_satisfies.expression, ts_non_null.expression,
   ts_member.object, ts_index.object, ts_call.callee, ts_binary.left, ts_logical.left, ts_assignment.left, ts_conditional.test)
   || is ts_sequence.expression && index == 0 || is ts_update.argument && offset == parent.offset
-in ts_node let structure_parens_context if parent is (ts_expression_statement, ts_export_assignment, ts_return)
+in ts_node let structure_parens_context = if parent is (ts_expression_statement, ts_export_assignment, ts_return)
   || is (ts_arrow.body, ts_export.expression, ts_for.init, ts_for_in.left, ts_for_of.left) then parent.node
   else if structure_parens_leads && !(parent is structure_parens && parent.structure_parens_context is ts_return) then parent.structure_parens_context else null
-in ts_node let structure_parens_for_init if parent is ts_for then is ts_for.init
+in ts_node let structure_parens_for_init = if parent is ts_for then is ts_for.init
   else if structure_parens_enclosed_in(node) then false else parent.structure_parens_for_init == true
-in ts_node let structure_parens_conditional_owner if is structure_conditional_owner then node else parent.structure_parens_conditional_owner
-in ts_node let structure_parens_return_owner if is structure_return_owner then node else parent.structure_parens_return_owner
-in ts_node let structure_parens_leading_let if is ts_identifier then text == "let"
+in ts_node let structure_parens_conditional_owner = if is structure_conditional_owner then node else parent.structure_parens_conditional_owner
+in ts_node let structure_parens_return_owner = if is structure_return_owner then node else parent.structure_parens_return_owner
+in ts_node let structure_parens_leading_let = if is ts_identifier then text == "let"
   else structure_parens_leading_child != null && structure_parens_leading_child not ts_parenthesized && structure_parens_leading_child.structure_parens_leading_let == true
-in ts_node let structure_parens_new_receiver if is ts_new then node
+in ts_node let structure_parens_new_receiver = if is ts_new then node
   else if is (ts_new.callee, ts_member.object, ts_index.object, ts_call.callee, ts_tagged_template.tag, ts_non_null.expression) then parent.structure_parens_new_receiver else null
 
 # These child fields use +In grammar even inside a for initialiser.
@@ -227,17 +227,17 @@ in structure_parens rule es-no-extra-parens {
   option enforceForNewInMemberExpressions boolean = true "enforce new expressions in member access"
   option enforceForFunctionPrototypeMethods boolean = true "enforce function prototype receivers"
   option allowParensAfterCommentPattern string = "" "allow parentheses after matching comments"
-  let inner structure_parens_inner
+  let inner = structure_parens_inner
   when inner != null && inner not structure_parens
   when no_extra_parens_checked && inner is no_extra_parens_inner
   when mode == "all" || inner is (ts_function, ts_arrow, structure_assertion)
-  let outer structure_parens_outer
-  let owner outer.parent.node
+  let outer = structure_parens_outer
+  let owner = outer.parent.node
   when owner != null && outer not ts_node.type_argument
-  let required structure_parens_required(source, owner, inner, outer)
+  let required = structure_parens_required(source, owner, inner, outer)
   when required != null
-  let context outer.structure_parens_context
-  let protected inner.structure_parens_iife
+  let context = outer.structure_parens_context
+  let protected = inner.structure_parens_iife
     || inner is structure_assertion && owner is (ts_for, ts_for_in, ts_for_of, ts_throw, ts_yield, ts_unary, ts_await)
     || context != null && context not ts_return && (inner.structure_parens_hazard
       || context is ts_for_of && inner.structure_parens_leading_let || inner is ts_identifier && inner.text == "async" && context is ts_for_of)
@@ -248,8 +248,8 @@ in structure_parens rule es-no-extra-parens {
     || owner is ts_await && inner is ts_non_null
     || wrap_multiline(source, inner) && wrap_break(byte_slice(source, inner.end_offset, outer.end_offset)) == 1
   when structure_parens_count > (if protected && required < 1 then 1 else required)
-  let comment structure_parens_comment(outer, source)
-  let typed_inner {
+  let comment = structure_parens_comment(outer, source)
+  let typed_inner = {
     value overlapping(ts_block_comment, outer.offset, inner.offset)
     any (c) c.offset > outer.offset && c.end_offset <= inner.offset && contains(c.structure_comment_body, "@type")
   }
@@ -266,35 +266,35 @@ in structure_parens rule es-no-extra-parens {
   when owner not ts_spread || inner not no_extra_parens_spread_allowed
   when allowParensAfterCommentPattern == "" || comment == null || !re_test(comment.structure_comment_body, allowParensAfterCommentPattern)
   warn "Unnecessary parentheses around expression."
-  let directive owner is ts_expression_statement && (owner.parent is ts_program
+  let directive = owner is ts_expression_statement && (owner.parent is ts_program
     || owner.parent is ts_block && owner.parent.parent is (ts_function, ts_arrow, ts_method))
-  let minimum if directive && inner is ts_string
+  let minimum = if directive && inner is ts_string
     || !nestedBinaryExpressions && inner is (ts_union, ts_intersection) && owner is (ts_union, ts_intersection)
     || protected && required < 1 then 1 else required
-  let chain {
+  let chain = {
     value node
     walk (pair) if pair.parent is structure_parens then pair.parent.node else null
   }
-  let batch is ts_parenthesized_type || any(chain, pair => structure_parens_cast(pair, source))
-  let removable if batch then structure_parens_count - minimum else 1
-  let pairs {
+  let batch = is ts_parenthesized_type || any(chain, pair => structure_parens_cast(pair, source))
+  let removable = if batch then structure_parens_count - minimum else 1
+  let pairs = {
     value chain
     filter (pair) !structure_parens_cast(pair, source)
     slice 0 removable
   }
-  let replacement structure_parens_replacement(source, pairs)
-  let pair { value pairs; last }
-  let body replacement.text
-  let before if {
+  let replacement = structure_parens_replacement(source, pairs)
+  let pair = { value pairs; last }
+  let body = replacement.text
+  let before = if {
     value 0
     max: max (pair.offset - 1)
     value overlapping(ts_block_comment, max, pair.offset)
     any (c) c.end_offset == pair.offset
   } then "" else byte_char(source, pair.offset, true)
-  let after byte_char(source, pair.end_offset)
-  let first byte_char(body, 0)
-  let last { value body; length: byte_len; value byte_char(body, length, true) }
-  let fixable pair != null && byte_char(source, pair.offset) == "(" && byte_char(source, pair.end_offset, true) == ")"
+  let after = byte_char(source, pair.end_offset)
+  let first = byte_char(body, 0)
+  let last = { value body; length: byte_len; value byte_char(body, length, true) }
+  let fixable = pair != null && byte_char(source, pair.offset) == "(" && byte_char(source, pair.end_offset, true) == ")"
     && !structure_boundary_uncertain(before, first) && !structure_boundary_uncertain(last, after)
     && !(structure_parens_count == 1 && directive && inner is ts_string)
   fix at replacement if fixable as (if structure_boundary_space(before, first) then " " else "") body (if structure_boundary_space(last, after) then " " else "")

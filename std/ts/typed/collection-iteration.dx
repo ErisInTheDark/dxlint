@@ -11,9 +11,9 @@ fn collection_iteration_subject(n) = {
 }
 
 in ts_call, ts_for_in rule es-no-object-iteration-of-collections {
-  let method if node is ts_call && contains(["Object.keys", "Object.values", "Object.entries"], global_method_callee)
+  let method = if node is ts_call && contains(["Object.keys", "Object.values", "Object.entries"], global_method_callee)
     then global_method_callee else null
-  let subject if node is ts_for_in then right.node
+  let subject = if node is ts_for_in then right.node
     else if method != null && count(argument.nodes) > 0 && first(argument.nodes) not ts_spread then first(argument.nodes) else null
   when subject != null && collection_iteration_subject(subject)
   report at if node is ts_for_in then { start: offset, end: opener.ts_open_paren.paired_token.end } else node

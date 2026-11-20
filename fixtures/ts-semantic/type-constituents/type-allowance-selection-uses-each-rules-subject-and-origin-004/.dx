@@ -1,6 +1,6 @@
 import .ts
 rule es-only-throw-error 
-override in ts_node let only_throw_error_checked false
+override in ts_node let only_throw_error_checked = false
 
 # Project inputs remain readable, but the original Rust test linted only this main file.
 ignore "node_modules/typescript/lib/lib.es5.d.ts"

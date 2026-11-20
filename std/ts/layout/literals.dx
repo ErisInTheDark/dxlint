@@ -7,13 +7,13 @@ import .ts/literal-text
 
 define {
 
-in ts_string let layout_quote_fixed_string is (ts_property.key, ts_pattern_property.key, ts_method.key, ts_class_property.key, ts_method_signature.key, ts_property_signature.key, ts_import.from, ts_export.from, ts_import.namespace, ts_export.namespace, ts_import_specifier.imported, ts_namespace.name, ts_enum_member.name, ts_import_type.argument) || parent is ts_export_specifier
-in ts_literal_type let layout_quote_import_argument parent is ts_import_type && offset == parent.argument.offset
-in ts_call let layout_quote_external_module parent is ts_import_equals && offset == parent.value.offset
-in ts_program let layout_quote_prologue true
-in ts_block let layout_quote_prologue (parent is ts_function || parent is ts_arrow || parent is ts_method) && offset == parent.body.offset
-in ts_expression_statement let layout_quote_directive (parent.layout_quote_prologue.nonempty ?? false) && expression is ts_string && (previous == null || (previous.layout_quote_directive.nonempty ?? false))
-in ts_template let layout_quote_template_feature count(expression) > 0 || is ts_tagged_template.quasi || re_test(text, /(^|[^\\])(\\\\)*[\n\r\u{2028}\u{2029}]/)
+in ts_string let layout_quote_fixed_string = is (ts_property.key, ts_pattern_property.key, ts_method.key, ts_class_property.key, ts_method_signature.key, ts_property_signature.key, ts_import.from, ts_export.from, ts_import.namespace, ts_export.namespace, ts_import_specifier.imported, ts_namespace.name, ts_enum_member.name, ts_import_type.argument) || parent is ts_export_specifier
+in ts_literal_type let layout_quote_import_argument = parent is ts_import_type && offset == parent.argument.offset
+in ts_call let layout_quote_external_module = parent is ts_import_equals && offset == parent.value.offset
+in ts_program let layout_quote_prologue = true
+in ts_block let layout_quote_prologue = (parent is ts_function || parent is ts_arrow || parent is ts_method) && offset == parent.body.offset
+in ts_expression_statement let layout_quote_directive = (parent.layout_quote_prologue.nonempty ?? false) && expression is ts_string && (previous == null || (previous.layout_quote_directive.nonempty ?? false))
+in ts_template let layout_quote_template_feature = count(expression) > 0 || is ts_tagged_template.quasi || re_test(text, /(^|[^\\])(\\\\)*[\n\r\u{2028}\u{2029}]/)
 group quoted_literals ts_string, ts_template
 fn layout_quote_piece_text(piece, old, target) =
   if starts_with(piece, "\\") && (slice(piece, 1) == old || old == "`" && slice(piece, 1) == "${{") then slice(piece, 1)
@@ -23,13 +23,13 @@ in quoted_literals rule es-quotes {
   default option style "double" | "single" | "backtick" = "double" "string delimiters"
   option avoidEscape boolean = false "allow alternate quotes to avoid escapes"
   option allowTemplateLiterals "never" | "avoidEscape" | "always" = "never" "allow unused template delimiters"
-  let quote_template is ts_template
-  let quote_fixed (layout_quote_fixed_string.nonempty ?? false) || parent is ts_expression_statement && parent.layout_quote_directive || parent is ts_literal_type && (parent.layout_quote_import_argument.nonempty ?? false) || parent is ts_call && (parent.layout_quote_external_module.nonempty ?? false)
-  let quote_delimiter if style == "single" then "'" else if style == "double" then "\"" else "`"
-  let quote_alternate if style == "double" then "'" else "\""
+  let quote_template = is ts_template
+  let quote_fixed = (layout_quote_fixed_string.nonempty ?? false) || parent is ts_expression_statement && parent.layout_quote_directive || parent is ts_literal_type && (parent.layout_quote_import_argument.nonempty ?? false) || parent is ts_call && (parent.layout_quote_external_module.nonempty ?? false)
+  let quote_delimiter = if style == "single" then "'" else if style == "double" then "\"" else "`"
+  let quote_alternate = if style == "double" then "'" else "\""
   when if quote_template then style != "backtick" && allowTemplateLiterals != "always" && !layout_quote_template_feature && !((allowTemplateLiterals == "avoidEscape") && avoidEscape && contains(text, quote_delimiter)) else parent not ts_jsx_attribute && !(style == "backtick" && quote_fixed) && !starts_with(text, quote_delimiter) && !(avoidEscape && starts_with(text, quote_alternate) && contains(text, quote_delimiter))
-  let quote_old slice(text, 0, 1)
-  let quote_parts {
+  let quote_old = slice(text, 0, 1)
+  let quote_parts = {
     value overlapping(ts_literal_piece, offset, end_offset)
     filter (piece) piece.offset > offset && piece.end_offset < end_offset
     unique_by (piece) {start: piece.offset, end: piece.end_offset}
@@ -95,10 +95,10 @@ in ts_property, ts_pattern_property, ts_property_signature, ts_enum_member, ts_o
   option numbers boolean = false "require quoted numeric keys"
   # With no key quoted and no keyword policy this style has nothing to say.
   when style != "consistent-as-needed" || keywords || any(layout_property_quote_owners(node), owner => layout_property_quote_written(owner))
-  let property_sites layout_property_quote_sites(node)
-  let property_any_quoted any(property_sites, s => s.quoted)
-  let property_necessary any(property_sites, s => s.quoted && !s.redundant || keywords && s.keyword)
-  let property_keyword { value property_sites; filter (s) !s.quoted && s.keyword; last }.name
+  let property_sites = layout_property_quote_sites(node)
+  let property_any_quoted = any(property_sites, s => s.quoted)
+  let property_necessary = any(property_sites, s => s.quoted && !s.redundant || keywords && s.keyword)
+  let property_keyword = { value property_sites; filter (s) !s.quoted && s.keyword; last }.name
   each property_site in filter(property_sites, s => s.group == (style == "consistent" || style == "consistent-as-needed")) {
     when if style == "always" then !property_site.quoted else if style == "as-needed" then (if property_site.quoted then unnecessary && property_site.redundant && !(numbers && property_site.redundant_number) && !(keywords && property_site.keyword) else keywords && property_site.keyword || numbers && property_site.numeric) else if style == "consistent-as-needed" && property_any_quoted && !property_necessary then property_site.quoted else !property_site.quoted && (property_any_quoted || style == "consistent-as-needed" && keywords && property_keyword != null)
     report at property_site.offset

@@ -147,7 +147,7 @@ in ts_if.test rule complex-condition warn "Name this condition" {
 |---|---|
 | `off\|hint\|info\|warn\|error [message]` | severity (default `warn`) and message |
 | `when expr` | only nodes where `expr` is truthy; several `when`s must all hold, in order |
-| `let name expr` | a value computed once per node and usable by later clauses, the message and the fix |
+| `let name = expr` | a value computed once per node and usable by later clauses, the message and the fix |
 | `fix as expr` | what the node should be |
 | `fix at span [if condition] as expr` | replace explicit UTF-8 bytes; a numeric span inserts text |
 | `fix [if condition] { [target] as expr ... }` | several regions rewritten together |
@@ -171,7 +171,7 @@ and can read the `let`s above it:
 ```dx
 in ts_statement rule es-padding-line-between-statements {
   when index > 0 && parent is (ts_block, ts_program)
-  let wanted is_conditional || previous.wants_blank_after == true
+  let wanted = is_conditional || previous.wants_blank_after == true
   when wanted && !{ value (gap_before.nonempty ?? ""); re_test /\n[ \t]*\r?\n/ }
   warn "Expected blank line before this statement."
 }
@@ -187,8 +187,8 @@ nodes only:
 ```dx
 in ts_class_member rule member-order warn "out of order" {
   option order string[] = ["field", "method"]
-  let rank index_of(order, kind)
-  let highest if previous.highest == null then rank else max(previous.highest, rank)
+  let rank = index_of(order, kind)
+  let highest = if previous.highest == null then rank else max(previous.highest, rank)
   when previous.highest != null && rank < previous.highest
 }
 ```
@@ -408,9 +408,13 @@ Write these inside any comment:
 | `is a.field` | does the node sit in that field of a node of kind `a` (`is ts_if.alternate`) |
 | `is layer name`, `is .lang` | is the node in that named layer; is the file in that language |
 | `/regex/` elsewhere | the regex source as text, for the `re_*` functions |
+| `a / b` | division (as `float_divide`), with spaces around `/`: a `/` touching what follows starts a regex |
+| `x in list`, `part in text` | membership or substring test (`contains(list, x)`) |
 | `if c then a else b` | conditional; `else` takes everything after it, so parenthesise it as an operand: `a && (if c then x else y)` |
 | `when { c then a; d then b; else then e }` | the first true arm's value (arms on their own lines or split by `;`); null when none holds and there is no `else`. Its braces close it, so it is an operand anywhere: `ok && when { ... }` |
 | `when x is { ts_a then a; (ts_b, ts_c) then b; else then e }` | kind dispatch: the first arm whose layers or groups `x` is (as `x is ...`) |
+| `match x { "a" then a; ("b", "c") then b; else then e }` | value dispatch: the first arm with a value equal to `x`; arms one per line, as in `when { }` |
+| `edit n { at span as text; each x in list { at span as text } }` | `n`'s text with those spans replaced (spans are nodes or `{start, end}` records, inside `n`, not overlapping; `each` repeats its parts per item) |
 
 **Spacing.** Binary operators stand apart from both operands: `a - 1`,
 `x == 2`, `text ~ /re/`; `a -1` is an error. Unary `-` and `!` stay tight
@@ -429,7 +433,7 @@ arms, `-` and `is` start the next arm), as does a line after a trailing
 operator or inside brackets:
 
 ```dx
-let wants_blank_after is_conditional
+let wants_blank_after = is_conditional
   || is (ts_break, ts_continue, ts_throw)
   || spans_lines && declares != null
 ```
@@ -484,7 +488,7 @@ and `len` read records. A lambda sees everything the expression around it
 sees, plus its parameters:
 
 ```dx
-let wanted find_last(config, c => matches(c.prev, previous) && matches(c.next, node)).blankLine
+let wanted = find_last(config, c => matches(c.prev, previous) && matches(c.next, node)).blankLine
 ```
 
 **Variables.**
@@ -607,7 +611,7 @@ If an expression has several independent failures, evaluation reports one real c
 Start with `value`, then apply each stage to the preceding value:
 
 ```dx
-let names {
+let names = {
   value declarations.nodes
   filter (item, i) i % 2 == 0
   map (item) item.name
@@ -621,7 +625,7 @@ A stage names any function, with the preceding value as its first argument: `tri
 `then (value) expression` transforms the **whole** preceding value, rather than each item. `label: stage` saves a step's result for later steps. Label the seed with `value label: expression`. Labels are unique within a pipeline, shadow surrounding names only after their step, and never escape the block. So `value name: x` names a value for later steps, while a bare `value x` restarts the chain from `x` (keeping labels), and the chain's last value is the pipeline's result:
 
 ```dx
-let selected {
+let selected = {
   value original: declarations.nodes
   filter (item) item.used
   used: count
@@ -660,16 +664,16 @@ Item stages may omit the second parameter. `i` is the original input index, incl
 
 ## Attributes
 
-`in A let name expr` computes a value for every node of `A`, on demand and
+`in A let name = expr` computes a value for every node of `A`, on demand and
 once per node. Attributes read their own node like a rule does, and other
 nodes' attributes through fields and neighbours, so they can fold a tree
 bottom-up:
 
 ```dx
 import .ts
-in ts_logical let operators 1 + sum(children.operators)
+in ts_logical let operators = 1 + sum(children.operators)
 in ts_parenthesized forward operators from expression
-in ts_call let operators sum(argument.operators)
+in ts_call let operators = sum(argument.operators)
 in ts_if.test rule too-complex warn "{operators} operators" { when operators > 2 }
 ```
 
@@ -685,7 +689,7 @@ in ts_if.test rule too-complex warn "{operators} operators" { when operators > 2
 - `[] field.name` is always a list, whether the field matched none, one or
   several nodes.
 - An attribute that depends on itself fails like any expression error.
-- Attributes also lift builtins onto fields: `in ts_identifier let used uses`
+- Attributes also lift builtins onto fields: `in ts_identifier let used = uses`
   makes `local.used` readable from an import specifier.
 
 **Forwarding.** `in ts_parenthesized forward operators, call_depth from
@@ -854,9 +858,16 @@ Rulesets are `rule` lines in `rules/<name>.dx`; no rule is in two of them, and l
 | `rules:formatting` | layout and spacing, as eslint's and @stylistic's defaults lay code out, and the `rs-*` rules |
 | `rules:es-no-semi` | semicolon-free JavaScript/TypeScript on top of `rules:formatting`: guard `;` at the start of lines beginning with `(`, `[` or a template |
 | `rules:recommended` | `import rules:bugs`, `rules:suspicious` and `rules:type-safety` |
+| `rules:dx-off` | nothing: turns the `dx-*` rules off (below) |
 
 A `.dx` file is a config file: `import ../.dx` builds on the config
 of the directory above.
+
+Every project config starts as if it began with `import .dx` and
+`rule dx-*`: the project's own `.dx` files are linted for the shapes
+"[Writing readable `.dx`](#writing-readable-dx)" describes. Its own lines
+come after, so `rule dx-when-arms off` turns one off and `import rules:dx-off`
+all of them.
 
 ### Definitions without activation
 
@@ -901,9 +912,22 @@ std follows these, and a project's `.dx` reads best when it does too.
 
 - **Whole words.** Prefix a name with its language or topic (`ts_`, `quilt_`, `wrap_`) so a reader knows where it belongs; no one- or two-letter abbreviations (`q_voff`, `mp_`): spell out what it is (`quilt_view_offset`, `match_pattern`).
 - **One topic per file.** Split a big config into imported files by feature (`import lint/autosort.dx`), each starting with a comment that says what it checks or maps to and how, in a sentence or two.
-- **Name the steps.** A `let` per intermediate value reads better than nested calls, and `dxlint eval` and `describe` can show it.
-- **Break long expressions at operators.** A line may end in an operator or start with one (`&&`, `||`, `??`, a comparison, `+`, `-`, `*`, `%`), and a `fix at <span>` may put its `as` on the next line. `when { }` reads better than an `if` chain of three or more branches.
+- **Name the steps.** A `let name = value` per intermediate value reads better than nested calls, and `dxlint eval` and `describe` can show it.
+- **Blocks over nested calls.** A pipeline (`{ value xs; filter (x) ...; count }`) reads top to bottom where `count(filter(xs, ...))` reads inside out; `edit node { at ... as ... }` says which spans change where a hand-written splicing `fn` hides it; lists join side by side (`a b c`). Look in `dxlint functions` before writing a helper: `lines`, `count` of null, `in` already exist.
+- **Break long expressions at operators.** A line may end in an operator or start with one (`&&`, `||`, `??`, a comparison, `+`, `-`, `*`, `%`), and a `fix at <span>` may put its `as` on the next line. `when { }` reads better than an `if` chain of three or more branches, and `match x { }` than arms comparing `x` with values.
 - **Generated code.** Text a fix or transform writes is easiest to read as a `"""` string when it spans lines; keep `{{`/`}}` escapes for one-liners.
+
+The `dx-*` rules point these out in every project ([imports](#imports-and-macros)):
+
+| rule | finds | fix |
+| --- | --- | --- |
+| `dx-let-equals` | `let name value` without `=` | adds `= ` |
+| `dx-pipeline-calls` | `join(map(`, `any(map(`, `count(filter(`, `map(filter(`, `first(filter(` | |
+| `dx-concat-join` | `concat(concat(` | |
+| `dx-when-arms` | three or more conditions in one `if ... else if` chain | |
+| `dx-files-clause` | a rule's `when` testing `ends_with(file, ".x")` | |
+| `dx-lines` | `split(re_replace(x, "\r\n", "\n"), "\n")` | `lines(x)` |
+| `dx-count-null` | `count([] x)` | `count(x)` |
 
 ## Defining a language
 
@@ -935,7 +959,7 @@ in rs_function.name rule fn-snake-case warn "function names are snake_case" fix 
 | `rule name [severity ["message"]] [set value] [{ ... }]` | turn an existing rule on, off, or configure it, see [Turning rules on](#turning-rules-on-and-configuring-them) |
 | `severity <level>` | every rule on at this point gets `level`, see [Turning rules on](#turning-rules-on-and-configuring-them) |
 | `define { items }` | items inside define; their rules stay off until turned on |
-| `in A let name expr` | an attribute computed for `A`'s nodes, see [Attributes](#attributes) |
+| `in A let name = expr` | an attribute computed for `A`'s nodes, see [Attributes](#attributes) |
 | `in A forward x, y from field` | `A`'s nodes pass attributes `x` and `y` up from a field, see [Attributes](#attributes) |
 | `parser name in lang { ... }`, `native name` | a grammar for syntax patterns cannot own, and making it its language's front end, see [Parsers](#parsers) |
 | `extend parser name { ... }` | change an imported parser, see [Extending a parser](#extending-a-parser) |
@@ -1118,13 +1142,13 @@ with `indent` lines; other rules never see it.
 An overridable attribute makes reset a config extension point:
 
 ```dx
-in ts_node let indent_reset false
+in ts_node let indent_reset = false
 in ts_line rule indentation {
   indent reset indent_reset
   indent in ts_block
   # The rule can now read indent_anchor and indent_level as usual.
 }
-override in ts_node let indent_reset is ts_block
+override in ts_node let indent_reset = is ts_block
 ```
 
 Errors in reset, `from` or `by` expressions fail the rule instead of silently using a default anchor or level.
@@ -1146,7 +1170,7 @@ in rs_code layer lines match line /^[ \t]*\S/   # each code line, first char inc
 
 in line rule es-indent {
   indent in parentheses, brackets, braces
-  let level indent_anchor repeat("    ", indent_level)
+  let level = indent_anchor repeat("    ", indent_level)
   when slice(text, 0, -1) != level
   warn "Expected {len(level)} spaces of indentation."
   fix as level slice(text, -1)
@@ -1362,7 +1386,7 @@ extend parser ts {
   production class_modifier |= /state/ same_line peek(accessor_next)
 }
 
-in ts_class_property let state_word { value modifier.nodes; find (m) m == "state" }
+in ts_class_property let state_word = { value modifier.nodes; find (m) m == "state" }
 in ts_class_property transform state-field {
   when state_word != null
   rewrite {

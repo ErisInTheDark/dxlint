@@ -74,7 +74,7 @@ fn type_conversion_site(n, start) = {
 }
 
 in ts_call, ts_unary, ts_binary, ts_assignment rule es-no-unnecessary-type-conversion {
-  let conversion if is ts_call then conversion_call(node) else conversion_operator(node)
+  let conversion = if is ts_call then conversion_call(node) else conversion_operator(node)
   when conversion != null
   report at type_conversion_site(node, conversion.offset)
   warn "{conversion.violation} does not change the type or value of the {conversion.type}."

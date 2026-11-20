@@ -97,6 +97,51 @@ fn byte_slice<'s>(a: &[Value<'s>]) -> Result<Value<'s>, String> {
     }
 }
 
+/// `splice(text, origin, edits)`: `text` (starting at byte `origin` of its
+/// file) with each `{start, end, text}` edit applied; edits may nest in
+/// lists, must lie inside `text` and must not overlap.
+fn splice<'s>(a: &[Value<'s>]) -> Result<Value<'s>, String> {
+    fn collect<'s>(value: &Value<'s>, into: &mut Vec<Value<'s>>) {
+        match value {
+            Value::List(items) => items.iter().for_each(|item| collect(item, into)),
+            Value::Null => {}
+            edit => into.push(edit.clone()),
+        }
+    }
+    let text = a[0].text_unread();
+    let origin = a[1].num()?;
+    let mut edits = Vec::new();
+    collect(&a[2], &mut edits);
+    let mut spans = Vec::with_capacity(edits.len());
+    for edit in &edits {
+        let offset = |key: &str| -> Result<usize, String> {
+            let at = edit.key(key).num()? - origin;
+            if at < 0.0 || at.fract() != 0.0 || at as usize > text.len() || !text.is_char_boundary(at as usize) {
+                return Err(format!("splice: edit {key} {} is not a character boundary inside the text", at + origin));
+            }
+            Ok(at as usize)
+        };
+        let (start, end) = (offset("start")?, offset("end")?);
+        if end < start {
+            return Err(format!("splice: edit ends ({}) before it starts ({})", end as f64 + origin, start as f64 + origin));
+        }
+        spans.push((start, end, edit.key("text").text().into_owned()));
+    }
+    spans.sort_by_key(|&(start, end, _)| (start, end));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for (start, end, replacement) in &spans {
+        if *start < at {
+            return Err(format!("splice: edits overlap at {}", *start as f64 + origin));
+        }
+        out.push_str(&text[at..*start]);
+        out.push_str(replacement);
+        at = *end;
+    }
+    out.push_str(&text[at..]);
+    Ok(Value::from(out))
+}
+
 fn byte_char<'s>(a: &[Value<'s>]) -> Result<Value<'s>, String> {
     let text = a[0].text_unread();
     let offset = a[1].num()?;
@@ -780,6 +825,14 @@ pub static FUNCTIONS: &[Function] = &[
         min: 2,
         max: 3,
         call: byte_slice,
+    },
+    Function {
+        name: "splice",
+        signature: "splice(text, origin, edits)",
+        doc: "text (starting at byte `origin` of its file) with `{start, end, text}` edits applied, edits nesting in lists; what `edit node { at ... as ... }` blocks compile to",
+        min: 3,
+        max: 3,
+        call: splice,
     },
     Function {
         name: "byte_char",

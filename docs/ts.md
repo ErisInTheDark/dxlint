@@ -114,7 +114,7 @@ rule es-indent {
 </Box>
 ```
 
-`override in ts_jsx_opening let indent_reset true` instead keeps opening-tag
+`override in ts_jsx_opening let indent_reset = true` instead keeps opening-tag
 lines at their physical indentation. Child text, closing tags and nested
 attribute expressions remain checked. This selects every opening tag,
 including nested elements; use a predicate such as `name == "Box"` to keep

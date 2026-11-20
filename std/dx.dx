@@ -1,15 +1,25 @@
 # .dx: the structure of .dx files themselves (config files named
 # `.dx` included), so dxlint can lint its own rules.
 
-import .core
+# Its own brackets, not `.core`'s: every config imports this (its prelude),
+# and its layers stay out of other languages' brackets.
+match dx_parentheses /\(/ until /\)/
+match dx_brackets /\[/ until /\]/
+match dx_braces /\{/ until /\}/
 
 lang dx "*.dx" ".dx" {
-  match parentheses
-  match brackets
-  match braces
+  match dx_parentheses
+  match dx_brackets
+  match dx_braces
 }
 
-group dx_code .dx, parentheses, brackets, braces
+group dx_code .dx, dx_parentheses, dx_brackets, dx_braces
+
+in dx_parentheses, dx_brackets, dx_braces {
+  match dx_parentheses
+  match dx_brackets
+  match dx_braces
+}
 
 in dx_code {
   match dx_comment /#/ until /$/
@@ -22,10 +32,13 @@ in dx_string, dx_single_string, dx_block_string match dx_escape /\\(?:.|\n)/
 # `import some/path`: a bare path, not a regex.
 in dx_code match dx_import_path /(?<=\bimport[ \t]+)[^\s#"']+/
 
-# Regex literals: `/` never means division in dxlint.
-in dx_code match dx_regex /\// until /\/|$/ {
+# Regex literals. ` / ` after a value (a name, number, string or closing
+# bracket, then a space) divides instead.
+in dx_code match dx_regex /(?<![\w)\]"'][ \t])\/|\/(?![ \t])/ until /\/|$/ {
   match dx_regex_escape /\\./
   match dx_regex_class /\[/ until /\]/ {
     match dx_regex_escape
   }
 }
+
+import .dx/style

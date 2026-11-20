@@ -1,6 +1,6 @@
 import .ts
 
-        in ts_identifier let sources references.writer.right.nodes
+        in ts_identifier let sources = references.writer.right.nodes
         in ts_variable_declaration rule w info "{ {
           value declaration.name.nodes
           walk (n) n.sources

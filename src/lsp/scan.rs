@@ -37,6 +37,9 @@ pub struct Shared {
     pub editor: Mutex<HashSet<PathBuf>>,
     /// URIs that currently show at least one diagnostic.
     pub published: Mutex<HashSet<String>>,
+    /// Config errors and notices by URI: a `.dx` file is linted too, and
+    /// shows both.
+    pub config: Mutex<HashMap<String, Vec<serde_json::Value>>>,
     pub generation: AtomicU64,
     /// Files the current scan lints next, ahead of the walk order.
     priority: Mutex<Priority>,
@@ -128,8 +131,12 @@ struct Priority {
 }
 
 impl Shared {
-    /// Publishes, skipping the message when a clean file was already clean.
-    pub fn publish(&self, out: &Outbox, uri: &str, version: Option<i64>, diagnostics: serde_json::Value) {
+    /// Publishes, with the uri's config diagnostics, skipping the message
+    /// when a clean file was already clean.
+    pub fn publish(&self, out: &Outbox, uri: &str, version: Option<i64>, mut diagnostics: serde_json::Value) {
+        if let (Some(list), Some(config)) = (diagnostics.as_array_mut(), self.config.lock().expect("lock").get(uri)) {
+            list.extend(config.iter().cloned());
+        }
         let empty = diagnostics.as_array().is_some_and(Vec::is_empty);
         {
             let mut published = self.published.lock().expect("lock");

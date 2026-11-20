@@ -12,7 +12,10 @@ const rulesetDir = path.join(root, "rules");
 // Each ruleset's `rule` lines (pattern, severity) and the rulesets it imports.
 const rulesets = new Map(fs.readdirSync(rulesetDir).filter(file => file.endsWith(".dx")).sort().map(file => {
   const text = fs.readFileSync(path.join(rulesetDir, file), "utf8");
-  const lines = [...text.matchAll(/^rule\s+([\w:*-]+)(?:\s+(hint|info|warn|error)\b)?/gm)].map(m => ({ pattern: m[1], severity: m[2] }));
+  // `rule x off` turns a rule off: no membership.
+  const lines = [...text.matchAll(/^rule\s+([\w:*-]+)(?:\s+(hint|info|warn|error|off)\b)?/gm)]
+    .filter(m => m[2] !== "off")
+    .map(m => ({ pattern: m[1], severity: m[2] }));
   const imports = [...text.matchAll(/^import\s+rules:([\w-]+)/gm)].map(m => m[1]);
   return [file.slice(0, -".dx".length), { lines, imports }];
 }));

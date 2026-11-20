@@ -3,7 +3,7 @@
 define {
 
 group readonly_write_access ts_member, ts_index
-in ts_program let readonly_write_index {
+in ts_program let readonly_write_index = {
   value accesses: {
     value descendants(readonly_write_access)
     filter (access) access.write_site != null
@@ -44,25 +44,25 @@ in ts_program let readonly_write_index {
   }
 }
 in ts_member, ts_index {
-  let readonly_write_key if is ts_member then ts_value_key(property.node) else index.node
-  let readonly_write_name if is ts_member then ts_value_key(property.node)
+  let readonly_write_key = if is ts_member then ts_value_key(property.node) else index.node
+  let readonly_write_name = if is ts_member then ts_value_key(property.node)
     else if index is (ts_string, ts_number, ts_bigint) then ts_value_key(index.node) else null
-  let readonly_write_sources {
+  let readonly_write_sources = {
     value lookup: value_lookup(object.node, readonly_write_key)
     value if lookup.alternatives == null then null
       else if readonly_write_name != null
         && any(lookup.alternatives, alternative => !alternative.matched && count(alternative.sources) == 0) then null
       else flat_map(lookup.alternatives, alternative => alternative.sources)
   }
-  let readonly_write_function {
+  let readonly_write_function = {
     value walk(node, item => item.parent.node)
     find (item) item is (ts_function, ts_arrow, ts_method)
   }
-  let readonly_write_constructor {
+  let readonly_write_constructor = {
     value owner: readonly_write_function
     value owner is ts_method && owner.calls_constructor
   }
-  let readonly_write_class {
+  let readonly_write_class = {
     value walk(node, item => item.parent.node)
     find (item) item is ts_class
   }
@@ -87,10 +87,14 @@ fn readonly_constructor_write(n, access) = {
     && !ts_value_static(n.modifier.nodes)
 }
 in ts_class_property, ts_parameter {
-  let readonly_writes readonly_writes(node)
-  let readonly_constructor_writes filter(readonly_writes, access => readonly_constructor_write(node, access))
-  let readonly_member_writes count(readonly_writes) - count(readonly_constructor_writes)
-  let readonly_constructor_indirect_writes count(filter(readonly_constructor_writes, access => access.object not ts_this))
+  let readonly_writes = readonly_writes(node)
+  let readonly_constructor_writes = filter(readonly_writes, access => readonly_constructor_write(node, access))
+  let readonly_member_writes = count(readonly_writes) - count(readonly_constructor_writes)
+  let readonly_constructor_indirect_writes = {
+    value readonly_constructor_writes
+    filter (access) access.object not ts_this
+    count
+  }
 }
 fn readonly_member_key(key) =
   key is (ts_identifier, ts_private_name, ts_string, ts_number)
@@ -136,13 +140,13 @@ in ts_class_property rule es-prefer-readonly {
     && readonly_member_key(key.node)
   when readonly_writes != null && readonly_member_writes == 0
   report at {start: style_head_offset, end: key.end_offset}
-  let readonly_message_name if key is ts_computed_key then key.expression.text else key.text
+  let readonly_message_name = if key is ts_computed_key then key.expression.text else key.text
   warn "Member '{readonly_message_name}' is never reassigned; mark it as `readonly`."
-  let preserve_inference type.node == null && init != null && count(readonly_constructor_writes) > 0
-  let literal_initializer init != null && (ts_value_has_trait(init.node, "literal") == true || readonly_enum_literal(init.node))
-  let needs_annotation preserve_inference && literal_initializer && key is ts_identifier && ts_value_has_trait(node, "literal") != true
-  let annotation if needs_annotation then readonly_initializer_annotation(init.node) else null
-  let fixable readonly_constructor_indirect_writes == 0 && (!preserve_inference || !ts_value_opaque(init.node) && ts_value_has_trait(init.node, "unknown") == false)
+  let preserve_inference = type.node == null && init != null && count(readonly_constructor_writes) > 0
+  let literal_initializer = init != null && (ts_value_has_trait(init.node, "literal") == true || readonly_enum_literal(init.node))
+  let needs_annotation = preserve_inference && literal_initializer && key is ts_identifier && ts_value_has_trait(node, "literal") != true
+  let annotation = if needs_annotation then readonly_initializer_annotation(init.node) else null
+  let fixable = readonly_constructor_indirect_writes == 0 && (!preserve_inference || !ts_value_opaque(init.node) && ts_value_has_trait(init.node, "unknown") == false)
   fix at key.node if fixable as "readonly " key (if annotation != null then ": " annotation else "")
 }
 

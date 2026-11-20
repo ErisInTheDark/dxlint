@@ -76,24 +76,24 @@ fn includes_quote(text) = "'" {
 } "'"
 
 in ts_binary rule es-prefer-includes {
-  let info includes_index_call(left.node)
+  let info = includes_index_call(left.node)
   when info != null
-  let negative includes_negative(operator.text, ts_runtime_number(right.node))
+  let negative = includes_negative(operator.text, ts_runtime_number(right.node))
   when negative != null
   warn "Use 'includes()' method instead."
-  let replacement includes_index_replacement(source, node, info, negative)
+  let replacement = includes_index_replacement(source, node, info, negative)
   fix if replacement != null as replacement
 }
 in ts_call rule es-prefer-includes:regex {
   when collection_test_call
-  let method unparenthesised_node(callee.node)
-  let receiver first(argument.nodes)
+  let method = unparenthesised_node(callee.node)
+  let receiver = first(argument.nodes)
   when string_boundary_receiver(receiver, false)
-  let pattern_text includes_regex(method.object.node)
+  let pattern_text = includes_regex(method.object.node)
   when pattern_text != null
   warn "Use `String#includes()` method with a string instead."
-  let result expression_fix_wrap(receiver.text, receiver.precedence < 19) ".includes(" includes_quote(pattern_text) ")"
-  let replacement if method.optional != null || optional != null then null
+  let result = expression_fix_wrap(receiver.text, receiver.precedence < 19) ".includes(" includes_quote(pattern_text) ")"
+  let replacement = if method.optional != null || optional != null then null
     else includes_replacement(source, node, result, false, method)
   fix if replacement != null as replacement
 }

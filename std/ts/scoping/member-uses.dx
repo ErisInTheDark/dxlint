@@ -1,11 +1,11 @@
 define {
 
 group member_usage_access ts_member, ts_index, ts_pattern_property, ts_property
-in ts_class let member_usage_accesses descendants(member_usage_access)
-in ts_class let member_usage_access_groups { value member_usage_accesses; filter (access) access.member_usage_name != null; group_by (access) access.member_usage_name }
+in ts_class let member_usage_accesses = descendants(member_usage_access)
+in ts_class let member_usage_access_groups = { value member_usage_accesses; filter (access) access.member_usage_name != null; group_by (access) access.member_usage_name }
 fn member_usage_class(n) = find(walk(n, item => item.parent.node), item => item is ts_class)
 fn member_usage_key(n) = if n is ts_parameter then n.name.node else n.key.node
-in ts_class let member_usage_members {
+in ts_class let member_usage_members = {
   value member.nodes
   flat_map (member) if member is ts_method && member.calls_constructor then {
     value member.parameter.nodes
@@ -26,8 +26,8 @@ fn member_usage_pattern_source(n) = {
   value if unparenthesised_node(source) is ts_this then source else null
 }
 in ts_member, ts_index {
-  let member_usage_name if is ts_member then ts_value_key(property.node) else ts_value_key(index.node)
-  let member_usage_read {
+  let member_usage_name = if is ts_member then ts_value_key(property.node) else ts_value_key(index.node)
+  let member_usage_read = {
     value writer: name_write_owner
     value if writer == null then true
       else if writer is (ts_update, ts_assignment) then
@@ -36,8 +36,8 @@ in ts_member, ts_index {
   }
 }
 in ts_pattern_property, ts_property {
-  let member_usage_name if key is ts_identifier && member_usage_pattern_source(node) != null then ts_value_key(key.node) else null
-  let member_usage_read member_usage_name != null
+  let member_usage_name = if key is ts_identifier && member_usage_pattern_source(node) != null then ts_value_key(key.node) else null
+  let member_usage_read = member_usage_name != null
 }
 fn member_usage_named_class(name, access) = {
   value binding: if name is ts_identifier then name_binding(name) else null
@@ -92,16 +92,16 @@ fn member_usage_used(declaration) = {
         }))
 }
 
-in ts_method, ts_class_property, ts_parameter let member_usage_private
+in ts_method, ts_class_property, ts_parameter let member_usage_private =
   modifier != null && contains([] modifier, "private")
 in ts_method.key, ts_class_property.key, ts_parameter.name rule es-no-unused-private-class-members {
   when is (ts_private_name, ts_identifier, ts_string, ts_number, ts_computed_key)
   when parent not ts_parameter || parent.member_usage_private
   when is ts_private_name || parent.member_usage_private
-  let typed ts_program.typescript_source
+  let typed = ts_program.typescript_source
   when is ts_private_name || typed
-  let declaration parent.node
-  let name ts_value_key(node)
+  let declaration = parent.node
+  let name = ts_value_key(node)
   when name != null
   when member_usage_last(member_usage_class(declaration), name, ts_value_static(declaration.modifier.nodes)) == declaration
   when !member_usage_used(declaration)

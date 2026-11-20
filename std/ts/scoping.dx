@@ -17,7 +17,7 @@ define {
 
 in ts_assignment rule es-require-atomic-updates {
   option allowProperties boolean = false
-  let updates scoping_atomic_updates(node)
+  let updates = scoping_atomic_updates(node)
   each updated in filter(updates, u => !u.property || !allowProperties) {
     warn if updated.property then "Possible race condition: `{updated.value}` might be assigned based on an outdated state of `{updated.name}`." else "Possible race condition: `{updated.name}` might be reassigned based on an outdated value of `{updated.name}`."
   }
@@ -25,27 +25,27 @@ in ts_assignment rule es-require-atomic-updates {
 
 in ts_this rule es-no-invalid-this {
   option capIsConstructor boolean = true
-  let context scoping_receiver_context
+  let context = scoping_receiver_context
   when !context.valid && !(capIsConstructor && context.constructor)
   warn "Unexpected 'this'."
 }
 
-in ts_this let arrow_bound_this true
+in ts_this let arrow_bound_this = true
 in ts_parenthesized forward arrow_bound_this from expression
-in ts_call let arrow_bind_lexical count(argument) == 1 && first([] argument.arrow_bound_this) == true
-in ts_node let arrow_bound_callback when {
+in ts_call let arrow_bind_lexical = count(argument) == 1 && first([] argument.arrow_bound_this) == true
+in ts_node let arrow_bound_callback = when {
   parent is ts_parenthesized then parent.arrow_bound_callback
   is ts_call.callee && parent.arrow_callback_receiver != null then parent.arrow_bind_lexical
   else then null
 }
 # Null: not a callback; boolean: its receiver is lexical.
-in ts_node let arrow_callback_receiver when {
+in ts_node let arrow_callback_receiver = when {
   is (ts_call.argument, ts_new.argument) then false
   parent is (ts_parenthesized, ts_logical) || parent is ts_conditional && not ts_conditional.test then parent.arrow_callback_receiver
   is ts_member.object && parent.property == "bind" then parent.arrow_bound_callback
   else then null
 }
-in ts_node let arrow_callback_barrier
+in ts_node let arrow_callback_barrier =
   if is (ts_function, ts_method) then false
   else is ts_super || is ts_meta_property && starts_with(text, "new") || any(children.arrow_callback_barrier, b => b == true)
 fn arrow_callback_fix(source, n, lexical) = {
@@ -86,13 +86,13 @@ in ts_function rule es-prefer-arrow-callback {
   option allowNamedFunctions boolean = false
   option allowUnboundThis boolean = true
   # Cheap checks first: the barrier scan walks the whole body.
-  let callback arrow_callback_receiver
+  let callback = arrow_callback_receiver
   when callback != null && !(allowNamedFunctions && name != null)
   when !contains([] modifier, "*") && (name.uses.nonempty ?? 0) + (name.self_uses.nonempty ?? 0) + (name.writes.nonempty ?? 0) == 0 && !function_uses_arguments(node)
   when !allowUnboundThis || body.scoping_receiver_read != true || callback
   when !any(children.arrow_callback_barrier, b => b == true)
   warn "Unexpected function expression."
-  let edit arrow_callback_fix(source, node, callback)
+  let edit = arrow_callback_fix(source, node, callback)
   fix at (edit ?? { start: offset, end: end_offset }) if edit != null as edit.text
 }
 
@@ -103,23 +103,23 @@ in ts_identifier rule es-no-unmodified-loop-condition {
 }
 
 in ts_function, ts_arrow rule es-no-loop-func {
-  let captured scoping_loop_captured(node)
+  let captured = scoping_loop_captured(node)
   when { value captured.nonempty ?? []; len } > 0
-  let captured_names { value captured; map (name) "'" name "'"; join ", " }
+  let captured_names = { value captured; map (name) "'" name "'"; join ", " }
   warn "Function declared in a loop contains unsafe references to variable(s) {captured_names}."
 }
 
-in ts_node let scoping_outer_parens if parent is ts_parenthesized then parent.scoping_outer_parens else node
-in ts_node let scoping_callback_destination when {
+in ts_node let scoping_outer_parens = if parent is ts_parenthesized then parent.scoping_outer_parens else node
+in ts_node let scoping_callback_destination = when {
   parent is (ts_parenthesized, ts_logical, ts_conditional, ts_return) then parent.scoping_callback_destination
   parent is ts_call then { call: parent.node, argument: node }
   else then null
 }
-in ts_return let scoping_callback_destination {
+in ts_return let scoping_callback_destination = {
   value owner: containing(ts_function_like).scoping_outer_parens
   value if owner.parent is ts_call && owner.parent.callee.node == owner then owner.parent.scoping_callback_destination else null
 }
-in ts_function, ts_arrow let scoping_callback_method {
+in ts_function, ts_arrow let scoping_callback_method = {
   value destination: if contains([] modifier, "*") then null else scoping_callback_destination
   value callee: destination.call.callee.scoping_unparen_node.nonempty ?? destination.call.callee.node
   value method: callee.static_name
@@ -137,7 +137,7 @@ in ts_function, ts_arrow let scoping_callback_method {
     else then null
   }
 }
-in ts_function, ts_arrow let scoping_callback_label
+in ts_function, ts_arrow let scoping_callback_label =
   if contains(["from", "fromAsync"], scoping_callback_method) then "Array." scoping_callback_method else "Array.prototype." scoping_callback_method
 in ts_function, ts_arrow rule es-array-callback-return {
   option allowImplicit boolean = false
@@ -171,13 +171,13 @@ fn scoping_const_declaration(n) = {
   walk (current) if current is ts_variable_declaration then null else current.parent.node
   last
 }
-in ts_variable_declaration let scoping_const_bindings if kind != "let" then [] else {
+in ts_variable_declaration let scoping_const_bindings = if kind != "let" then [] else {
   value owner: node
   value declaration.nodes
   flat_map (item) overlapping(ts_identifier, item.name.offset, item.name.end_offset)
   filter (item) scoping_const_declaration(item) == owner && item.ts_name_declared
 }
-in ts_variable_declaration let scoping_const_fix {
+in ts_variable_declaration let scoping_const_fix = {
   value bindings: filter(scoping_const_bindings, item => item.declaration.node == item && item.declaration_kind == "let")
   value {
     eligible: kind == "let" && count(bindings) > 0
@@ -189,18 +189,18 @@ in ts_variable_declaration let scoping_const_fix {
 in ts_variable_declaration.scoping_const_bindings rule es-prefer-const {
   option destructuring "any" | "all" = "any"
   option ignoreReadBeforeAssign boolean = false
-  let binding scoping_const_state
+  let binding = scoping_const_state
   when binding != null && !(ignoreReadBeforeAssign && binding.before)
   when destructuring != "all" || binding.all && !(ignoreReadBeforeAssign && binding.all_before)
   report at binding.offset
   warn "'{text}' is never reassigned. Use 'const' instead."
-  let variable scoping_const_declaration(node)
+  let variable = scoping_const_declaration(node)
   # Reserve the declaration so another first-pass edit cannot invalidate const.
   fix at variable if variable.scoping_const_fix.eligible && !(ignoreReadBeforeAssign && variable.scoping_const_fix.before) as
     byte_slice(variable.text, 0, variable.kind.offset - variable.offset) "const" byte_slice(variable.text, variable.kind.end_offset - variable.offset)
 }
 
-in ts_function let scoping_function_context {
+in ts_function let scoping_function_context = {
   value destination: scoping_outer_parens.parent.node
   value declaration: destination is (ts_program, ts_block, ts_export, ts_if, ts_labeled, ts_case, ts_while, ts_for)
   value target: destination.left.node ?? destination.parent.key.node
@@ -220,62 +220,62 @@ in ts_function let scoping_function_context {
 in ts_function rule es-func-names {
   default option mode "always" | "as-needed" | "never" = "always"
   option generators "always" | "as-needed" | "never" | null = null "override policy for generators"
-  let context scoping_function_context
-  let policy if context.generator && generators != null then generators else mode
+  let context = scoping_function_context
+  let policy = if context.generator && generators != null then generators else mode
   when context.eligible && !context.recursive
   when policy == "never" && context.named && context.expression || policy != "never" && !context.named && (policy != "as-needed" || !context.inferred)
   report at function_head_site(node)
   warn if policy == "never" then "Unexpected named {function_name}." else "Unexpected unnamed {function_name}."
 }
 
-in ts_parenthesized let scoping_unparen_node expression.scoping_unparen_node.nonempty ?? expression.node
-in ts_parenthesized let scoping_unparen_text expression.scoping_unparen_text.nonempty ?? expression
-in ts_identifier let scoping_assignment_name text
-in ts_member let scoping_assignment_name static_name
-in ts_index let scoping_assignment_name
+in ts_parenthesized let scoping_unparen_node = expression.scoping_unparen_node.nonempty ?? expression.node
+in ts_parenthesized let scoping_unparen_text = expression.scoping_unparen_text.nonempty ?? expression
+in ts_identifier let scoping_assignment_name = text
+in ts_member let scoping_assignment_name = static_name
+in ts_index let scoping_assignment_name =
   if (index.scoping_unparen_node.nonempty ?? index.node) is ts_string then static_name else null
-in ts_member, ts_index let scoping_assignment_property true
+in ts_member, ts_index let scoping_assignment_property = true
 in ts_parenthesized forward scoping_assignment_name, scoping_assignment_property from expression
-in ts_member, ts_index let scoping_property_object object.scoping_unparen_text.nonempty ?? object
-in ts_member, ts_index let scoping_descriptor_method
+in ts_member, ts_index let scoping_property_object = object.scoping_unparen_text.nonempty ?? object
+in ts_member, ts_index let scoping_descriptor_method =
   if scoping_property_object == "Object" || scoping_property_object == "Reflect" && static_name == "defineProperty" then static_name else null
 in ts_parenthesized forward scoping_descriptor_method from expression
-in ts_string let scoping_string_value literal_value.value
+in ts_string let scoping_string_value = literal_value.value
 in ts_parenthesized forward scoping_string_value from expression
-in ts_call let scoping_descriptor_kind callee.scoping_descriptor_method
-in ts_call let scoping_descriptor_name { value [] argument.scoping_string_value; slice 1 2; first }
-in ts_object let scoping_descriptors parent is ts_call && contains(["defineProperties", "create"], parent.scoping_descriptor_kind)
-in ts_property let scoping_descriptor_holder
+in ts_call let scoping_descriptor_kind = callee.scoping_descriptor_method
+in ts_call let scoping_descriptor_name = { value [] argument.scoping_string_value; slice 1 2; first }
+in ts_object let scoping_descriptors = parent is ts_call && contains(["defineProperties", "create"], parent.scoping_descriptor_kind)
+in ts_property let scoping_descriptor_holder =
   if parent.scoping_descriptors then {name: if key is ts_identifier then key else null} else null
-in ts_object let scoping_descriptor_context
+in ts_object let scoping_descriptor_context =
   if parent is ts_call && parent.scoping_descriptor_kind == "defineProperty" then {name: parent.scoping_descriptor_name}
   else parent.scoping_descriptor_holder
-in ts_computed_key let scoping_match_key_node expression.node
-in ts_declarator let scoping_name_destination
+in ts_computed_key let scoping_match_key_node = expression.node
+in ts_declarator let scoping_name_destination =
   {target: if name is ts_identifier then name else null, property: false, commonjs: false, offset: offset}
-in ts_assignment let scoping_name_destination
+in ts_assignment let scoping_name_destination =
   {target: left.scoping_assignment_name, property: left.scoping_assignment_property,
     commonjs: left.static_name == "exports" && left.scoping_property_object == "module", offset: offset}
-in ts_property, ts_class_property let scoping_name_key_node key.scoping_match_key_node.nonempty ?? key.node
+in ts_property, ts_class_property let scoping_name_key_node = key.scoping_match_key_node.nonempty ?? key.node
 # ESLint names string keys only when they are identifier names for the file's
 # edition; its ES5 tables predate modern Unicode, so pre-2015 stays ASCII.
-in ts_property, ts_class_property let scoping_name_target when {
+in ts_property, ts_class_property let scoping_name_target = when {
   key.node is ts_computed_key then if scoping_name_key_node is (ts_identifier, ts_string) then static_name else null
   scoping_name_key_node is ts_identifier then static_name
   scoping_name_key_node is ts_string && (if ecma_version >= 2015 then ts_identifier_name_valid(static_name) else is_identifier(static_name)) then static_name
   else then null
 }
-in ts_property, ts_class_property let scoping_name_destination
+in ts_property, ts_class_property let scoping_name_destination =
   {target: scoping_name_target,
     property: true, commonjs: false, descriptor: if static_name == "value" then parent.scoping_descriptor_context else null, offset: offset}
-in ts_parenthesized let scoping_name_destination parent.scoping_name_destination
+in ts_parenthesized let scoping_name_destination = parent.scoping_name_destination
 in ts_function rule es-func-name-matching {
   default option mode "always" | "never" = "always"
   option considerPropertyDescriptor boolean = false
   option includeCommonJSModuleExports boolean = false
-  let matched parent.scoping_name_destination
-  let descriptor_call considerPropertyDescriptor && matched.descriptor != null
-  let target if descriptor_call then matched.descriptor.name else matched.target
+  let matched = parent.scoping_name_destination
+  let descriptor_call = considerPropertyDescriptor && matched.descriptor != null
+  let target = if descriptor_call then matched.descriptor.name else matched.target
   when name != null && matched != null && target != null
   when includeCommonJSModuleExports || !matched.commonjs
   when descriptor_call || ts_identifier_name_valid(target)
@@ -284,14 +284,14 @@ in ts_function rule es-func-name-matching {
   warn "Function name `{name}` should{if mode == 'never' then ' not' else ''} match {if matched.property then 'property' else 'variable'} name `{target}`."
 }
 
-in ts_node let scoping_camelcase_assignment_target when {
+in ts_node let scoping_camelcase_assignment_target = when {
   is ts_assignment.left && parent.flow_destructuring_target != true then true
   is (ts_parenthesized.expression, ts_as.expression, ts_satisfies.expression, ts_non_null.expression,
     ts_type_assertion.expression, ts_instantiation.expression)
     || flow_destructuring_target == true && parent.flow_destructuring_target == true then parent.scoping_camelcase_assignment_target
   else then false
 }
-in ts_object let scoping_camelcase_import_options
+in ts_object let scoping_camelcase_import_options =
   parent is ts_import_call
   || parent is ts_property && parent.parent is ts_object && parent.parent.parent is ts_import_call
 fn scoping_camelcase_candidate(n) = {
@@ -328,36 +328,36 @@ in ts_identifier, ts_private_name rule es-camelcase {
   option ignoreGlobals boolean = false
   option ignoreImports boolean = false
   option properties "always" | "never" = "always"
-  let candidate scoping_camelcase_candidate(node)
+  let candidate = scoping_camelcase_candidate(node)
   when candidate != null && !any(allow, pattern => candidate.name == pattern || re_test(candidate.name, pattern))
   when candidate.property && properties == "always" || candidate.binding && !(ignoreGlobals && candidate.global) && !(ignoreImports && candidate.import && candidate.original) && !(ignoreDestructuring && candidate.original && !candidate.import) || !candidate.property && !candidate.binding
   warn if candidate.private then "#{candidate.name} is not in camel case." else "Identifier '{candidate.name}' is not in camel case."
 }
 
-in ts_block let scoping_block_meaningful { value [] body.scoping_following_meaningful; first; nonempty } ?? false
-in ts_return let scoping_bare_return argument == null
-in ts_statement let scoping_meaningful
+in ts_block let scoping_block_meaningful = { value [] body.scoping_following_meaningful; first; nonempty } ?? false
+in ts_return let scoping_bare_return = argument == null
+in ts_statement let scoping_meaningful =
   if is ts_block then scoping_block_meaningful
   else !(is (ts_function, ts_break)) && !scoping_bare_return
-in ts_statement let scoping_following_meaningful scoping_meaningful || next.scoping_following_meaningful
-in ts_statement let scoping_following_break is ts_break || next.scoping_following_break
-in ts_case let scoping_case_meaningful any(body.nodes, statement => statement.scoping_meaningful == true) || next.scoping_case_meaningful == true
-in ts_case let scoping_case_exit first([] body.scoping_following_break) || next.node == null || next.scoping_case_meaningful != true
-in ts_statement, ts_case let scoping_return_tail when {
+in ts_statement let scoping_following_meaningful = scoping_meaningful || next.scoping_following_meaningful
+in ts_statement let scoping_following_break = is ts_break || next.scoping_following_break
+in ts_case let scoping_case_meaningful = any(body.nodes, statement => statement.scoping_meaningful == true) || next.scoping_case_meaningful == true
+in ts_case let scoping_case_exit = first([] body.scoping_following_break) || next.node == null || next.scoping_case_meaningful != true
+in ts_statement, ts_case let scoping_return_tail = when {
   parent is ts_function_like then true
   parent is ts_loop || is ts_try.finalizer then false
   parent is (ts_block, ts_case, ts_program) then
     !next.scoping_following_meaningful && (parent not ts_case || parent.scoping_case_exit) && parent.scoping_return_tail
   else then parent.scoping_return_tail
 }
-in ts_program let scoping_return_tail ts_source_type(node) == "commonjs" || ts_environment(node, "globalReturn") == true
-in ts_node let scoping_return_fix_owner
+in ts_program let scoping_return_tail = ts_source_type(node) == "commonjs" || ts_environment(node, "globalReturn") == true
+in ts_node let scoping_return_fix_owner =
   if parent is (ts_function_like, ts_program) then parent.node
   else parent.scoping_return_fix_owner
 in ts_return rule es-no-useless-return {
   when argument == null && reachable(node) == true && scoping_return_tail
   warn "Unnecessary return statement."
-  let owner scoping_return_fix_owner
+  let owner = scoping_return_fix_owner
   # Reserve control-flow owner so overlapping edits wait for the next pass.
   fix at owner if parent is (ts_block, ts_case, ts_program, ts_static_block) && expression_fix_clean(node) as
     byte_slice(owner.text, 0, offset - owner.offset) byte_slice(owner.text, end_offset - owner.offset)
@@ -371,46 +371,46 @@ fn scoping_return_void(subject, asynchronous) = {
     else [])
   value any(arms, arm => any(arm.parts, part => contains(part.traits, "void")))
 }
-in ts_program let scoping_return_void_annotation false
-in ts_function, ts_arrow, ts_method let scoping_return_void_annotation
+in ts_program let scoping_return_void_annotation = false
+in ts_function, ts_arrow, ts_method let scoping_return_void_annotation =
   return_type != null && {
     value asynchronous: contains([] modifier, "async")
     value scoping_return_void(return_type.node, asynchronous)
   }
-in ts_program, ts_function, ts_arrow, ts_method let scoping_return_entry if is ts_program then node else body.node
-in ts_node let scoping_return_syntax count(descendants(ts_return)) > 0
-in ts_program, ts_function, ts_arrow, ts_method let scoping_own_returns if scoping_return_entry.scoping_return_syntax != true then [] else {
+in ts_program, ts_function, ts_arrow, ts_method let scoping_return_entry = if is ts_program then node else body.node
+in ts_node let scoping_return_syntax = count(descendants(ts_return)) > 0
+in ts_program, ts_function, ts_arrow, ts_method let scoping_own_returns = if scoping_return_entry.scoping_return_syntax != true then [] else {
   value flow_declared_effects(scoping_return_entry, "returned")
   filter (effect) effect.site is ts_return
   map (effect) effect.site
   sort_by (returned) returned.offset
 }
-in ts_program, ts_function, ts_arrow, ts_method let scoping_consistent_returns
+in ts_program, ts_function, ts_arrow, ts_method let scoping_consistent_returns =
   if re_test(file, /\.(ts|tsx|mts|cts)$/) && any(scoping_own_returns, returned => returned.argument == null)
     && any(scoping_own_returns, returned => returned.argument != null) && scoping_return_void_annotation == true
     then filter(scoping_own_returns, returned => returned.argument != null) else scoping_own_returns
-in ts_node let scoping_return_undefined
+in ts_node let scoping_return_undefined =
   is ts_identifier && text == "undefined" || scoping_void_expression == true
   || re_test(file, /\.(ts|tsx|mts|cts)$/) && ts_value_trait(value_constituent_traits(node, ["undefined"]), "undefined") && ts_value_has_void(node) == false
-in ts_parenthesized let scoping_return_undefined expression.scoping_return_undefined
+in ts_parenthesized let scoping_return_undefined = expression.scoping_return_undefined
 fn scoping_return_specified(returned, unspecified) = returned.argument != null && !(unspecified && returned.argument.scoping_return_undefined == true)
-in ts_program, ts_function, ts_arrow, ts_method let scoping_return_name function_name.nonempty ?? "program"
-in ts_program, ts_function, ts_arrow, ts_method let scoping_return_capitalized
+in ts_program, ts_function, ts_arrow, ts_method let scoping_return_name = function_name.nonempty ?? "program"
+in ts_program, ts_function, ts_arrow, ts_method let scoping_return_capitalized =
   { value scoping_return_name; slice 0 1; upper } { value scoping_return_name; slice 1 }
-in ts_program, ts_function, ts_arrow, ts_method let scoping_return_head when {
+in ts_program, ts_function, ts_arrow, ts_method let scoping_return_head = when {
   is ts_arrow then operator.offset
   is ts_method then key.offset
   is ts_function then name.offset.nonempty ?? offset
   else then offset
 }
-in ts_function let scoping_return_uppercase name != null && re_test(name, /^\p{Uppercase}/)
-in ts_program, ts_function, ts_arrow, ts_method let scoping_return_constructor
+in ts_function let scoping_return_uppercase = name != null && re_test(name, /^\p{Uppercase}/)
+in ts_program, ts_function, ts_arrow, ts_method let scoping_return_constructor =
   function_name == "constructor" || scoping_return_uppercase == true
 in ts_program, ts_function, ts_arrow, ts_method rule es-consistent-return {
   option treatUndefinedAsUnspecified boolean = false "treat undefined and void as bare returns"
-  let returns scoping_consistent_returns
-  let initial first(returns)
-  let expected scoping_return_specified(initial, treatUndefinedAsUnspecified)
+  let returns = scoping_consistent_returns
+  let initial = first(returns)
+  let expected = scoping_return_specified(initial, treatUndefinedAsUnspecified)
   each returned in filter(returns, r => r != initial && scoping_return_specified(r, treatUndefinedAsUnspecified) != expected) {
     report at returned
     warn if expected then "{scoping_return_capitalized} expected a return value." else "{scoping_return_capitalized} expected no return value."
@@ -418,7 +418,7 @@ in ts_program, ts_function, ts_arrow, ts_method rule es-consistent-return {
 }
 in ts_program, ts_function, ts_arrow, ts_method rule es-consistent-return:fallthrough {
   option treatUndefinedAsUnspecified boolean = false "treat undefined and void as bare returns"
-  let initial first(scoping_consistent_returns)
+  let initial = first(scoping_consistent_returns)
   when scoping_return_specified(initial, treatUndefinedAsUnspecified)
   when !scoping_return_constructor && flow_normal(scoping_return_entry) == true
   report at when {
@@ -429,22 +429,22 @@ in ts_program, ts_function, ts_arrow, ts_method rule es-consistent-return:fallth
   warn "Expected to return a value at the end of {scoping_return_name}."
 }
 
-in ts_node let underscore_declarator when {
+in ts_node let underscore_declarator = when {
   is ts_declarator.name then parent.node
   parent is (ts_array_pattern, ts_object_pattern) || is (ts_pattern_property.value, ts_assignment_pattern.left, ts_rest.argument)
     || is ts_pattern_property.key && (parent.value == null || parent.value is ts_assignment_pattern && parent.value.left == null) then parent.underscore_declarator
   else then null
 }
-in ts_node let underscore_pattern when {
+in ts_node let underscore_pattern = when {
   parent is ts_array_pattern then "array"
   parent is ts_object_pattern then "object"
   parent is (ts_pattern_property, ts_assignment_pattern, ts_rest) then parent.underscore_pattern
   else then null
 }
-in ts_parameter let underscore_parameter_position if parent is (ts_function, ts_arrow, ts_method) then {start: offset, end: parent.end_offset} else null
-in ts_rest let underscore_parameter_position if is ts_parameter.name then parent.underscore_parameter_position else null
-in ts_method let underscore_method_position if parent is ts_class || kind != "get" && kind != "set" then offset else null
-in ts_identifier, ts_private_name let underscore_candidate when {
+in ts_parameter let underscore_parameter_position = if parent is (ts_function, ts_arrow, ts_method) then {start: offset, end: parent.end_offset} else null
+in ts_rest let underscore_parameter_position = if is ts_parameter.name then parent.underscore_parameter_position else null
+in ts_method let underscore_method_position = if parent is ts_class || kind != "get" && kind != "set" then offset else null
+in ts_identifier, ts_private_name let underscore_candidate = when {
   underscore_declarator != null then {context: underscore_pattern.nonempty ?? "variable"}
   is ts_function.name && declaration_kind == "function" then {context: "function"}
   is (ts_parameter.name, ts_rest.argument) && parent.underscore_parameter_position != null then {context: "parameter"}
@@ -464,48 +464,48 @@ in ts_identifier, ts_private_name rule es-no-underscore-dangle {
   option allowInObjectDestructuring boolean = true
   option enforceInClassFields boolean = false
   option enforceInMethodNames boolean = false
-  let bare_name if is ts_private_name then slice(text, 1) else text
+  let bare_name = if is ts_private_name then slice(text, 1) else text
   when bare_name != "_" && (starts_with(bare_name, "_") || ends_with(bare_name, "_")) && !contains(allow, bare_name)
-  let candidate underscore_candidate
+  let candidate = underscore_candidate
   when candidate != null
   when !(allowFunctionParams && candidate.context == "parameter")
   when !(allowInArrayDestructuring && candidate.context == "array")
   when !(allowInObjectDestructuring && candidate.context == "object")
   when (enforceInClassFields || candidate.context != "field") && (enforceInMethodNames || candidate.context != "method")
-  let receiver if candidate.context == "member" then parent.object.scoping_unparen_node.nonempty ?? parent.object.node else null
+  let receiver = if candidate.context == "member" then parent.object.scoping_unparen_node.nonempty ?? parent.object.node else null
   when !(candidate.context == "member" && (bare_name == "__proto__" || allowAfterThis && receiver is ts_this || allowAfterSuper && receiver is ts_super || allowAfterThisConstructor && underscore_this_constructor(receiver)))
   report at node
   warn "Unexpected dangling '_' in '{text}'."
 }
 
-in ts_identifier let scoping_promise_callee text == "Promise" && resolved == "global" && global != "off"
-in ts_unary let scoping_void_expression operator == "void"
+in ts_identifier let scoping_promise_callee = text == "Promise" && resolved == "global" && global != "off"
+in ts_unary let scoping_void_expression = operator == "void"
 in ts_parenthesized forward scoping_promise_callee, scoping_void_expression from expression
-in ts_parenthesized let scoping_expression_offset expression.scoping_expression_offset.nonempty ?? expression.offset
-in ts_new let scoping_promise_new callee.scoping_promise_callee
-in ts_function, ts_arrow, ts_parenthesized let scoping_executor_argument
+in ts_parenthesized let scoping_expression_offset = expression.scoping_expression_offset.nonempty ?? expression.offset
+in ts_new let scoping_promise_new = callee.scoping_promise_callee
+in ts_function, ts_arrow, ts_parenthesized let scoping_executor_argument =
   if parent is ts_parenthesized then parent.scoping_executor_argument
   else is ts_new.argument && index == 0 && parent.scoping_promise_new
-in ts_statement, ts_arrow, ts_method, ts_static_block, ts_program, ts_case let scoping_executor_body
+in ts_statement, ts_arrow, ts_method, ts_static_block, ts_program, ts_case let scoping_executor_body =
   when {
     is ts_function_like then scoping_executor_argument.nonempty ?? false
     is (ts_program, ts_static_block) then false
     else then parent.scoping_executor_body
   }
 
-in ts_return let scoping_executor_result
+in ts_return let scoping_executor_result =
   if scoping_executor_body && argument != null then
     { void: argument.scoping_void_expression, start: offset,
       end: if byte_slice(source, end_offset, end_offset + 1) == ";" then end_offset + 1 else end_offset }
   else null
-in ts_arrow let scoping_executor_result
+in ts_arrow let scoping_executor_result =
   if scoping_executor_argument && body not ts_block then
     { void: body.scoping_void_expression,
       start: body.scoping_expression_offset.nonempty ?? body.offset,
       end: unparenthesised_node(body).end_offset } else null
 in ts_return, ts_arrow rule es-no-promise-executor-return {
   option allowVoid boolean = false "allow explicit void return expressions"
-  let returned scoping_executor_result
+  let returned = scoping_executor_result
   when returned != null && !(allowVoid && returned.void)
   report at { start: returned.start, end: returned.end }
   warn "Return values from promise executor functions cannot be read."
@@ -517,16 +517,16 @@ in ts_identifier rule es-block-scoped-var {
   }
 }
 
-in ts_statement, ts_arrow, ts_method, ts_static_block, ts_program, ts_case let scoping_declaration_body
+in ts_statement, ts_arrow, ts_method, ts_static_block, ts_program, ts_case let scoping_declaration_body =
   when {
     is ts_program then "program"
     is ts_static_block then "class static block body"
     is ts_function_like then "function body"
     else then parent.scoping_declaration_body
   }
-in ts_program, ts_static_block let scoping_body_root true
-in ts_block let scoping_body_root parent is (ts_function_like, ts_static_block)
-in ts_block let scoping_static_body parent is ts_static_block
+in ts_program, ts_static_block let scoping_body_root = true
+in ts_block let scoping_body_root = parent is (ts_function_like, ts_static_block)
+in ts_block let scoping_static_body = parent is ts_static_block
 fn scoping_var_step(prior, variable, prefix, static_body) =
   when {
     prior == 2 then 2
@@ -534,13 +534,13 @@ fn scoping_var_step(prior, variable, prefix, static_body) =
     prior == 0 && prefix && !static_body then 0
     else then 2
   }
-in ts_expression_statement let scoping_var_directive expression is ts_string
-in ts_export let scoping_export_variable declaration is ts_variable_declaration
-in ts_statement let scoping_var_prefix {
+in ts_expression_statement let scoping_var_directive = expression is ts_string
+in ts_export let scoping_export_variable = declaration is ts_variable_declaration
+in ts_statement let scoping_var_prefix = {
   value previous.scoping_var_prefix.nonempty ?? 0
   scoping_var_step (is ts_variable_declaration || scoping_export_variable) (is ts_import || scoping_var_directive) (parent is ts_static_block || parent.scoping_static_body)
 }
-in ts_export let scoping_export_top parent.scoping_body_root && scoping_var_prefix != 2
+in ts_export let scoping_export_top = parent.scoping_body_root && scoping_var_prefix != 2
 in ts_variable_declaration rule es-vars-on-top {
   when kind == "var"
   when !(if parent is ts_export then parent.scoping_export_top else parent.scoping_body_root && scoping_var_prefix != 2)
@@ -566,7 +566,7 @@ in ts_identifier rule es-no-redeclare {
   option builtinGlobals boolean = true "also report built-in global redeclarations"
   option ignoreDeclarationMerge boolean = true "allow typescript declaration merging"
   when scoping_lexical_declaration
-  let redeclared scoping_redeclaration_context(node)
+  let redeclared = scoping_redeclaration_context(node)
   when redeclared != null && (redeclared.duplicate || redeclared.comment || builtinGlobals && redeclared.builtin)
   when !(ignoreDeclarationMerge && redeclared.safe_merge && !redeclared.comment && !(builtinGlobals && redeclared.builtin))
   warn when {
@@ -578,7 +578,7 @@ in ts_identifier rule es-no-redeclare {
 in ts_program rule es-no-redeclare:global {
   option builtinGlobals boolean = true "also report built-in global redeclarations"
   option ignoreDeclarationMerge boolean = true "allow typescript declaration merging"
-  let redeclarations scoping_global_mentions(node)
+  let redeclarations = scoping_global_mentions(node)
   each redeclaration in filter(redeclarations, d => d.duplicate || d.syntax || builtinGlobals && d.builtin) {
     report at { start: redeclaration.offset, end: redeclaration.offset + byte_len(redeclaration.name) }
     warn when {
@@ -589,32 +589,32 @@ in ts_program rule es-no-redeclare:global {
   }
 }
 
-in ts_this let scoping_captures_this true
+in ts_this let scoping_captures_this = true
 in ts_parenthesized forward scoping_captures_this from expression
-in ts_assignment let scoping_assigns_this operator == "=" && right.scoping_captures_this
-in ts_identifier let scoping_initialised_alias parent is ts_declarator && parent.init != null
-in ts_identifier let scoping_alias_initialised
+in ts_assignment let scoping_assigns_this = operator == "=" && right.scoping_captures_this
+in ts_identifier let scoping_initialised_alias = parent is ts_declarator && parent.init != null
+in ts_identifier let scoping_alias_initialised =
   any(declarations, d => d.scope == scope && d.scoping_initialised_alias)
   || any(declarations, d => any(d.references, r => r.scope == scope && r.writer.scoping_assigns_this))
-in ts_declarator let scoping_alias_context
+in ts_declarator let scoping_alias_context =
   if name is ts_identifier then {
     name: name, this: init.scoping_captures_this, valid: init.scoping_captures_this, value: init != null,
     assigned: init != null || name.scoping_alias_initialised
   } else null
-in ts_assignment let scoping_alias_context
+in ts_assignment let scoping_alias_context =
   if left is ts_identifier then {
     name: left, this: right.scoping_captures_this, valid: scoping_assigns_this, value: right != null, assigned: right != null
   } else null
 in ts_declarator, ts_assignment rule es-consistent-this {
   option names string[] = ["that"] "names used to capture this"
-  let alias scoping_alias_context
+  let alias = scoping_alias_context
   when alias != null && { value if len(names) == 0 then ["that"] else names; contains alias.name }
   when alias.value && !alias.valid || !alias.assigned
   warn "Designated alias '{alias.name}' is not assigned to 'this'."
 }
 in ts_declarator, ts_assignment rule es-consistent-this:unexpected {
   option names string[] = ["that"] "names used to capture this"
-  let alias scoping_alias_context
+  let alias = scoping_alias_context
   when alias != null && alias.this && !{ value if len(names) == 0 then ["that"] else names; contains alias.name }
   warn "Unexpected alias '{alias.name}' for 'this'."
 }
@@ -627,7 +627,7 @@ in ts_program.binding_declarations rule es-no-shadow {
   option ignoreTypeValueShadow boolean = true "allow type and value namespace shadowing"
   option ignoreFunctionTypeParameterNameValueShadow boolean = true "allow parameter names in function types"
   when !contains(allow, identifier_name)
-  let shadowed scoping_shadow_context(node, builtinGlobals)
+  let shadowed = scoping_shadow_context(node, builtinGlobals)
   when shadowed != null
   when !(ignoreTypeValueShadow && shadowed.type_value)
   when !(ignoreFunctionTypeParameterNameValueShadow && shadowed.function_type)
@@ -651,7 +651,7 @@ in ts_identifier rule es-no-use-before-define {
   option allowNamedExports boolean = false "allow export specifiers before declarations"
   option ignoreTypeReferences boolean = true "allow type references before declarations"
   when !(ignoreTypeReferences && access == "type")
-  let definition scoping_definition_context(node)
+  let definition = scoping_definition_context(node)
   when definition.before && !(allowNamedExports && definition.export)
   when !((!functions || mode == "nofunc") && (definition.kind == "function" || definition.kind == "function_name"))
   when !(definition.separate && (!classes && (definition.kind == "class" || definition.kind == "class_name") || !variables && contains(["var", "let", "const", "using"], definition.kind)))
@@ -663,7 +663,7 @@ in ts_identifier rule es-no-use-before-define {
 fn implicit_global_label(kind) = if kind == "function" || kind == "class" then kind else "'" kind "'"
 in ts_variable_declaration, ts_function, ts_class rule es-no-implicit-globals {
   option lexicalBindings boolean = false "also top-level let, const and class declarations"
-  let declarations scoping_global_bindings(node)
+  let declarations = scoping_global_bindings(node)
   each global_declaration in filter(declarations, d => !d.exported && contains(["var", "let", "const", "function", "class"], d.kind) && d.setting != "writable" && (lexicalBindings || d.kind == "var" || d.kind == "function")) {
     report at { start: global_declaration.offset, end: global_declaration.end }
     warn when {
@@ -676,7 +676,7 @@ in ts_variable_declaration, ts_function, ts_class rule es-no-implicit-globals {
 in ts_identifier rule es-no-implicit-globals:leak {
   option lexicalBindings boolean = false "also top-level let, const and class declarations"
   when access == "write"
-  let setting ts_global_setting(scoping_program, identifier_name)
+  let setting = ts_global_setting(scoping_program, identifier_name)
   when ts_source_type(scoping_program) != "module" && !scoping_strict_code && resolved == "global" && (setting == null || setting == "off")
   report at { start: scoping_pattern_write_owner.offset, end: end_offset }
   warn "Global variable leak, declare the variable if it is intended to be local."
@@ -699,9 +699,9 @@ in ts_function, ts_class rule es-no-case-declarations:declaration {
   warn "Unexpected lexical declaration in case block."
 }
 
-in ts_node let scoping_pattern_write_owner
+in ts_node let scoping_pattern_write_owner =
   if flow_destructuring_target == true && parent.flow_destructuring_target == true then parent.scoping_pattern_write_owner else node
-in ts_node let scoping_parameter_property_write
+in ts_node let scoping_parameter_property_write =
   when {
     is (ts_member.property, ts_index.index, ts_conditional.test, ts_call.argument, ts_new.argument) then null
     parent is (ts_member, ts_index) && parent.write_site != null then parent.scoping_pattern_write_owner
@@ -718,7 +718,7 @@ in ts_identifier rule es-no-param-reassign:property {
   option props boolean = false "also assignments to parameter properties"
   option ignorePropertyModificationsFor string[] = [] "parameter names whose properties may change"
   option ignorePropertyModificationsForRegex string[] = [] "patterns for exempt parameter names"
-  let modification scoping_parameter_property_write
+  let modification = scoping_parameter_property_write
   when props && reference_kind == "parameter" && modification != null && !contains(ignorePropertyModificationsFor, identifier_name)
   when !any(declaration.references, reference => reference.offset < offset && reference.scoping_parameter_property_write == modification)
   when !any(ignorePropertyModificationsForRegex, pattern => re_test(identifier_name, pattern))
@@ -731,8 +731,8 @@ in ts_return rule es-no-constructor-return {
 }
 
 in ts_variable_declaration {
-  let scoping_loop_head is (ts_for.init, ts_for_in.left, ts_for_of.left)
-  let scoping_iteration_binding is (ts_for_in.left, ts_for_of.left)
+  let scoping_loop_head = is (ts_for.init, ts_for_in.left, ts_for_of.left)
+  let scoping_iteration_binding = is (ts_for_in.left, ts_for_of.left)
 }
 in ts_declarator rule es-init-declarations {
   default option mode "always" | "never" = "always"
@@ -781,31 +781,31 @@ in ts_class_property rule es-class-methods-use-this:field {
   warn if contains(modifier, "accessor") then "Expected 'this' to be used by class arrow function." else "Expected 'this' to be used by class {init.function_name}."
 }
 
-in ts_identifier let scoping_cap_name text
-in ts_member, ts_index let scoping_cap_name static_name
-in ts_parenthesized let scoping_cap_name expression.scoping_cap_name
-in ts_identifier let scoping_builtin_constructor global == "readonly" || global == "writable"
-in ts_member, ts_index let scoping_builtin_constructor (object == "globalThis" || object == "window" || object == "self" || object == "global") && (object.global == "readonly" || object.global == "writable")
-in ts_parenthesized let scoping_builtin_constructor expression.scoping_builtin_constructor
-in ts_member, ts_index let scoping_is_property true
-in ts_parenthesized let scoping_is_property expression.scoping_is_property
-in ts_identifier let scoping_global_date text == "Date" && resolved == "global" && global != "off"
-in ts_identifier let scoping_global_object contains(["global", "globalThis", "self", "window"], text) && resolved == "global" && contains(["readonly", "writable"], global)
-in ts_member, ts_index let scoping_global_date static_name == "Date" && object.scoping_global_object
+in ts_identifier let scoping_cap_name = text
+in ts_member, ts_index let scoping_cap_name = static_name
+in ts_parenthesized let scoping_cap_name = expression.scoping_cap_name
+in ts_identifier let scoping_builtin_constructor = global == "readonly" || global == "writable"
+in ts_member, ts_index let scoping_builtin_constructor = (object == "globalThis" || object == "window" || object == "self" || object == "global") && (object.global == "readonly" || object.global == "writable")
+in ts_parenthesized let scoping_builtin_constructor = expression.scoping_builtin_constructor
+in ts_member, ts_index let scoping_is_property = true
+in ts_parenthesized let scoping_is_property = expression.scoping_is_property
+in ts_identifier let scoping_global_date = text == "Date" && resolved == "global" && global != "off"
+in ts_identifier let scoping_global_object = contains(["global", "globalThis", "self", "window"], text) && resolved == "global" && contains(["readonly", "writable"], global)
+in ts_member, ts_index let scoping_global_date = static_name == "Date" && object.scoping_global_object
 in ts_parenthesized forward scoping_global_date, scoping_global_object from expression
-in ts_member, ts_index let scoping_utc_call static_name == "UTC" && object.scoping_global_date
+in ts_member, ts_index let scoping_utc_call = static_name == "UTC" && object.scoping_global_date
 in ts_parenthesized forward scoping_utc_call from expression
-in ts_identifier, ts_function, ts_method let scoping_callable_head offset
-in ts_arrow let scoping_callable_head operator.offset
-in ts_member let scoping_callable_head property.scoping_expression_offset.nonempty ?? property.offset
-in ts_index let scoping_callable_head index.scoping_expression_offset.nonempty ?? index.offset
-in ts_parenthesized let scoping_callable_head expression.scoping_callable_head.nonempty ?? expression.offset
-in ts_identifier, ts_function, ts_method let scoping_callable_end end_offset
-in ts_arrow let scoping_callable_end operator.end_offset
-in ts_member let scoping_callable_end property.scoping_expression_end.nonempty ?? property.end_offset
-in ts_index let scoping_callable_end index.scoping_expression_end.nonempty ?? index.end_offset
-in ts_parenthesized let scoping_callable_end expression.scoping_callable_end.nonempty ?? expression.end_offset
-in ts_parenthesized let scoping_expression_end expression.scoping_expression_end.nonempty ?? expression.end_offset
+in ts_identifier, ts_function, ts_method let scoping_callable_head = offset
+in ts_arrow let scoping_callable_head = operator.offset
+in ts_member let scoping_callable_head = property.scoping_expression_offset.nonempty ?? property.offset
+in ts_index let scoping_callable_head = index.scoping_expression_offset.nonempty ?? index.offset
+in ts_parenthesized let scoping_callable_head = expression.scoping_callable_head.nonempty ?? expression.offset
+in ts_identifier, ts_function, ts_method let scoping_callable_end = end_offset
+in ts_arrow let scoping_callable_end = operator.end_offset
+in ts_member let scoping_callable_end = property.scoping_expression_end.nonempty ?? property.end_offset
+in ts_index let scoping_callable_end = index.scoping_expression_end.nonempty ?? index.end_offset
+in ts_parenthesized let scoping_callable_end = expression.scoping_callable_end.nonempty ?? expression.end_offset
+in ts_parenthesized let scoping_expression_end = expression.scoping_expression_end.nonempty ?? expression.end_offset
 in ts_call.callee rule es-new-cap {
   option capIsNew boolean = true "require new for capitalised calls"
   option newIsCap boolean = true "require capitalised constructors"

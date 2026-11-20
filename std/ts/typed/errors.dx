@@ -27,6 +27,6 @@ fn error_kind_at(n, subject) = {
     else then "other"
   }
 }
-in ts_node let ts_error_value {kind: error_kind(node), rethrown: error_rethrown(node)}
+in ts_node let ts_error_value = {kind: error_kind(node), rethrown: error_rethrown(node)}
 
 }

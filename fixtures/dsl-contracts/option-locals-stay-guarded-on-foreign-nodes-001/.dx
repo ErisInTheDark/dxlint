@@ -13,7 +13,7 @@ in .t, paren {
             in .t match word /[a-z]+/ {
                 rule guarded {
                     option limit number = 7
-                    let policy { limit: limit }
+                    let policy = { limit: limit }
                     when parent.policy != null
                       || previous.policy != null && previous.policy.limit != limit
                       || policy.limit != limit

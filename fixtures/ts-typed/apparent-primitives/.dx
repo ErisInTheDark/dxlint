@@ -21,8 +21,8 @@ fn apparent_literal_own_members(source) = {
   value children != null && count(children) == 0
 }
 in ts_declarator rule apparent-value-contract {
-  let subject type.node ?? init.node
-  let valid if name == "missing" then apparent_literal(subject, 2)
+  let subject = type.node ?? init.node
+  let valid = if name == "missing" then apparent_literal(subject, 2)
     else if name == "numericMethod" || name == "stringMethod" then apparent_literal(subject, 1)
     else if name == "fixed" || name == "char" then apparent_trait(subject, "string")
     else if name == "awaited" then apparent_trait(subject, "number")

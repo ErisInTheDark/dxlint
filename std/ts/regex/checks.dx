@@ -213,7 +213,7 @@ fn regexp_error(nodes, input) = {
     value if duplicate != null then { message: "Duplicate capture group name", offset: byte_len(input.text) } else null
   }
 }
-in regexp_site let regexp_error if regexp_tree.ok then regexp_error(regexp_nodes, regexp_input) else null
+in regexp_site let regexp_error = if regexp_tree.ok then regexp_error(regexp_nodes, regexp_input) else null
 
 fn regexp_input_flags(input, flags) = {
   text: input.text, source: input.source, flags: flags, spans: input.spans, units: input.units,
@@ -244,7 +244,7 @@ fn regexp_pattern_error(n, input) = {
       value if sets == null then null else regexp_mode_error(n, input, "")
     }
 }
-in regexp_site let regexp_flags if node is ts_regex then regexp_input.flags else regexp_flags(node)
-in regexp_site let regexp_pattern_error regexp_pattern_error(node, regexp_input)
+in regexp_site let regexp_flags = if node is ts_regex then regexp_input.flags else regexp_flags(node)
+in regexp_site let regexp_pattern_error = regexp_pattern_error(node, regexp_input)
 
 }

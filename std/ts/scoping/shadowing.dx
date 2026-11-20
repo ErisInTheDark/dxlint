@@ -2,7 +2,7 @@ import .ts/javascript
 define {
 
 fn scoping_typed(program) = re_test(program.file, /\.(ts|tsx|mts|cts)$/)
-in ts_identifier let scoping_indexed_declarations {
+in ts_identifier let scoping_indexed_declarations = {
   value scope: first(scoping_declaration_scopes)
   value name_scope_declarations(node, scope.id, identifier_name)
   filter (site) site.node is ts_identifier

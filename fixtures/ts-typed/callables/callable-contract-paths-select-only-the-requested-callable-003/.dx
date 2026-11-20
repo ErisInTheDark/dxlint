@@ -1,7 +1,7 @@
 import .ts
 
             in ts_declarator.init rule selected-contract {
-                let lookup value_lookup(node, "missing")
+                let lookup = value_lookup(node, "missing")
                 when lookup.alternatives != null && count(lookup.alternatives) > 0
                   && all(lookup.alternatives, arm => arm.matched == false)
                 warn "selected"

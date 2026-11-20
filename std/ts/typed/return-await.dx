@@ -47,7 +47,7 @@ fn return_await_result(n, owner, resources) = {
     handling: return_await_handling(n, owner, resources),
   }
 }
-in ts_declarator let return_await_resource parent is ts_variable_declaration && re_test(parent.kind, /(?:^|\s)using$/)
+in ts_declarator let return_await_resource = parent is ts_variable_declaration && re_test(parent.kind, /(?:^|\s)using$/)
 
 fn return_await_remove(source, n) = {
   value argument: n.argument.node
@@ -76,18 +76,18 @@ fn return_await_selected(result, mode) = result.certainty == "never" && result.a
 in ts_function, ts_arrow, ts_method rule es-return-await {
   default option mode ("always" | "error-handling-correctness-only" | "in-try-catch" | "never") = "in-try-catch" "Await policy for returned promises"
   when contains([] modifier, "async") && body != null
-  let owner node
-  let resources {
+  let owner = node
+  let resources = {
     value body.node
     value descendants(ts_declarator)
     filter (declaration) declaration.return_await_resource == true
   }
-  let expressions if body is ts_block then {
+  let expressions = if body is ts_block then {
     value flow_declared_effects(body.node, "returned")
     filter (effect) effect.site is ts_return && effect.value != null
     map (effect) effect.site.argument.node
   } else [body.node]
-  let results {
+  let results = {
     value expressions
     flat_map (expression) return_await_leaves(expression)
     map (expression) return_await_result(expression, owner, resources)

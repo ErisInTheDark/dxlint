@@ -1,6 +1,6 @@
 import .ts
 in ts_throw rule probe {
-  let caught catch_throw
+  let caught = catch_throw
   each property in (last(caught.arguments).property.nodes ?? [])
   when property is ts_spread || {
     value operand: caught_throw_property_value(property)

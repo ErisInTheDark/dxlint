@@ -5,9 +5,9 @@ define {
 # Each binding belongs to the variant of what declares it; an element of
 # array destructuring (`[a, b]`) is first checked against the variant's
 # `arrayIgnorePattern`, then like any other of its kind.
-in ts_identifier let no_unused_vars_checked unused_var.setter != true
-in ts_identifier let no_unused_vars_ignored null
-in ts_identifier let unused_binding_context unused_var.def
+in ts_identifier let no_unused_vars_checked = unused_var.setter != true
+in ts_identifier let no_unused_vars_ignored = null
+in ts_identifier let unused_binding_context = unused_var.def
 fn unused_binding_names(context) = when {
   context == "catch" then "caught errors"
   context == "parameter" then "args"
@@ -21,20 +21,20 @@ fn unused_binding_names(context) = when {
 }
 
 @macro unused_binding_checks(context, after_used) {
-  let summary ts_usage_summary
+  let summary = ts_usage_summary
   when summary != null && (!summary.used || reportUsedIgnorePattern)
-  let u unused_var
+  let u = unused_var
   when u != null && no_unused_vars_checked && unused_binding_context == context
-  let array_pattern if type_of(arrayIgnorePattern) == "str" then arrayIgnorePattern else ""
-  let array_ignored array_pattern != "" && (u.array_element || u.array_target) && ts_usage_ignored(node, array_pattern)
-  let policy if type_of(no_unused_vars_ignored) == "null" then ignorePattern else no_unused_vars_ignored
-  let own_pattern if type_of(policy) == "str" then policy else ""
-  let ignored array_ignored || ts_usage_ignored(node, own_pattern)
-  let used_ignored ignored && reportUsedIgnorePattern && u.used
+  let array_pattern = if type_of(arrayIgnorePattern) == "str" then arrayIgnorePattern else ""
+  let array_ignored = array_pattern != "" && (u.array_element || u.array_target) && ts_usage_ignored(node, array_pattern)
+  let policy = if type_of(no_unused_vars_ignored) == "null" then ignorePattern else no_unused_vars_ignored
+  let own_pattern = if type_of(policy) == "str" then policy else ""
+  let ignored = array_ignored || ts_usage_ignored(node, own_pattern)
+  let used_ignored = ignored && reportUsedIgnorePattern && u.used
   when used_ignored || !ignored && !u.used && !u.exported && !u.silent && !(after_used && u.before_used_param && !u.array_element)
-  let array_named if used_ignored then array_ignored else array_pattern != "" && u.array_element
-  let pattern if array_named then array_pattern else own_pattern
-  let names if array_named then "elements of array destructuring" else unused_binding_names(context)
+  let array_named = if used_ignored then array_ignored else array_pattern != "" && u.array_element
+  let pattern = if array_named then array_pattern else own_pattern
+  let names = if array_named then "elements of array destructuring" else unused_binding_names(context)
   report at if used_ignored then u.ignored_report_site else u.report_site
   warn if used_ignored then "'{text}' is marked as ignored but is used{if pattern != '' then '. Used ' names ' must not match /' pattern '/u' else ''}."
     else "'{text}' is {u.action} but {if u.only_type then 'only used as a type' else 'never used'}{if pattern != '' then '. Allowed unused ' names ' must match /' pattern '/u' else ''}."
@@ -44,7 +44,7 @@ in ts_identifier rule es-no-unused-vars:variables {
   @unused_binding_options
   option enableAutofixRemoval { imports?: boolean } = {} "remove unused import bindings"
   @unused_binding_checks("variable", false)
-  let removal if enableAutofixRemoval.imports == true && !used_ignored then ts_usage_import_removal(source, node, pattern) else null
+  let removal = if enableAutofixRemoval.imports == true && !used_ignored then ts_usage_import_removal(source, node, pattern) else null
   fix at removal if removal != null as ""
 }
 in ts_identifier rule es-no-unused-vars:parameters {

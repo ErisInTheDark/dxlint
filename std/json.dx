@@ -50,17 +50,17 @@ define {
       comment: false,
     }
   }
-  in json_property let json_child_edges [json_edge(key.node, false), json_edge(value.node, true)]
-  in json_value let json_child_edges [json_edge(node, false), json_edge(node, true)]
-  in json_comma, json_comment let json_child_edges [{ start: offset, end: end_offset, text: text, comment: is json_comment }]
-  in json_list let json_items filter(children.node, child => child is (json_property, json_value))
-  in json_list let json_edges { value children.node; fold ([]) (edges, child) edges child.json_child_edges }
-  in json_list let json_plain filter(json_edges, edge => !edge.comment)
-  in json_list let json_open { start: offset, end: offset + 1, text: slice(text, 0, 1) }
-  in json_list let json_close { start: end_offset - 1, end: end_offset, text: { value result: len(text) - 1; value slice(text, result) } }
-  in json_list let json_first { value json_edges; first; nonempty } ?? json_close
-  in json_list let json_last { value json_edges; last; nonempty } ?? json_open
-  in json_list let json_layout_context {
+  in json_property let json_child_edges = [json_edge(key.node, false), json_edge(value.node, true)]
+  in json_value let json_child_edges = [json_edge(node, false), json_edge(node, true)]
+  in json_comma, json_comment let json_child_edges = [{ start: offset, end: end_offset, text: text, comment: is json_comment }]
+  in json_list let json_items = filter(children.node, child => child is (json_property, json_value))
+  in json_list let json_edges = { value children.node; fold ([]) (edges, child) edges child.json_child_edges }
+  in json_list let json_plain = filter(json_edges, edge => !edge.comment)
+  in json_list let json_open = { start: offset, end: offset + 1, text: slice(text, 0, 1) }
+  in json_list let json_close = { start: end_offset - 1, end: end_offset, text: { value result: len(text) - 1; value slice(text, result) } }
+  in json_list let json_first = { value json_edges; first; nonempty } ?? json_close
+  in json_list let json_last = { value json_edges; last; nonempty } ?? json_open
+  in json_list let json_layout_context = {
     kind: if is json_object then "JSONObjectExpression" else "JSONArrayExpression",
     brackets: if is json_object then "{{}}" else "[]",
     count: count(json_items), single: !re_test(text, /[\n\r\u{2028}\u{2029}]/),
@@ -71,16 +71,16 @@ define {
     },
     empty_comments: count(json_edges) > 0,
   }
-  in json_list let json_spacing_pairs [[json_open, json_first]] (if count(json_edges) == 0 then [] else [[json_last, json_close]])
-  in json_list let json_wrapping_pairs ([[json_open, { value json_plain; first; nonempty } ?? json_close]]
+  in json_list let json_spacing_pairs = [[json_open, json_first]] (if count(json_edges) == 0 then [] else [[json_last, json_close]])
+  in json_list let json_wrapping_pairs = ([[json_open, { value json_plain; first; nonempty } ?? json_close]]
     {
       value json_items
       slice 1
       map (item) [{ value json_plain; filter (edge) edge.end <= item.offset; last }, { value if item is json_property then item.key.node else item; json_edge false }]
     }
     [[{ value json_plain; last; nonempty } ?? json_open, json_close]])
-  in json_list let json_layout_comments descendants(json_comment)
-  in json_list let core_list_layout (
+  in json_list let json_layout_comments = descendants(json_comment)
+  in json_list let core_list_layout = (
     map(json_spacing_pairs, pair => {
       value pair
       before: first

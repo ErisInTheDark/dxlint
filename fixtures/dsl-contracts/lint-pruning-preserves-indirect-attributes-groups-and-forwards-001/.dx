@@ -4,7 +4,7 @@ define {
   in .t match leaf /X/
   in .t match wrapper /</ value:leaf />/
   group words leaf
-  in words let letter upper(text)
+  in words let letter = upper(text)
   in wrapper forward letter from value
   fn read(n) = n.letter
   fn accepted(n) = read(n) == "X"

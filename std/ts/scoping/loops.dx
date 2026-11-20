@@ -4,7 +4,7 @@ fn scoping_loop_immediate(function) = function is (ts_function, ts_arrow)
   && !any([] function.modifier.nodes, modifier => contains(["async", "*"], modifier.text))
   && scoping_receiver_immediate(function) != null
   && count(function.name.references) == 0
-in ts_node let scoping_loop_context
+in ts_node let scoping_loop_context =
   if parent is (ts_while, ts_do_while) then parent.node
   else if parent is ts_for then if is ts_for.init then parent.scoping_loop_context else parent.node
   else if parent is (ts_for_in, ts_for_of) then if is (ts_for_in.right, ts_for_of.right) then parent.scoping_loop_context else parent.node
@@ -40,9 +40,9 @@ fn scoping_loop_captured(function) = {
   }
 }
 
-in ts_node let scoping_condition_dynamic any(children.nodes, child => child.scoping_condition_dynamic)
-in ts_call, ts_member, ts_index, ts_new, ts_tagged_template, ts_yield let scoping_condition_dynamic true
-in ts_function, ts_arrow, ts_class let scoping_condition_dynamic false
+in ts_node let scoping_condition_dynamic = any(children.nodes, child => child.scoping_condition_dynamic)
+in ts_call, ts_member, ts_index, ts_new, ts_tagged_template, ts_yield let scoping_condition_dynamic = true
+in ts_function, ts_arrow, ts_class let scoping_condition_dynamic = false
 fn scoping_condition_next(n, independent) =
   if n is (ts_while, ts_do_while, ts_for) then null
   else if n.parent is (ts_while, ts_do_while, ts_for) then

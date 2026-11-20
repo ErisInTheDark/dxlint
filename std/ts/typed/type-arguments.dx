@@ -11,8 +11,8 @@ fn type_argument_local(n) = {
   value binding: if target is ts_identifier then name_binding(target) else null
   value owners: map(binding.declarations ?? [], declaration => declaration.parent.node)
   value preferred: if n is ts_type_reference then
-      concat(concat(filter(owners, owner => owner is ts_interface), filter(owners, owner => owner is ts_type_alias)), filter(owners, owner => owner is ts_class))
-    else concat(concat(filter(owners, owner => owner is ts_declarator), filter(owners, owner => owner is ts_class)), filter(owners, owner => owner is (ts_function, ts_arrow)))
+      filter(owners, owner => owner is ts_interface) filter(owners, owner => owner is ts_type_alias) filter(owners, owner => owner is ts_class)
+    else filter(owners, owner => owner is ts_declarator) filter(owners, owner => owner is ts_class) filter(owners, owner => owner is (ts_function, ts_arrow))
   value candidates: if count(preferred) > 0 then preferred else owners
   value parameterized: filter(candidates, owner => count(owner.type_parameter.nodes) > 0)
   value chosen: first(parameterized)
@@ -65,7 +65,7 @@ fn type_argument_named(n) = {
   value sites: filter(map(found, site => type_argument_declared(n, site_parent(n, site), 0)), site => site != null)
   # A type reference reads the type side; a class heritage reads the value side.
   value ordered: if n is ts_type_reference then
-      concat(concat(filter(sites, site => site.kind == "ts_interface"), filter(sites, site => site.kind == "ts_type_alias")), filter(sites, site => site.kind == "ts_class"))
+      filter(sites, site => site.kind == "ts_interface") filter(sites, site => site.kind == "ts_type_alias") filter(sites, site => site.kind == "ts_class")
     else sites
   value parameterized: filter(ordered, site => count(site_field(n, site, "type_parameter") ?? []) > 0)
   value if count(parameterized) > 0 then first(parameterized)
@@ -80,7 +80,7 @@ fn type_argument_signature(n) = if n is (ts_call, ts_new) then {
     then first(binding.choices) else null
 } else null
 group type_argument_owner ts_call, ts_new, ts_type_reference, ts_class, ts_jsx_opening, ts_tagged_template
-in type_argument_owner let type_argument_named_site type_argument_named(node)
+in type_argument_owner let type_argument_named_site = type_argument_named(node)
 fn type_argument_site(n, signature) = if signature != null then signature.site else {
   value local: {
     value declaration: type_argument_local(n)
@@ -117,8 +117,11 @@ fn type_argument_numeric(parts) = parts != null && count(parts) > 0
   && all(parts, arm => count(arm) > 0 && all(arm, part => type_argument_exact_numeric_part(part)))
 fn type_argument_widened_numeric(parts) = parts != null && count(parts) > 0
   && all(parts, arm => count(arm) > 0 && all(arm, part => type_argument_numeric_part(part)))
-fn type_argument_enum_carriers(parts) = flat_map(parts ?? [],
-  arm => map(filter(arm, part => contains(part.traits, "enum")), part => part.carrier))
+fn type_argument_enum_carriers(parts) = flat_map(parts ?? [], arm => {
+  value arm
+  filter (part) "enum" in part.traits
+  map (part) part.carrier
+})
 # A numeric enum is no stand-in for `number` (or another enum): removing it
 # widens what the instantiation sees.
 fn type_argument_numeric_carriers_same(a, b) = {
@@ -355,16 +358,16 @@ fn reduce_type_argument_fix(source, n) = {
 in ts_as, ts_type_assertion rule es-prefer-reduce-type-parameter {
   when reduce_type_argument(node)
   warn "Unnecessary assertion: Array#reduce accepts a type parameter for the default value."
-  let edit reduce_type_argument_fix(source, node)
+  let edit = reduce_type_argument_fix(source, node)
   fix at edit.target if edit != null as edit.text
 }
 in ts_call.type_argument, ts_new.type_argument, ts_type_reference.type_argument, ts_class.type_argument, ts_jsx_opening.type_argument, ts_tagged_template.type_argument rule es-no-unnecessary-type-arguments {
   # Only the last type argument can be redundant (TypeScript ESLint checks no other).
   when last(parent.type_argument.nodes) == node
-  let redundancy type_argument_redundancy(node)
+  let redundancy = type_argument_redundancy(node)
   when redundancy != null
   warn if redundancy == "default" then "This is the default value for this type parameter, so it can be omitted." else "This value can be trivially inferred for this type parameter, so it can be omitted."
-  let edit type_argument_fix(node)
+  let edit = type_argument_fix(node)
   fix at edit if edit != null as ""
 }
 

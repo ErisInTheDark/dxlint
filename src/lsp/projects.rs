@@ -249,8 +249,9 @@ impl Projects {
     }
 
     /// Publishes every config's errors in the files they point at, clearing
-    /// files that no longer have any.
-    pub fn publish_errors(&mut self, out: &Outbox) {
+    /// files that no longer have any. `shared` keeps them for those files'
+    /// own lints, which publish both.
+    pub fn publish_errors(&mut self, out: &Outbox, shared: &super::scan::Shared) {
         let mut by_uri: HashMap<&str, Vec<Value>> = HashMap::new();
         for project in self.by_dir.values() {
             for (u, errors) in &project.errors {
@@ -263,12 +264,13 @@ impl Projects {
                 }
             }
         }
+        *shared.config.lock().expect("lock") = by_uri.iter().map(|(u, diags)| (u.to_string(), diags.clone())).collect();
         for stale in self.error_uris.iter().filter(|u| !by_uri.contains_key(u.as_str())) {
-            out.notify("textDocument/publishDiagnostics", json!({ "uri": stale, "diagnostics": [] }));
+            shared.publish(out, stale, None, json!([]));
         }
         self.error_uris = by_uri.keys().map(|u| u.to_string()).collect();
-        for (u, diags) in by_uri {
-            out.notify("textDocument/publishDiagnostics", json!({ "uri": u, "diagnostics": diags }));
+        for u in by_uri.keys() {
+            shared.publish(out, u, None, json!([]));
         }
     }
 }

@@ -18,8 +18,8 @@ fn ts_value_enum_prior(n) = {
   }
 }
 in ts_enum {
-  let ts_value_enum_plain all(member.nodes, item => item.init == null)
-  let ts_value_enum_literals {
+  let ts_value_enum_plain = all(member.nodes, item => item.init == null)
+  let ts_value_enum_literals = {
     value members: member.nodes
     value states: {
       value { index: 0, literal: null }
@@ -41,11 +41,11 @@ in ts_enum {
   # A uniform (all number or all string) enum type is one value; it spells
   # out its members only where they are enumerated (mapped keys, case arms).
   # A mixed one stays the union of its members.
-  let ts_value_enum_backing if count(member.nodes) == 0 then "number"
+  let ts_value_enum_backing = if count(member.nodes) == 0 then "number"
     else if all(member.nodes, item => item.ts_value_enum_kind == "number") then "number"
     else if all(member.nodes, item => item.ts_value_enum_kind == "string") then "string"
     else null
-  let ts_value_enum_numeric any(member.nodes, item => item.ts_value_enum_kind == "number")
+  let ts_value_enum_numeric = any(member.nodes, item => item.ts_value_enum_kind == "number")
   # A numeric member's value is also an ordinal key of the object, mapping back
   # to its name; string members have no reverse mapping. The reverse map is
   # read at runtime but is no key of the type (`keyof typeof E` is the names).
@@ -60,7 +60,7 @@ in ts_enum {
   unwraps scope statics from it
 }
 in ts_namespace {
-  let ts_value_namespace_enum_members {
+  let ts_value_namespace_enum_members = {
     value name_binding(name.node).declarations
     filter (site) site.parent is ts_enum
     flat_map (site) site.parent.member.nodes
@@ -71,12 +71,12 @@ in ts_namespace {
 }
 in ts_enum_member {
   declares member name keyed ts_value_key(it) in nearest statics hoisted
-  let ts_value_enum_literal if init != null then ts_value_enum_literal(init.node)
+  let ts_value_enum_literal = if init != null then ts_value_enum_literal(init.node)
     else if node_ordinal(node) == 0 then 0
     else if parent.ts_value_enum_plain then node_ordinal(node)
     else get(parent.ts_value_enum_literals, node_ordinal(node))
-  let ts_value_enum_prior ts_value_enum_prior(node)
-  let ts_value_enum_kind when {
+  let ts_value_enum_prior = ts_value_enum_prior(node)
+  let ts_value_enum_kind = when {
     type_of(ts_value_enum_literal) == "num" then "number"
     type_of(ts_value_enum_literal) == "str" then "string"
     init == null then "number"
@@ -99,7 +99,7 @@ in ts_enum_member {
 }
 in ts_qualified_name {
   arguments parent.type_argument
-  let ts_value_qualified_key ts_value_key(right.node)
+  let ts_value_qualified_key = ts_value_key(right.node)
   # `import Alias = ns.E; Alias.Zero`: the alias stands for what it defines.
   defines (scope module, namespace from left.definition).[ts_value_qualified_key] ?? (scope statics from left.definition).[ts_value_qualified_key] ?? (scope module, namespace from left.definition.definition).[ts_value_qualified_key] ?? (scope statics from left.definition.definition).[ts_value_qualified_key]
   unwraps definition

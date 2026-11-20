@@ -1,0 +1,26 @@
+lang t "*.t"
+in .t match word /[a-z]+/
+
+# `let x = ...`, ` / `, `match`, `in` and `edit` mean what they replace.
+in word rule shapes warn "{halves} {kind} {listed} {has_f} {marked}" {
+  let halves = floor(7 / 2) * 2
+  let kind = match text {
+    "if" then "keyword"
+    ("a", "an") then "article"
+    else then "word"
+  }
+  let listed = text in ["if", "an"]
+  let has_f = "f" in text
+  let marked = edit node {
+    at { start: offset, end: offset + 1 } as "X"
+    each i in [2] {
+      at { start: offset + i, end: offset + i } as "_"
+    }
+  }
+}
+
+# The older `let name value` still reads.
+in word rule older warn "{value}" {
+  when text == "cat"
+  let value text
+}

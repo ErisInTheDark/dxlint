@@ -1,7 +1,7 @@
 import .ts
 in ts_throw rule probe {
-  let caught catch_throw
-  let decision {
+  let caught = catch_throw
+  let decision = {
     value parameter: get(caught, "parameter")
     value caught.arguments
     slice 1

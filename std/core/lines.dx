@@ -28,7 +28,7 @@ define {
   }
 
   in core_line match core_trailing_spaces /[ \t\u{00a0}\u{2000}-\u{200b}\u{3000}]+(?=[\r\n\u{2028}\u{2029}]|\z)/
-  in core_trailing_spaces let core_raw_space false
+  in core_trailing_spaces let core_raw_space = false
   in core_trailing_spaces rule shared-no-trailing-spaces warn "Trailing spaces not allowed." {
     option skipBlankLines boolean = false "ignore whitespace-only lines"
     option ignoreComments boolean = false "ignore comment lines"

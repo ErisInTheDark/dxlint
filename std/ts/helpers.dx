@@ -4,7 +4,7 @@
 fn is_identifier(x) = re_test(x, /^[A-Za-z_$][\w$]*$/)
 
 # TypeScript source, where type-only syntax (annotations, modifiers) is legal.
-in ts_program let typescript_source re_test(file, /\.[cm]?tsx?$/)
+in ts_program let typescript_source = re_test(file, /\.[cm]?tsx?$/)
 
 fn unparenthesised_node(n) = if n not ts_parenthesized then n else { value n; walk (current) if current is ts_parenthesized then current.expression.node else null; last }
 fn outer_parenthesised_node(n) = { value n; walk (current) if current.parent is ts_parenthesized then current.parent.node else null; last }
@@ -89,17 +89,17 @@ fn function_description(n) = {
 }
 
 define {
-  in ts_function, ts_arrow, ts_method let function_name function_description(node)
-  in ts_node let enclosing_function_name {
+  in ts_function, ts_arrow, ts_method let function_name = function_description(node)
+  in ts_node let enclosing_function_name = {
     value owner: { value parent.node; walk (current) current.parent.node; find (current) current is (ts_function, ts_arrow, ts_method) }
     value owner.function_name
   }
   in ts_import {
-    let import_named_open {
+    let import_named_open = {
       value overlapping(ts_open_brace, first_token.end, from.offset)
       find (token) token.paired_token.end <= from.offset
     }
-    let import_named_close import_named_open.paired_token
+    let import_named_close = import_named_open.paired_token
   }
-  in ts_property_signature, ts_method_signature, ts_call_signature, ts_index_signature let member_terminal_token if contains([";", ","], token_neighbours.after.text) then token_neighbours.after else last_token
+  in ts_property_signature, ts_method_signature, ts_call_signature, ts_index_signature let member_terminal_token = if contains([";", ","], token_neighbours.after.text) then token_neighbours.after else last_token
 }

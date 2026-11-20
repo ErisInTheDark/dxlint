@@ -2,9 +2,9 @@ import .ts
 
 in ts_call rule reference-equivalence {
   when contains(["same", "loose", "different", "unsupported"], callee.text)
-  let a first(argument.nodes)
-  let b last(argument.nodes)
-  let valid if callee.text == "unsupported"
+  let a = first(argument.nodes)
+  let b = last(argument.nodes)
+  let valid = if callee.text == "unsupported"
     then a.reference_key == null && a.reference_key_strict == null
     else a.reference_key != null && b.reference_key != null
       && (a.reference_key == b.reference_key) == (callee.text != "different")
@@ -14,7 +14,7 @@ in ts_call rule reference-equivalence {
 }
 in ts_call rule restricted-declaration {
   when contains(["restricted", "allowed"], callee.text)
-  let sites {
+  let sites = {
     value first(argument.nodes)
     walk (current) current.children.nodes
     filter (current) current is ts_identifier && current.ts_name_declared

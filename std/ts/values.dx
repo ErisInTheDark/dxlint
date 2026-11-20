@@ -37,7 +37,7 @@ product ts_array items fits truthy, array as { kind: "array" } inherits instance
 in ts_program { fits object, truthy in module }
 in ts_namespace {
   unwraps trait unknown for type
-  let ts_value_namespace_runtime ts_namespace_runtime(node)
+  let ts_value_namespace_runtime = ts_namespace_runtime(node)
   when ts_value_namespace_runtime {
     unwraps scope namespace from it
     fits object, truthy in namespace
@@ -264,7 +264,7 @@ fn ts_value_contextual_literal(n, part) = {
     else then n.expected could (bigint, literal)
   }
 }
-in ts_node let ts_value_preserved_element {
+in ts_node let ts_value_preserved_element = {
   value bare: unparenthesised_node(node)
   value if ts_value_const_context(node) || bare not (ts_null, ts_boolean, ts_number, ts_bigint, ts_string,
     ts_template, ts_unary, ts_identifier, ts_conditional, ts_logical, ts_sequence, ts_satisfies) then node else {
@@ -344,8 +344,8 @@ in ts_boolean {
   identity text == "true"
 }
 in ts_number {
-  let ts_value_number_raw replace(text, "_", "")
-  let ts_value_number js_number(ts_value_number_raw)
+  let ts_value_number_raw = replace(text, "_", "")
+  let ts_value_number = js_number(ts_value_number_raw)
   fits number
   when parent not ts_literal_type { widens (trait number, truthy) | (trait number, falsy) }
   fits falsy when ts_value_number == 0
@@ -369,7 +369,7 @@ in ts_string {
 in ts_template {
   # An element access types its template key as a template literal type:
   # literal holes make it one literal key (`foo[`ba${"zz"}`]` reads `bazz`).
-  let ts_value_template_key if is ts_index.index && count(expression.nodes) > 0 then ts_value_template_text(node) else null
+  let ts_value_template_key = if is ts_index.index && count(expression.nodes) > 0 then ts_value_template_text(node) else null
   when !(is ts_tagged_template.quasi) {
     fits string
     widens (trait string, truthy) | (trait string, falsy)
@@ -389,7 +389,7 @@ in ts_regex { unwraps instance "RegExp" }
 in ts_identifier { when parent is ts_class && node == parent.extends.node { arguments parent.type_argument } }
 in ts_identifier {
   # One answer for which recipe applies: an identifier's value asks once.
-  let ts_value_name_route when {
+  let ts_value_name_route = when {
     text == "undefined" && scope_declaration == null && contains(name_role_classes(node, "reference"), "value") then "undefined"
     ts_value_missing_name(node, "value") then "unresolved"
     ts_value_pattern_name != null then "pattern"
@@ -398,14 +398,14 @@ in ts_identifier {
   }
   # A name a destructuring pattern binds takes the value that pattern gives
   # it, not the declarator's whole value.
-  let ts_value_pattern_name if declaration != null
+  let ts_value_pattern_name = if declaration != null
     && (declaration.parent is (ts_array_pattern, ts_pattern_property, ts_assignment_pattern)
       || declaration.parent is ts_rest
         && declaration.parent.parent is (ts_array_pattern, ts_object_pattern))
     then declaration else null
-  let ts_value_pattern_slot if ts_value_pattern_name != null && ts_value_pattern_name.parent is ts_array_pattern
+  let ts_value_pattern_slot = if ts_value_pattern_name != null && ts_value_pattern_name.parent is ts_array_pattern
     then index_of(ts_value_pattern_name.parent.element.nodes, ts_value_pattern_name) else 0
-  let ts_value_pattern_any ts_value_pattern_name != null && ts_value_pattern_name.parent is ts_array_pattern
+  let ts_value_pattern_any = ts_value_pattern_name != null && ts_value_pattern_name.parent is ts_array_pattern
     && ts_value_has_trait(ts_value_pattern_name.parent.node, "any") == true
   when ts_value_name_route == "undefined" {
     fits undefined, nullable, falsy, nonthenable
@@ -431,22 +431,22 @@ in ts_variable_declaration {
   when count(declaration.nodes) != 1 { unwraps unknown }
 }
 in ts_for_of {
-  let ts_value_iteration_arguments []
-  let ts_value_iteration_string right always string
+  let ts_value_iteration_arguments = []
+  let ts_value_iteration_string = right always string
   when modifier == null && !ts_value_iteration_string {
     calls right.[(from instance "Symbol" in value at "iterator")] with ts_value_iteration_arguments
     unwraps result
   }
 }
 in ts_declarator {
-  let ts_value_iteration_arguments []
-  let ts_value_iteration_binding name is ts_identifier && parent is ts_for_of.left && parent.parent.modifier == null
-  let ts_value_iteration_pattern name is (ts_array_pattern, ts_object_pattern) && parent is ts_for_of.left && parent.parent.modifier == null
-  let ts_value_unique_symbol ts_value_unique_symbol_binding(node)
-  let ts_value_evolving_array name is ts_identifier && type == null && init is ts_array && count(init.element.nodes) == 0
+  let ts_value_iteration_arguments = []
+  let ts_value_iteration_binding = name is ts_identifier && parent is ts_for_of.left && parent.parent.modifier == null
+  let ts_value_iteration_pattern = name is (ts_array_pattern, ts_object_pattern) && parent is ts_for_of.left && parent.parent.modifier == null
+  let ts_value_unique_symbol = ts_value_unique_symbol_binding(node)
+  let ts_value_evolving_array = name is ts_identifier && type == null && init is ts_array && count(init.element.nodes) == 0
   # Read before any member use, an evolving `[]` is `any[]`; later pushes
   # evolve it, which no recipe follows yet.
-  let ts_value_evolving_any ts_value_evolving_array && !any(name.references, reference => reference is (ts_member.object, ts_index.object))
+  let ts_value_evolving_any = ts_value_evolving_array && !any(name.references, reference => reference is (ts_member.object, ts_index.object))
   when ts_value_evolving_any {
     unwraps product ts_array of init using trait any repeated values ts_value_array_element
     widens product ts_array of init using trait any repeated values ts_value_array_element
@@ -486,7 +486,7 @@ in ts_declarator {
   }
   when !(name is (ts_identifier, ts_array_pattern, ts_object_pattern)) { unwraps unknown }
 }
-in ts_rest let ts_value_implicit_any false
+in ts_rest let ts_value_implicit_any = false
 # No annotation, default or contextual type: TS's implicit `any`. Whether a
 # function expression has a contextual type is read from where it stands:
 # asking for its expected value would re-enter call selection.
@@ -496,19 +496,19 @@ fn ts_value_uncontextual(f) = {
   value at.parent is (ts_expression_statement, ts_program, ts_block, ts_export)
     || at is ts_declarator.init && at.parent.type == null
 }
-in ts_parameter let ts_value_implicit_any type == null && init == null && name is ts_identifier && (
+in ts_parameter let ts_value_implicit_any = type == null && init == null && name is ts_identifier && (
   parent is (ts_method_signature, ts_function_type, ts_call_signature)
   || parent is ts_method && parent.parent not ts_object
   || parent is (ts_arrow, ts_function, ts_method) && (count(parent.type_parameter.nodes) > 0 || ts_value_uncontextual(parent.node)))
 in ts_parameter, ts_rest {
-  let ts_value_pattern_rest node is ts_rest && parent is (ts_array_pattern, ts_object_pattern)
+  let ts_value_pattern_rest = node is ts_rest && parent is (ts_array_pattern, ts_object_pattern)
   when !ts_value_pattern_rest { pack ts_tuple }
   # An unannotated parameter of a function expression or object-literal
   # method takes its function's contextual parameter (`expected`; class
   # methods get none), else its default's widened value.
   # Destructured parameters stay out for now: in chained calls their
   # contextual type re-enters call selection after every budget cut.
-  let ts_value_contextual_parameter (parent is (ts_arrow, ts_function) || parent is ts_method && parent.parent is ts_object)
+  let ts_value_contextual_parameter = (parent is (ts_arrow, ts_function) || parent is ts_method && parent.parent is ts_object)
     && (name is ts_identifier || name is ts_rest) && count(parent.type_parameter.nodes) == 0
   when parent not ts_tuple_type && ts_value_implicit_any { fits any open }
   when parent not ts_tuple_type && ts_value_contextual_parameter && !ts_value_pattern_rest && !ts_value_implicit_any {
@@ -521,7 +521,7 @@ in ts_parameter, ts_rest {
   }
 }
 in ts_rest {
-  let ts_value_rest_array parent is ts_array_pattern && ts_value_array_rest(parent.node)
+  let ts_value_rest_array = parent is ts_array_pattern && ts_value_array_rest(parent.node)
   when parent is ts_tuple_type { unwraps type }
   when parent is ts_array_pattern {
     when ts_value_has_trait(parent.node, "any") == true { unwraps parent }
@@ -530,22 +530,22 @@ in ts_rest {
   }
   when parent is ts_object_pattern { unwraps unknown }
 }
-in ts_tuple_member, ts_rest { let ts_value_tuple_optional optional != null }
-in ts_rest, ts_spread { let ts_value_tuple_repeated true }
-in ts_node let ts_value_array_element node not ts_spread
+in ts_tuple_member, ts_rest { let ts_value_tuple_optional = optional != null }
+in ts_rest, ts_spread { let ts_value_tuple_repeated = true }
+in ts_node let ts_value_array_element = node not ts_spread
 # Destructuring: a pattern stands for the value it destructures, a property or
 # element for the member it takes, so each bound name gets its own value.
 in ts_array_pattern, ts_object_pattern {
-  let ts_value_pattern_slot if parent is ts_array_pattern then index_of(parent.element.nodes, node) else 0
-  let ts_value_pattern_any parent is ts_array_pattern && ts_value_has_trait(parent.node, "any") == true
+  let ts_value_pattern_slot = if parent is ts_array_pattern then index_of(parent.element.nodes, node) else 0
+  let ts_value_pattern_any = parent is ts_array_pattern && ts_value_has_trait(parent.node, "any") == true
   when parent is (ts_declarator, ts_parameter) { unwraps type ?? parent }
   when ts_value_pattern_any { unwraps parent }
   when parent is ts_array_pattern && !ts_value_pattern_any { unwraps parent.[ts_value_pattern_slot] }
   when parent is (ts_pattern_property, ts_assignment_pattern, ts_rest) { unwraps parent }
 }
 in ts_pattern_property {
-  let ts_value_property_key ts_value_key(key.node)
-  let ts_value_property_optional value_member_optional(parent.node, ts_value_property_key) == true
+  let ts_value_property_key = ts_value_key(key.node)
+  let ts_value_property_optional = value_member_optional(parent.node, ts_value_property_key) == true
   when ts_value_has_trait(parent.node, "any") == true { unwraps parent }
   when value is ts_assignment_pattern { unwraps value }
   when !(value is ts_assignment_pattern) && ts_value_has_trait(parent.node, "any") != true {
@@ -554,11 +554,11 @@ in ts_pattern_property {
   }
 }
 in ts_assignment_pattern {
-  let ts_value_assignment_slot if parent is ts_array_pattern then index_of(parent.element.nodes, node) else 0
-  let ts_value_assignment_key if parent is ts_pattern_property then ts_value_key(parent.key.node) else null
-  let ts_value_assignment_source if parent is ts_array_pattern then parent.node
+  let ts_value_assignment_slot = if parent is ts_array_pattern then index_of(parent.element.nodes, node) else 0
+  let ts_value_assignment_key = if parent is ts_pattern_property then ts_value_key(parent.key.node) else null
+  let ts_value_assignment_source = if parent is ts_array_pattern then parent.node
     else if parent is ts_pattern_property then parent.parent.node else null
-  let ts_value_assignment_any ts_value_assignment_source != null && ts_value_has_trait(ts_value_assignment_source, "any") == true
+  let ts_value_assignment_any = ts_value_assignment_source != null && ts_value_has_trait(ts_value_assignment_source, "any") == true
   when ts_value_assignment_any { unwraps ts_value_assignment_source }
   when parent is ts_array_pattern && !ts_value_assignment_any { unwraps (parent.[ts_value_assignment_slot]) \ undefined | right.widened }
   when parent is ts_pattern_property && !ts_value_assignment_any { unwraps (parent.parent.[ts_value_assignment_key]) \ undefined | right.widened }
@@ -576,16 +576,16 @@ in ts_import_equals { when value.node is ts_call { unwraps unknown } }
 # `import Box = ns.Box; Box<number>`: the reference's arguments pass through the alias.
 in ts_import_equals { when value.node not ts_call { arguments through.type_argument } }
 in ts_super {
-  let ts_value_super_context ts_value_this_context(node)
-  let ts_value_super_base ts_value_super_context.container.extends.node
+  let ts_value_super_context = ts_value_this_context(node)
+  let ts_value_super_base = ts_value_super_context.container.extends.node
   when ts_value_super_context.static || node is ts_call.callee { unwraps ts_value_super_base }
   when !ts_value_super_context.static && node not ts_call.callee { unwraps ts_value_super_base.["prototype"] }
 }
 in ts_this {
-  let ts_value_this ts_value_this_context(node)
-  let ts_value_this_explicit ts_value_this.explicit
-  let ts_value_this_owner ts_value_this.owner
-  let ts_value_this_container ts_value_this.container
+  let ts_value_this = ts_value_this_context(node)
+  let ts_value_this_explicit = ts_value_this.explicit
+  let ts_value_this_owner = ts_value_this.owner
+  let ts_value_this_container = ts_value_this.container
   when ts_value_this.owner is ts_function && ts_value_this.container not ts_object {
     fits any open
     unwraps ts_value_this_explicit ?? ts_value_this_owner.expected.receiver ?? self
@@ -628,7 +628,7 @@ in ts_assignment {
   when operator == "??=" { unwraps (left \ nullable) | right }
 }
 in ts_binary, ts_assignment {
-  let ts_value_numeric_kind if contains([">>>", ">>>="], operator) then "number"
+  let ts_value_numeric_kind = if contains([">>>", ">>>="], operator) then "number"
     else if left always number || right always number then "number"
     else if left always bigint && right always bigint then "bigint"
     else if (left could bigint) != false && (right could bigint) != false then "both"
@@ -662,7 +662,7 @@ in ts_binary, ts_assignment {
 }
 in ts_conditional { unwraps consequent | alternate }
 in ts_logical {
-  let ts_value_logical_choice ts_value_logical_choice(node)
+  let ts_value_logical_choice = ts_value_logical_choice(node)
   when ts_value_logical_choice != null { unwraps ts_value_logical_choice }
   when ts_value_logical_choice == null {
     when operator == "&&" { unwraps (left \ truthy) | right }
@@ -671,13 +671,13 @@ in ts_logical {
   }
 }
 in ts_sequence {
-  let ts_value_last_expression last(expression.nodes)
+  let ts_value_last_expression = last(expression.nodes)
   unwraps ts_value_last_expression
 }
 
 in ts_new, ts_tagged_template { unwraps it.result }
 in ts_call {
-  let ts_value_call_nullish in_optional_chain == true && callee could nullable
+  let ts_value_call_nullish = in_optional_chain == true && callee could nullable
   when callee always any { unwraps callee }
   when !(callee always any) {
     when ts_value_call_nullish { unwraps it.result | trait undefined, nullable, falsy, nonthenable }
@@ -688,7 +688,7 @@ in ts_call, ts_new { arguments type_argument }
 in ts_await {
   # The library's own `Promise<T>` awaits to `Awaited<T>` without relating
   # it structurally to `{ then(onfulfilled: infer F) }`.
-  let ts_value_await_promise ts_value_lib_promise(argument.node)
+  let ts_value_await_promise = ts_value_lib_promise(argument.node)
   when argument always any { unwraps argument }
   when !(argument always any) && ts_value_await_promise { unwraps instance "Awaited" of (argument 0 of argument) }
   when !(argument always any) && !ts_value_await_promise { unwraps instance "Awaited" of argument }
@@ -748,8 +748,8 @@ in ts_binary {
 
 in ts_hole { unwraps trait undefined, nullable, falsy, nonthenable }
 in ts_array {
-  let ts_value_tuple_readonly ts_value_const_context(node)
-  let ts_value_is_tuple ts_value_tuple_context(node)
+  let ts_value_tuple_readonly = ts_value_const_context(node)
+  let ts_value_is_tuple = ts_value_tuple_context(node)
   when !ts_value_is_tuple {
     unwraps product ts_array of element using (ts_value_preserved_element ?? it.widened) repeated values ts_value_array_element repeated ts_value_tuple_repeated
   }
@@ -766,20 +766,20 @@ in ts_interface, ts_type_literal { unwraps scope members from it }
 in ts_type_literal { fits object_literal in members }
 in ts_interface, ts_type_literal { fits shaped in members when count(member.nodes) > 0 }
 in ts_object {
-  let ts_value_any_spreads filter(property.nodes, item => item is ts_spread && item.argument always any)
+  let ts_value_any_spreads = filter(property.nodes, item => item is ts_spread && item.argument always any)
   when len(ts_value_any_spreads) > 0 { unwraps ...ts_value_any_spreads.argument }
   when len(ts_value_any_spreads) == 0 { unwraps scope members from it }
   # Spread members under the own ones; of two spreads, the later wins.
-  let ts_value_spread_sources reverse(filter(property.nodes, item => item is ts_spread))
-  let ts_value_last_spread first(ts_value_spread_sources)
-  let ts_value_earlier_spreads slice(ts_value_spread_sources, 1)
+  let ts_value_spread_sources = reverse(filter(property.nodes, item => item is ts_spread))
+  let ts_value_last_spread = first(ts_value_spread_sources)
+  let ts_value_earlier_spreads = slice(ts_value_spread_sources, 1)
   when ts_value_last_spread != null { members members inherits ts_value_last_spread.argument }
   when len(ts_value_earlier_spreads) > 0 { members members inherits &...ts_value_earlier_spreads.argument }
 }
 in ts_object { fits object, truthy in members }
 # `{ [Symbol.dispose]() {} }`: a computed key is keyed by its value (a real symbol).
 in ts_object {
-  let ts_value_object_computed filter(property.nodes, item => item is (ts_property, ts_method)
+  let ts_value_object_computed = filter(property.nodes, item => item is (ts_property, ts_method)
     && item.key is ts_computed_key && ts_value_key(item.key.node) == null)
   indexed keyed ts_value_object_computed by key.expression using it in members
 }
@@ -793,36 +793,36 @@ in ts_interface, ts_type_literal {
   when ts_value_closed_type_members(member.nodes) { members members closed }
 }
 in ts_interface, ts_type_literal, ts_class {
-  let ts_value_computed_members filter(member.nodes, item => item.key is ts_computed_key && ts_value_key(item.key.node) == null
+  let ts_value_computed_members = filter(member.nodes, item => item.key is ts_computed_key && ts_value_key(item.key.node) == null
     && !ts_value_static(item.modifier.nodes))
-  let ts_value_index_signatures filter(member.nodes, item => item is ts_index_signature)
-  let ts_value_text_indexers filter(ts_value_index_signatures, item => item.parameter.type always string)
-  let ts_value_ordinal_indexers filter(ts_value_index_signatures, item => item.parameter.type always number)
-  let ts_value_symbol_indexers filter(ts_value_index_signatures, item => item.parameter.type always symbol)
+  let ts_value_index_signatures = filter(member.nodes, item => item is ts_index_signature)
+  let ts_value_text_indexers = filter(ts_value_index_signatures, item => item.parameter.type always string)
+  let ts_value_ordinal_indexers = filter(ts_value_index_signatures, item => item.parameter.type always number)
+  let ts_value_symbol_indexers = filter(ts_value_index_signatures, item => item.parameter.type always symbol)
   indexed keyed ts_value_computed_members by key.expression using it in members
   indexed text ts_value_text_indexers using it.type in members
   indexed ordinal ts_value_ordinal_indexers using it.type in members
   indexed symbol ts_value_symbol_indexers using it.type in members
 }
 in ts_class {
-  let ts_value_computed_statics filter(member.nodes, item => item.key is ts_computed_key && ts_value_key(item.key.node) == null
+  let ts_value_computed_statics = filter(member.nodes, item => item.key is ts_computed_key && ts_value_key(item.key.node) == null
     && ts_value_static(item.modifier.nodes))
   indexed keyed ts_value_computed_statics by key.expression using it in statics
 }
 in ts_object {
-  let ts_value_computed_properties filter(property.nodes, item => item.key is ts_computed_key && ts_value_key(item.key.node) == null)
+  let ts_value_computed_properties = filter(property.nodes, item => item.key is ts_computed_key && ts_value_key(item.key.node) == null)
   indexed keyed ts_value_computed_properties by key.expression using it in members
 }
 in ts_object {
-  let ts_value_then_member find(property.nodes, member => ts_value_key(member.key.node) == "then")
-  let ts_value_closed_object_members all(property.nodes, member => member not ts_spread
+  let ts_value_then_member = find(property.nodes, member => ts_value_key(member.key.node) == "then")
+  let ts_value_closed_object_members = all(property.nodes, member => member not ts_spread
     && ts_value_key(member.key.node) != null)
   when ts_value_closed_object_members { members members closed }
-  let ts_value_then_shape ts_value_then_contract(ts_value_then_member)
+  let ts_value_then_shape = ts_value_then_contract(ts_value_then_member)
   fits thenable in members when ts_value_then_shape.thenable
 }
 in ts_interface, ts_type_literal, ts_class {
-  let ts_value_then_shape {
+  let ts_value_then_shape = {
     value if node is ts_type_literal && all(member.nodes, member => member.key is ts_identifier
       && !contains(member.key.text, "\\") && member.key.text != "then")
       then { known: true, thenable: false }
@@ -853,10 +853,10 @@ in ts_method_signature {
 fn ts_value_optional_member(n, key) = value_member_optional(n.object.node, key) == true
 in ts_member {
   refers object.[ts_value_member_key]
-  let ts_value_member_key ts_value_key(property.node)
+  let ts_value_member_key = ts_value_key(property.node)
   # `always any` stays open for a type parameter; one whose parts are
   # certainly not `any` (its constraint's) reads its members.
-  let ts_value_member_route when {
+  let ts_value_member_route = when {
     ts_value_has_trait(object.node, "any") != false && object always any then "any"
     in_optional_chain == true && object could nullable || ts_value_optional_member(node, ts_value_member_key) then "nullish"
     else then "plain"
@@ -876,11 +876,11 @@ fn ts_value_unchecked_index(n) = {
 }
 in ts_index {
   refers object.[index]
-  let ts_value_index_nullish in_optional_chain == true && object could nullable
+  let ts_value_index_nullish = in_optional_chain == true && object could nullable
     || ts_value_optional_member(node, index.node)
     || (if ts_compiler_option(node, "noUncheckedIndexedAccess") == true then ts_value_unchecked_index(node) else false)
   # As for `ts_member`: a type parameter whose parts are certainly not `any` reads its indexes.
-  let ts_value_index_dynamic ts_value_has_trait(object.node, "any") != false && object always any
+  let ts_value_index_dynamic = ts_value_has_trait(object.node, "any") != false && object always any
   when ts_value_index_dynamic { unwraps object }
   when !ts_value_index_dynamic {
     when !ts_value_index_nullish { unwraps (object \ nullable, undefined).[index] }
@@ -921,8 +921,11 @@ in ts_class {
   }
   # An interface of the same name merges into the instance (`implements`
   # adds nothing).
-  let ts_value_merged_interfaces if name == null then [] else
-    map(filter(name_binding(name.node).declarations ?? [], item => item.parent is ts_interface), item => item.parent)
+  let ts_value_merged_interfaces = if name == null then [] else {
+    value name_binding(name.node).declarations ?? []
+    filter (item) item.parent is ts_interface
+    map (item) item.parent
+  }
   when count(ts_value_merged_interfaces) > 0 { members members inherits &...ts_value_merged_interfaces }
 }
 in ts_method, ts_class_property {
@@ -946,14 +949,14 @@ in ts_method, ts_method_signature, ts_property_signature, ts_class_property, ts_
   flag private_access when any([] modifier, modifier => modifier == "private")
   flag protected_access when any([] modifier, modifier => modifier == "protected")
 }
-in ts_method, ts_method_signature { let ts_value_receiver_function node }
-in ts_property { let ts_value_receiver_function value.node }
-in ts_class_property { let ts_value_receiver_function init.node }
+in ts_method, ts_method_signature { let ts_value_receiver_function = node }
+in ts_property { let ts_value_receiver_function = value.node }
+in ts_class_property { let ts_value_receiver_function = init.node }
 in ts_property, ts_class_property {
   flag function_initializer when ts_value_receiver_function is ts_function
 }
 in ts_method, ts_method_signature, ts_property, ts_class_property {
-  let ts_value_written_receiver if ts_value_receiver_function is (ts_method, ts_method_signature, ts_function)
+  let ts_value_written_receiver = if ts_value_receiver_function is (ts_method, ts_method_signature, ts_function)
     then find(ts_value_receiver_function.parameter.nodes, parameter => parameter.name is ts_this || parameter.name == "this")
     else null
   flag explicit_receiver when ts_value_written_receiver != null
@@ -985,22 +988,28 @@ in ts_class, ts_interface {
   }
 }
 fn ts_value_name_needs_arguments(n) = {
-  value local: map(filter(name_binding(n).declarations ?? [], item => item.parent is (ts_class, ts_interface, ts_type_alias)),
-    item => map(item.parent.type_parameter.nodes, parameter => parameter.default != null))
+  value local: {
+    value name_binding(n).declarations ?? []
+    filter (item) item.parent is (ts_class, ts_interface, ts_type_alias)
+    map (item) map(item.parent.type_parameter.nodes, parameter => parameter.default != null)
+  }
   # A plain local declaration settles it: merged declarations share parameters.
   value if count(local) > 0 && all(local, parameters => count(parameters) == 0) then false else {
-    value remote: map(filter(value_sources(n).sites ?? [], site => contains(["ts_class", "ts_interface", "ts_type_alias"], site.kind)),
-      site => map(site_field(n, site, "type_parameter") ?? [], parameter => count(site_field(n, parameter, "default") ?? []) > 0))
+    value remote: {
+      value value_sources(n).sites ?? []
+      filter (site) site.kind in ["ts_class", "ts_interface", "ts_type_alias"]
+      map (site) map(site_field(n, site, "type_parameter") ?? [], parameter => count(site_field(n, parameter, "default") ?? []) > 0)
+    }
     value declarations: flat_map([local, remote], group => group)
     value any(declarations, parameters => any(parameters, (parameter, index) =>
       all(declarations, other => !any(other, (defaulted, at) => at == index && defaulted))))
   }
 }
-in ts_identifier let ts_value_needs_arguments ts_value_name_needs_arguments(node)
+in ts_identifier let ts_value_needs_arguments = ts_value_name_needs_arguments(node)
 in ts_type_reference {
   # `Promise` without its required arguments is an error type, read as any.
   # Merged declarations share their parameters: one declaring a default is enough.
-  let ts_value_reference_error name is ts_identifier && (ts_value_missing_name(name.node, "type")
+  let ts_value_reference_error = name is ts_identifier && (ts_value_missing_name(name.node, "type")
     || count(type_argument.nodes) == 0 && {
       # Asked of the name's declaration in this file: every use agrees.
       value bound: name.node.scope_declaration
@@ -1044,8 +1053,8 @@ in ts_type_parameter {
 }
 in ts_union { unwraps ...type }
 in ts_intersection {
-  let ts_value_intersection ts_value_intersection_parts(type.nodes)
-  let ts_value_dynamic_intersection any(ts_value_intersection, item => ts_value_dynamic_part(item))
+  let ts_value_intersection = ts_value_intersection_parts(type.nodes)
+  let ts_value_dynamic_intersection = any(ts_value_intersection, item => ts_value_dynamic_part(item))
   when ts_value_dynamic_intersection { unwraps &...ts_value_intersection }
   when !ts_value_dynamic_intersection {
     fits intersection
@@ -1071,11 +1080,11 @@ in ts_literal_type {
 }
 in ts_parenthesized_type { unwraps type }
 in ts_array_type {
-  let ts_value_array_readonly parent is ts_type_operator && parent.operator == "readonly"
+  let ts_value_array_readonly = parent is ts_type_operator && parent.operator == "readonly"
   unwraps product ts_array of type repeated values ts_value_array_element readonly ts_value_array_readonly
 }
 in ts_tuple_type {
-  let ts_value_tuple_readonly parent is ts_type_operator && parent.operator == "readonly"
+  let ts_value_tuple_readonly = parent is ts_type_operator && parent.operator == "readonly"
   unwraps product ts_tuple of element optional ts_value_tuple_optional repeated ts_value_tuple_repeated readonly ts_value_tuple_readonly
 }
 in ts_tuple_member {
@@ -1085,19 +1094,19 @@ in ts_tuple_member {
 in ts_indexed_access { unwraps object.[index] }
 fn ts_value_conditional_owner(n) = find(walk(n, item => item.parent.node), item => item is ts_conditional_type)
 in ts_conditional_type {
-  let ts_value_conditional_infers {
+  let ts_value_conditional_infers = {
     value descendants(ts_infer)
     filter (item) item.offset >= extends.offset && item.end_offset <= extends.end_offset
       && ts_value_conditional_owner(item) == node
     map (item) item.type_parameter.node
   }
   generics ts_value_conditional_infers
-  let ts_value_conditional_formal {
+  let ts_value_conditional_formal = {
     value bare: ts_value_bare_type(check.node)
     value if bare is ts_type_reference && count(bare.type_argument.nodes) == 0 && bare.name is ts_identifier
       then find(map(name_binding(bare.name.node).declarations, declaration => declaration.parent.node), item => item is ts_type_parameter) else null
   }
-  let ts_value_conditional_dynamic ts_value_has_trait(check.node, "any") == true || check always any
+  let ts_value_conditional_dynamic = ts_value_has_trait(check.node, "any") == true || check always any
   when ts_value_conditional_formal != null {
     when ts_value_conditional_dynamic { unwraps select check against extends then consequent else alternate distribute ts_value_conditional_formal dynamic both }
     when !ts_value_conditional_dynamic { unwraps select check against extends then consequent else alternate distribute ts_value_conditional_formal }
@@ -1129,7 +1138,7 @@ in ts_mapped_type {
   fits structural in members
   fits shaped in members
   generics type_parameter
-  let ts_value_mapped_modifiers {
+  let ts_value_mapped_modifiers = {
     value constraint: ts_value_bare_type(type_parameter.constraint.node)
     value formal: if constraint is ts_type_reference && constraint.name is ts_identifier
       && count(constraint.type_argument.nodes) == 0
@@ -1138,7 +1147,7 @@ in ts_mapped_type {
     value if keys is ts_type_operator && keys.operator == "keyof" && keys.type.text != "any"
       then keys.type.node else null
   }
-  let ts_value_mapped_member if ts_value_mapped_modifiers != null
+  let ts_value_mapped_member = if ts_value_mapped_modifiers != null
     then value_lookup(ts_value_mapped_modifiers, type_parameter.node) else null
   optional when if optional != null then optional != "-?"
     else if ts_value_mapped_modifiers == null then false
@@ -1155,9 +1164,9 @@ in ts_mapped_type {
   when optional == null || optional == "-?" {
     indexed keys type_parameter.constraint bind type_parameter using type in members
   }
-  let ts_value_mapped_constraint ts_value_bare_type(type_parameter.constraint.node)
-  let ts_value_mapped_template ts_value_bare_type(type.node)
-  let ts_value_mapped_source if name == null && ts_value_mapped_constraint is ts_type_operator
+  let ts_value_mapped_constraint = ts_value_bare_type(type_parameter.constraint.node)
+  let ts_value_mapped_template = ts_value_bare_type(type.node)
+  let ts_value_mapped_source = if name == null && ts_value_mapped_constraint is ts_type_operator
     && ts_value_mapped_constraint.operator == "keyof" && ts_value_mapped_template is ts_indexed_access then {
     value source: ts_value_bare_type(ts_value_mapped_constraint.type.node)
     value object: ts_value_bare_type(ts_value_mapped_template.object.node)
@@ -1168,8 +1177,8 @@ in ts_mapped_type {
       && any(name_binding(key.name.node).declarations, declaration => declaration.parent.node == type_parameter.node)
       then source else null
   } else null
-  let ts_value_mapped_optional if optional == null then "keep" else if optional == "-?" then "remove" else "add"
-  let ts_value_mapped_readonly if modifier == null then "keep" else if modifier == "-readonly" then "remove" else "add"
+  let ts_value_mapped_optional = if optional == null then "keep" else if optional == "-?" then "remove" else "add"
+  let ts_value_mapped_readonly = if modifier == null then "keep" else if modifier == "-readonly" then "remove" else "add"
   when ts_value_mapped_source != null && ts_value_mapped_optional == "keep" {
     when ts_value_mapped_readonly == "keep" { unwraps ts_value_mapped_source }
     when ts_value_mapped_readonly == "add" { unwraps modified ts_value_mapped_source readonly add flag readonly add }
@@ -1212,7 +1221,7 @@ fn ts_value_template_text(n) = {
   value pieces: map(n.quasi.nodes, quasi => ts_value_template_piece(quasi))
   value holes: map(n.expression.nodes, hole => ts_value_template_hole(hole))
   value if any(holes, hole => hole == null) then null
-    else first(pieces) join(map(zip(holes, slice(pieces, 1)), pair => first(pair) get(pair, 1)), "")
+    else first(pieces) { value zip(holes, slice(pieces, 1)); map (pair) first(pair) get(pair, 1); join "" }
 }
 fn ts_value_intrinsic_literal(n) = {
   value arms: value_parts(n)
@@ -1222,13 +1231,13 @@ fn ts_value_intrinsic_literal(n) = {
     then part.identity.value else null
 }
 in ts_type_keyword {
-  let ts_value_never []
-  let ts_value_string_intrinsic text == "intrinsic" && parent is ts_type_alias
+  let ts_value_never = []
+  let ts_value_string_intrinsic = text == "intrinsic" && parent is ts_type_alias
     && count(parent.type_parameter) == 1
     && contains(["Uppercase", "Lowercase", "Capitalize", "Uncapitalize"], parent.name.text)
-  let ts_value_intrinsic_formal first(parent.type_parameter.nodes)
-  let ts_value_intrinsic_source ts_value_intrinsic_literal(ts_value_intrinsic_formal)
-  let ts_value_intrinsic_result if type_of(ts_value_intrinsic_source) == "str"
+  let ts_value_intrinsic_formal = first(parent.type_parameter.nodes)
+  let ts_value_intrinsic_source = ts_value_intrinsic_literal(ts_value_intrinsic_formal)
+  let ts_value_intrinsic_result = if type_of(ts_value_intrinsic_source) == "str"
     then ts_value_intrinsic_text(parent.name.text, ts_value_intrinsic_source) else null
   when ts_value_string_intrinsic {
     when ts_value_intrinsic_formal always any || ts_value_intrinsic_formal always error {

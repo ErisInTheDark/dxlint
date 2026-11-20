@@ -93,9 +93,9 @@ in ts_member, ts_qualified_name rule es-no-unnecessary-qualifier {
     walk (item) qualifier_outer(item)
     any (item) qualifier_unnecessary(item)
   }
-  let qualifier_node qualifier_receiver(node)
-  let qualifier_key qualifier_key(node)
-  let qualifier_comments {
+  let qualifier_node = qualifier_receiver(node)
+  let qualifier_key = qualifier_key(node)
+  let qualifier_comments = {
     value descendants(ts_comment)
     filter (comment) comment.offset >= qualifier_node.offset && comment.end_offset <= qualifier_key.offset
     map (comment) comment.text (if starts_with(comment.text, "//") then "\n" else " ")

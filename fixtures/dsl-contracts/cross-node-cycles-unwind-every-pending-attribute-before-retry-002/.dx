@@ -1,9 +1,9 @@
 import .ts
 
-            in ts_binary let cycle left.cycle
-            in ts_identifier let cycle parent.cycle
-            in ts_binary let broken left.broken
-            in ts_identifier let broken byte_slice(text, [])
+            in ts_binary let cycle = left.cycle
+            in ts_identifier let cycle = parent.cycle
+            in ts_binary let broken = left.broken
+            in ts_identifier let broken = byte_slice(text, [])
             in ts_binary rule first info "{broken}"
             in ts_binary rule retry info "{broken}"
             in ts_binary rule cyclic info "{cycle}"

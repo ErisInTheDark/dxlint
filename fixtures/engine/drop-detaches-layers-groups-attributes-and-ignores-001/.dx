@@ -13,7 +13,7 @@ in .t, paren {
         group words word, num
         in .t, paren match word /[a-z]+/
         in .t match num /[0-9]+/
-        in word, num let shown text "!"
+        in word, num let shown = text "!"
         in words rule w warn "{shown}"
         drop in paren match word
         drop group words num

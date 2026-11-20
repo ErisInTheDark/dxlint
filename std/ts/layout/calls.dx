@@ -12,27 +12,27 @@ in ts_open_paren rule es-space-before-function-paren {
   option asyncArrow "always" | "never" | "ignore" | null = null "async arrow policy"
   option catch "always" | "never" | "ignore" | null = null "catch policy"
   when parent is (ts_function, ts_method, ts_arrow, ts_try) && previous_token != null
-  let function_named parent is ts_method || parent.name != null
+  let function_named = parent is ts_method || parent.name != null
   when !(parent is ts_function && !function_named && contains(parent.modifier, "*"))
   when parent not ts_arrow || token_neighbours.before.text == "async"
   when parent not ts_try || parent.parameter != null
-  let paren_mode if parent is ts_try then catch.nonempty ?? style else if parent is ts_arrow then asyncArrow.nonempty ?? style else if function_named then named.nonempty ?? style else anonymous.nonempty ?? style
+  let paren_mode = if parent is ts_try then catch.nonempty ?? style else if parent is ts_arrow then asyncArrow.nonempty ?? style else if function_named then named.nonempty ?? style else anonymous.nonempty ?? style
   when paren_mode != "ignore" && !(paren_mode == "always" && !function_named && parent.type_parameter != null)
   when space_before.spaced != (paren_mode == "always")
   report at if space_before.spaced then { start: space_before.start, end: offset } else { start: offset, end: offset + 1 }
   warn if space_before.spaced then "Unexpected space before function parentheses." else "Missing space before function parentheses."
-  let paren_gap { start: token_neighbours.before.end, end: offset }
-  let paren_comments { value overlapping(ts_comment, paren_gap.start, paren_gap.end); filter (comment) paren_gap.start <= comment.offset && comment.end_offset <= paren_gap.end }
-  let paren_fixed format_gap_text(paren_gap, paren_mode == "always", paren_comments)
-  let original { offset: paren_gap.start, end_offset: paren_gap.end, text: byte_slice(source, paren_gap.start, paren_gap.end) }
+  let paren_gap = { start: token_neighbours.before.end, end: offset }
+  let paren_comments = { value overlapping(ts_comment, paren_gap.start, paren_gap.end); filter (comment) paren_gap.start <= comment.offset && comment.end_offset <= paren_gap.end }
+  let paren_fixed = format_gap_text(paren_gap, paren_mode == "always", paren_comments)
+  let original = { offset: paren_gap.start, end_offset: paren_gap.end, text: byte_slice(source, paren_gap.start, paren_gap.end) }
   fix at paren_gap if !any(paren_comments, comment => starts_with(comment.text, "//")) && expression_fix_retains_comments(original, paren_fixed) as paren_fixed
 }
 
 
-in ts_call, ts_new let layout_invocation_end { value type_argument.end_offset; last; nonempty } ?? callee.end_offset
-in ts_import_call let layout_invocation_end offset + 6
-in ts_call let layout_invocation_optional optional != null
-in ts_new, ts_import_call let layout_invocation_optional false
+in ts_call, ts_new let layout_invocation_end = { value type_argument.end_offset; last; nonempty } ?? callee.end_offset
+in ts_import_call let layout_invocation_end = offset + 6
+in ts_call let layout_invocation_optional = optional != null
+in ts_new, ts_import_call let layout_invocation_optional = false
 fn layout_invocation_chain(gap, allow_newlines, before, after) = {
   value joined: if allow_newlines then gap else re_replace(gap, /\r\n|[\n\r\u{2028}\u{2029}]/, " ")
   value prefix: if before then (if re_test(joined, /^\s/) then joined else " " joined) else trim_start(joined)
@@ -45,11 +45,11 @@ in ts_open_paren rule es-function-call-spacing {
   option chainAfter boolean = true "space after optional invocation punctuation"
   when parent is (ts_call, ts_new, ts_import_call)
   when offset >= parent.layout_invocation_end
-  let invocation_optional parent.layout_invocation_optional
-  let invocation_prefix if invocation_optional then ts_token_space(source, parent.optional.node, true) else space_before
-  let invocation_spaced invocation_prefix.spaced || space_before.spaced
-  let bad_newline mode == "always" && !allowNewlines && (invocation_prefix.line_break || space_before.line_break)
-  let bad_space if mode == "never" then invocation_spaced
+  let invocation_optional = parent.layout_invocation_optional
+  let invocation_prefix = if invocation_optional then ts_token_space(source, parent.optional.node, true) else space_before
+  let invocation_spaced = invocation_prefix.spaced || space_before.spaced
+  let bad_newline = mode == "always" && !allowNewlines && (invocation_prefix.line_break || space_before.line_break)
+  let bad_space = if mode == "never" then invocation_spaced
     else if invocation_optional then invocation_prefix.spaced != chainBefore || space_before.spaced != chainAfter
     else !invocation_spaced
   when bad_newline || bad_space
@@ -57,9 +57,9 @@ in ts_open_paren rule es-function-call-spacing {
   warn if bad_newline then "Unexpected newline between function name and paren."
     else if mode == "never" || invocation_optional && (!chainBefore && invocation_prefix.spaced || !chainAfter && space_before.spaced) then "Unexpected whitespace between function name and paren."
     else "Missing space between function name and paren."
-  let invocation_insert mode == "always" && !invocation_optional && !invocation_spaced
-  let invocation_gap byte_slice(source, invocation_prefix.start, offset)
-  let invocation_fix if mode == "never" then (if invocation_optional then "?." else "")
+  let invocation_insert = mode == "always" && !invocation_optional && !invocation_spaced
+  let invocation_gap = byte_slice(source, invocation_prefix.start, offset)
+  let invocation_fix = if mode == "never" then (if invocation_optional then "?." else "")
     else if invocation_optional then layout_invocation_chain(invocation_gap, allowNewlines, chainBefore, chainAfter) else " "
   fix at { start: if invocation_insert then offset else invocation_prefix.start, end: offset } if invocation_insert || !(invocation_prefix.comments || space_before.comments) as invocation_fix
 }
@@ -67,8 +67,8 @@ in ts_open_paren rule es-function-call-spacing {
 # Empty constructor argument lists belong to this new expression, not its callee.
 in ts_new rule es-new-parens {
   default option style "always" | "never" = "always" "empty constructor parentheses"
-  let constructor_open opener.ts_open_paren.offset
-  let constructor_close closer.ts_close_paren.offset
+  let constructor_open = opener.ts_open_paren.offset
+  let constructor_close = closer.ts_close_paren.offset
   when count(argument) == 0
   when (constructor_open != null && constructor_close != null && callee.end_offset < end_offset) != (style == "always")
   report at offset

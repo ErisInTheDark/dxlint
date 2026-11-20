@@ -149,7 +149,7 @@ fn ts_module_primitives(n) = {
 }
 
 in ts_program {
-  let ts_module_external_file ends_with(file, ".mjs") || ends_with(file, ".mts")
+  let ts_module_external_file = ends_with(file, ".mjs") || ends_with(file, ".mts")
     || ends_with(file, ".cjs") || ends_with(file, ".cts")
     || any(body.nodes, item => item is (ts_import, ts_export, ts_export_assignment)
       || item is ts_import_equals && item.value.node is ts_call)
@@ -176,7 +176,7 @@ fn ts_module_dynamic_specifier(n) = {
     else if bare is ts_template && count(bare.expression.nodes) == 0 then re_replace(bare.text, /^`|`$/, "") else null
 }
 in ts_import_call {
-  let ts_module_dynamic_source ts_module_dynamic_specifier(node)
+  let ts_module_dynamic_source = ts_module_dynamic_specifier(node)
   when ts_module_dynamic_source != null { resolves value node in module ts_module_dynamic_source as "*" }
 }
 in ts_import_specifier {
@@ -188,7 +188,7 @@ in ts_import_specifier {
   }
 }
 in ts_import_equals {
-  let ts_module_alias_key ts_module_name(value.property.node)
+  let ts_module_alias_key = ts_module_name(value.property.node)
   when value.node is ts_member {
     defines (scope module, namespace from value.object.definition).[ts_module_alias_key] ?? (scope statics from value.object.definition).[ts_module_alias_key]
     unwraps definition
@@ -252,7 +252,7 @@ in ts_export_assignment { exports value, type, query expression.node as "=" }
 fn ts_module_export_target(n) = n.parent is ts_export_assignment
   || n.parent is ts_member && n == n.parent.object.node && ts_module_export_target(n.parent.node)
 in ts_member {
-  let ts_module_member_key ts_module_name(property.node)
+  let ts_module_member_key = ts_module_name(property.node)
   when ts_module_export_target(node) {
     defines (scope module, namespace from object.definition).[ts_module_member_key]
   }
@@ -311,7 +311,7 @@ define {
     match ts_reference_lib /^\/\/\/\s*<reference\s+lib\s*=\s*["'][^"']+["'][^>]*\/>/
   }
   # The name a binding imports: "default", "*", the decoded specifier name, else null.
-  in ts_node let imported_name {
+  in ts_node let imported_name = {
     value binding: unparenthesised_node(node).declaration
     value if binding is ts_import.default_import then "default"
       else if binding is ts_import.namespace then "*"
@@ -319,15 +319,15 @@ define {
       else null
   }
 }
-in ts_reference_path, ts_reference_types, ts_reference_lib let ts_module_reference
+in ts_reference_path, ts_reference_types, ts_reference_lib let ts_module_reference =
   re_replace(text, /^\/\/\/\s*<reference\s+(?:path|types|lib)\s*=\s*["']([^"']+)["'][\s\S]*$/, "$1")
-in ts_reference_path let ts_module_path_reference {
+in ts_reference_path let ts_module_path_reference = {
   value path: re_replace(ts_module_reference, /\\/, "/")
   value if starts_with(path, "./") || starts_with(path, "../") || starts_with(path, "/")
     || re_test(path, /^[A-Za-z]:\//) then path else "./{path}"
 }
-in ts_reference_types let ts_module_types_reference "types:{ts_module_reference}"
-in ts_reference_lib let ts_module_lib_reference "lib:{ts_module_reference}"
+in ts_reference_types let ts_module_types_reference = "types:{ts_module_reference}"
+in ts_reference_lib let ts_module_lib_reference = "lib:{ts_module_reference}"
 in ts_reference_path {
   globals all value, type, query from module ts_module_path_reference
 }

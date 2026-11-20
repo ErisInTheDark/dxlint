@@ -133,8 +133,8 @@ fn return_value_finding(n) = {
     else if !assignment_empty_map(source) && assignment_unsafe(sender, receiver, source)
       then assignment_finding(n, mode, sender, receiver, false) else null
 }
-in ts_call, ts_new, ts_tagged_template { let argument_value_transfers argument_value_findings(node) }
-in ts_node { let return_value_transfer return_value_finding(node) }
+in ts_call, ts_new, ts_tagged_template { let argument_value_transfers = argument_value_findings(node) }
+in ts_node { let return_value_transfer = return_value_finding(node) }
 
 fn typed_accessor_key(method) = ts_value_key(method.key.node) ?? join(token_list(method.key.node), "")
 fn typed_accessor_type_mismatch(annotation) = {

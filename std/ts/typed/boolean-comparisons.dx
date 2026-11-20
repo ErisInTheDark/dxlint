@@ -62,14 +62,14 @@ fn typed_boolean_fix(n, comparison, nullable) = {
 in ts_binary rule es-no-unnecessary-boolean-literal-compare {
   option allowComparingNullableBooleansToTrue boolean = true "Allow nullable boolean comparisons with true"
   option allowComparingNullableBooleansToFalse boolean = true "Allow nullable boolean comparisons with false"
-  let comparison typed_boolean_comparison(node)
+  let comparison = typed_boolean_comparison(node)
   when re_test(operator, /^[!=]==?$/) && comparison != null
-  let domain value_constituents(comparison.expression)
-  let nullable typed_nullable_boolean(domain)
+  let domain = value_constituents(comparison.expression)
+  let nullable = typed_nullable_boolean(domain)
   when typed_boolean_domain(domain) || nullable && !(if comparison.literal == "true" then allowComparingNullableBooleansToTrue else allowComparingNullableBooleansToFalse)
-  let negative starts_with(operator, "!")
+  let negative = starts_with(operator, "!")
   warn if nullable then if comparison.literal == "true" then if negative then "This expression unnecessarily compares a nullable boolean value to true instead of negating it." else "This expression unnecessarily compares a nullable boolean value to true instead of using it directly." else "This expression unnecessarily compares a nullable boolean value to false instead of using the ?? operator to provide a default." else if negative then "This expression unnecessarily compares a boolean value to a boolean instead of negating it." else "This expression unnecessarily compares a boolean value to a boolean instead of using it directly."
-  let replacement typed_boolean_fix(node, comparison, nullable)
+  let replacement = typed_boolean_fix(node, comparison, nullable)
   fix at replacement ?? node if replacement != null as replacement.text
 }
 in ts_program rule es-no-unnecessary-boolean-literal-compare:strict {

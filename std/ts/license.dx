@@ -11,10 +11,10 @@ define {
 @macro license_wanted license != "" && (skipFiles == "" || !re_test(file, skipFiles))
 fn license_like(comment) = re_test(comment, /(?i)(?:Copyright|@license|SPDX-License-Identifier)\b/)
 
-in ts_program let license_prefix re_find(text, /\A\s*/)
-in ts_program let license_first_comment { value overlapping(ts_comment); first }
-in ts_program let license_header if license_first_comment != null && license_first_comment.offset == byte_len(license_prefix) then license_first_comment else null
-in ts_program let license_suffix_space if license_header == null then "" else { value text; byte_slice license_header.end_offset; re_find /\A\s*/ }
+in ts_program let license_prefix = re_find(text, /\A\s*/)
+in ts_program let license_first_comment = { value overlapping(ts_comment); first }
+in ts_program let license_header = if license_first_comment != null && license_first_comment.offset == byte_len(license_prefix) then license_first_comment else null
+in ts_program let license_suffix_space = if license_header == null then "" else { value text; byte_slice license_header.end_offset; re_find /\A\s*/ }
 
 in ts_program rule es-header:missing warn "Missing license header" {
   option license string = "" "the license header"
@@ -45,7 +45,7 @@ in ts_program rule es-header:after warn "{if re_count(license_suffix_space, /\n/
   option skipFiles regex = "" "file paths without a header"
   when @license_wanted && license_header != null
   when license_header.text == @license_text
-  let suffix_end license_header.end_offset + byte_len(license_suffix_space)
+  let suffix_end = license_header.end_offset + byte_len(license_suffix_space)
   when re_count(license_suffix_space, /\n/) != 2 && suffix_end < end_offset
   report at { start: license_header.end_offset, end: suffix_end }
   fix as byte_slice(text, 0, license_header.end_offset) @newline @newline byte_slice(text, suffix_end)

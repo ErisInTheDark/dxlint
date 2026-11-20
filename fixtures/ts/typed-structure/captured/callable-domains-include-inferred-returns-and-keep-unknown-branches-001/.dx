@@ -1,4 +1,4 @@
 import .ts
-in ts_expression_statement.expression rule constant { let returns condition_returns(node)
+in ts_expression_statement.expression rule constant { let returns = condition_returns(node)
 when count(returns) > 0 && all(returns, domain => domain.known && domain.truthy && !domain.falsy)
 warn 'constant' }

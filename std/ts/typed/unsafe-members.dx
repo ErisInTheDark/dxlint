@@ -2,18 +2,18 @@ import .ts/values/inspection
 
 define {
 
-in ts_node let unsafe_member_kind {
+in ts_node let unsafe_member_kind = {
   value arms: value_parts(node)
   value if arms == null then null else ts_value_category(map(arms, arm => arm.parts))
 }
 in ts_member, ts_index {
-  let any_access_root object.any_access_root == true || object.unsafe_member_kind != null
-  let unsafe_member_access object.unsafe_member_kind != null && object.any_access_root != true
-  let any_access_optional_root optional == null && (object.any_access_optional_root == true || object.unsafe_member_kind != null)
-  let unsafe_optional_member_access optional == null && object.unsafe_member_kind != null && object.any_access_optional_root != true
-  let object_unsafe_type object.unsafe_member_kind
+  let any_access_root = object.any_access_root == true || object.unsafe_member_kind != null
+  let unsafe_member_access = object.unsafe_member_kind != null && object.any_access_root != true
+  let any_access_optional_root = optional == null && (object.any_access_optional_root == true || object.unsafe_member_kind != null)
+  let unsafe_optional_member_access = optional == null && object.unsafe_member_kind != null && object.any_access_optional_root != true
+  let object_unsafe_type = object.unsafe_member_kind
 }
-in ts_index let unsafe_member_site unparenthesised_node(index.node)
+in ts_index let unsafe_member_site = unparenthesised_node(index.node)
 
 in ts_member.property rule es-no-unsafe-member-access {
   option allowOptionalChaining boolean = false "Allow optional chaining on any"

@@ -31,7 +31,7 @@ fn using_disposable_kind(n) = {
     value if kind == null || using_disposable_returns_receiver(bare) then null else kind
   }
 }
-in ts_node let using_disposable_held using_disposable_kind(node)
+in ts_node let using_disposable_held = using_disposable_kind(node)
 # Iterators inherit dispose only from the bare lib `Disposable` interface;
 # disposing them means nothing.
 fn using_disposable_inherited_by_iterator(n, key) = value_has_member(n, "next", null) == true && {
@@ -74,7 +74,7 @@ fn using_disposable_declared(initializer) = {
     else if using_disposable_inherited_by_iterator(initializer, {global: "Symbol", class: "value", path: [if kind == "async" then "asyncDispose" else "dispose"]}) then null
     else kind
 }
-in ts_declarator let using_disposable_initializer {
+in ts_declarator let using_disposable_initializer = {
   value kind: using_disposable_declared(init.node)
   value if kind != null && !using_disposable_escapes(name) then kind else null
 }
@@ -90,7 +90,7 @@ in ts_declarator.name rule es-use-using-disposable:declare {
   }
 }
 in ts_expression_statement.expression rule es-use-using-disposable:hold {
-  let held_assignment unparenthesised_node(node)
+  let held_assignment = unparenthesised_node(node)
   when using_disposable_held != null && !(held_assignment is ts_assignment && using_disposable_stored(held_assignment))
   warn if using_disposable_held == "async" then "Async disposable resources should be held with `await using`." else "Disposable resources should be held with `using`."
 }

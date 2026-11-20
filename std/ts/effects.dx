@@ -21,7 +21,7 @@ in ts_identifier {
 }
 in ts_return {
   runs argument
-  let calls_return_owner if argument != null then ts_effects_function_owner(node) else null
+  let calls_return_owner = if argument != null then ts_effects_function_owner(node) else null
   when argument == null { unwraps returned nearest function }
   when argument != null {
     unwraps returned it nearest function
@@ -92,11 +92,11 @@ in ts_try {
 }
 in ts_with { runs object then body }
 
-in ts_node let flow_assignment_scalar false
-in ts_identifier, ts_member, ts_index let flow_assignment_scalar true
-in ts_parenthesized, ts_as, ts_satisfies, ts_non_null, ts_type_assertion, ts_instantiation let flow_assignment_scalar expression.flow_assignment_scalar
-in ts_property, ts_pattern_property let flow_shorthand_default value is ts_assignment_pattern && value.left == null
-in ts_node let flow_destructuring_target
+in ts_node let flow_assignment_scalar = false
+in ts_identifier, ts_member, ts_index let flow_assignment_scalar = true
+in ts_parenthesized, ts_as, ts_satisfies, ts_non_null, ts_type_assertion, ts_instantiation let flow_assignment_scalar = expression.flow_assignment_scalar
+in ts_property, ts_pattern_property let flow_shorthand_default = value is ts_assignment_pattern && value.left == null
+in ts_node let flow_destructuring_target =
   if !(is (ts_for_in.left, ts_for_of.left, ts_declarator.name, ts_assignment.left,
     ts_array.element, ts_array_pattern.element, ts_object.property, ts_object_pattern.property,
     ts_object_pattern.rest, ts_rest.argument, ts_spread.argument, ts_assignment_pattern.left,
@@ -191,16 +191,16 @@ in ts_identifier, ts_private_name, ts_this, ts_super, ts_null, ts_boolean,
   ts_open_brace, ts_close_brace, ts_open_angle, ts_close_angle,
   ts_keyword, ts_punctuator { runs nothing }
 
-in ts_boolean let flow_truth node == "true"
-in ts_null let flow_truth false
-in ts_number let flow_truth js_number({ type: "number", value: node }) != 0
-in ts_string let flow_truth len(node) > 2
-in ts_template let flow_truth if expression == null then len(node) > 2 else null
-in ts_regex let flow_truth true
-in ts_bigint let flow_truth if js_bigint(node) == null then null else js_bigint(node) != "0"
-in ts_for let flow_truth if test == null then true else null
+in ts_boolean let flow_truth = node == "true"
+in ts_null let flow_truth = false
+in ts_number let flow_truth = js_number({ type: "number", value: node }) != 0
+in ts_string let flow_truth = len(node) > 2
+in ts_template let flow_truth = if expression == null then len(node) > 2 else null
+in ts_regex let flow_truth = true
+in ts_bigint let flow_truth = if js_bigint(node) == null then null else js_bigint(node) != "0"
+in ts_for let flow_truth = if test == null then true else null
 
-in ts_node let flow_constructor
+in ts_node let flow_constructor =
   if is ts_method then if node.key == "constructor" && parent is ts_class && parent.extends != null then node else null
   else if is (ts_program, ts_function, ts_arrow, ts_class, ts_static_block) then null
   else parent.flow_constructor
@@ -210,7 +210,7 @@ in ts_call {
 in ts_return {
   when argument != null && flow_constructor != null { unwraps constructed it }
 }
-in ts_node let flow_constructor_heritage
+in ts_node let flow_constructor_heritage =
   if is (ts_class, ts_function, ts_this, ts_member, ts_index, ts_call, ts_new, ts_yield, ts_tagged_template, ts_meta_property) then true
   else if is ts_identifier then node != "undefined"
   else if is (ts_parenthesized, ts_non_null, ts_as, ts_satisfies) then node.expression.flow_constructor_heritage

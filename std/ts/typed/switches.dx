@@ -98,19 +98,19 @@ fn switch_case_literal(n, parts) = {
 fn switch_sort_literals(literals) = fold(literals, [], (sorted, literal) => {
   value before: filter(sorted, other => compare_text(other.sort, literal.sort, false, true) <= 0)
   value after: filter(sorted, other => compare_text(other.sort, literal.sort, false, true) > 0)
-  value concat(concat(before, [literal]), after)
+  value before [literal] after
 })
 in ts_switch {
   # Arms one by one: an enum type enumerates its members here.
-  let switch_arms value_alternatives(discriminant.node)
-  let switch_arm_parts map(switch_arms ?? [], arm => value_constituents(arm))
-  let switch_parts if switch_arms == null || any(switch_arm_parts, parts => parts == null) then null
+  let switch_arms = value_alternatives(discriminant.node)
+  let switch_arm_parts = map(switch_arms ?? [], arm => value_constituents(arm))
+  let switch_parts = if switch_arms == null || any(switch_arm_parts, parts => parts == null) then null
     else flat_map(switch_arm_parts, parts => parts)
-  let switch_literals flat_map(switch_parts, arm => switch_arm_literals(node, arm))
-  let switch_tests filter(case.nodes, branch => branch.test != null)
-  let switch_test_parts map(switch_tests, branch => value_constituents(branch.test.node))
-  let switch_test_literals map(switch_test_parts, parts => switch_case_literal(node, parts))
-  let switch_missing {
+  let switch_literals = flat_map(switch_parts, arm => switch_arm_literals(node, arm))
+  let switch_tests = filter(case.nodes, branch => branch.test != null)
+  let switch_test_parts = map(switch_tests, branch => value_constituents(branch.test.node))
+  let switch_test_literals = map(switch_test_parts, parts => switch_case_literal(node, parts))
+  let switch_missing = {
     value filter(switch_literals, literal => literal != null
       && !any(switch_test_literals, branch => branch != null && branch.key == literal.key))
     unique
@@ -122,14 +122,14 @@ in ts_switch rule es-switch-exhaustiveness-check {
   option requireDefaultForNonUnion boolean = false "require a default for non-literal types"
   option defaultCaseCommentPattern regex | null = null "comments that count as an omitted default"
   when switch_parts != null && all(switch_test_parts, parts => parts != null)
-  let switch_default find(case.nodes, branch => branch.test == null) ?? (
+  let switch_default = find(case.nodes, branch => branch.test == null) ?? (
     if switch_default_comment != null && re_test(
       { value switch_default_comment.structure_comment_body; trim },
       defaultCaseCommentPattern.nonempty ?? "(?i)^no default$"
     ) then switch_default_comment else null)
-  let switch_broad any(switch_literals, literal => literal == null)
-  let switch_missing_labels join(map(switch_sort_literals(switch_missing), literal => literal.label), " | ")
-  let switch_reports {
+  let switch_broad = any(switch_literals, literal => literal == null)
+  let switch_missing_labels = { value switch_sort_literals(switch_missing); map (literal) literal.label; join " | " }
+  let switch_reports = {
     value [
       { node: discriminant.node, message: "Switch is not exhaustive. Cases not matched: " switch_missing_labels,
         enabled: count(switch_missing) > 0 && !(considerDefaultExhaustiveForUnions && switch_default != null) },

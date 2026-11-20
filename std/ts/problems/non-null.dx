@@ -2,10 +2,10 @@
 
 define {
 
-in ts_parenthesized let under_non_null parent is ts_non_null || parent is ts_parenthesized && parent.under_non_null == true
+in ts_parenthesized let under_non_null = parent is ts_non_null || parent is ts_parenthesized && parent.under_non_null == true
 # The object or callee of `?.`, through parentheses.
 group optional_chain_head ts_non_null, ts_parenthesized
-in optional_chain_head let heads_optional_chain is (ts_member.object, ts_index.object) && parent.optional != null
+in optional_chain_head let heads_optional_chain = is (ts_member.object, ts_index.object) && parent.optional != null
   || is ts_call.callee && parent.optional != null
   || parent is ts_parenthesized && parent.heads_optional_chain == true
 in ts_non_null rule es-no-extra-non-null-assertion {
@@ -61,11 +61,11 @@ fn problem_optional_use(n) = {
 in ts_member.optional, ts_index.optional, ts_call.optional rule es-no-unsafe-optional-chaining {
   option disallowArithmeticOperators boolean = false
   when (if parent is ts_call then parent.callee.in_optional_chain else parent.object.in_optional_chain) != true
-  let chain problem_optional_root(parent.node)
+  let chain = problem_optional_root(parent.node)
   when chain is (ts_member, ts_index, ts_call)
-  let operand problem_optional_use(chain)
-  let user operand.parent.node
-  let arithmetic disallowArithmeticOperators
+  let operand = problem_optional_use(chain)
+  let user = operand.parent.node
+  let arithmetic = disallowArithmeticOperators
     && (user is ts_binary && contains(["+", "-", "/", "*", "%", "**"], user.operator)
       || user is ts_unary && contains(["+", "-"], user.operator)
       || user is ts_assignment && contains(["+=", "-=", "/=", "*=", "%=", "**="], user.operator) && operand == user.right.node)

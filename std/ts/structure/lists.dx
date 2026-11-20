@@ -5,26 +5,26 @@ import .ts/tokens
 define {
 
 group structure_list_open_token ts_open_paren, ts_open_bracket, ts_open_brace, ts_open_angle
-in ts_node let structure_list_main null
-in ts_array let structure_list_main {kind: "ArrayExpression", brackets: "[]", items: element.nodes}
-in ts_array_pattern let structure_list_main {kind: "ArrayPattern", brackets: "[]", items: element.nodes}
-in ts_object let structure_list_main {kind: "ObjectExpression", brackets: "{{}}", items: property.nodes}
-in ts_object_pattern let structure_list_main {kind: "ObjectPattern", brackets: "{{}}", items: property.nodes rest.nodes}
-in ts_function let structure_list_main {
+in ts_node let structure_list_main = null
+in ts_array let structure_list_main = {kind: "ArrayExpression", brackets: "[]", items: element.nodes}
+in ts_array_pattern let structure_list_main = {kind: "ArrayPattern", brackets: "[]", items: element.nodes}
+in ts_object let structure_list_main = {kind: "ObjectExpression", brackets: "{{}}", items: property.nodes}
+in ts_object_pattern let structure_list_main = {kind: "ObjectPattern", brackets: "{{}}", items: property.nodes rest.nodes}
+in ts_function let structure_list_main = {
   kind: if parent is (ts_program, ts_block, ts_export) then "FunctionDeclaration" else "FunctionExpression",
   brackets: "()", items: parameter.nodes,
 }
-in ts_arrow let structure_list_main {kind: "ArrowFunctionExpression", brackets: "()", items: parameter.nodes}
-in ts_call let structure_list_main {kind: "CallExpression", brackets: "()", items: argument.nodes}
-in ts_new let structure_list_main {kind: "NewExpression", brackets: "()", items: argument.nodes}
-in ts_if let structure_list_main {kind: "IfStatement", brackets: "()", items: test.nodes}
-in ts_import let structure_list_main {kind: "ImportDeclaration", brackets: "{{}}", items: specifier.nodes}
-in ts_export let structure_list_main if declaration.node == null then {kind: "ExportNamedDeclaration", brackets: "{{}}", items: specifier.nodes} else null
-in ts_enum let structure_list_main {kind: "TSEnumBody", brackets: "{{}}", items: member.nodes}
-in ts_function_type let structure_list_main {kind: "TSFunctionType", brackets: "()", items: parameter.nodes}
-in ts_interface let structure_list_main {kind: "TSInterfaceBody", brackets: "{{}}", items: member.nodes}
-in ts_type_literal let structure_list_main {kind: "TSTypeLiteral", brackets: "{{}}", items: member.nodes}
-in ts_tuple_type let structure_list_main {kind: "TSTupleType", brackets: "[]", items: element.nodes}
+in ts_arrow let structure_list_main = {kind: "ArrowFunctionExpression", brackets: "()", items: parameter.nodes}
+in ts_call let structure_list_main = {kind: "CallExpression", brackets: "()", items: argument.nodes}
+in ts_new let structure_list_main = {kind: "NewExpression", brackets: "()", items: argument.nodes}
+in ts_if let structure_list_main = {kind: "IfStatement", brackets: "()", items: test.nodes}
+in ts_import let structure_list_main = {kind: "ImportDeclaration", brackets: "{{}}", items: specifier.nodes}
+in ts_export let structure_list_main = if declaration.node == null then {kind: "ExportNamedDeclaration", brackets: "{{}}", items: specifier.nodes} else null
+in ts_enum let structure_list_main = {kind: "TSEnumBody", brackets: "{{}}", items: member.nodes}
+in ts_function_type let structure_list_main = {kind: "TSFunctionType", brackets: "()", items: parameter.nodes}
+in ts_interface let structure_list_main = {kind: "TSInterfaceBody", brackets: "{{}}", items: member.nodes}
+in ts_type_literal let structure_list_main = {kind: "TSTypeLiteral", brackets: "{{}}", items: member.nodes}
+in ts_tuple_type let structure_list_main = {kind: "TSTupleType", brackets: "[]", items: element.nodes}
 fn structure_list_groups(n) = {
   value main: n.structure_list_main
   value (if main == null then [] else [main]) {
@@ -135,7 +135,7 @@ fn structure_list_sites(source, n, group) = {
     value spacing_sites wrapping_sites
   }
 }
-in ts_node let list_layout {
+in ts_node let list_layout = {
   value owner: node
   value structure_list_groups(owner)
   flat_map (group) structure_list_sites(source, owner, group)

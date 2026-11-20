@@ -36,7 +36,7 @@ fn typed_default_member(handle, child) = {
     value key: if array then index_of(child.parent.element.nodes, child)
       else ts_value_key(child.key.node)
     value elements: part.product.elements
-    value required: count(filter(elements, element => !element.optional && !element.repeated && !element.values))
+    value required: { value elements; filter (element) !element.optional && !element.repeated && !element.values; count }
     value variadic: find(elements, element => element.values == true)
     value fixed: if variadic == null then count(elements) else index_of(elements, variadic)
     value element: if !array || carrier.description.kind != "tuple" || key == null || key < 0
@@ -92,6 +92,6 @@ fn typed_useless_default(n) = {
   }
 }
 
-in ts_assignment_pattern, ts_parameter let typed_default_assignment typed_useless_default(node)
+in ts_assignment_pattern, ts_parameter let typed_default_assignment = typed_useless_default(node)
 
 }

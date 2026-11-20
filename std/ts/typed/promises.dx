@@ -4,12 +4,12 @@ import .ts/typed/awaitability
 
 define {
 
-in ts_node let promise_boolean_test
+in ts_node let promise_boolean_test =
   is (ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test)
   || is ts_unary.argument && node.parent.operator == "!"
   || (parent is (ts_parenthesized, ts_logical) || parent is ts_conditional && not ts_conditional.test)
     && parent.promise_boolean_test == true
-in ts_node let promise_boolean_left
+in ts_node let promise_boolean_left =
   is ts_logical.left && node.parent.operator != "??"
   || (parent is ts_parenthesized || is ts_logical.left && node.parent.operator != "??"
     || parent is ts_conditional && not ts_conditional.test)
@@ -91,11 +91,11 @@ fn promise_property_site(n) = {
   value n: unparenthesised_node(n)
   value if n is (ts_arrow, ts_function, ts_method) then n.return_type.node ?? function_head_site(n) else n
 }
-in ts_node let promise_builtin_instance ts_value_builtin_type(node, ["Promise"]) == true
+in ts_node let promise_builtin_instance = ts_value_builtin_type(node, ["Promise"]) == true
 fn promise_finally_member(n) = n is (ts_member, ts_index)
   && (n.static_name.nonempty ?? ts_runtime_string(n.index.node)) == "finally"
   && n.object.promise_builtin_instance
-in ts_call let promise_finally_callback { value callee.node; unparenthesised_node; promise_finally_member }
+in ts_call let promise_finally_callback = { value callee.node; unparenthesised_node; promise_finally_member }
 
 fn promise_async_policy(n, names) = {
   value source: if n is ts_function && n.name != null then name_binding(n.name.node).node ?? n.name.node else n
@@ -131,7 +131,7 @@ fn promise_async_policy(n, names) = {
 in ts_call.argument, ts_new.argument, ts_template.expression rule es-no-misused-promises:void-arguments {
   when parent not ts_call || node.index != 0 || !parent.promise_finally_callback
   # `f(...[1, async () => {}])` passes the elements: reported at the spread.
-  let passed if node is ts_spread && node.argument is ts_array then node.argument.element.nodes else [node]
+  let passed = if node is ts_spread && node.argument is ts_array then node.argument.element.nodes else [node]
   when any(passed, item => promise_void_context(item) && !promise_void_overload_accepts(item))
   report at unparenthesised_node(node)
   warn "Promise returned in function argument where a void return was expected."
@@ -155,7 +155,7 @@ in ts_declarator.init, ts_parameter.init, ts_assignment.right rule es-no-misused
 in ts_property, ts_method, ts_class_property.init rule es-no-misused-promises:void-properties {
   when not ts_method || parent is ts_object
   when not ts_class_property.init || node.parent.type != null
-  let promise_source promise_property_source(node)
+  let promise_source = promise_property_source(node)
   when promise_void_context(promise_source)
   report at promise_property_site(promise_source)
   warn "Promise-returning function provided to property where a void return was expected."

@@ -71,19 +71,19 @@ in ts_await, ts_call, ts_tagged_template rule es-no-confusing-void-expression {
   option ignoreArrowShorthand boolean = false "Allow concise arrow bodies"
   option ignoreVoidOperator boolean = false "Allow explicit void expressions"
   option ignoreVoidReturningFunctions boolean = false "Allow explicitly or contextually void-returning functions"
-  let ancestor void_expression_ancestor(node, ignoreArrowShorthand, ignoreVoidOperator)
+  let ancestor = void_expression_ancestor(node, ignoreArrowShorthand, ignoreVoidOperator)
   when ancestor != null
   when void_expression_like(node)
-  let enclosing if ignoreVoidReturningFunctions then void_expression_function(ancestor) else null
+  let enclosing = if ignoreVoidReturningFunctions then void_expression_function(ancestor) else null
   when !ignoreVoidReturningFunctions || ancestor not (ts_arrow, ts_return)
     || !void_expression_void_returning(enclosing)
-  let final ancestor is ts_return && void_expression_final_return(ancestor)
-  let mode if ancestor is ts_arrow then if ignoreVoidOperator then "arrow-void" else "arrow"
+  let final = ancestor is ts_return && void_expression_final_return(ancestor)
+  let mode = if ancestor is ts_arrow then if ignoreVoidOperator then "arrow-void" else "arrow"
     else if ancestor is ts_return then if ignoreVoidOperator then "return-void" else if final then "last" else "return"
     else if ignoreVoidOperator then "expression-void" else "expression"
-  let target if mode == "arrow" then ancestor.body.node
+  let target = if mode == "arrow" then ancestor.body.node
     else if contains(["last", "return"], mode) then ancestor else node
-  let replacement if mode == "arrow" then if void_expression_fixable(target) then "{{ " target.structure_unwrapped.text "; }}" else null
+  let replacement = if mode == "arrow" then if void_expression_fixable(target) then "{{ " target.structure_unwrapped.text "; }}" else null
     else if mode == "last" then if void_expression_fixable(ancestor.argument.node) then void_expression_return_text(ancestor, true) else null
     else if mode == "return" then if void_expression_fixable(ancestor.argument.node) then void_expression_return_text(ancestor, false) else null
     else if contains(["arrow-void", "return-void"], mode) then "void " text

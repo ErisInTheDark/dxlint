@@ -88,18 +88,18 @@ in ts_call.argument, ts_new.argument, ts_declarator.init, ts_assignment.right, t
   when parent not ts_jsx_expression || parent.parent is ts_jsx_attribute
   when not ts_method || node.body != null
   when !(is ts_method && parent is ts_object && node.key.token_neighbours.before.text == "[")
-  let actual strict_void_source(node)
+  let actual = strict_void_source(node)
   when actual could callable
-  let unwrapped unparenthesised_node(actual)
-  let signatures {
+  let unwrapped = unparenthesised_node(actual)
+  let signatures = {
     value value_signatures(actual) ?? []
     flat_map (arm) arm
     map (header) strict_void_signature(header)
   }
-  let expected expected_call_signatures(actual)
-  let expected_signatures { value expected ?? []; flat_map (arm) arm }
-  let expected_known expected != null && all(expected_signatures, signature => signature.result_known)
-  let argument_transfer strict_void_argument_transfer(actual)
+  let expected = expected_call_signatures(actual)
+  let expected_signatures = { value expected ?? []; flat_map (arm) arm }
+  let expected_known = expected != null && all(expected_signatures, signature => signature.result_known)
+  let argument_transfer = strict_void_argument_transfer(actual)
   when strict_void_signatures_known(signatures) || unwrapped is (ts_function, ts_arrow, ts_method)
     && (contains([] unwrapped.modifier, "async") || contains([] unwrapped.modifier, "*") || unwrapped.return_type == null)
   when if argument_transfer != null

@@ -9,7 +9,7 @@ in ts_identifier rule undefined-value {
   warn "Undefined values follow bindings, not lint globals."
 }
 in ts_identifier rule missing-value {
-  let parts value_constituents(node)
+  let parts = value_constituents(node)
   when text == "externalName" && is ts_expression_statement.expression
   when parts == null || !any(parts, arm => any(arm, part => contains(part.traits, "error")))
   warn "A lint global does not create a typed declaration."

@@ -7,55 +7,55 @@ define {
 group ordering_container ts_class, ts_interface, ts_type_literal
 group ordering_member_node ts_method, ts_class_property, ts_method_signature, ts_property_signature, ts_call_signature, ts_index_signature, ts_static_block, ts_empty
 group ordering_target ordering_container, ordering_member_node
-in ordering_container let ordering_is_container true
-in ts_class let ordering_context if parent is (ts_program, ts_block, ts_export, ts_namespace) then "class-declaration" else "class-expression"
-in ts_interface let ordering_context "interface"
-in ts_type_literal let ordering_context "type-literal"
-in ts_method, ts_class_property, ts_property_signature, ts_index_signature let ordering_modifiers [] modifier
-in ts_method, ts_class_property let ordering_decorated count(decorator) > 0
-in ts_method let ordering_kind when {
+in ordering_container let ordering_is_container = true
+in ts_class let ordering_context = if parent is (ts_program, ts_block, ts_export, ts_namespace) then "class-declaration" else "class-expression"
+in ts_interface let ordering_context = "interface"
+in ts_type_literal let ordering_context = "type-literal"
+in ts_method, ts_class_property, ts_property_signature, ts_index_signature let ordering_modifiers = [] modifier
+in ts_method, ts_class_property let ordering_decorated = count(decorator) > 0
+in ts_method let ordering_kind = when {
   parent is ts_class && !contains([] modifier, "static") && key not ts_computed_key && static_name == "constructor" then "constructor"
   kind == "get" || kind == "set" then kind
   else then "method"
 }
-in ts_method_signature let ordering_kind if kind == "get" || kind == "set" then kind else "method"
-in ts_call_signature let ordering_kind if kind == "new" then "constructor" else "call-signature"
-in ts_class_property let ordering_kind when {
+in ts_method_signature let ordering_kind = if kind == "get" || kind == "set" then kind else "method"
+in ts_call_signature let ordering_kind = if kind == "new" then "constructor" else "call-signature"
+in ts_class_property let ordering_kind = when {
   contains([] modifier, "accessor") then "accessor"
   init.returned_function == true then "method"
   contains([] modifier, "readonly") then "readonly-field"
   else then "field"
 }
-in ts_property_signature let ordering_kind if contains([] modifier, "readonly") then "readonly-field" else "field"
-in ts_index_signature let ordering_kind if contains([] modifier, "readonly") then "readonly-signature" else "signature"
-in ts_static_block let ordering_kind "static-initialization"
-in ts_method, ts_class_property, ts_method_signature, ts_property_signature let ordering_key { text: static_name.nonempty ?? key.member_key_text.nonempty ?? key, private: key is ts_private_name }
-in ts_parameter let ordering_parameter_name if name is ts_identifier then name else null
-in ts_index_signature let ordering_name { value [] parameter.ordering_parameter_name; first; nonempty } ?? "(index signature)"
-in ts_call_signature let ordering_name if kind == "new" then "new" else "call"
-in ts_static_block let ordering_name "static block"
-in ts_method, ts_method_signature, ts_class_property, ts_property_signature let ordering_name when {
+in ts_property_signature let ordering_kind = if contains([] modifier, "readonly") then "readonly-field" else "field"
+in ts_index_signature let ordering_kind = if contains([] modifier, "readonly") then "readonly-signature" else "signature"
+in ts_static_block let ordering_kind = "static-initialization"
+in ts_method, ts_class_property, ts_method_signature, ts_property_signature let ordering_key = { text: static_name.nonempty ?? key.member_key_text.nonempty ?? key, private: key is ts_private_name }
+in ts_parameter let ordering_parameter_name = if name is ts_identifier then name else null
+in ts_index_signature let ordering_name = { value [] parameter.ordering_parameter_name; first; nonempty } ?? "(index signature)"
+in ts_call_signature let ordering_name = if kind == "new" then "new" else "call"
+in ts_static_block let ordering_name = "static block"
+in ts_method, ts_method_signature, ts_class_property, ts_property_signature let ordering_name = when {
   ordering_kind == "constructor" then "constructor"
   ordering_key.private then re_replace(ordering_key.text, /^#+/, "")
   else then ordering_key.text
 }
-in ts_method let ordering_skip body == null && !contains([] modifier, "abstract")
-in ts_class_property let ordering_initialiser init != null
-in ts_member let ordering_this_dependency if object is ts_this then re_replace(property, /^#+/, "") else null
-in ts_index let ordering_this_dependency if object is ts_this then ts_runtime_string(index.node) else null
-in style_tree_node let ordering_dependencies if is (ts_function, ts_arrow, ts_method, ts_class) then [] else {
+in ts_method let ordering_skip = body == null && !contains([] modifier, "abstract")
+in ts_class_property let ordering_initialiser = init != null
+in ts_member let ordering_this_dependency = if object is ts_this then re_replace(property, /^#+/, "") else null
+in ts_index let ordering_this_dependency = if object is ts_this then ts_runtime_string(index.node) else null
+in style_tree_node let ordering_dependencies = if is (ts_function, ts_arrow, ts_method, ts_class) then [] else {
   value [] ordering_this_dependency { value [] children.ordering_dependencies; fold ([]) (names, child) names child }
   unique
 }
-in ts_class_property let ordering_initialiser_dependencies init.ordering_dependencies.nonempty ?? []
-in ts_method, ts_class_property, ts_method_signature, ts_property_signature let ordering_optional_member optional != null
-in ordering_member_node let ordering_access if ordering_key.private == true then "#private" else {
+in ts_class_property let ordering_initialiser_dependencies = init.ordering_dependencies.nonempty ?? []
+in ts_method, ts_class_property, ts_method_signature, ts_property_signature let ordering_optional_member = optional != null
+in ordering_member_node let ordering_access = if ordering_key.private == true then "#private" else {
   value ["public", "protected", "private"]
   filter (access) contains(ordering_modifiers, access)
   first
   nonempty
 } ?? "public"
-in ordering_member_node let ordering_scope when {
+in ordering_member_node let ordering_scope = when {
   ordering_decorated == true then "decorated"
   contains(ordering_modifiers, "static") then "static"
   contains(ordering_modifiers, "abstract") then "abstract"
@@ -72,7 +72,7 @@ fn ordering_standard_rank(kind, class_member, access, scope) = (
       })
       + (if kind != "constructor" && (scope == "abstract" && contains(["private", "#private"], access) || scope == "decorated" && access == "#private") then 0 else index_of(["public", "protected", "private", "#private"], access)))
 )
-in ordering_member_node let member_ordering_rank if ordering_skip == true then null else ordering_standard_rank(ordering_kind, parent is ts_class, ordering_access, ordering_scope)
+in ordering_member_node let member_ordering_rank = if ordering_skip == true then null else ordering_standard_rank(ordering_kind, parent is ts_class, ordering_access, ordering_scope)
 fn ordering_standard_label(kind, class_member, access, scope) = {
   value when {
     kind == "readonly-field" then "field"
@@ -87,13 +87,13 @@ fn ordering_category_label(kind, class_member, access, scope) = when {
   scope == "abstract" && contains(["private", "#private"], access) || scope == "decorated" && access == "#private" then scope " " kind
   else then access " " scope " " kind
 }
-in ordering_member_node let member_ordering_label ordering_standard_label(ordering_kind, parent is ts_class, ordering_access, ordering_scope)
-in ordering_member_node let ordering_member {
+in ordering_member_node let member_ordering_label = ordering_standard_label(ordering_kind, parent is ts_class, ordering_access, ordering_scope)
+in ordering_member_node let ordering_member = {
   index: index, name: ordering_name.nonempty ?? "", optional: ordering_optional_member == true,
   rank: member_ordering_rank, label: member_ordering_label,
   init: ordering_initialiser == true, dependencies: ordering_initialiser_dependencies.nonempty ?? []
 }
-in ordering_container let ordering_members [] member.ordering_member
+in ordering_container let ordering_members = [] member.ordering_member
 fn ordering_member_end(n) = {
   value after: token(n, "after")
   value if n is (ts_property_signature, ts_method_signature, ts_call_signature, ts_index_signature)
@@ -128,50 +128,50 @@ fn ordering_alpha_states(states, row, partition, rows, mode, optionality, enable
   in ordering_target rule rule-id {
     default option order enum(alphabetically, alphabetically-case-insensitive, as-written, natural, natural-case-insensitive) = as-written "Name order within a rank."
     option optionality enum(none, optional-first, required-first) = none "Optional and required member order."
-    let owner if ordering_is_container == true then node else parent.node
-    let row ordering_member
-    let checked row != null && row.rank != null
-    let preferred optionality == "optional-first"
-    let partition if optionality == "none" || row.optional == preferred then 0 else 1
-    let first_index previous.first_index.nonempty ?? if checked then row.index else null
-    let first_optional when {
+    let owner = if ordering_is_container == true then node else parent.node
+    let row = ordering_member
+    let checked = row != null && row.rank != null
+    let preferred = optionality == "optional-first"
+    let partition = if optionality == "none" || row.optional == preferred then 0 else 1
+    let first_index = previous.first_index.nonempty ?? if checked then row.index else null
+    let first_optional = when {
       previous.first_index != null then previous.first_optional
       checked then row.optional
       else then null
     }
-    let phase_start previous.phase_start.nonempty ?? if checked && row.optional != preferred then row.index else null
-    let contains_preferred checked && row.optional == preferred || next.contains_preferred == true
-    let optionality_error optionality != "none" && checked && row.optional != preferred && next.contains_preferred == true
+    let phase_start = previous.phase_start.nonempty ?? if checked && row.optional != preferred then row.index else null
+    let contains_preferred = checked && row.optional == preferred || next.contains_preferred == true
+    let optionality_error = optionality != "none" && checked && row.optional != preferred && next.contains_preferred == true
       && row.index == (if first_optional != preferred then first_index else phase_start)
-    let optionality_bad if ordering_is_container == true then any(children.optionality_error, bad => bad == true) else parent.optionality_bad
-    let frontiers { value previous.frontiers.nonempty ?? []; ordering_frontiers row partition }
-    let before_frontiers previous.frontiers.nonempty ?? []
-    let frontier ordering_frontier(before_frontiers, partition, row.rank)
-    let rank_bad checked && frontier != null
-    let rank_status if checked then { partition: partition, bad: rank_bad } else null
-    let bad_partitions if ordering_is_container == true then {
+    let optionality_bad = if ordering_is_container == true then any(children.optionality_error, bad => bad == true) else parent.optionality_bad
+    let frontiers = { value previous.frontiers.nonempty ?? []; ordering_frontiers row partition }
+    let before_frontiers = previous.frontiers.nonempty ?? []
+    let frontier = ordering_frontier(before_frontiers, partition, row.rank)
+    let rank_bad = checked && frontier != null
+    let rank_status = if checked then { partition: partition, bad: rank_bad } else null
+    let bad_partitions = if ordering_is_container == true then {
       value children.rank_status
       filter (status) status.bad
       map (status) status.partition
       unique
     } else parent.bad_partitions
-    let alpha_enabled checked && order != "as-written" && !optionality_bad
-    let alpha_states {
+    let alpha_enabled = checked && order != "as-written" && !optionality_bad
+    let alpha_states = {
       value states: previous.alpha_states.nonempty ?? []
       value bad_partitions
       reset: contains partition
       value ordering_alpha_previous(states, row, previous.row, reset)
       ordering_alpha_states row partition owner.ordering_members order optionality alpha_enabled
     }
-    let before_alpha {
+    let before_alpha = {
       value states: previous.alpha_states.nonempty ?? []
       value bad_partitions
       reset: contains partition
       value ordering_alpha_previous(states, row, previous.row, reset)
     }
-    let alpha_before ordering_at_rank(before_alpha, partition, row.rank)
-    let alpha_bad alpha_enabled && ordering_alpha_bad(row.name, alpha_before.name, order)
-    let alpha_blocked alpha_bad && ordering_alpha_blocked(row, alpha_before, owner.ordering_members, optionality)
+    let alpha_before = ordering_at_rank(before_alpha, partition, row.rank)
+    let alpha_bad = alpha_enabled && ordering_alpha_bad(row.name, alpha_before.name, order)
+    let alpha_blocked = alpha_bad && ordering_alpha_blocked(row, alpha_before, owner.ordering_members, optionality)
     when owner.ordering_context == context && checked
     report at { start: offset, end: ordering_member_end(node) }
     each failure in if optionality_bad then (if optionality_error then ["optionality"] else [])

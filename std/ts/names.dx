@@ -3,8 +3,8 @@ import .ts/javascript
 import .ts/directives
 import .ts/effects
 
-in ts_node let identifier_name null
-in ts_identifier, ts_private_name let identifier_name
+in ts_node let identifier_name = null
+in ts_identifier, ts_private_name let identifier_name =
   if !contains(text, "\\") then text else js_string('"' text '"') ?? text
 
 fn ts_identifier_name_valid(name) = re_test(name, /^[\p{ID_Start}_$][\p{ID_Continue}$\u{200c}\u{200d}]*$/)
@@ -29,7 +29,7 @@ fn ts_arguments_owner(n) =
 # Where a function or class is a declaration (else an expression).
 fn ts_declared_statement(node) = node is (ts_program.body, ts_block.body, ts_case.body, ts_export.declaration, ts_labeled.body)
 group ts_namespace_runtime_nodes ts_variable_declaration, ts_function, ts_class, ts_enum, ts_empty, ts_export_assignment, ts_export
-in ts_block let ts_namespace_runtime_entries descendants(ts_namespace_runtime_nodes)
+in ts_block let ts_namespace_runtime_entries = descendants(ts_namespace_runtime_nodes)
 fn ts_namespace_runtime(n) = {
   value n.body.ts_namespace_runtime_entries ?? []
   any (item) !(item is ts_export)
@@ -132,14 +132,14 @@ in ts_import_equals {
 
 # References: identifiers, except where they only name something (member
 # and key names, labels, the far side of a rename).
-in ts_decorator let ts_name_decorator_method when {
+in ts_decorator let ts_name_decorator_method = when {
   parent is ts_method then parent.node
   parent is ts_parameter && parent.parent is ts_method then parent.parent.node
   else then null
 }
 in ts_identifier {
-  let ts_name_outside_method containing(ts_decorator).ts_name_decorator_method
-  let ts_name_resolution if is (ts_member.property, ts_method.key, ts_class_property.key, ts_property_signature.key, ts_method_signature.key,
+  let ts_name_outside_method = containing(ts_decorator).ts_name_decorator_method
+  let ts_name_resolution = if is (ts_member.property, ts_method.key, ts_class_property.key, ts_property_signature.key, ts_method_signature.key,
       ts_enum_member.name, ts_pattern_property.key, ts_import_specifier.imported, ts_export_specifier.local,
       ts_export_specifier.exported, ts_labeled.label, ts_break.label, ts_continue.label, ts_jsx_attribute.name,
       ts_tuple_member.name, ts_qualified_name.right, ts_type_parameter.name, ts_type_alias.name,
@@ -161,7 +161,7 @@ in ts_identifier {
 }
 fn ts_name_entity_path(n) = n is (ts_export_assignment.expression, ts_import_equals.value)
   || n is ts_member.object && ts_name_entity_path(n.parent.node)
-in ts_identifier let ts_name_type_key containing(ts_computed_key) != null && name_type_access
+in ts_identifier let ts_name_type_key = containing(ts_computed_key) != null && name_type_access
 in ts_type_reference { resolves type name }
 # `export { x }` uses `x`; `export { x } from "m"` does not.
 in ts_export_specifier { when parent.from == null { resolves value, type local } }
@@ -184,8 +184,8 @@ group name_type_syntax ts_type_reference, ts_type_keyword, ts_type_parameter, ts
   ts_conditional_type, ts_infer, ts_function_type, ts_type_literal, ts_property_signature,
   ts_method_signature, ts_call_signature, ts_index_signature, ts_tuple_type, ts_tuple_member,
   ts_type_query, ts_import_type, ts_literal_type, ts_template_type, ts_type_predicate, ts_mapped_type
-in ts_node let name_type_access is name_type_syntax || parent.name_type_access == true
-in ts_node let name_write_owner when {
+in ts_node let name_type_access = is name_type_syntax || parent.name_type_access == true
+in ts_node let name_write_owner = when {
   # Most nodes sit in no field that can write.
   !(is (ts_for_in.left, ts_for_of.left, ts_declarator.name, ts_assignment.left, ts_update.argument, ts_unary.argument,
     ts_array.element, ts_array_pattern.element, ts_object.property, ts_object_pattern.property,
@@ -213,7 +213,7 @@ in ts_node let name_write_owner when {
   else then null
 }
 group name_write_source ts_assignment, ts_update, ts_for_in, ts_for_of, ts_declarator
-in name_write_source let name_write_identifiers {
+in name_write_source let name_write_identifiers = {
   value owner: node
   value if is (ts_assignment, ts_for_in, ts_for_of) then node.left.node
     else if is ts_update then node.argument.node else node.name.node
@@ -221,8 +221,8 @@ in name_write_source let name_write_identifiers {
   filter (item) item is ts_identifier && item.name_write_owner == owner
   unique
 }
-in ts_identifier, ts_member, ts_index, ts_array, ts_object, ts_array_pattern, ts_object_pattern let write_site name_write_owner.offset
-in ts_identifier let name_syntax_access {
+in ts_identifier, ts_member, ts_index, ts_array, ts_object, ts_array_pattern, ts_object_pattern let write_site = name_write_owner.offset
+in ts_identifier let name_syntax_access = {
   value writer: name_write_owner
   value when {
     writer is ts_update || writer is ts_assignment && writer.operator != "=" then "read_write"
@@ -231,7 +231,7 @@ in ts_identifier let name_syntax_access {
     else then "read"
   }
 }
-in ts_identifier let access {
+in ts_identifier let access = {
   value classes: name_role_classes(node, "reference")
   value if classes == null then null else {
     value syntax: name_syntax_access
@@ -240,14 +240,14 @@ in ts_identifier let access {
 }
 
 fn ts_name_lexical(classes) = any(classes, class => contains(["value", "type", "query"], class))
-in ts_identifier let ts_name_declared ts_name_lexical(name_role_classes(node, "declaration"))
-in ts_identifier let ts_name_referenced ts_name_lexical(name_role_classes(node, "reference"))
-in ts_identifier let ts_name_binding when {
+in ts_identifier let ts_name_declared = ts_name_lexical(name_role_classes(node, "declaration"))
+in ts_identifier let ts_name_referenced = ts_name_lexical(name_role_classes(node, "reference"))
+in ts_identifier let ts_name_binding = when {
   ts_name_declared then name_binding(node)
   ts_name_referenced && scope_declaration != null then name_binding(scope_declaration)
   else then null
 }
-in ts_identifier let ts_name_site {
+in ts_identifier let ts_name_site = {
   value binding: if ts_name_declared then ts_name_binding else null
   value scope: if binding != null then first(name_scopes(node, "declaration")) else null
   value if scope == null then null else {
@@ -275,20 +275,20 @@ fn ts_name_site_kind(n, owner) = when {
   owner is (ts_import, ts_import_equals) then "import"
   else then ""
 }
-in ts_identifier let ts_name_kind if ts_name_site != null then ts_name_site_kind(node, ts_name_site) else null
+in ts_identifier let ts_name_kind = if ts_name_site != null then ts_name_site_kind(node, ts_name_site) else null
 
-in ts_node let declaration null
-in ts_node let declarations []
-in ts_node let references []
-in ts_node let scope null
-in ts_node let declaration_kind null
-in ts_node let declaration_kinds null
-in ts_node let reference_kind null
-in ts_identifier let declaration ts_name_binding.node
-in ts_identifier let declarations ts_name_binding.declarations ?? []
-in ts_identifier let references
+in ts_node let declaration = null
+in ts_node let declarations = []
+in ts_node let references = []
+in ts_node let scope = null
+in ts_node let declaration_kind = null
+in ts_node let declaration_kinds = null
+in ts_node let reference_kind = null
+in ts_identifier let declaration = ts_name_binding.node
+in ts_identifier let declarations = ts_name_binding.declarations ?? []
+in ts_identifier let references =
   if ts_name_declared && ts_name_binding.node == node then name_references(node) else []
-in ts_identifier let scope when {
+in ts_identifier let scope = when {
   ts_name_declared then first(name_scopes(node, "declaration")).owner
   ts_name_referenced then {
     value name_scopes(node, "reference")
@@ -296,26 +296,26 @@ in ts_identifier let scope when {
   }.owner
   else then null
 }
-in ts_identifier let declaration_kind
+in ts_identifier let declaration_kind =
   if ts_name_declared && ts_name_binding.node == node then ts_name_kind else null
-in ts_identifier let declaration_kinds
+in ts_identifier let declaration_kinds =
   if ts_name_declared then map(ts_name_binding.declarations, site => site.ts_name_kind) else null
-in ts_identifier let reference_kind
+in ts_identifier let reference_kind =
   if !ts_name_declared && ts_name_referenced then ts_name_binding.node.ts_name_kind else null
-in ts_node let binding_declarations []
-in ts_program let binding_declarations {
+in ts_node let binding_declarations = []
+in ts_program let binding_declarations = {
   value descendants(ts_identifier)
   filter (site) site.ts_name_declared || site is ts_enum_member.name
   sort_by (site) site.offset
 }
-in ts_node let writer name_write_owner
-in ts_node let conditional_ancestor when {
+in ts_node let writer = name_write_owner
+in ts_node let conditional_ancestor = when {
   is (ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test) then parent.node
   parent is (ts_function, ts_arrow, ts_method) then null
   else then parent.conditional_ancestor
 }
 
-in ts_node let ts_name_ambient contains([] node.modifier, "declare") || parent.ts_name_ambient == true
+in ts_node let ts_name_ambient = contains([] node.modifier, "declare") || parent.ts_name_ambient == true
 fn ts_name_self_owner(n) = when {
   n.ts_name_kind == "function" then n.ts_name_site
   contains(["var", "let", "const", "using"], n.ts_name_kind)
@@ -323,7 +323,7 @@ fn ts_name_self_owner(n) = when {
     && n.parent.init is (ts_function, ts_arrow) then n.parent.init.node
   else then null
 }
-in ts_identifier let ts_name_usage_references {
+in ts_identifier let ts_name_usage_references = {
   value binding: if ts_name_declared then ts_name_binding else null
   value if binding == null || binding.node != node then null else {
     value refs: filter(name_references(node), reference => reference is ts_identifier)
@@ -331,40 +331,53 @@ in ts_identifier let ts_name_usage_references {
   }
 }
 in ts_node {
-  let uses null
-  let value_uses null
-  let self_uses null
-  let writes null
-  let ambient null
-  let resolved null
-  let exported null
-  let restricted_binding false
+  let uses = null
+  let value_uses = null
+  let self_uses = null
+  let writes = null
+  let ambient = null
+  let resolved = null
+  let exported = null
+  let restricted_binding = false
 }
 in ts_identifier {
-  let uses if ts_name_usage_references == null then null
-    else count(filter(ts_name_usage_references, reference => reference.access != "write"))
-  let value_uses if ts_name_usage_references == null then null
-    else count(filter(ts_name_usage_references, reference => contains(["read", "read_write"], reference.access)))
-  let self_uses if ts_name_usage_references == null then null else {
-    value self_owner: ts_name_self_owner(node)
-    value if self_owner == null then 0 else count(filter(ts_name_usage_references, reference => reference.access != "write"
-      && self_owner.offset <= reference.offset && reference.end_offset <= self_owner.end_offset))
+  let uses = if ts_name_usage_references == null then null else {
+    value ts_name_usage_references
+    filter (reference) reference.access != "write"
+    count
   }
-  let writes if ts_name_usage_references == null then null
-    else count(filter(ts_name_usage_references, reference => contains(["write", "read_write"], reference.access)))
-  let ambient if ts_name_declared && ts_name_binding.node == node
+  let value_uses = if ts_name_usage_references == null then null else {
+    value ts_name_usage_references
+    filter (reference) reference.access in ["read", "read_write"]
+    count
+  }
+  let self_uses = if ts_name_usage_references == null then null else {
+    value self_owner: ts_name_self_owner(node)
+    value if self_owner == null then 0 else {
+      value ts_name_usage_references
+      filter (reference) reference.access != "write"
+        && self_owner.offset <= reference.offset && reference.end_offset <= self_owner.end_offset
+      count
+    }
+  }
+  let writes = if ts_name_usage_references == null then null else {
+    value ts_name_usage_references
+    filter (reference) reference.access in ["write", "read_write"]
+    count
+  }
+  let ambient = if ts_name_declared && ts_name_binding.node == node
     then all(ts_name_binding.declarations, declaration => declaration.ts_name_ambient) else null
-  let exported if ts_name_declared && ts_name_binding.node == node
+  let exported = if ts_name_declared && ts_name_binding.node == node
     then any(ts_name_binding.declarations, declaration =>
       declaration.ts_name_kind != "parameter" && declaration.ts_name_site.parent is ts_export)
     else null
-  let restricted_binding contains(["NaN", "Infinity", "undefined", "eval", "arguments", "globalThis"], identifier_name)
+  let restricted_binding = contains(["NaN", "Infinity", "undefined", "eval", "arguments", "globalThis"], identifier_name)
     && ts_name_declared && ts_name_binding != null
     && (identifier_name != "undefined" || ts_name_binding.node.writes != 0
       || any(ts_name_binding.declarations, declaration =>
         declaration.parent not ts_declarator || declaration.parent.name.node != declaration
         || declaration.parent.init != null))
-  let resolved when {
+  let resolved = when {
     ts_name_declared || !ts_name_referenced then null
     ts_name_binding != null then if ts_name_binding.node.ts_name_kind == "import" then "import" else "local"
     contains(name_role_classes(node, "reference"), "value") && ts_arguments_owner(node) != null then "local"

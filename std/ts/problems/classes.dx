@@ -2,7 +2,7 @@
 
 define {
 
-in ts_method let problem_super_calls {
+in ts_method let problem_super_calls = {
   value missing: flow_complete_without(body.node, "constructed", ["returned"])
   value called: flow_complete_with(body.node, "constructed", ["returned"])
   value if missing == false then "all" else if missing == true then if called == true then "some" else if called == false then "none" else null else null

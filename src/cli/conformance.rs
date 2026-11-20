@@ -35,7 +35,7 @@ fn request(output: &mut Output<'_>, config: &ConfigArg, path: &Path, cache: &mut
         return 2;
     }
     let records = std::iter::once(SourceRecord { path: path.to_owned(), text: request.config }).chain(request.sources);
-    let sources = match Sources::from_records(records, output.cwd) {
+    let mut sources = match Sources::from_records(records, output.cwd) {
         Ok(sources) => sources,
         Err(error) => {
             super::render::error(output, &error);
@@ -50,6 +50,10 @@ fn request(output: &mut Output<'_>, config: &ConfigArg, path: &Path, cache: &mut
         }
     }
     let project = cache.as_mut().expect("prepared project");
+    // Configs are read from their buffers, never linted: a case is its code.
+    let config: std::collections::HashSet<std::path::PathBuf> = project.linter.sources.files().filter_map(|(_, file)| file.path.clone()).collect();
+    let is_dx = |file: &Path| file.file_name().is_some_and(|name| name == ".dx") || file.extension().is_some_and(|ext| ext == "dx");
+    sources.files.retain(|(_, file)| !config.contains(file) && !is_dx(file));
     project.linter.reset_runtime();
     let code = super::lint::prepared(output, LintArgs {
         paths: Vec::new(), sources: None, jobs: std::num::NonZeroUsize::new(1),

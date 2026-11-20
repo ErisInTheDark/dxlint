@@ -8,10 +8,10 @@ fn guard_literal(arms, literal) = arms != null && count(arms) > 0
 
 in ts_call rule guard-contract {
   when callee.text == "probe"
-  let subject first(argument.nodes)
-  let expected { value argument.nodes; slice 1 2; first }
-  let arms value_constituents(subject)
-  let matches if expected.text == '"unknown"' then arms == null
+  let subject = first(argument.nodes)
+  let expected = { value argument.nodes; slice 1 2; first }
+  let arms = value_constituents(subject)
+  let matches = if expected.text == '"unknown"' then arms == null
       || any(arms, arm => any(arm, part => contains(part.traits, "unknown") || contains(part.traits, "parameter")))
     else arms != null && count(arms) > 0 && (
       if expected.text == '"any"' then subject always any

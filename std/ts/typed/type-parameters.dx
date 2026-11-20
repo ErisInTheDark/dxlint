@@ -1,10 +1,10 @@
 define {
 
 # Returns of one function, for the inferred signature of a type parameter.
-in ts_function, ts_arrow, ts_method let type_parameter_return_nodes descendants(ts_return)
+in ts_function, ts_arrow, ts_method let type_parameter_return_nodes = descendants(ts_return)
 # A `typeof` resolves to the queried value's type, which the value layer only
 # reaches through the query itself.
-in ts_function, ts_arrow, ts_method, ts_function_type, ts_method_signature, ts_call_signature let type_parameter_query_nodes descendants(ts_type_query)
+in ts_function, ts_arrow, ts_method, ts_function_type, ts_method_signature, ts_call_signature let type_parameter_query_nodes = descendants(ts_type_query)
 
 fn type_parameter_usages(items) = {
   value { known: all(items, item => item.known), uses: flat_map(items, item => item.uses) }
@@ -245,35 +245,35 @@ fn type_parameter_written_usage(n, references, result, target, returns, queries)
 }
 
 in ts_type_parameter rule es-no-unnecessary-type-parameters warn "Type parameter {name} is {type_parameter_uses} in the {type_parameter_descriptor} signature." {
-  let type_parameter_owner parent.node
+  let type_parameter_owner = parent.node
   when type_parameter_owner is (ts_function, ts_arrow, ts_method, ts_function_type,
     ts_method_signature, ts_call_signature, ts_class)
   when !(type_parameter_owner is ts_class)
     || (type_parameter_owner.extends == null && count(type_parameter_owner.implements) == 0)
-  let type_parameter_descriptor if type_parameter_owner is ts_class then "class" else "function"
-  let type_parameter_binding name_binding(name.node)
+  let type_parameter_descriptor = if type_parameter_owner is ts_class then "class" else "function"
+  let type_parameter_binding = name_binding(name.node)
   when type_parameter_binding != null
-  let type_parameter_boundary if type_parameter_owner is ts_arrow && type_parameter_owner.body.node not ts_block
+  let type_parameter_boundary = if type_parameter_owner is ts_arrow && type_parameter_owner.body.node not ts_block
     then type_parameter_owner.end_offset
     else type_parameter_owner.body.offset ?? type_parameter_owner.return_type.end_offset ?? type_parameter_owner.end_offset
-  let type_parameter_references {
+  let type_parameter_references = {
     value name_references(name.node)
     filter (reference) contains(name_role_classes(reference, "reference"), "type")
       && reference.offset <= type_parameter_boundary
       && (reference.offset >= node.end_offset || reference.end_offset <= node.offset)
   }
-  let type_parameter_returns filter(type_parameter_owner.type_parameter_return_nodes ?? [],
+  let type_parameter_returns = filter(type_parameter_owner.type_parameter_return_nodes ?? [],
     item => type_parameter_return_owner(item).offset == type_parameter_owner.offset)
-  let type_parameter_result_queries if type_parameter_owner.return_type == null then []
+  let type_parameter_result_queries = if type_parameter_owner.return_type == null then []
     else type_parameter_owner.type_parameter_query_nodes ?? []
-  let type_parameter_target declaration_identity(node)
-  let type_parameter_usage if type_parameter_owner is ts_class
+  let type_parameter_target = declaration_identity(node)
+  let type_parameter_usage = if type_parameter_owner is ts_class
     then type_parameter_class(type_parameter_owner, type_parameter_target)
     else type_parameter_written_usage(type_parameter_owner, type_parameter_references,
       type_parameter_owner.return_type.node, type_parameter_target, type_parameter_returns, type_parameter_result_queries)
   when type_parameter_usage.known
     && count(type_parameter_usage.uses) < (if type_parameter_owner is ts_class then 2 else 3)
-  let type_parameter_uses if type_parameter_owner is ts_class
+  let type_parameter_uses = if type_parameter_owner is ts_class
     then if count(type_parameter_usage.uses) == 0 then "never used" else "used only once"
     else if count(type_parameter_usage.uses) < 2 then "never used" else "used only once"
 }

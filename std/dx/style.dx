@@ -1,0 +1,70 @@
+# `.dx` style: shapes that read better another way (docs/advanced.md,
+# "Writing readable .dx"). Every config turns these on (its prelude);
+# `import rules:dx-off` turns them off.
+
+# Only `.dx` files: a rule another language's files could not meet would
+# still make them build every pattern layer.
+@macro dx_files files "*.dx" ".dx"
+
+define {
+  in dx_code match dx_bare_let /(?<![^\n])[ \t]*(?:override[ \t]+)?(?:in[ \t][^#"\n]*[ \t])?let[ \t]+[a-z_][a-z0-9_]*[ \t]+(?!=)/
+  in dx_bare_let rule dx-let-equals warn "Write `let name = value`, as `fn` and `option` defaults do." {
+    @dx_files
+    report at { start: end_offset, end: end_offset }
+    fix as text "= "
+  }
+
+  in dx_code match dx_nested_collection_call /\b(?:join|any)\([ \t]*map\(|\b(?:count|map|first)\([ \t]*filter\(/
+  in dx_nested_collection_call rule dx-pipeline-calls warn "`{text}...` reads inside out: {advice}." {
+    @dx_files
+    let outer = re_find(text, /^[a-z]+/)
+    let inner = re_replace(re_find(text, /\([ \t]*[a-z]+/), /^\([ \t]*/, "")
+    let advice = match outer {
+      "first" then "`find(xs, x => ...)` gives the first item that passes"
+      else then "write it as a pipeline, `{{ value xs; {inner} (x) ...; {outer} }}`"
+    }
+  }
+
+  in dx_code match dx_nested_concat /\bconcat\([ \t]*concat\(/
+  in dx_nested_concat rule dx-concat-join warn "Lists join side by side: write `a b c` instead of nested `concat`." {
+    @dx_files
+  }
+
+  in dx_code match dx_else_if /\belse[ \t]+if\b/
+  in dx_else_if rule dx-when-arms warn "Three or more conditions in one `if ... else if` chain: write `when {{ condition then value }}` arms, one per line." {
+    @dx_files
+    let earlier = {
+      value overlapping(dx_else_if, 0, offset)
+      filter (e) e.end_offset <= offset
+      last
+    }
+    when earlier != null
+    let between = byte_slice(source, earlier.end_offset, offset)
+    # The lines between them continue one expression: no blank line, and no
+    # line starting another clause, step or item.
+    when !re_test(between, /\n[ \t]*\r?\n/)
+    when !{
+      value lines(between)
+      drop 1
+      any (line) re_test(line, /^[ \t]*[a-z_@]/) && !re_test(line, /^[ \t]*(?:else|then)\b/)
+    }
+  }
+
+  in dx_code match dx_file_extension_when /\bwhen\b[^\n]*\bends_with\(file,[ \t]*"[^"\n]*"\)/
+  in dx_file_extension_when rule dx-files-clause warn "Use `files \"*{extension}\"`: other files are skipped before they are parsed." {
+    @dx_files
+    let extension = re_replace(re_find(text, /ends_with\(file,[ \t]*"[^"\n]*"/), /^[^"]*"|"$/, "")
+  }
+
+  in dx_code match dx_split_lines /\bsplit\([ \t]*re_replace\([^()\n]*,[ \t]*"\\r\\n",[ \t]*"\\n"\),[ \t]*"\\n"\)/
+  in dx_split_lines rule dx-lines warn "`lines(text)` splits on any line ending." {
+    @dx_files
+    fix as "lines(" re_replace(text, /^split\([ \t]*re_replace\(([^(),\n]*),[\s\S]*$/, "$1") ")"
+  }
+
+  in dx_code match dx_count_null_list /\bcount\(\[\][ \t]+/
+  in dx_count_null_list rule dx-count-null warn "`count` already counts null as 0: drop the `[]`." {
+    @dx_files
+    fix as "count("
+  }
+}

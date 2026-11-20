@@ -98,7 +98,13 @@ fn conformance_matches_standalone(dir: &Path, cases: &[(&str, Vec<(&Path, &str)>
     for (id, (reply, expected)) in replies.iter().zip(&expected).enumerate() {
         assert_eq!(reply["id"], id.to_string());
         assert_eq!(reply["code"], expected.code);
-        assert_eq!(reply["stdout"], stdout(expected));
+        // A case is its code: conformance never lints its `.dx` files.
+        let code_records: String = stdout(expected).lines()
+            .filter(|line| !serde_json::from_str::<serde_json::Value>(line).ok()
+                .and_then(|record| record["file"].as_str().map(|file| file == ".dx" || file.ends_with(".dx") || file.ends_with("/.dx")))
+                .unwrap_or(false))
+            .map(|line| format!("{line}\n")).collect();
+        assert_eq!(reply["stdout"], code_records);
         assert_eq!(reply["stderr"], String::from_utf8_lossy(&expected.stderr).to_string());
     }
     replies
@@ -236,7 +242,10 @@ fn jsonl_profile_counts_emitted_reports_and_includes_unfired_rules() {
         let out = dxlint(&dir, &["--no-cache", "--profile", "--format", "jsonl", "--jobs", jobs]);
         assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
         let records: Vec<serde_json::Value> = stdout(&out).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-        let profiles: Vec<_> = records.iter().filter(|record| record["kind"] == "rule-profile").collect();
+        // The `.dx` file's own rules (the prelude's `dx-*`) aside.
+        let profiles: Vec<_> = records.iter()
+            .filter(|record| record["kind"] == "rule-profile" && !record["rule"].as_str().is_some_and(|rule| rule.starts_with("dx-")))
+            .collect();
         assert_eq!(profiles.len(), 2, "every compiled rule has a profile, including unfired rules");
         for profile in profiles {
             let emitted = records.iter().filter(|record| record["kind"] != "rule-profile" && record["rule"] == profile["rule"]).count();
@@ -265,11 +274,11 @@ fn fix_preview_is_one_readonly_pass_for_disk_and_packed_sources() {
             let out = dx_input(if packed { &packed_dir } else { &dir }, &args, &pack);
             assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
             let records: Vec<serde_json::Value> = stdout(&out).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
-            assert_eq!(records.len(), 4, "{records:?}");
+            assert_eq!(records.len(), 5, "{records:?}");
             let diagnostics: Vec<_> = records.iter().filter(|record| record["kind"] != "fix-preview").collect();
             assert_eq!(diagnostics.len(), 2);
             assert!(diagnostics.iter().all(|record| record["file"] == "a.t" && record["fixable"] == true));
-            for (file, text) in [("a.t", "Ab"), ("clean.t", "XY")] {
+            for (file, text) in [("a.t", "Ab"), ("clean.t", "XY"), (".dx", rules)] {
                 let previews: Vec<_> = records.iter().enumerate().filter(|(_, record)| record["file"] == file && record["kind"] == "fix-preview").collect();
                 assert_eq!(previews.len(), 1, "{records:?}");
                 let (index, preview) = previews[0];
@@ -301,7 +310,7 @@ fn packed_sources_resolve_virtual_projects_without_writing_files() {
     let dir = std::env::temp_dir().join("dxlint-cli-tests").join("packed-sources");
     std::fs::create_dir_all(&dir).expect("empty project directory");
     let pack = [
-        (".dx", "import shared\n"),
+        (".dx", "import shared\nimport rules:dx-off\n"),
         ("shared.dx", "import .ts\nin ts_identifier rule typed info \"{text}: {if node always number then 'number' else if node always string then 'string' else if node always boolean then 'boolean' else 'unknown'}\" { when reference_kind == \"import\" }\n"),
         ("dir/index.ts", "export const x: number = 1;\n"),
         ("main.ts", "import { x } from './dir';\nx;\n"),
@@ -312,7 +321,8 @@ fn packed_sources_resolve_virtual_projects_without_writing_files() {
         let reports: Vec<serde_json::Value> = stdout(&out).lines().map(|line| serde_json::from_str(line).unwrap()).collect();
         assert!(!reports.is_empty(), "typed import was not checked");
         assert!(reports.iter().all(|report| report["file"] == "main.ts" && report["message"] == "x: number"), "{reports:?}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("2 files"), "{}", String::from_utf8_lossy(&out.stderr));
+        // The two `.dx` files are the project's too.
+        assert!(String::from_utf8_lossy(&out.stderr).contains("4 files"), "{}", String::from_utf8_lossy(&out.stderr));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     }
     assert!(!crate::engine::reads::is_file(&dir.join("main.ts")), "invocation leaked buffers");
@@ -465,6 +475,7 @@ in .t match writer /WRITE/ {
 fn a_config_edit_reruns_only_the_rules_it_touches() {
     let config = |other: &str, helper: &str| format!(r#"
 lang t "*.t"
+import rules:dx-off
 {helper}
 in .t match word /WORD/ {{
   rule stays warn "stays"
@@ -638,7 +649,8 @@ fn cache_moves_with_its_checkout() {
     let second = project("cli-cache-checkout-b", &files);
     std::fs::copy(first.join(".dxcache"), second.join(".dxcache")).expect("copy cache");
     let warm = dxlint(&second, &["--stats"]);
-    assert!(String::from_utf8_lossy(&warm.stderr).contains("(1 from cache)"), "{}", String::from_utf8_lossy(&warm.stderr));
+    // The `.dx` file is the project's too.
+    assert!(String::from_utf8_lossy(&warm.stderr).contains("(2 from cache)"), "{}", String::from_utf8_lossy(&warm.stderr));
     assert_eq!(stdout(&warm), stdout(&cold));
 }
 
@@ -668,31 +680,33 @@ fn cache_replays_results_and_relints_exactly_what_changed() {
     };
     let write = |path: &str, text: &str| std::fs::write(dir.join(path), text).expect("write");
 
+    // The `.dx` file is the project's too.
     let (cold, stats) = run();
-    assert!(cold[0].contains("number") && stats.contains("2 files (0 from cache)"), "{cold:?} {stats}");
+    assert!(cold[0].contains("number") && stats.contains("3 files (0 from cache)"), "{cold:?} {stats}");
     let (warm, stats) = run();
-    assert!(warm == cold && stats.contains("2 files (2 from cache)"), "{warm:?} {stats}");
+    assert!(warm == cold && stats.contains("3 files (3 from cache)"), "{warm:?} {stats}");
 
     // b's type answers read a's text, so any edit to a relints b too; what
     // b reports stays the same.
     write("a/index.ts", "export const x: number = f();\nfunction f() { return 2 }\n");
     let (same, stats) = run();
-    assert!(same == cold && stats.contains("(0 from cache)"), "{same:?} {stats}");
+    assert!(same == cold && stats.contains("(1 from cache)"), "{same:?} {stats}");
 
     // An export's type is what b sees.
     write("a/index.ts", "export const x: string = \"\";\n");
     let (changed, stats) = run();
-    assert!(changed[0].contains("string") && stats.contains("(0 from cache)"), "{changed:?} {stats}");
+    assert!(changed[0].contains("string") && stats.contains("(1 from cache)"), "{changed:?} {stats}");
 
     // A new `a.ts` takes over `./a` from `a/index.ts`.
     write("a.ts", "export const x: boolean = true;\n");
     let (moved, stats) = run();
-    assert!(moved[0].contains("boolean") && stats.contains("3 files (1 from cache)"), "{moved:?} {stats}");
+    assert!(moved[0].contains("boolean") && stats.contains("4 files (2 from cache)"), "{moved:?} {stats}");
 
     // An undeclared name has no known value.
     assert_eq!(moved.last().map(String::as_str), Some("G: unknown"));
 
-    // New rules start afresh (comments aside, which change nothing).
+    // New rules start afresh (comments aside, which change nothing but the
+    // `.dx` file's own text, which lints again).
     write(".dx", &format!("# note\n{rules}"));
     assert!(run().1.contains("(3 from cache)"));
     write(".dx", &rules.replace("{text}: ", "{text} is "));
@@ -733,27 +747,28 @@ fn cache_relints_exactly_the_files_whose_reads_changed() {
         assert!(got == said && line.contains(stats), "{got:?} {line}");
     };
 
-    expect("x: number", "5 files (0 from cache)");
-    expect("x: number", "5 files (5 from cache)");
+    // The `.dx` file is the project's too, and never changes here.
+    expect("x: number", "6 files (0 from cache)");
+    expect("x: number", "6 files (6 from cache)");
 
     // Three imports away: d, c and a lint again, b and e do not.
     write("d/index.ts", "export declare const w: string;\n");
-    expect("x: string", "5 files (2 from cache)");
+    expect("x: string", "6 files (3 from cache)");
 
     // A read file's whole text is the dep: an edit nothing exports still
     // relints its readers.
     write("d/index.ts", "export declare const w: string;\nfunction unused() { return 1 }\n");
-    expect("x: string", "5 files (2 from cache)");
+    expect("x: string", "6 files (3 from cache)");
 
     // A new `d.ts` takes `./d` over from `d/index.ts`: a resolution probe
     // two imports away.
     write("d.ts", "export declare const w: boolean;\n");
-    expect("x: boolean", "6 files (3 from cache)");
+    expect("x: boolean", "7 files (4 from cache)");
     std::fs::remove_file(dir.join("d.ts")).expect("remove");
-    expect("x: string", "5 files (3 from cache)");
+    expect("x: string", "6 files (4 from cache)");
 
     write("e.ts", "export const e = 2;\n");
-    expect("x: string", "5 files (4 from cache)");
+    expect("x: string", "6 files (5 from cache)");
 }
 
 #[test]
@@ -796,37 +811,38 @@ fn cache_global_lookups_relint_only_for_files_that_could_declare_the_name() {
         assert!(got == said && line.contains(stats), "{got:?} {line}");
     };
 
-    expect("a.ts G: number, b.ts y: number", "7 files (0 from cache)");
-    expect("a.ts G: number, b.ts y: number", "7 files (7 from cache)");
+    // The `.dx` file is the project's too, and never changes here.
+    expect("a.ts G: number, b.ts y: number", "8 files (0 from cache)");
+    expect("a.ts G: number, b.ts y: number", "8 files (8 from cache)");
 
     // A file naming neither G nor a module keyword answers neither lookup.
     write("plain.ts", "export const p = 1; \n");
-    expect("a.ts G: number, b.ts y: number", "7 files (6 from cache)");
+    expect("a.ts G: number, b.ts y: number", "8 files (7 from cache)");
 
     // A file spelling G without declaring it globally answers the same.
     write("mention.ts", "export function f() { return \"G!\"; }\n");
-    expect("a.ts G: number, b.ts y: number", "7 files (6 from cache)");
+    expect("a.ts G: number, b.ts y: number", "8 files (7 from cache)");
 
     // Module keywords that open no ambient module answer the same too.
     write("plain.ts", "// namespace\nexport const p = 1;\n");
-    expect("a.ts G: number, b.ts y: number", "7 files (6 from cache)");
+    expect("a.ts G: number, b.ts y: number", "8 files (7 from cache)");
     write("ns.ts", "export namespace N { export const n = 2; }\n");
-    expect("a.ts G: number, b.ts y: number", "7 files (6 from cache)");
+    expect("a.ts G: number, b.ts y: number", "8 files (7 from cache)");
 
     // A file starting to declare an ambient module: the module lookup is asked again.
     write("plain.ts", "export const p = 1;\ndeclare module \"other\" {}\n");
-    expect("a.ts G: number, b.ts y: number", "7 files (5 from cache)");
+    expect("a.ts G: number, b.ts y: number", "8 files (6 from cache)");
 
     write("globals.d.ts", "declare const G: string;\n");
-    expect("a.ts G: string, b.ts y: number", "7 files (5 from cache)");
+    expect("a.ts G: string, b.ts y: number", "8 files (6 from cache)");
 
     // G moves into a file that only spelled it so far.
     write("globals.d.ts", "declare const H: number;\n");
     write("mention.ts", "export function f() { return \"G!\"; }\ndeclare global { const G: boolean }\n");
-    expect("a.ts G: boolean, b.ts y: number", "7 files (4 from cache)");
+    expect("a.ts G: boolean, b.ts y: number", "8 files (5 from cache)");
 
     write("amb.d.ts", "declare module \"pkg\" { export const y: string; }\n");
-    expect("a.ts G: boolean, b.ts y: string", "7 files (5 from cache)");
+    expect("a.ts G: boolean, b.ts y: string", "8 files (6 from cache)");
 }
 
 #[test]

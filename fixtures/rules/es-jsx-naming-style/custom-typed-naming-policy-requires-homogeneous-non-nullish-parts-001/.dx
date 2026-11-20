@@ -11,7 +11,7 @@ import .ts
         }
         in ts_identifier rule boolean-names {
             when naming_context == "variable" && boolean_domain(node)
-            let failure naming_failure(naming_name, false, { formats: ["UPPER_CASE"], prefix: ["IS_"] })
+            let failure = naming_failure(naming_name, false, { formats: ["UPPER_CASE"], prefix: ["IS_"] })
             when failure != null
             warn naming_message(naming_name, failure)
         }

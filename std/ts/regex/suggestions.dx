@@ -4,7 +4,7 @@ import .ts/literal-text
 
 define {
 
-in quoted_literals let regexp_literal_escape_parts {
+in quoted_literals let regexp_literal_escape_parts = {
   value overlapping(ts_literal_piece, offset, end_offset)
   filter (piece) piece.offset >= offset && piece.end_offset <= end_offset && starts_with(piece.text, "\\")
   unique_by (piece) { start: piece.offset, end: piece.end_offset }
@@ -57,7 +57,7 @@ fn regexp_regex_useless_escapes(n) = if n.regexp_error != null || n.regexp_tree.
     value { character: regexp_character(point), offset: entry.offset, regex: true }
   })
 }
-in ts_string, ts_template, ts_regex let regexp_useless_escapes if node is ts_regex then regexp_regex_useless_escapes(node) else regexp_literal_useless_escapes(node)
+in ts_string, ts_template, ts_regex let regexp_useless_escapes = if node is ts_regex then regexp_regex_useless_escapes(node) else regexp_literal_useless_escapes(node)
 
 fn regexp_unnamed_captures(n) = {
   value input: if n is ts_regex then n.regexp_input else {
@@ -78,7 +78,7 @@ fn regexp_unnamed_captures(n) = {
     value map(unnamed, group => group.text)
   }
 }
-in regexp_site let regexp_unnamed_captures regexp_unnamed_captures(node)
+in regexp_site let regexp_unnamed_captures = regexp_unnamed_captures(node)
 
 fn regexp_unicode_info(n) = if n is ts_regex then { flags: n.regexp_input.flags }
   else if n.callee.global_value != "RegExp" then null else {
@@ -89,6 +89,6 @@ fn regexp_unicode_info(n) = if n is ts_regex then { flags: n.regexp_input.flags 
     value flags: if flag_argument == null then "" else ts_runtime_string(flag_argument)
     value if pattern is ts_spread || type_of(flags) != "str" then null else { flags: flags }
   }
-in regexp_site let regexp_unicode_info regexp_unicode_info(node)
+in regexp_site let regexp_unicode_info = regexp_unicode_info(node)
 
 }

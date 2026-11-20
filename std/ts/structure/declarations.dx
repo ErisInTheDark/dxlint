@@ -8,10 +8,13 @@ fn structure_declaration_scope(n) = {
   find (current) if hoisted then current is structure_function_scope else current is structure_lexical_scope
 }
 fn structure_declaration_counts(n) = {
-  initialized: count(filter(n.declaration.nodes, item => item.init.node != null)),
-  uninitialized: count(filter(n.declaration.nodes, item => item.init.node == null)),
-  requires: count(filter(n.declaration.nodes, item => item.init is ts_call
-    && item.init.callee is ts_identifier && item.init.callee.text == "require")),
+  initialized: { value n.declaration.nodes; filter (item) item.init.node != null; count },
+  uninitialized: { value n.declaration.nodes; filter (item) item.init.node == null; count },
+  requires: {
+    value n.declaration.nodes
+    filter (item) item.init is ts_call && item.init.callee is ts_identifier && item.init.callee.text == "require"
+    count
+  },
 }
 fn structure_declaration_previous(n) = {
   value body: n.parent.body.nodes
@@ -41,7 +44,7 @@ fn structure_declaration_group(entries) = {
     }
   }
 }
-in structure_lexical_scope let structure_declaration_entries {
+in structure_lexical_scope let structure_declaration_entries = {
   value owner: node
   value descendants(ts_variable_declaration)
   filter (item) structure_declaration_scope(item) == owner

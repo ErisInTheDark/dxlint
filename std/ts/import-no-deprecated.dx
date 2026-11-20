@@ -17,8 +17,8 @@ fn import_namespace(n) = {
 }
 
 # Found once per import, not once per use of the name it binds.
-in ts_import_specifier let import_tag import_deprecation_tag(local.node ?? imported.node, true)
-in ts_import let import_default_tag if default_import == null then null else import_deprecation_tag(default_import.node, true)
+in ts_import_specifier let import_tag = import_deprecation_tag(local.node ?? imported.node, true)
+in ts_import let import_default_tag = if default_import == null then null else import_deprecation_tag(default_import.node, true)
 
 in ts_import_specifier rule es-import-no-deprecated:specifier {
   when import_tag != null
@@ -33,31 +33,31 @@ in ts_import.default_import rule es-import-no-deprecated:default {
 # The names this file's deprecated imports bind: only a use spelled as one
 # of them resolves any further.
 fn import_local_node(specifier) = specifier.local.node ?? specifier.imported.node
-in ts_program let import_deprecated_names {
+in ts_program let import_deprecated_names = {
   value descendants(ts_import_specifier)
   filter (specifier) specifier.import_tag != null
   map (specifier) import_local_node(specifier).text
 }
-in ts_program let import_deprecated_defaults {
+in ts_program let import_deprecated_defaults = {
   value descendants(ts_import)
   filter (item) item.import_default_tag != null
   map (item) item.default_import.node.text
 }
 
-in ts_program let import_deprecated_any count(import_deprecated_names) > 0 || count(import_deprecated_defaults) > 0
+in ts_program let import_deprecated_any = count(import_deprecated_names) > 0 || count(import_deprecated_defaults) > 0
 in ts_identifier rule es-import-no-deprecated:use {
   when ts_program.import_deprecated_any
   when contains(ts_program.import_deprecated_names, text) || contains(ts_program.import_deprecated_defaults, text)
   when resolved == "import"
   when containing(ts_jsx_opening) == null && containing(ts_jsx_closing) == null
-  let declaration scope_declaration
-  let tag if declaration.parent is ts_import_specifier then declaration.parent.import_tag
+  let declaration = scope_declaration
+  let tag = if declaration.parent is ts_import_specifier then declaration.parent.import_tag
     else if declaration is ts_import.default_import then declaration.parent.import_default_tag else null
   when tag != null
   warn import_message(tag)
 }
 
-in ts_program let import_namespace_names {
+in ts_program let import_namespace_names = {
   value descendants(ts_import)
   filter (item) item.namespace != null
   map (item) item.namespace.node.text
@@ -67,7 +67,7 @@ in ts_member.property rule es-import-no-deprecated:namespace {
   when count(ts_program.import_namespace_names) > 0
   when contains(ts_program.import_namespace_names, import_namespace_root(parent.node).text ?? "")
   when import_namespace(parent.node)
-  let tag deprecation_reason(node)
+  let tag = deprecation_reason(node)
   when tag != null
   warn import_message(tag)
 }

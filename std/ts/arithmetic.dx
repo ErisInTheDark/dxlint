@@ -64,7 +64,7 @@ fn arithmetic_pair_error(left, right, options) = when {
   else then null
 }
 
-in ts_node let arithmetic_type value_parts(node)
+in ts_node let arithmetic_type = value_parts(node)
 
 in ts_binary, ts_assignment rule es-restrict-plus-operands {
   option allowAny boolean = true "allow any operands"
@@ -74,15 +74,15 @@ in ts_binary, ts_assignment rule es-restrict-plus-operands {
   option allowRegExp boolean = true "allow regular expression operands"
   option skipCompoundAssignments boolean = false "skip compound assignments"
   when operator == "+" || operator == "+=" && !skipCompoundAssignments
-  let settings { allowAny: allowAny, allowBoolean: allowBoolean, allowNullish: allowNullish, allowNumberAndString: allowNumberAndString, allowRegExp: allowRegExp }
-  let left_type left.arithmetic_type
-  let right_type right.arithmetic_type
+  let settings = { allowAny: allowAny, allowBoolean: allowBoolean, allowNullish: allowNullish, allowNumberAndString: allowNumberAndString, allowRegExp: allowRegExp }
+  let left_type = left.arithmetic_type
+  let right_type = right.arithmetic_type
   when arithmetic_known(left_type) && arithmetic_known(right_type)
-  let errors (arithmetic_operand_errors(left.node, left_type, right_type, settings)
+  let errors = (arithmetic_operand_errors(left.node, left_type, right_type, settings)
     arithmetic_operand_errors(right.node, right_type, left_type, settings))
-  let pair_error if len(errors) == 0 then arithmetic_pair_error(left_type, right_type, settings) else null
-  let string_types arithmetic_string_like(settings)
-  let string_like (if len(string_types) == 0 then "string" else "string, allowing a string + "
+  let pair_error = if len(errors) == 0 then arithmetic_pair_error(left_type, right_type, settings) else null
+  let string_types = arithmetic_string_like(settings)
+  let string_like = (if len(string_types) == 0 then "string" else "string, allowing a string + "
     (if len(string_types) == 1 then first(string_types) else "any of: " join(string_types, ", ")))
   each finding in errors (if pair_error != null then [{ node: node, pair: pair_error }] else []) {
     report at finding.node

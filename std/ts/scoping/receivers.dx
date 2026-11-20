@@ -61,30 +61,30 @@ fn scoping_receiver_assigned(function, constructor) = {
     else parent is ts_call && !constructor && receiver != null && !scoping_receiver_nullish(receiver)
 }
 
-in ts_program let scoping_receiver_comments descendants(ts_comment)
-in ts_node let scoping_receiver_comments parent.scoping_receiver_comments
+in ts_program let scoping_receiver_comments = descendants(ts_comment)
+in ts_node let scoping_receiver_comments = parent.scoping_receiver_comments
 fn scoping_receiver_comment(comment) = {
   value body: { value comment.text; re_replace /^\/[\/*]/ ""; re_replace /\*\/$/ "" }
   value lines: split(body, "\n")
   value any(lines, line => re_test(line, /^[\s*]*@this/))
 }
-in ts_node let scoping_receiver_documented
+in ts_node let scoping_receiver_documented =
   any(scoping_receiver_comments, comment => comment.end_offset <= offset
     && { value source; byte_slice comment.end_offset offset; trim } == ""
     && scoping_receiver_comment(comment))
   || parent not (ts_function_like, ts_block, ts_program, ts_call, ts_new)
     && parent.scoping_receiver_documented == true
-in ts_function let scoping_receiver_function_context {
+in ts_function let scoping_receiver_function_context = {
   valid: scoping_strict_code != true || any([] parameter.nodes, parameter => parameter.name == "this")
     || scoping_receiver_documented || scoping_receiver_assigned(node, false),
   constructor: scoping_receiver_assigned(node, true)
 }
-in ts_node let scoping_receiver_context
+in ts_node let scoping_receiver_context =
   if parent is ts_static_block || is (ts_method.body, ts_method.parameter, ts_class_property.init)
     then { valid: true, constructor: false }
   else if parent is ts_function then parent.scoping_receiver_function_context
   else parent.scoping_receiver_context
-in ts_program let scoping_receiver_context {
+in ts_program let scoping_receiver_context = {
   value source_type: ts_source_type(node)
   value {
     valid: source_type == "script" || source_type == "commonjs" && scoping_strict_code != true,
@@ -92,14 +92,14 @@ in ts_program let scoping_receiver_context {
   }
 }
 
-in ts_node let scoping_receiver_read is (ts_this, ts_super) || any(children.nodes, child => child.scoping_receiver_read)
-in ts_function, ts_method, ts_static_block, ts_class_property let scoping_receiver_read false
-in ts_class let scoping_receiver_read
+in ts_node let scoping_receiver_read = is (ts_this, ts_super) || any(children.nodes, child => child.scoping_receiver_read)
+in ts_function, ts_method, ts_static_block, ts_class_property let scoping_receiver_read = false
+in ts_class let scoping_receiver_read =
   any([] decorator.nodes, item => item.scoping_receiver_read)
   || any([] extends.nodes, item => item.scoping_receiver_read)
   || any([] member.nodes, item => item.key is ts_computed_key && item.key.scoping_receiver_read)
-in ts_method let scoping_receiver_used body.scoping_receiver_read == true
-in ts_class_property let scoping_receiver_used {
+in ts_method let scoping_receiver_used = body.scoping_receiver_read == true
+in ts_class_property let scoping_receiver_used = {
   value value: unparenthesised_node(init.node)
   value if value is ts_function then value.body.scoping_receiver_read == true else value.scoping_receiver_read == true
 }

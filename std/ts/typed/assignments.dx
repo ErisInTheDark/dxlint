@@ -147,8 +147,8 @@ fn assignment_spread(n) = {
 }
 
 in ts_declarator, ts_parameter, ts_class_property, ts_assignment, ts_assignment_pattern, ts_property, ts_jsx_attribute {
-  let assignment_value_transfers assignment_transfers_value(node)
+  let assignment_value_transfers = assignment_transfers_value(node)
 }
-in ts_spread { let assignment_value_transfers assignment_spread(node) }
+in ts_spread { let assignment_value_transfers = assignment_spread(node) }
 
 }

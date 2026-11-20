@@ -1,6 +1,6 @@
 import .ts
 in ts_function, ts_method rule return-info {
-            let policy promise_async_policy(node, ["Promise"])
+            let policy = promise_async_policy(node, ["Promise"])
             when policy.known && policy.required
             warn "promise result"
         }

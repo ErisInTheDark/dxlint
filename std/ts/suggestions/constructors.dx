@@ -24,7 +24,7 @@ in ts_call, ts_new rule es-no-array-constructor {
   when global_callee == "Array" && count(type_argument) == 0
   when count(argument) != 1 || { value argument; first; re_test /^\.\.\./ }
   warn "The array literal notation [] is preferable."
-  let replacement array_constructor_fix(source, node)
+  let replacement = array_constructor_fix(source, node)
   fix at node if replacement != null as replacement
 }
 
@@ -38,8 +38,8 @@ in ts_expression_statement.expression rule es-no-new {
   warn "Do not use 'new' for side effects."
 }
 
-in ts_member, ts_index let global_function_method object == "Function" && object.resolved == "global" && contains(["apply", "bind", "call"], static_name)
-in ts_parenthesized let global_function_method expression.global_function_method
+in ts_member, ts_index let global_function_method = object == "Function" && object.resolved == "global" && contains(["apply", "bind", "call"], static_name)
+in ts_parenthesized let global_function_method = expression.global_function_method
 in ts_call, ts_new rule es-no-new-func {
   when callee == "Function" && callee.resolved == "global" || callee.global_function_method == true
   warn "The Function constructor is eval."

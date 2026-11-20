@@ -9,7 +9,7 @@ fn has_trait(source, trait) = {
 }
 in ts_declarator rule namespace-meaning {
   when contains(name, "check")
-  let expected if contains(name, "String") then "string"
+  let expected = if contains(name, "String") then "string"
     else if contains(name, "Boolean") then "boolean"
     else if contains(name, "Object") then "object"
     else if contains(name, "Structural") then "structural"

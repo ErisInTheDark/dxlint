@@ -15,7 +15,7 @@ in .t, paren {
                     rule options {
                         option replacement string = "z"
                         option enabled boolean = false
-                        let policy { replacement: runtime(replacement, node), enabled: runtime(enabled, node), suffix: trim(" ! ") }
+                        let policy = { replacement: runtime(replacement, node), enabled: runtime(enabled, node), suffix: trim(" ! ") }
                         when policy.enabled && text != policy.replacement
                         fix as policy.replacement
                         warn "{text} -> {policy.replacement}{policy.suffix}"

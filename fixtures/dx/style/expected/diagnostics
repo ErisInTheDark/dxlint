@@ -1,0 +1,8 @@
+sample.dx:15:3-15:10 dx-when-arms#0
+sample.dx:1:21-1:21 dx-let-equals#0
+sample.dx:25:3-25:31 dx-files-clause#0
+sample.dx:28:21-28:61 dx-lines#0
+sample.dx:29:17-29:26 dx-count-null#0
+sample.dx:6:17-6:30 dx-pipeline-calls#0
+sample.dx:7:17-7:26 dx-pipeline-calls#0
+sample.dx:9:21-9:35 dx-concat-join#0

@@ -3,7 +3,7 @@ import .ts/tokens
 
 define {
 
-in ts_program let bom starts_with(source, "\u{feff}")
+in ts_program let bom = starts_with(source, "\u{feff}")
 
 group structure_operand ts_binary, ts_logical, ts_union, ts_intersection
 fn structure_operand_line(source, at) = {
@@ -63,7 +63,7 @@ fn structure_operand_measure(source, n, right, member) = {
     }
   }
 }
-in structure_operand let structure_operand_records {
+in structure_operand let structure_operand_records = {
   value owner: node
   value if position(offset).js_line == position(end_offset).js_line then [] else {
     value if is (ts_binary, ts_logical) then right.nodes else type.nodes
@@ -71,7 +71,7 @@ in structure_operand let structure_operand_records {
     compact
   }
 }
-in ts_program let binary_operand_indents {
+in ts_program let binary_operand_indents = {
   value descendants(structure_operand)
   flat_map (item) item.structure_operand_records
 }

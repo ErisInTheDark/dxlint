@@ -14,18 +14,18 @@ define {
 # No blank lines between a header and its single-statement body.
 in ts_if.consequent, ts_while.body, ts_do_while.body, ts_for.body, ts_for_in.body, ts_for_of.body rule es-no-blank-lines-in-optional-blocks warn "Avoid blank lines between a conditional or loop statement and its single non-block statement." {
   when not ts_block && !space_before.comments && space_before.blank_lines > 0
-  let optional_header { value space_before.text; re_find /^[ \t]*/; nonempty } ?? ""
-  let optional_indent { value space_before.text; re_find /[ \t]*\z/; nonempty } ?? ""
+  let optional_header = { value space_before.text; re_find /^[ \t]*/; nonempty } ?? ""
+  let optional_indent = { value space_before.text; re_find /[ \t]*\z/; nonempty } ?? ""
   report change
   fix space_before as optional_header @newline optional_indent
 }
 
 # `declare global { var x }` is the only way to declare a global.
-in ts_namespace let format_global_namespace kind == "global"
-in ts_node let format_global_scope (format_global_namespace.nonempty ?? false) || (parent.format_global_scope.nonempty ?? false)
-in ts_program let format_script_global ts_source_type(node) == "script" && source_environment.root_function != true
+in ts_namespace let format_global_namespace = kind == "global"
+in ts_node let format_global_scope = (format_global_namespace.nonempty ?? false) || (parent.format_global_scope.nonempty ?? false)
+in ts_program let format_script_global = ts_source_type(node) == "script" && source_environment.root_function != true
 # Dynamic names prevent a binding-preservation proof.
-in ts_program, ts_function_like, ts_static_block let format_lexical_dynamic
+in ts_program, ts_function_like, ts_static_block let format_lexical_dynamic =
   { value descendants(ts_with); count } > 0
   || {
     value descendants(ts_call)
@@ -83,7 +83,7 @@ fn format_lexical_binding(binding, declarator, container) = {
       || format_lexical_called_after(reference, binding, declarator, container))
     && reference.offset >= container.offset && reference.end_offset <= container.end_offset)
 }
-in ts_variable_declaration let format_lexical_bindings {
+in ts_variable_declaration let format_lexical_bindings = {
   value container: format_lexical_container(node)
   value count(declaration) > 0 && all(declaration.nodes, declarator => {
     value bindings: {
@@ -94,13 +94,13 @@ in ts_variable_declaration let format_lexical_bindings {
     value count(bindings) > 0 && all(bindings, binding => format_lexical_binding(binding, declarator, container))
   })
 }
-in ts_variable_declaration let format_lexical_initialized all(declaration.nodes, declarator => count(declarator.init.nodes) > 0)
+in ts_variable_declaration let format_lexical_initialized = all(declaration.nodes, declarator => count(declarator.init.nodes) > 0)
 in ts_variable_declaration.kind rule es-no-var warn "Unexpected var, use let or const instead." {
   when text == "var"
   when ts_namespace.format_global_scope != true
-  let owner parent.node
-  let body if owner.parent is ts_export then owner.parent.parent.node else owner.parent.node
-  let fixable owner.ecma_version >= 2015
+  let owner = parent.node
+  let body = if owner.parent is ts_export then owner.parent.parent.node else owner.parent.node
+  let fixable = owner.ecma_version >= 2015
     && (body is (ts_program, ts_block) || owner is (ts_for.init, ts_for_in.left, ts_for_of.left))
     && (!format_lexical_loop(owner) || owner is (ts_for_in.left, ts_for_of.left) || owner.format_lexical_initialized)
     && owner.format_lexical_bindings
@@ -112,12 +112,12 @@ in ts_variable_declaration.kind rule es-no-var warn "Unexpected var, use let or 
 in ts_open_paren rule es-space-in-parens:after {
   default option mode "always" | "never" = "never" "spacing inside parentheses"
   option exceptions ("{}" | "[]" | "()" | "empty")[] = [] "invert spacing for nested delimiters"
-  let paren_edge token(node, "after")
+  let paren_edge = token(node, "after")
   when mode != "never" || count(exceptions) > 0 || paren_edge.start != end_offset
-  let paren_gap if paren_edge == null then null else byte_slice(source, end_offset, paren_edge.start)
-  let paren_space { value paren_gap; re_find /^\s*/; nonempty } ?? ""
+  let paren_gap = if paren_edge == null then null else byte_slice(source, end_offset, paren_edge.start)
+  let paren_space = { value paren_gap; re_find /^\s*/; nonempty } ?? ""
   when count(exceptions) > 0 || (mode == "always") == (paren_space == "")
-  let paren_next when {
+  let paren_next = when {
     trim(paren_gap) != "" then ""
     next_token is ts_open_brace then "{{}}"
     next_token is ts_open_bracket then "[]"
@@ -125,7 +125,7 @@ in ts_open_paren rule es-space-in-parens:after {
     next_token is ts_close_paren then "empty"
     else then ""
   }
-  let paren_wants if count(exceptions) == 0 then mode == "always" else (mode == "always") != contains(exceptions, paren_next)
+  let paren_wants = if count(exceptions) == 0 then mode == "always" else (mode == "always") != contains(exceptions, paren_next)
   when if paren_space != "" then !re_test(paren_space, /[\n\r\u{2028}\u{2029}]/) && !{ value paren_gap; trim_start; starts_with "//" } && !paren_wants else paren_wants && (paren_next != "empty" || contains(exceptions, "empty"))
   report at if paren_space != "" then { start: end_offset, end: end_offset + byte_len(paren_space) } else node
   fix space_after as if paren_wants then " " else ""
@@ -134,12 +134,12 @@ in ts_open_paren rule es-space-in-parens:after {
 in ts_close_paren rule es-space-in-parens:before {
   default option mode "always" | "never" = "never" "spacing inside parentheses"
   option exceptions ("{}" | "[]" | "()" | "empty")[] = [] "invert spacing for nested delimiters"
-  let paren_edge token(node, "before")
+  let paren_edge = token(node, "before")
   when mode != "never" || count(exceptions) > 0 || paren_edge.end != offset
-  let paren_gap if paren_edge == null then null else byte_slice(source, paren_edge.end, offset)
-  let paren_space { value paren_gap; re_find /\s*$/; nonempty } ?? ""
+  let paren_gap = if paren_edge == null then null else byte_slice(source, paren_edge.end, offset)
+  let paren_space = { value paren_gap; re_find /\s*$/; nonempty } ?? ""
   when count(exceptions) > 0 || (mode == "always") == (paren_space == "")
-  let paren_previous when {
+  let paren_previous = when {
     trim(paren_gap) != "" then ""
     previous_token is ts_close_brace then "{{}}"
     previous_token is ts_close_bracket then "[]"
@@ -147,7 +147,7 @@ in ts_close_paren rule es-space-in-parens:before {
     previous_token is ts_open_paren then "empty"
     else then ""
   }
-  let paren_wants if count(exceptions) == 0 then mode == "always" else (mode == "always") != contains(exceptions, paren_previous)
+  let paren_wants = if count(exceptions) == 0 then mode == "always" else (mode == "always") != contains(exceptions, paren_previous)
   when if paren_space != "" then !re_test(paren_space, /[\n\r\u{2028}\u{2029}]/) && !paren_wants else paren_wants && (paren_previous != "empty" || contains(exceptions, "empty"))
   report at if paren_space != "" then { start: offset - byte_len(paren_space), end: offset } else node
   fix space_before as if paren_wants then " " else ""
@@ -165,24 +165,24 @@ in ts_array, ts_array_pattern rule es-array-bracket-spacing {
   option singleValue boolean | null = null "override spacing around a single element"
   option objectsInArrays boolean | null = null "override spacing beside object elements"
   option arraysInArrays boolean | null = null "override spacing beside nested arrays"
-  let array_spaced style == "always"
+  let array_spaced = style == "always"
   when !(array_spaced && count(element) == 0)
-  let array_open opener.ts_open_bracket.node
-  let array_close closer.ts_close_bracket.node
-  let array_single singleValue != null && singleValue != array_spaced && count(element) == 1
-  let array_objects objectsInArrays != null && objectsInArrays != array_spaced
-  let array_arrays arraysInArrays != null && arraysInArrays != array_spaced
-  let array_first first(element.node)
-  let array_last last(element.node)
-  let array_open_wants array_spaced != (array_single || array_objects && array_first is (ts_object, ts_object_pattern) || array_arrays && array_first is (ts_array, ts_array_pattern))
-  let array_close_wants array_spaced != (array_single || array_objects && array_last is (ts_object, ts_object_pattern) || array_arrays && array_last is (ts_array, ts_array_pattern))
-  let array_edges [
+  let array_open = opener.ts_open_bracket.node
+  let array_close = closer.ts_close_bracket.node
+  let array_single = singleValue != null && singleValue != array_spaced && count(element) == 1
+  let array_objects = objectsInArrays != null && objectsInArrays != array_spaced
+  let array_arrays = arraysInArrays != null && arraysInArrays != array_spaced
+  let array_first = first(element.node)
+  let array_last = last(element.node)
+  let array_open_wants = array_spaced != (array_single || array_objects && array_first is (ts_object, ts_object_pattern) || array_arrays && array_first is (ts_array, ts_array_pattern))
+  let array_close_wants = array_spaced != (array_single || array_objects && array_last is (ts_object, ts_object_pattern) || array_arrays && array_last is (ts_array, ts_array_pattern))
+  let array_edges = [
     { open: true, gap: array_open.space_after, wanted: array_open_wants, position: if array_open_wants then array_open.offset else array_open.end_offset },
     { open: false, gap: array_close.space_before, wanted: array_close_wants, position: if array_close_wants then array_close.offset else array_close.space_before.start }
   ]
-  let array_bad filter(array_edges, edge => !edge.gap.line_break && edge.gap.spaced != edge.wanted && (edge.open || edge.gap.start != array_open.end_offset))
-  let array_comments overlapping(ts_comment)
-  let array_fixed {
+  let array_bad = filter(array_edges, edge => !edge.gap.line_break && edge.gap.spaced != edge.wanted && (edge.open || edge.gap.start != array_open.end_offset))
+  let array_comments = overlapping(ts_comment)
+  let array_fixed = {
     value array_bad
     edits: map (edge) { start: edge.gap.start, end: edge.gap.end, text: format_gap_text(edge.gap, edge.wanted, array_comments) }
     value expression_fix_edits(text, offset, edits)
@@ -200,7 +200,7 @@ in ts_dot, ts_punctuator, ts_member.optional rule es-dot-location {
   when parent is (ts_member, ts_qualified_name, ts_import_type, ts_meta_property, ts_jsx_name)
   when if style == "object" then position(offset).js_line != position(token(node, "before").end).js_line
     else position(end_offset).js_line != position(token(node, "after").start).js_line
-  let dot_number_space text == "." && re_test(token_neighbours.before.text, /^(?:0|0[0-7]*[89]\d*|[1-9](?:_?\d)*)$/)
+  let dot_number_space = text == "." && re_test(token_neighbours.before.text, /^(?:0|0[0-7]*[89]\d*|[1-9](?:_?\d)*)$/)
   fix at {
     start: if style == "object" then space_before.start else offset,
     end: if style == "object" then end_offset else space_after.end,
@@ -211,8 +211,8 @@ in ts_dot, ts_punctuator, ts_member.optional rule es-dot-location {
 @macro format_template_curly {
   @ts_token_context
   default option mode "always" | "never" = "never" "spacing inside template substitutions"
-  let template_before { value space_before.text; re_find /\s*$/; nonempty } ?? ""
-  let template_after { value space_after.text; re_find /^\s*/; nonempty } ?? ""
+  let template_before = { value space_before.text; re_find /\s*$/; nonempty } ?? ""
+  let template_after = { value space_after.text; re_find /^\s*/; nonempty } ?? ""
 }
 in ts_template.quasi rule es-template-curly-spacing:after warn "Unexpected space(s) after '${{'." {
   @format_template_curly
@@ -241,9 +241,9 @@ in ts_template.quasi rule es-template-curly-spacing:missing-before warn "Expecte
 
 @macro format_template_tag {
   default option style "always" | "never" = "never" "spacing after a template tag"
-  let tag_gap ts_token_space(source, quasi.node, true)
-  let tag_comments { value overlapping(ts_comment); filter (comment) comment.offset >= tag_gap.start && comment.end_offset <= tag_gap.end }
-  let tag_line_comment any(tag_comments, comment => comment is ts_line_comment)
+  let tag_gap = ts_token_space(source, quasi.node, true)
+  let tag_comments = { value overlapping(ts_comment); filter (comment) comment.offset >= tag_gap.start && comment.end_offset <= tag_gap.end }
+  let tag_line_comment = any(tag_comments, comment => comment is ts_line_comment)
 }
 in ts_tagged_template rule es-template-tag-spacing warn "Unexpected space between template tag and template literal." {
   @format_template_tag
@@ -270,26 +270,26 @@ in ts_tagged_template rule es-template-tag-spacing:missing warn "Missing space b
 }
 
 # The nearest syntax or comment token owns the report position.
-in ts_arrow, ts_function_type let format_arrow_comments overlapping(ts_comment)
+in ts_arrow, ts_function_type let format_arrow_comments = overlapping(ts_comment)
 @macro format_arrow_spacing {
   @ts_token_context
   option before boolean = true "require space before the arrow"
   option after boolean = true "require space after the arrow"
   when parent is ts_arrow || parent is ts_function_type && text == "=>"
-  let arrow_before { value space_before.text; re_find /\s*$/; nonempty } ?? ""
-  let arrow_after { value space_after.text; re_find /^\s*/; nonempty } ?? ""
-  let arrow_previous_comment {
+  let arrow_before = { value space_before.text; re_find /\s*$/; nonempty } ?? ""
+  let arrow_after = { value space_after.text; re_find /^\s*/; nonempty } ?? ""
+  let arrow_previous_comment = {
     value parent.format_arrow_comments
     filter (comment) comment.offset >= space_before.start && comment.end_offset <= offset
     last
   }
-  let arrow_next_comment {
+  let arrow_next_comment = {
     value parent.format_arrow_comments
     filter (comment) comment.offset >= end_offset && comment.end_offset <= space_after.end
     first
   }
-  let arrow_previous arrow_previous_comment.offset.nonempty ?? token_neighbours.before.start
-  let arrow_next arrow_next_comment.offset.nonempty ?? token_neighbours.after.start
+  let arrow_previous = arrow_previous_comment.offset.nonempty ?? token_neighbours.before.start
+  let arrow_next = arrow_next_comment.offset.nonempty ?? token_neighbours.after.start
 }
 in ts_arrow.operator, ts_punctuator rule es-arrow-spacing:before warn "Missing space before =>." {
   @format_arrow_spacing
@@ -320,13 +320,13 @@ in ts_arrow.operator, ts_punctuator rule es-arrow-spacing:unexpected-after warn 
   default option style "always" | "as-needed" = "always" "parentheses around one arrow parameter"
   option requireForBlockBody boolean = false "keep parentheses with a block body"
 }
-in ts_parameter let format_arrow_plain name is ts_identifier && optional == null && type == null && init == null && count(modifier) == 0 && count(decorator) == 0
+in ts_parameter let format_arrow_plain = name is ts_identifier && optional == null && type == null && init == null && count(modifier) == 0 && count(decorator) == 0
 in ts_arrow.parameter rule es-arrow-parens:missing {
   @format_arrow_parens
-  let arrow_previous token_neighbours.before
+  let arrow_previous = token_neighbours.before
   when count(parent.parameter) == 1
   when arrow_previous.text != "(" || arrow_previous.start < parent.offset
-  let arrow_block style == "as-needed" && requireForBlockBody && parent.body is ts_block
+  let arrow_block = style == "as-needed" && requireForBlockBody && parent.body is ts_block
   when style == "always" || arrow_block
   fix as "(" text ")"
   warn if arrow_block then "Expected parentheses around arrow function argument having a body with curly braces." else "Expected parentheses around arrow function argument."
@@ -334,19 +334,19 @@ in ts_arrow.parameter rule es-arrow-parens:missing {
 in ts_arrow rule es-arrow-parens {
   @format_arrow_parens
   when style == "as-needed"
-  let arrow_block requireForBlockBody && body is ts_block
+  let arrow_block = requireForBlockBody && body is ts_block
   when count(parameter) == 1 && !arrow_block && return_type == null && count(type_parameter) == 0
-  let arrow_parameter first(parameter.node)
+  let arrow_parameter = first(parameter.node)
   when arrow_parameter.format_arrow_plain
-  let arrow_open opener.ts_open_paren.node
+  let arrow_open = opener.ts_open_paren.node
   when arrow_open != null && arrow_open.offset < arrow_parameter.offset
-  let arrow_close arrow_open.paired_token
+  let arrow_close = arrow_open.paired_token
   when !{
     value overlapping(ts_comment)
     any (comment) comment.offset >= arrow_open.end_offset && comment.end_offset <= arrow_close.start
   }
-  let arrow_prefix byte_slice(text, 0, arrow_open.offset - offset)
-  let arrow_separate arrow_open.space_before.text == "" && re_test(arrow_open.token_neighbours.before.text, /[\p{L}\p{N}_$]$/)
+  let arrow_prefix = byte_slice(text, 0, arrow_open.offset - offset)
+  let arrow_separate = arrow_open.space_before.text == "" && re_test(arrow_open.token_neighbours.before.text, /[\p{L}\p{N}_$]$/)
   report at arrow_parameter
   fix as arrow_prefix (if arrow_separate then " " else "") arrow_parameter.text byte_slice(text, arrow_close.end - offset)
   warn if requireForBlockBody then "Unexpected parentheses around single function argument having a body with no curly braces." else "Unexpected parentheses around single function argument."
@@ -354,27 +354,27 @@ in ts_arrow rule es-arrow-parens {
 
 # Object-like braces, including named module lists and import attributes.
 group format_object_curly ts_object, ts_object_pattern, ts_import, ts_export, ts_mapped_type, ts_type_literal, ts_interface, ts_enum
-in ts_object let format_object_kind "ObjectExpression"
-in ts_object_pattern let format_object_kind "ObjectPattern"
-in ts_import let format_object_kind "ImportDeclaration"
-in ts_export let format_object_kind if operator == "*" then "ExportAllDeclaration" else "ExportNamedDeclaration"
-in ts_mapped_type let format_object_kind "TSMappedType"
-in ts_type_literal let format_object_kind "TSTypeLiteral"
-in ts_interface let format_object_kind "TSInterfaceBody"
-in ts_enum let format_object_kind "TSEnumBody"
-in ts_object let format_object_empty count(property) == 0
-in ts_object_pattern let format_object_empty count(property) == 0 && rest == null
-in ts_import, ts_export let format_object_empty count(specifier) == 0
-in ts_mapped_type let format_object_empty false
-in ts_type_literal, ts_interface, ts_enum let format_object_empty count(member) == 0
-in ts_property, ts_pattern_property let format_curly_tail value.format_curly_tail.nonempty ?? value.node
-in ts_property_signature, ts_index_signature, ts_type_operator let format_curly_tail type.format_curly_tail.nonempty ?? type.node
-in ts_function_type let format_curly_tail return_type.format_curly_tail.nonempty ?? return_type.node
-in ts_enum_member let format_curly_tail init.format_curly_tail.nonempty ?? init.node
-in ts_spread, ts_rest let format_curly_tail argument.format_curly_tail.nonempty ?? argument.node
-in ts_assignment_pattern let format_curly_tail right.format_curly_tail.nonempty ?? right.node
-in ts_as, ts_satisfies let format_curly_tail type.format_curly_tail.nonempty ?? type.node
-in ts_mapped_type let format_object_tail type.format_curly_tail.nonempty ?? type.node
+in ts_object let format_object_kind = "ObjectExpression"
+in ts_object_pattern let format_object_kind = "ObjectPattern"
+in ts_import let format_object_kind = "ImportDeclaration"
+in ts_export let format_object_kind = if operator == "*" then "ExportAllDeclaration" else "ExportNamedDeclaration"
+in ts_mapped_type let format_object_kind = "TSMappedType"
+in ts_type_literal let format_object_kind = "TSTypeLiteral"
+in ts_interface let format_object_kind = "TSInterfaceBody"
+in ts_enum let format_object_kind = "TSEnumBody"
+in ts_object let format_object_empty = count(property) == 0
+in ts_object_pattern let format_object_empty = count(property) == 0 && rest == null
+in ts_import, ts_export let format_object_empty = count(specifier) == 0
+in ts_mapped_type let format_object_empty = false
+in ts_type_literal, ts_interface, ts_enum let format_object_empty = count(member) == 0
+in ts_property, ts_pattern_property let format_curly_tail = value.format_curly_tail.nonempty ?? value.node
+in ts_property_signature, ts_index_signature, ts_type_operator let format_curly_tail = type.format_curly_tail.nonempty ?? type.node
+in ts_function_type let format_curly_tail = return_type.format_curly_tail.nonempty ?? return_type.node
+in ts_enum_member let format_curly_tail = init.format_curly_tail.nonempty ?? init.node
+in ts_spread, ts_rest let format_curly_tail = argument.format_curly_tail.nonempty ?? argument.node
+in ts_assignment_pattern let format_curly_tail = right.format_curly_tail.nonempty ?? right.node
+in ts_as, ts_satisfies let format_curly_tail = type.format_curly_tail.nonempty ?? type.node
+in ts_mapped_type let format_object_tail = type.format_curly_tail.nonempty ?? type.node
 @macro format_object_curly_options {
   default option style "always" | "never" = "never" "spaces inside object-like braces"
   option arraysInObjects boolean | null = null "override spacing beside array values and index signatures"
@@ -382,19 +382,19 @@ in ts_mapped_type let format_object_tail type.format_curly_tail.nonempty ?? type
   option overrides { [node: string]: "always" | "never" } = {} "spacing by syntax kind"
   option emptyObjects "ignore" | "always" | "never" = "ignore" "spacing inside empty braces"
   when parent is format_object_curly
-  let curly_attributes parent is (ts_import, ts_export) && parent.from != null && offset > parent.from.end_offset
-  let curly_kind if curly_attributes then "ImportAttributes" else parent.format_object_kind
-  let curly_spaced ({ value overrides; get curly_kind; nonempty } ?? style) == "always"
-  let curly_arrays arraysInObjects != null && arraysInObjects != (style == "always")
-  let curly_objects objectsInObjects != null && objectsInObjects != (style == "always")
-  let curly_empty if curly_attributes then (if is ts_open_brace then next_token is ts_close_brace else previous_token is ts_open_brace) else parent.format_object_empty
+  let curly_attributes = parent is (ts_import, ts_export) && parent.from != null && offset > parent.from.end_offset
+  let curly_kind = if curly_attributes then "ImportAttributes" else parent.format_object_kind
+  let curly_spaced = ({ value overrides; get curly_kind; nonempty } ?? style) == "always"
+  let curly_arrays = arraysInObjects != null && arraysInObjects != (style == "always")
+  let curly_objects = objectsInObjects != null && objectsInObjects != (style == "always")
+  let curly_empty = if curly_attributes then (if is ts_open_brace then next_token is ts_close_brace else previous_token is ts_open_brace) else parent.format_object_empty
 }
 in ts_open_brace rule es-object-curly-spacing:open {
   @format_object_curly_options
   when !curly_empty
-  let curly_gap re_find(ts_token_gap_text(source, node, false), /^\s*/)
+  let curly_gap = re_find(ts_token_gap_text(source, node, false), /^\s*/)
   when !re_test(curly_gap, /[\n\r\u{2028}\u{2029}]/)
-  let curly_required if curly_arrays && (parent is ts_mapped_type || first(parent.member.node) is ts_index_signature) then !curly_spaced else curly_spaced
+  let curly_required = if curly_arrays && (parent is ts_mapped_type || first(parent.member.node) is ts_index_signature) then !curly_spaced else curly_spaced
   when (curly_gap != "") != curly_required
   when curly_required || !space_after.comments || position(offset).js_line == position(paired_token.start).js_line
   report at if curly_required then offset else end_offset
@@ -404,14 +404,14 @@ in ts_open_brace rule es-object-curly-spacing:open {
 in ts_close_brace rule es-object-curly-spacing:close {
   @format_object_curly_options
   when !curly_empty
-  let curly_gap re_find(ts_token_gap_text(source, node, true), /\s*$/)
+  let curly_gap = re_find(ts_token_gap_text(source, node, true), /\s*$/)
   when !re_test(curly_gap, /[\n\r\u{2028}\u{2029}]/)
-  let curly_tail when {
+  let curly_tail = when {
     parent is (ts_object, ts_object_pattern) then { value parent.property.format_curly_tail; last; nonempty } ?? last(parent.property.node)
     parent is ts_mapped_type then parent.format_object_tail
     else then { value parent.member.format_curly_tail; last; nonempty } ?? last(parent.member.node)
   }
-  let curly_required if (curly_arrays && previous_token is ts_close_bracket && curly_tail is (ts_array, ts_tuple_type) || curly_objects && previous_token is ts_close_brace && curly_tail is (ts_object, ts_object_pattern, ts_mapped_type, ts_type_literal)) && !space_before.comments then !curly_spaced else curly_spaced
+  let curly_required = if (curly_arrays && previous_token is ts_close_bracket && curly_tail is (ts_array, ts_tuple_type) || curly_objects && previous_token is ts_close_brace && curly_tail is (ts_object, ts_object_pattern, ts_mapped_type, ts_type_literal)) && !space_before.comments then !curly_spaced else curly_spaced
   when (curly_gap != "") != curly_required
   report at if curly_required then offset else offset - byte_len(curly_gap)
   fix space_before as if curly_required then " " else ""
@@ -420,7 +420,7 @@ in ts_close_brace rule es-object-curly-spacing:close {
 in ts_open_brace rule es-object-curly-spacing:empty {
   @format_object_curly_options
   when curly_empty && emptyObjects != "ignore" && !space_after.comments && !space_after.line_break && next_token is ts_close_brace
-  let curly_wanted if emptyObjects == "always" then " " else ""
+  let curly_wanted = if emptyObjects == "always" then " " else ""
   when space_after.text != curly_wanted
   report at end_offset
   fix space_after as curly_wanted
@@ -430,50 +430,50 @@ in ts_open_brace rule es-object-curly-spacing:empty {
 # Keys and annotation colons belong to their property or member.
 group format_key_owner ts_property, ts_pattern_property, ts_property_signature, ts_index_signature, ts_class_property, ts_import_attribute
 group key_spacing_containers ts_object, ts_object_pattern, ts_type_literal, ts_interface, ts_class, ts_import_attributes
-in key_spacing_containers let key_spacing_enabled true
-in ts_parenthesized, ts_computed_key let format_key_text expression.format_key_text.nonempty ?? expression.text
-in ts_property, ts_pattern_property, ts_property_signature, ts_class_property, ts_import_attribute let format_key_label if key is ts_computed_key then key.format_key_text else key.literal_value.value.nonempty ?? key.text
-in ts_index_signature let format_key_label byte_slice(text, 0, opener.ts_open_bracket.paired_token.end - offset)
-in ts_property, ts_pattern_property let format_key_computed key is ts_computed_key
-in ts_property, ts_pattern_property, ts_property_signature, ts_index_signature, ts_class_property let format_key_colon { value descendants(ts_colon); filter (c) c.parent.node == node; first }
-in ts_import_attribute let format_key_colon colon.node
-in format_key_owner let format_key_comments overlapping(ts_comment) overlapping(ts_import_attribute_comment)
-in format_key_owner let format_key_width { value text; byte_slice 0 (format_key_colon.token_neighbours.before.end - offset); graphemes }
-in format_key_owner let format_key_column {
+in key_spacing_containers let key_spacing_enabled = true
+in ts_parenthesized, ts_computed_key let format_key_text = expression.format_key_text.nonempty ?? expression.text
+in ts_property, ts_pattern_property, ts_property_signature, ts_class_property, ts_import_attribute let format_key_label = if key is ts_computed_key then key.format_key_text else key.literal_value.value.nonempty ?? key.text
+in ts_index_signature let format_key_label = byte_slice(text, 0, opener.ts_open_bracket.paired_token.end - offset)
+in ts_property, ts_pattern_property let format_key_computed = key is ts_computed_key
+in ts_property, ts_pattern_property, ts_property_signature, ts_index_signature, ts_class_property let format_key_colon = { value descendants(ts_colon); filter (c) c.parent.node == node; first }
+in ts_import_attribute let format_key_colon = colon.node
+in format_key_owner let format_key_comments = overlapping(ts_comment) overlapping(ts_import_attribute_comment)
+in format_key_owner let format_key_width = { value text; byte_slice 0 (format_key_colon.token_neighbours.before.end - offset); graphemes }
+in format_key_owner let format_key_column = {
   value js_line_start: position(format_key_colon.token_neighbours.before.end).js_line_start
   value byte_slice(source, js_line_start, format_key_colon.token_neighbours.before.end)
   graphemes
 }
-in format_key_owner let format_key_colon_line position(format_key_colon.offset).js_line
-in format_key_owner let format_key_value_line position(format_key_colon.token_neighbours.after.start).js_line
-in format_key_owner let format_key_before_comment if format_key_colon.space_before.comments then {
+in format_key_owner let format_key_colon_line = position(format_key_colon.offset).js_line
+in format_key_owner let format_key_value_line = position(format_key_colon.token_neighbours.after.start).js_line
+in format_key_owner let format_key_before_comment = if format_key_colon.space_before.comments then {
   value format_key_comments
   filter (c) c.offset >= format_key_colon.token_neighbours.before.end && c.end_offset <= format_key_colon.offset
   last
 } else null
-in format_key_owner let format_key_after_comment if format_key_colon.space_after.comments then {
+in format_key_owner let format_key_after_comment = if format_key_colon.space_after.comments then {
   value format_key_comments
   filter (c) c.offset >= format_key_colon.end_offset && c.end_offset <= format_key_colon.space_after.end
   first
 } else null
-in format_key_owner let format_key_before { value format_key_colon.space_before.text; re_find /\s*$/; nonempty } ?? ""
-in format_key_owner let format_key_after { value format_key_colon.space_after.text; re_find /^\s*/; nonempty } ?? ""
-in ts_colon, ts_import_attribute_colon let format_key_single_line parent.parent.format_key_single_line
-in ts_colon, ts_import_attribute_colon let format_key_typed parent.parent.format_key_typed
-in format_key_owner let format_key_site if format_key_colon == null then null else {
+in format_key_owner let format_key_before = { value format_key_colon.space_before.text; re_find /\s*$/; nonempty } ?? ""
+in format_key_owner let format_key_after = { value format_key_colon.space_after.text; re_find /^\s*/; nonempty } ?? ""
+in ts_colon, ts_import_attribute_colon let format_key_single_line = parent.parent.format_key_single_line
+in ts_colon, ts_import_attribute_colon let format_key_typed = parent.parent.format_key_typed
+in format_key_owner let format_key_site = if format_key_colon == null then null else {
   owner: node,
   colon: format_key_colon,
   typed: is (ts_property_signature, ts_index_signature, ts_class_property),
   before: format_key_before,
   after: format_key_after
 }
-in ts_object, ts_object_pattern let format_key_members map(property.node, p => p) map(rest.node, p => p)
-in ts_type_literal, ts_interface, ts_class let format_key_members member.node
-in ts_import_attributes let format_key_members descendants(ts_import_attribute)
-in key_spacing_containers let format_key_typed is (ts_type_literal, ts_interface, ts_class)
-in ts_object, ts_object_pattern, ts_type_literal, ts_interface, ts_class let format_key_single_line { value opener.ts_open_brace.offset.nonempty ?? offset; position }.js_line == position(end_offset).js_line
-in ts_import_attributes let format_key_single_line position(open.offset).js_line == position(close.offset).js_line
-in key_spacing_containers let format_key_anchors map(format_key_members, m => {
+in ts_object, ts_object_pattern let format_key_members = map(property.node, p => p) map(rest.node, p => p)
+in ts_type_literal, ts_interface, ts_class let format_key_members = member.node
+in ts_import_attributes let format_key_members = descendants(ts_import_attribute)
+in key_spacing_containers let format_key_typed = is (ts_type_literal, ts_interface, ts_class)
+in ts_object, ts_object_pattern, ts_type_literal, ts_interface, ts_class let format_key_single_line = { value opener.ts_open_brace.offset.nonempty ?? offset; position }.js_line == position(end_offset).js_line
+in ts_import_attributes let format_key_single_line = position(open.offset).js_line == position(close.offset).js_line
+in key_spacing_containers let format_key_anchors = map(format_key_members, m => {
   node: m,
   start: m.offset,
   end: m.end_offset,
@@ -481,7 +481,7 @@ in key_spacing_containers let format_key_anchors map(format_key_members, m => {
   end_line: position(m.end_offset).js_line,
   site: m.format_key_site
 })
-in key_spacing_containers let format_key_group_comments overlapping(ts_comment) overlapping(ts_import_attribute_comment)
+in key_spacing_containers let format_key_group_comments = overlapping(ts_comment) overlapping(ts_import_attribute_comment)
 fn format_key_bridge(previous, current, comments, typed) = when {
   current == null || previous == null then false
   (if typed then current.site.owner.format_key_colon_line.nonempty ?? current.start_line else current.site.owner.format_key_value_line.nonempty ?? current.start_line) - previous.start_line <= 1 then true
@@ -524,7 +524,7 @@ fn format_key_group_rows(state, typed) = {
     column: if typed then { value [0] { value g; filter (a) a.site != null; map (a) a.site.owner.format_key_column }; max } else 0
   }
 }
-in key_spacing_containers let format_key_groups {
+in key_spacing_containers let format_key_groups = {
   value format_key_anchors
   fold ({ previous: null, groups: [], unaligned: [] }) (state, item) format_key_group_step(state, item, format_key_group_comments, format_key_typed)
   format_key_group_rows format_key_typed
@@ -570,14 +570,14 @@ fn format_key_fix(site, before, wanted) = when {
   option singleLine format_key_line_policy | null = null "single-line container spacing"
   option multiLine format_key_line_policy | null = null "multiline container spacing"
   option align "colon" | "value" | format_key_alignment | null = null "align multiline keys or values"
-  let key_base { beforeColon: beforeColon, afterColon: afterColon, mode: mode, align: align }
-  let key_line if singleLine == null && multiLine == null then { before: if beforeColon then 1 else 0, after: if afterColon then 1 else 0, mode: mode } else {
+  let key_base = { beforeColon: beforeColon, afterColon: afterColon, mode: mode, align: align }
+  let key_line = if singleLine == null && multiLine == null then { before: if beforeColon then 1 else 0, after: if afterColon then 1 else 0, mode: mode } else {
     value if format_key_single_line then singleLine.nonempty ?? key_base else multiLine.nonempty ?? key_base
     format_key_policy
   }
-  let key_multi { value multiLine.nonempty ?? key_base; format_key_policy }
+  let key_multi = { value multiLine.nonempty ?? key_base; format_key_policy }
   # Typed nested alignment resets spacing defaults, but inherits line mode.
-  let key_alignment when {
+  let key_alignment = when {
     align == null && multiLine.align == null then null
     type_of(align) == "record" then { value {}; line: format_key_policy; value format_key_alignment_policy(align, line) }
     else then {
@@ -591,7 +591,7 @@ fn format_key_fix(site, before, wanted) = when {
   when key_spacing_enabled
   @format_key_options
   when key_alignment != null && !format_key_single_line
-  let key_aligned_entries {
+  let key_aligned_entries = {
     value format_key_groups
     format_key_rows
     map (entry) {
@@ -608,7 +608,7 @@ fn format_key_fix(site, before, wanted) = when {
   @format_key_options
   when key_alignment == null || format_key_single_line
   when !(parent is (ts_property_signature, ts_index_signature, ts_class_property) && position(parent.offset).js_line != position(offset).js_line)
-  let spacing_entry { site: parent.format_key_site, policy: key_line }
+  let spacing_entry = { site: parent.format_key_site, policy: key_line }
 }
 @macro format_key_before_report {
   report at when {
@@ -628,7 +628,7 @@ fn format_key_fix(site, before, wanted) = when {
 }
 in ts_colon, ts_import_attribute_colon rule es-key-spacing {
   @format_key_individual
-  let key_gap { value space_before.text; re_find /\s*$/; nonempty } ?? ""
+  let key_gap = { value space_before.text; re_find /\s*$/; nonempty } ?? ""
   when {
     value key_gap
     utf16_len
@@ -640,7 +640,7 @@ in ts_colon, ts_import_attribute_colon rule es-key-spacing {
 }
 in ts_colon, ts_import_attribute_colon rule es-key-spacing:after {
   @format_key_individual
-  let key_gap { value space_after.text; re_find /^\s*/; nonempty } ?? ""
+  let key_gap = { value space_after.text; re_find /^\s*/; nonempty } ?? ""
   when {
     value key_gap
     utf16_len
@@ -692,24 +692,24 @@ schema format_keyword_policy { before?: boolean; after?: boolean }
   option before boolean = true "space before keywords"
   option after boolean = true "space after keywords"
   option overrides { [keyword: string]: format_keyword_policy } = {} "spacing by keyword"
-  let keyword_value when {
+  let keyword_value = when {
     is ts_for_of.modifier then "for"
     parent is ts_variable_declaration && starts_with(text, "await") then "await"
     else then text
   }
-  let keyword_label if parent is ts_for_of && parent.modifier != null && (text == "for" || is ts_for_of.modifier) then "for await" else keyword_value
-  let keyword_module parent is (ts_import, ts_export, ts_import_specifier, ts_export_specifier) && contains(["import", "export", "from", "as", "type"], text)
-  let keyword_statement parent is (ts_debugger, ts_with, ts_break, ts_continue, ts_return, ts_throw, ts_try, ts_if, ts_switch, ts_case, ts_do_while, ts_for, ts_for_in, ts_for_of, ts_while, ts_static_block) && contains(["debugger", "with", "break", "continue", "return", "throw", "try", "catch", "finally", "if", "else", "switch", "case", "default", "do", "for", "in", "of", "while", "static", "await"], text) && !(text == "await" && parent is ts_for_of && is ts_keyword)
-  let keyword_modifier parent is (ts_method, ts_class_property) && (contains(["get", "set", "async", "accessor"], text) && offset < parent.key.offset || text == "static" && offset == parent.offset)
-  let keyword_around keyword_statement || keyword_module || keyword_modifier || is ts_variable_declaration.kind || parent is ts_class && text == "extends" || parent is ts_export && text == "default" || parent is (ts_import, ts_export) && text == "with" || parent is (ts_as, ts_satisfies) && contains(["as", "satisfies"], text) || is (ts_debugger, ts_break, ts_continue, ts_return) && contains(["debugger", "break", "continue", "return"], text)
-  let keyword_leading parent is (ts_function, ts_arrow, ts_class) && contains(["function", "async", "class"], text) && offset == parent.offset || parent is ts_unary && contains(["typeof", "void", "delete"], text) || parent is (ts_new, ts_await, ts_yield) && contains(["new", "await", "yield"], text) || is (ts_super, ts_this) || is ts_yield && text == "yield"
+  let keyword_label = if parent is ts_for_of && parent.modifier != null && (text == "for" || is ts_for_of.modifier) then "for await" else keyword_value
+  let keyword_module = parent is (ts_import, ts_export, ts_import_specifier, ts_export_specifier) && contains(["import", "export", "from", "as", "type"], text)
+  let keyword_statement = parent is (ts_debugger, ts_with, ts_break, ts_continue, ts_return, ts_throw, ts_try, ts_if, ts_switch, ts_case, ts_do_while, ts_for, ts_for_in, ts_for_of, ts_while, ts_static_block) && contains(["debugger", "with", "break", "continue", "return", "throw", "try", "catch", "finally", "if", "else", "switch", "case", "default", "do", "for", "in", "of", "while", "static", "await"], text) && !(text == "await" && parent is ts_for_of && is ts_keyword)
+  let keyword_modifier = parent is (ts_method, ts_class_property) && (contains(["get", "set", "async", "accessor"], text) && offset < parent.key.offset || text == "static" && offset == parent.offset)
+  let keyword_around = keyword_statement || keyword_module || keyword_modifier || is ts_variable_declaration.kind || parent is ts_class && text == "extends" || parent is ts_export && text == "default" || parent is (ts_import, ts_export) && text == "with" || parent is (ts_as, ts_satisfies) && contains(["as", "satisfies"], text) || is (ts_debugger, ts_break, ts_continue, ts_return) && contains(["debugger", "break", "continue", "return"], text)
+  let keyword_leading = parent is (ts_function, ts_arrow, ts_class) && contains(["function", "async", "class"], text) && offset == parent.offset || parent is ts_unary && contains(["typeof", "void", "delete"], text) || parent is (ts_new, ts_await, ts_yield) && contains(["new", "await", "yield"], text) || is (ts_super, ts_this) || is ts_yield && text == "yield"
 }
 in ts_keyword, ts_variable_declaration.kind, ts_try.kind, ts_unary.operator, ts_function.modifier, ts_arrow.modifier, ts_method.modifier, ts_method.kind, ts_class_property.modifier, ts_import.kind, ts_export.kind, ts_for_of.modifier, ts_super, ts_this, ts_debugger, ts_break, ts_continue, ts_return, ts_yield rule es-keyword-spacing:before {
   @ts_token_context
   @format_keyword_options
   # Cheapest and most selective first: most keywords are spaced as wanted.
-  let keyword_required if len(overrides) == 0 then before else { value get(overrides, keyword_value).before; nonempty } ?? before
-  let keyword_before_text token(node, "before").text
+  let keyword_required = if len(overrides) == 0 then before else { value get(overrides, keyword_value).before; nonempty } ?? before
+  let keyword_before_text = token(node, "before").text
   when keyword_around || keyword_leading
   when space_before != null && space_before.spaced != keyword_required
   when !(contains(["in", "of"], text) && previous_token is ts_private_name)
@@ -728,8 +728,8 @@ in ts_keyword, ts_variable_declaration.kind, ts_try.kind, ts_method.modifier, ts
   @ts_token_context
   @format_keyword_options
   # Cheapest and most selective first: most keywords are spaced as wanted.
-  let keyword_required if len(overrides) == 0 then after else { value get(overrides, keyword_value).after; nonempty } ?? after
-  let keyword_after_text token(node, "after").text
+  let keyword_required = if len(overrides) == 0 then after else { value get(overrides, keyword_value).after; nonempty } ?? after
+  let keyword_after_text = token(node, "after").text
   when keyword_around
   when space_after != null && space_after.spaced != keyword_required
   when !(parent is ts_try && text == "catch" && parent.parameter != null)

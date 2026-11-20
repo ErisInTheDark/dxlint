@@ -1,7 +1,7 @@
 import .ts
 
             in ts_program rule custom-naming {
-                let failure naming_failure("__IS_READY", false, {
+                let failure = naming_failure("__IS_READY", false, {
                     formats: ["UPPER_CASE"], leadingUnderscore: "allow",
                     trailingUnderscore: "allow", prefix: ["IS_"]
                 })

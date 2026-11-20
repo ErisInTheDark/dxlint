@@ -24,8 +24,8 @@ fn mapped_optional_readonly(source) = {
     && ts_value_has_trait(lookup.member, "undefined") == true
 }
 in ts_declarator rule mapped-record-contract {
-  let subject node.type.node
-  let valid if node.name.text == "finite" then mapped_trait(subject, "x", "number")
+  let subject = node.type.node
+  let valid = if node.name.text == "finite" then mapped_trait(subject, "x", "number")
       && mapped_trait(subject, "y", "number") && value_has_member(subject, "z", null) == false
     else if node.name.text == "numeric" then mapped_trait(subject, 0, "string")
       && mapped_trait(subject, 1, "string") && value_has_member(subject, 2, null) == false

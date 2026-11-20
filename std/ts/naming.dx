@@ -13,15 +13,15 @@ group naming_type_property naming_name_node
 group naming_classic_accessor naming_name_node
 group naming_auto_accessor naming_name_node
 
-in ts_node let naming_binding_owner if is (ts_declarator, ts_parameter, ts_function, ts_class, ts_interface, ts_type_alias, ts_enum, ts_type_parameter, ts_import, ts_import_specifier, ts_program) then node else parent.naming_binding_owner
-in naming_name_node let naming_binding declaration_kinds != null
-in naming_name_node let naming_member is (ts_method.key, ts_class_property.key, ts_property.key, ts_method_signature.key, ts_property_signature.key, ts_enum_member.name)
-in naming_name_node let naming_owner if naming_binding then parent.naming_binding_owner else if naming_member then parent.node else null
+in ts_node let naming_binding_owner = if is (ts_declarator, ts_parameter, ts_function, ts_class, ts_interface, ts_type_alias, ts_enum, ts_type_parameter, ts_import, ts_import_specifier, ts_program) then node else parent.naming_binding_owner
+in naming_name_node let naming_binding = declaration_kinds != null
+in naming_name_node let naming_member = is (ts_method.key, ts_class_property.key, ts_property.key, ts_method_signature.key, ts_property_signature.key, ts_enum_member.name)
+in naming_name_node let naming_owner = if naming_binding then parent.naming_binding_owner else if naming_member then parent.node else null
 # Empty names are strings; default() and null equality also match them.
-in naming_name_node let naming_name if is ts_private_name then re_replace(text, /^#+/, "") else if is (ts_string, ts_number) then if type_of(static_name) == "str" then static_name else text else text
+in naming_name_node let naming_name = if is ts_private_name then re_replace(text, /^#+/, "") else if is (ts_string, ts_number) then if type_of(static_name) == "str" then static_name else text else text
 # Resolve the written field on its signature; dynamic `.type` reads the type fact.
-in ts_property_signature let naming_type_member_context if type is ts_function_type then "type-method" else "type-property"
-in naming_name_node let naming_context if naming_owner == null then null else if naming_binding then (
+in ts_property_signature let naming_type_member_context = if type is ts_function_type then "type-method" else "type-property"
+in naming_name_node let naming_context = if naming_owner == null then null else if naming_binding then (
   if naming_owner is ts_declarator then "variable"
   else if naming_owner is ts_parameter then if any([] naming_owner.modifier, m => contains(["public", "protected", "private", "readonly"], m)) then "parameter-property" else "parameter"
   else if naming_owner is ts_function then "function"
@@ -46,8 +46,8 @@ in naming_name_node let naming_context if naming_owner == null then null else if
   else if naming_owner is ts_property_signature then naming_owner.naming_type_member_context
   else null
 )
-in naming_name_node let naming_requires_quotes naming_member && !re_test(naming_name, /^[\p{Alphabetic}_$][\p{Alphabetic}\p{N}_$]*$/)
-in naming_name_node let naming_convention_checked naming_context != null
+in naming_name_node let naming_requires_quotes = naming_member && !re_test(naming_name, /^[\p{Alphabetic}_$][\p{Alphabetic}\p{N}_$]*$/)
+in naming_name_node let naming_convention_checked = naming_context != null
 
 fn naming_underscore_required(policy) = if policy == "requireDouble" then 2 else if policy == "require" then 1 else 0
 fn naming_underscore_trim(count, policy) = (
@@ -135,12 +135,12 @@ fn naming_underscore_message(policy, side) = if policy == "forbid" then "must no
     option customMatch boolean = true
     when naming_context == context
     when naming_convention_checked
-    let failure naming_failure(naming_name, naming_requires_quotes, {
+    let failure = naming_failure(naming_name, naming_requires_quotes, {
       formats: formats, leadingUnderscore: leadingUnderscore, trailingUnderscore: trailingUnderscore,
       prefix: prefix, suffix: suffix, customRegex: customRegex, customMatch: customMatch
     })
     when failure != null
-    let naming_label label
+    let naming_label = label
     report at naming_site(node)
     warn naming_label " " naming_message(naming_name, failure)
   }

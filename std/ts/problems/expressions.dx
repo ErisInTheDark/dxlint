@@ -15,8 +15,8 @@ in ts_binary rule es-no-compare-neg-zero {
 # Assignments as conditions, unless wrapped in their own parentheses (a `?:`
 # test needs two pairs: it has none of its own). With "always", any
 # assignment inside a condition.
-in ts_assignment let is_assignment true
-in ts_parenthesized let wraps_assignment expression.is_assignment == true
+in ts_assignment let is_assignment = true
+in ts_parenthesized let wraps_assignment = expression.is_assignment == true
 in ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test rule es-no-cond-assign {
   default option mode "except-parens" | "always" = "except-parens"
   when mode == "except-parens"
@@ -26,16 +26,16 @@ in ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test
 }
 in ts_assignment rule es-no-cond-assign:always {
   default option mode "except-parens" | "always" = "except-parens"
-  let where if conditional_ancestor is ts_if then "an 'if' statement" else if conditional_ancestor is ts_while then "a 'while' statement" else if conditional_ancestor is ts_do_while then "a 'do...while' statement" else if conditional_ancestor is ts_for then "a 'for' statement" else "ConditionalExpression"
+  let where = if conditional_ancestor is ts_if then "an 'if' statement" else if conditional_ancestor is ts_while then "a 'while' statement" else if conditional_ancestor is ts_do_while then "a 'do...while' statement" else if conditional_ancestor is ts_for then "a 'for' statement" else "ConditionalExpression"
   when mode == "always" && conditional_ancestor != null
   warn "Unexpected assignment within {where}."
 }
 
 # Comparisons with `NaN` (or `Number.NaN`, or a sequence ending in it).
-in ts_identifier let is_nan text == "NaN" && is_real_global
-in ts_member, ts_index let is_nan object == "Number" && object.is_real_global == true && static_name == "NaN"
-in ts_parenthesized let is_nan expression.is_nan == true
-in ts_sequence let is_nan last([] expression.is_nan) == true
+in ts_identifier let is_nan = text == "NaN" && is_real_global
+in ts_member, ts_index let is_nan = object == "Number" && object.is_real_global == true && static_name == "NaN"
+in ts_parenthesized let is_nan = expression.is_nan == true
+in ts_sequence let is_nan = last([] expression.is_nan) == true
 in ts_binary rule es-use-isnan {
   when operator ~ /(?:[<>]|[!=]=)=?/ && (left.is_nan == true || right.is_nan == true)
   warn "Use the isNaN function to compare with NaN."
@@ -55,16 +55,16 @@ in use_isnan_searches rule es-use-isnan:index-of {
 }
 
 # `typeof x === "strnig"`, either way round.
-in ts_unary let is_typeof operator == "typeof"
-in ts_parenthesized let is_typeof expression.is_typeof == true
+in ts_unary let is_typeof = operator == "typeof"
+in ts_parenthesized let is_typeof = expression.is_typeof == true
 in ts_binary {
-  let left_is_typeof left.is_typeof == true
-  let right_is_typeof right.is_typeof == true
+  let left_is_typeof = left.is_typeof == true
+  let right_is_typeof = right.is_typeof == true
 }
 @macro valid_typeof_names ["symbol", "undefined", "object", "boolean", "number", "string", "function", "bigint"]
 in ts_binary.left, ts_binary.right rule es-valid-typeof {
   option requireStringLiterals boolean = false "compare only with string literals"
-  let compared_with_typeof parent.operator ~ /[=!]==?/ && (if is ts_node.left then parent.right_is_typeof else parent.left_is_typeof)
+  let compared_with_typeof = parent.operator ~ /[=!]==?/ && (if is ts_node.left then parent.right_is_typeof else parent.left_is_typeof)
   when compared_with_typeof
   when literal_value != null && (literal_value.type != "string" || !contains(@valid_typeof_names, literal_value.value))
     || is_global_undefined
@@ -72,8 +72,8 @@ in ts_binary.left, ts_binary.right rule es-valid-typeof {
   report at unparenthesised_node(node)
   warn if requireStringLiterals && literal_value == null then "Typeof comparisons should be to string literals." else "Invalid typeof comparison value."
 }
-in ts_identifier let is_global_undefined text == "undefined" && global == "readonly"
-in ts_parenthesized let is_global_undefined expression.is_global_undefined == true
+in ts_identifier let is_global_undefined = text == "undefined" && global == "readonly"
+in ts_parenthesized let is_global_undefined = expression.is_global_undefined == true
 
 # `a = a`, also inside destructuring and members (`a.b = a.b`).
 fn problem_self_assignment_pairs(a, b) = {
@@ -127,9 +127,9 @@ in ts_assignment rule es-no-self-assign {
 }
 
 # Comparisons and short circuits whose result cannot change.
-in ts_binary, ts_logical let constant_relation_checked false
+in ts_binary, ts_logical let constant_relation_checked = false
 in ts_binary, ts_logical rule es-no-constant-binary-expression {
-  let c constant_comparison
+  let c = constant_comparison
   when c != null || constant_relation_checked && constant_relation
   report at if c != null then c.node else node
   warn if c == null then "Unexpected constant relational comparison. Both sides of the `{operator}` are literal values."
@@ -140,7 +140,7 @@ in ts_binary, ts_logical rule es-no-constant-binary-expression {
 }
 
 # `!a in b`: the `!` applies to `a` alone.
-in ts_binary let unsafe_negation_checked contains(["in", "instanceof"], operator)
+in ts_binary let unsafe_negation_checked = contains(["in", "instanceof"], operator)
 in ts_binary.left rule es-no-unsafe-negation {
   when is ts_unary && re_test(text, /^!/)
   when parent.unsafe_negation_checked

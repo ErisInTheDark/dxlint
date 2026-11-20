@@ -37,8 +37,9 @@ fn deprecation_doc(n, site) = {
       || current.kind == "ts_declarator" && parent.kind == "ts_variable_declaration")
       then parent else null
   })
-  value first(filter(map(owners, owner => deprecation_leading_doc(site_text(n, owner).leading)),
-    doc => doc != null))
+  value owners
+  map (owner) deprecation_leading_doc(site_text(n, owner).leading)
+  find (doc) doc != null
 }
 # The documentation an imported name carries on the way: the export
 # specifier or `export default` that publishes it, then its declaration.
@@ -48,8 +49,9 @@ fn import_remote_site(n, site) = {
 }
 fn import_deprecation_doc(n, site) = {
   value owners: walk([site], current => site_parent(n, current))
-  value first(filter(map(owners, owner => deprecation_leading_doc(site_text(n, owner).leading)),
-    doc => doc != null))
+  value owners
+  map (owner) deprecation_leading_doc(site_text(n, owner).leading)
+  find (doc) doc != null
 }
 fn import_remote_sites(n, sites) = filter(sites ?? [], site => import_remote_site(n, site))
 fn export_specifier_named(n, specifier, name) = {
@@ -85,7 +87,7 @@ fn deprecation_local_doc(n) = {
   value if owner == null then null else deprecation_leading_doc(owner.deprecation_leading)
 }
 # From the code before it: comments are children only under some configs.
-in ts_variable_declaration let deprecation_leading {
+in ts_variable_declaration let deprecation_leading = {
   value lead: token(node, "before")
   value byte_slice(source, if lead == null then 0 else lead.end, offset)
 }
@@ -176,26 +178,26 @@ fn deprecation_reason(n) = {
   value own ?? imported
 }
 
-in ts_node let deprecation_import
+in ts_node let deprecation_import =
   if is (ts_import, ts_import_equals) then true
   else if is (ts_program, ts_block, ts_function, ts_arrow, ts_class, ts_interface) then false
   else parent.deprecation_import == true
 # `export { x } from "m"`: `x` names the module's export, bound by nothing local.
-in ts_node let deprecation_reexport is ts_export_specifier.local && parent.parent.from != null
-in ts_node let deprecation_pattern_key is ts_pattern_property.key || is ts_property.key && parent.flow_destructuring_target
-in ts_node let deprecation_shorthand is ts_property.key && parent.value.node == null && !deprecation_pattern_key
-in ts_node let deprecation_excluded
+in ts_node let deprecation_reexport = is ts_export_specifier.local && parent.parent.from != null
+in ts_node let deprecation_pattern_key = is ts_pattern_property.key || is ts_property.key && parent.flow_destructuring_target
+in ts_node let deprecation_shorthand = is ts_property.key && parent.value.node == null && !deprecation_pattern_key
+in ts_node let deprecation_excluded =
   deprecation_import || uses != null && !deprecation_pattern_key || is (ts_function.name, ts_class.name, ts_interface.name, ts_type_alias.name, ts_enum.name, ts_namespace.name, ts_method.key, ts_class_property.key, ts_property_signature.key, ts_method_signature.key) || is ts_property.key && !deprecation_shorthand && !deprecation_pattern_key || is (ts_enum_member.name, ts_parameter.name, ts_type_parameter.name, ts_import_equals.name, ts_export_specifier.exported, ts_export.namespace, ts_jsx_closing.name, ts_index.index)
-in ts_index let deprecation_key index.node
-in ts_node let deprecation_export_name if is ts_export_specifier.local then parent.exported.node ?? node else null
-in ts_node let no_deprecated_checked true
+in ts_index let deprecation_key = index.node
+in ts_node let deprecation_export_name = if is ts_export_specifier.local then parent.exported.node ?? node else null
+in ts_node let no_deprecated_checked = true
 
 in ts_identifier, ts_private_name, ts_super, ts_jsx_attribute.name, ts_index, ts_pattern_property.key, ts_property.key rule es-no-deprecated {
   option allow (string | type_specifier_file | type_specifier_lib | type_specifier_package)[] = [] "Allowed deprecated symbols"
   when !deprecation_excluded
   when deprecation_export_name == null || deprecation_export_name is ts_identifier
-  let computed is ts_index
-  let tag deprecation_reason(node)
+  let computed = is ts_index
+  let tag = deprecation_reason(node)
   when tag != null
   when no_deprecated_checked
   when deprecation_value_allowed(allow, node) == false

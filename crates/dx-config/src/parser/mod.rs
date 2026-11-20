@@ -45,7 +45,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 const ITEM_WORDS: &[&str] = &[
     "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
     "skip", "keys", "product", "apparent", "module_resolution", "decorate", "command", "severity", "default", "suggest", "requires",
-    "by", "from", "not", "highlight", "transform",
+    "by", "from", "not", "highlight", "transform", "edit",
 ];
 
 /// Whether `word` has a meaning of its own in `.dx` (editors colour it as
@@ -89,6 +89,9 @@ pub struct Parser<'a> {
     pub errors: Vec<ConfigError>,
     imported: HashSet<String>,
     pub config: Config,
+    /// The config loading starts from (not the prelude, an import or a
+    /// folded nested config): the only file that may declare commands.
+    root: Option<super::source::FileId>,
     /// Bracket depth inside expressions; operators may only continue onto
     /// the next line while it is above zero.
     expr_depth: usize,
@@ -97,6 +100,9 @@ pub struct Parser<'a> {
     pipe_step: Option<usize>,
     /// Reading `when { }` arms: a line starting with `is`/`not` starts an arm.
     in_arms: bool,
+    /// Inside a name item (`declares ... where filter in nearest block`):
+    /// there `in` belongs to the item, not the membership operator.
+    no_in: bool,
     /// Set by `override`: the next definition replaces an existing one.
     overriding: Option<Span>,
     /// Inside a rule's `each ... { }` block: `let`s and `when`s are per item.
@@ -161,9 +167,11 @@ impl<'a> Parser<'a> {
             errors: Vec::new(),
             imported: HashSet::new(),
             config: Config::default(),
+            root: None,
             expr_depth: 0,
             pipe_step: None,
             in_arms: false,
+            no_in: false,
             overriding: None,
             item_block: false,
             local_macros: Vec::new(),
@@ -216,16 +224,25 @@ impl<'a> Parser<'a> {
         match self.provider.read(&path) {
             Ok(text) => {
                 self.imported.insert(path.to_string_lossy().into_owned());
-                self.push_source(path.display().to_string(), Some(path), text);
+                let id = self.push_source(path.display().to_string(), Some(path), text);
+                self.root.get_or_insert(id);
                 self.items();
             }
             Err(e) => self.errors.push(ConfigError::new(None, format!("cannot read `{}`: {e}", path.display()))),
         }
     }
 
+    /// What every project config starts with: its `.dx` files linted by the
+    /// `dx-*` rules, which its own lines may turn off (`import rules:dx-off`).
+    pub fn parse_prelude(&mut self) {
+        self.push_source("prelude".into(), None, "import .dx\nrule dx-*\n".into());
+        self.items();
+    }
+
     /// Parses in-memory text (tests, `--rules` snippets).
     pub fn parse_text(&mut self, name: &str, text: &str) {
-        self.push_source(name.to_string(), None, text.to_string());
+        let id = self.push_source(name.to_string(), None, text.to_string());
+        self.root.get_or_insert(id);
         self.items();
     }
 
@@ -626,7 +643,14 @@ impl<'a> Parser<'a> {
         self.recover_if_mid_line();
     }
 
-    /// `in a or b let name expr`: a computed attribute of those layers.
+    /// The `=` after a `let`'s name (optional: the older spelling omits it).
+    fn let_equals(&mut self) {
+        if self.ts.peek_raw(0).is_some_and(|t| t.kind == Tk::Eq) {
+            self.ts.next_raw();
+        }
+    }
+
+    /// `in a or b let name = expr`: a computed attribute of those layers.
     fn attr(&mut self, ctx: Option<&Context>) {
         let overriding = self.overriding.take();
         let kw = self.bump().expect("peeked");
@@ -635,6 +659,7 @@ impl<'a> Parser<'a> {
             self.errors.push(ConfigError::new(name.span, format!("`{}` is a keyword and cannot name an attribute", name.text)));
             return;
         }
+        self.let_equals();
         let targets = match ctx {
             Some(c) if c.layer.is_none() => {
                 let mut out = Vec::new();
@@ -690,7 +715,16 @@ impl<'a> Parser<'a> {
     /// `scope c, ...`, `declares c, ... path in nearest s, ... [hoisted]`,
     /// `resolves c, ... [path]`, `targets a ?? b, c`, `unwraps effect
     /// path`: names and effects on the context's layers.
+    /// A name, value or effect item: their own `in` (`declares ... in
+    /// nearest block`, `fits t in members`) follows expressions there, so
+    /// `in` is not the membership operator inside them.
     fn name_item(&mut self, ctx: Option<&Context>) {
+        let outer = std::mem::replace(&mut self.no_in, true);
+        self.name_item_body(ctx);
+        self.no_in = outer;
+    }
+
+    fn name_item_body(&mut self, ctx: Option<&Context>) {
         let kw = self.bump().expect("peeked");
         let what = kw.text.to_string();
         let item = match what.as_str() {
@@ -2760,6 +2794,7 @@ impl<'a> Parser<'a> {
                 (Tk::Ident, "let") => {
                     self.bump();
                     if let Some(name) = self.ident("a name for the value") {
+                        self.let_equals();
                         if def.locals.iter().chain(&def.item_locals).any(|(n, _)| n.text == name.text) {
                             self.errors.push(ConfigError::new(name.span, format!("`{}` is already a `let` of this rule", name.text)));
                         } else if let Some(e) = self.expr() {
@@ -2960,7 +2995,7 @@ impl<'a> Parser<'a> {
         if batch { self.ts.next_raw(); }
         let Some((line, line_span)) = self.string("the command line") else { return };
         let span = kw.span.to(line_span);
-        if kw.span.file != super::source::FileId(0) || self.defining > 0 {
+        if Some(kw.span.file) != self.root || self.defining > 0 {
             self.errors.push(ConfigError::new(span, "only the root config can declare commands")
                 .note("commands run programs, so only the `.dx` linting starts from may declare them"));
             return;

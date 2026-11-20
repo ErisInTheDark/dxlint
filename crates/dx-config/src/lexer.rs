@@ -48,6 +48,8 @@ pub enum Tk {
     Question,
     Nullish,
     Star,
+    /// ` / `: division (a `/` touching what follows starts a regex).
+    Slash,
     Plus,
     Minus,
     Percent,
@@ -221,6 +223,14 @@ fn lex_text(file: FileId, text: &str, base: usize, errors: &mut Vec<ConfigError>
                     errors.push(ConfigError::new(span(start, inner_end), "unterminated string"));
                 }
                 push(&mut out, Tk::Str, start, i.min(bytes.len()), &text[start + 1..inner_end]);
+            }
+            // ` / ` after a value divides (operators stand apart from both
+            // operands, and no regex starts with a space there).
+            b'/' if matches!(bytes.get(i + 1), Some(b' ' | b'\t'))
+                && start > 0 && matches!(bytes[start - 1], b' ' | b'\t')
+                && out.last().is_some_and(|t| matches!(t.kind, Tk::Ident | Tk::Num | Tk::Str | Tk::RParen | Tk::RBrack)) => {
+                push(&mut out, Tk::Slash, i, i + 1, "/");
+                i += 1;
             }
             b'/' => {
                 // Regex literal: ends at an unescaped `/` outside a class.

@@ -65,7 +65,7 @@ fn tokens(text: &str, from: usize, to: usize, found: &mut Vec<Highlight>) {
             Tk::Eq => Some("keyword.operator.assignment"),
             Tk::EqEq | Tk::Ne | Tk::Lt | Tk::Le | Tk::Gt | Tk::Ge => Some("keyword.operator.comparison"),
             Tk::AndAnd | Tk::OrOr | Tk::Bang | Tk::Nullish => Some("keyword.operator.logical"),
-            Tk::Plus | Tk::Minus | Tk::Star | Tk::Percent => Some("keyword.operator.arithmetic"),
+            Tk::Plus | Tk::Minus | Tk::Star | Tk::Slash | Tk::Percent => Some("keyword.operator.arithmetic"),
             Tk::Question => Some("keyword.operator.optional"),
             Tk::Pipe | Tk::PipeGt | Tk::Amp | Tk::Backslash | Tk::Tilde => Some("keyword.operator"),
             Tk::InvOpen | Tk::InvClose => None,

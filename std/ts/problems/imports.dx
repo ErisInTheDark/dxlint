@@ -14,8 +14,8 @@ in ts_member, ts_index rule es-no-import-assign:member {
   warn "The members of '{unparenthesised_node(object.node)}' are read-only."
 }
 # `Object.assign(ns, ...)`, `Reflect.set(ns, ...)` and the like.
-in ts_member let on_real_global object.is_real_global == true || object.on_real_global == true
-in ts_parenthesized, ts_non_null let on_real_global expression.on_real_global == true
+in ts_member let on_real_global = object.is_real_global == true || object.on_real_global == true
+in ts_parenthesized, ts_non_null let on_real_global = expression.on_real_global == true
 in ts_call rule es-no-import-assign:call {
   when callee.on_real_global == true
   when {

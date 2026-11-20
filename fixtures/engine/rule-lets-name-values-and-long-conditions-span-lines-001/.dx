@@ -12,8 +12,8 @@ in .t, paren {
 
         in .t match word /[a-z]+/ {
           rule long {
-            let size len(text)
-            let big size > 3
+            let size = len(text)
+            let big = size > 3
             when big
               && starts_with(text, "a")
               || text == "zz"

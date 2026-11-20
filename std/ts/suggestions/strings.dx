@@ -19,7 +19,7 @@ in ts_string, ts_template rule es-no-script-url {
   warn "Script URL is a form of eval."
 }
 
-in ts_string let octal_escape {
+in ts_string let octal_escape = {
   value text
   re_find /(?:^|[^\\])(?:\\\\)*\\(?:[0-3][0-7]{1,2}|[4-7][0-7]|0[89]|[1-7])/
   re_find /\\(?:[0-3][0-7]{1,2}|[4-7][0-7]|0[89]|[1-7])$/

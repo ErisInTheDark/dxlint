@@ -6,7 +6,7 @@ import .rs
 # Flat `use a::{c, b}` lists stay sorted. Repeated fields are lists.
 in .rust, braces match rs_flat_use_list /\buse\s+/ path:/(?:\w+::)+/ /\{\s*/ item:/[\w:]+/ (/,\s*/ item:/[\w:]+/)* /,?\s*\}/ {
   rule sorted-use-lists {
-    let sorted { value item; sort; join ", " }
+    let sorted = { value item; sort; join ", " }
     warn "keep `use` lists sorted"
     fix as "use {path}{{{sorted}}}"
   }

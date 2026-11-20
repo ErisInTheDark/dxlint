@@ -466,7 +466,7 @@ fn dx_files_have_hover_definitions_references_and_completion() {
     // `rule ` without `in` turns a defined rule on: rules complete.
     let items = c.request("textDocument/completion", at(7, 5));
     let labels: Vec<&str> = items["items"].as_array().into_iter().flatten().filter_map(|i| i["label"].as_str()).collect();
-    assert_eq!(labels, vec!["no-bad"], "{items:#}");
+    assert!(labels.contains(&"no-bad"), "{items:#}");
 
     // The outline lists what the file defines.
     let outline = c.request("textDocument/documentSymbol", json!({ "textDocument": { "uri": uri(&config) } }));

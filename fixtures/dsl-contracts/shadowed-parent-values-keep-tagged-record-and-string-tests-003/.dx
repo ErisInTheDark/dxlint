@@ -13,7 +13,7 @@ in .t, paren {
                 fn accepts(parent) = parent is word
                 in .t match word /[a-z]+/ {
                     rule shadows {
-                        let parent {node: node, kind: "paren"}
+                        let parent = {node: node, kind: "paren"}
                         when !(parent is word) || !accepts("word") || !accepts({kind: "word"})
                           || !accepts({node: node, kind: "paren"})
                         warn "shadowed parent changed"

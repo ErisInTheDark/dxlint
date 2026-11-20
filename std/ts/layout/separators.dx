@@ -5,43 +5,43 @@ import .ts/import-attributes
 
 define {
 
-in ts_function, ts_method, ts_arrow, ts_function_type, ts_method_signature, ts_call_signature, ts_class, ts_interface, ts_type_alias let layout_last_type_parameter_end last(type_parameter.end_offset)
+in ts_function, ts_method, ts_arrow, ts_function_type, ts_method_signature, ts_call_signature, ts_class, ts_interface, ts_type_alias let layout_last_type_parameter_end = last(type_parameter.end_offset)
 
 group comma_style_lists ts_variable_declaration, ts_array, ts_array_pattern, ts_object, ts_object_pattern,
   ts_function, ts_method, ts_arrow, ts_function_type, ts_call, ts_new, ts_import_call, ts_import, ts_export,
   ts_sequence, ts_enum, ts_tuple_type, ts_type_literal, ts_method_signature, ts_call_signature,
   ts_index_signature, ts_class, ts_interface, ts_type_alias, ts_type_reference, ts_tagged_template, ts_import_attributes
 in ts_comma {
-  let comma_style_context layout_comma_context(node)
-  let comma_style_owner comma_style_context.owner
-  let comma_style_field comma_style_context.field
-  let comma_style_previous comma_style_context.previous
+  let comma_style_context = layout_comma_context(node)
+  let comma_style_owner = comma_style_context.owner
+  let comma_style_field = comma_style_context.field
+  let comma_style_previous = comma_style_context.previous
 }
 in ts_import_attribute_comma {
-  let comma_style_owner parent
-  let comma_style_field "attribute"
+  let comma_style_owner = parent
+  let comma_style_field = "attribute"
 }
-in ts_comma, ts_import_attribute_comma let comma_style_checked comma_style_owner is comma_style_lists
+in ts_comma, ts_import_attribute_comma let comma_style_checked = comma_style_owner is comma_style_lists
 in ts_comma, ts_import_attribute_comma rule es-comma-style {
   default option style "last" | "first" = "last" "comma line position"
   when if style == "last" then space_before.line_break else space_after.line_break
   when comma_style_checked
   when comma_style_owner not (ts_array, ts_array_pattern) || comma_style_previous != null
   when !(token(node, "after").text == "," && space_after.line_break)
-  let comma_comments overlapping(ts_comment, token(node, "before").end, token(node, "after").start)
-  let comma_after_comment { value comma_comments; filter (comment) comment.offset >= end_offset; first }
-  let comma_placement if space_before.line_break && space_after.line_break && !(comma_after_comment is ts_block_comment && position(comma_after_comment.offset).js_line == position(offset).js_line) then "between" else style
-  let comma_gap "{space_before.text}{space_after.text}"
-  let comma_fixed_gap if comma_placement == "between" then re_replace(comma_gap, /^([^\r\n\u{2028}\u{2029}]*)(\r\n|[\r\n\u{2028}\u{2029}])/, "$1") else comma_gap
-  let comma_between_safe all(comma_comments, c => position(c.offset).js_line == position(c.end_offset).js_line) && (all(comma_comments, c => c is ts_block_comment) || re_test(comma_fixed_gap, /[\r\n\u{2028}\u{2029}][ \t]*$/))
+  let comma_comments = overlapping(ts_comment, token(node, "before").end, token(node, "after").start)
+  let comma_after_comment = { value comma_comments; filter (comment) comment.offset >= end_offset; first }
+  let comma_placement = if space_before.line_break && space_after.line_break && !(comma_after_comment is ts_block_comment && position(comma_after_comment.offset).js_line == position(offset).js_line) then "between" else style
+  let comma_gap = "{space_before.text}{space_after.text}"
+  let comma_fixed_gap = if comma_placement == "between" then re_replace(comma_gap, /^([^\r\n\u{2028}\u{2029}]*)(\r\n|[\r\n\u{2028}\u{2029}])/, "$1") else comma_gap
+  let comma_between_safe = all(comma_comments, c => position(c.offset).js_line == position(c.end_offset).js_line) && (all(comma_comments, c => c is ts_block_comment) || re_test(comma_fixed_gap, /[\r\n\u{2028}\u{2029}][ \t]*$/))
   fix at {start: space_before.start, end: space_after.end} if comma_placement != "between" || comma_between_safe as "{if comma_placement == 'first' then '' else ','}{comma_fixed_gap}{if comma_placement == 'first' then ',' else ''}"
   warn if space_before.line_break && space_after.line_break then "Bad line breaking before and after ','." else if style == "last" then "',' should be placed last." else "',' should be placed first."
 }
 
 schema trailing_comma_mode "always-multiline" | "always" | "never" | "only-multiline" | "ignore"
-in ts_import_attributes let layout_attribute_last { value descendants(ts_import_attribute); last }
-in ts_import_attributes let layout_attribute_comma { value descendants(ts_import_attribute_comma); filter (c) c.offset >= layout_attribute_last.end_offset; first }
-in ts_import_attributes let layout_attribute_comma_sites if layout_attribute_last == null then [] else [{
+in ts_import_attributes let layout_attribute_last = { value descendants(ts_import_attribute); last }
+in ts_import_attributes let layout_attribute_comma = { value descendants(ts_import_attribute_comma); filter (c) c.offset >= layout_attribute_last.end_offset; first }
+in ts_import_attributes let layout_attribute_comma_sites = if layout_attribute_last == null then [] else [{
   kind: "importAttributes",
   offset: layout_attribute_comma.offset.nonempty ?? layout_attribute_last.end_offset,
   trailing: layout_attribute_comma != null,
@@ -68,10 +68,10 @@ in ts_array, ts_array_pattern, ts_object, ts_object_pattern, ts_function, ts_arr
   option enums trailing_comma_mode | null = null "enum policy"
   option generics trailing_comma_mode | null = null "type parameter policy"
   option tuples trailing_comma_mode | null = null "tuple policy"
-  let dangle_policies {arrays:arrays, objects:objects, functions:functions, imports:imports, exports:exports, importAttributes:importAttributes, dynamicImports:dynamicImports, enums:enums, generics:generics, tuples:tuples, "type-arguments":"never"}
-  let dangle_tsx ends_with(file, ".tsx")
+  let dangle_policies = {arrays:arrays, objects:objects, functions:functions, imports:imports, exports:exports, importAttributes:importAttributes, dynamicImports:dynamicImports, enums:enums, generics:generics, tuples:tuples, "type-arguments":"never"}
+  let dangle_tsx = ends_with(file, ".tsx")
   # One-line lists without a trailing comma are right under every mode but `always`.
-  let dangle_may_be_wrong contains([style, arrays, objects, functions, imports, exports, importAttributes, dynamicImports, enums, generics, tuples], "always")
+  let dangle_may_be_wrong = contains([style, arrays, objects, functions, imports, exports, importAttributes, dynamicImports, enums, generics, tuples], "always")
     || position(offset).js_line != position(end_offset).js_line
     || re_test(byte_slice(source, offset, end_offset), /,\s*[)\]}>]|\/\*/)
   when dangle_may_be_wrong
@@ -86,27 +86,27 @@ in ts_array, ts_array_pattern, ts_object, ts_object_pattern, ts_function, ts_arr
 in ts_empty, ts_semicolon rule es-no-extra-semi {
   when is ts_empty && parent not (ts_for, ts_for_in, ts_for_of, ts_while, ts_do_while, ts_if, ts_labeled, ts_with)
     || is ts_semicolon && parent is ts_class
-  let semi_directive next is ts_expression_statement && next.expression is ts_string
+  let semi_directive = next is ts_expression_statement && next.expression is ts_string
     && (parent is ts_program || parent is ts_block && parent.parent is (ts_function, ts_arrow, ts_method))
-  let semi_fix_start token_neighbours.before.start.nonempty ?? offset
-  let semi_fix_end token_neighbours.after.end.nonempty ?? end_offset
+  let semi_fix_start = token_neighbours.before.start.nonempty ?? offset
+  let semi_fix_end = token_neighbours.after.end.nonempty ?? end_offset
   fix at { start: semi_fix_start, end: semi_fix_end } if !semi_directive as byte_slice(source, semi_fix_start, offset) byte_slice(source, end_offset, semi_fix_end)
   warn "Unnecessary semicolon."
 }
 
 group layout_semi_owner ts_break, ts_continue, ts_debugger, ts_do_while, ts_export, ts_export_assignment, ts_expression_statement, ts_import, ts_return, ts_throw, ts_variable_declaration, ts_class_property
-in layout_semi_owner let layout_semi_last parent is ts_do_while || parent is ts_if && parent.alternate != null && end_offset == parent.consequent.end_offset || parent is (ts_program, ts_block, ts_static_block, ts_case, ts_class) && next == null
-in ts_variable_declaration let layout_semi_initializer parent is ts_for && offset == parent.init.offset
-in ts_semicolon let layout_semi_header if parent is ts_for then parent.init != null && (parent.test == null && previous_token not ts_semicolon || offset < parent.test.offset) || parent.test != null && offset >= parent.test.end_offset else parent.layout_semi_initializer.nonempty ?? false
-in ts_semicolon let layout_semi_statement parent is layout_semi_owner && end_offset == parent.end_offset
+in layout_semi_owner let layout_semi_last = parent is ts_do_while || parent is ts_if && parent.alternate != null && end_offset == parent.consequent.end_offset || parent is (ts_program, ts_block, ts_static_block, ts_case, ts_class) && next == null
+in ts_variable_declaration let layout_semi_initializer = parent is ts_for && offset == parent.init.offset
+in ts_semicolon let layout_semi_header = if parent is ts_for then parent.init != null && (parent.test == null && previous_token not ts_semicolon || offset < parent.test.offset) || parent.test != null && offset >= parent.test.end_offset else parent.layout_semi_initializer.nonempty ?? false
+in ts_semicolon let layout_semi_statement = parent is layout_semi_owner && end_offset == parent.end_offset
 in ts_semicolon rule es-semi-style {
   default option style "last" | "first" = "last" "semicolon line position"
   when layout_semi_header || layout_semi_statement
-  let semi_at_end style == "last" || layout_semi_header
+  let semi_at_end = style == "last" || layout_semi_header
   when if semi_at_end then position(offset).js_line != position(token(node, "before").end).js_line
     else !(parent.layout_semi_last.nonempty ?? false) && position(end_offset).js_line != position(token(node, "after").start).js_line
-  let semi_fix_start token_neighbours.before.end.nonempty ?? offset
-  let semi_fix_end token_neighbours.after.start.nonempty ?? end_offset
+  let semi_fix_start = token_neighbours.before.end.nonempty ?? offset
+  let semi_fix_end = token_neighbours.after.start.nonempty ?? end_offset
   fix at { start: semi_fix_start, end: semi_fix_end } if { value overlapping(ts_comment, semi_fix_start, semi_fix_end); count } == 0 as if semi_at_end then ";\n" else "\n;"
   warn if semi_at_end then "Expected this semicolon to be at the end of the previous line." else "Expected this semicolon to be at the beginning of the next line."
 }
@@ -118,10 +118,10 @@ in ts_semicolon rule es-semi-style {
 }
 in ts_semicolon rule es-semi-spacing:before {
   @layout_semi_spacing_options
-  let semi_space space_before != null && !space_before.line_break && space_before.spaced
+  let semi_space = space_before != null && !space_before.line_break && space_before.spaced
   when semi_space != before
   report at { start: if semi_space then space_before.start else offset, end: if semi_space then offset else end_offset }
-  let semi_fix_start if semi_space then space_before.start else offset
+  let semi_fix_start = if semi_space then space_before.start else offset
   fix at { start: semi_fix_start, end: offset } if !space_before.line_break && { value overlapping(ts_comment, semi_fix_start, offset); count } == 0 as if before then " " else ""
   warn if semi_space then "Unexpected whitespace before semicolon." else "Missing whitespace before semicolon."
 }
@@ -131,7 +131,7 @@ in ts_semicolon rule es-semi-spacing:after {
   when !space_before.line_break && !space_after.line_break && next_token not (ts_close_paren, ts_close_brace)
   when space_after.spaced != after
   report at { start: if space_after.spaced then end_offset else offset, end: if space_after.spaced then space_after.end else end_offset }
-  let semi_fix_end if space_after.spaced then space_after.end else end_offset
+  let semi_fix_end = if space_after.spaced then space_after.end else end_offset
   fix at { start: end_offset, end: semi_fix_end } if { value overlapping(ts_comment, end_offset, semi_fix_end); count } == 0 as if after then " " else ""
   warn if space_after.spaced then "Unexpected whitespace after semicolon." else "Missing whitespace after semicolon."
 }
@@ -140,7 +140,7 @@ in ts_comma rule es-comma-spacing:before {
   option before boolean = false "space before comma"
   option after boolean = true "space after comma"
   # Cheapest and most selective first: most commas are spaced as wanted.
-  let comma_space layout_comma_space(space_before.text, true)
+  let comma_space = layout_comma_space(space_before.text, true)
   when before != (comma_space != "")
   when !re_test(comma_space, /[\n\r\u{2028}\u{2029}]/)
   when previous_token != null && previous_token not ts_comma
@@ -154,7 +154,7 @@ in ts_comma rule es-comma-spacing:after {
   option before boolean = false "space before comma"
   option after boolean = true "space after comma"
   # Cheapest and most selective first: most commas are spaced as wanted.
-  let comma_space layout_comma_space(space_after.text, false)
+  let comma_space = layout_comma_space(space_after.text, false)
   when after != (comma_space != "")
   when !re_test(comma_space, /[\n\r\u{2028}\u{2029}]/)
   when next_token != null
@@ -177,9 +177,9 @@ in semicolon_statement rule es-semi {
   option omitLastInOneLineClassBody boolean = false "omit final semicolons in single-line class bodies"
   option beforeStatementContinuationChars "always" | "any" | "never" = "any" "semicolons before continuation characters"
   when mode != "always" || omitLastInOneLineBlock || omitLastInOneLineClassBody || token(node, "last").text != ";"
-  let statement_semi layout_statement_semicolon(source, node, mode, omitLastInOneLineBlock, omitLastInOneLineClassBody)
+  let statement_semi = layout_statement_semicolon(source, node, mode, omitLastInOneLineBlock, omitLastInOneLineClassBody)
   when statement_semi != null
-  let omit_statement_semi omitLastInOneLineBlock && statement_semi.one_line_block || omitLastInOneLineClassBody && statement_semi.one_line_class
+  let omit_statement_semi = omitLastInOneLineBlock && statement_semi.one_line_block || omitLastInOneLineClassBody && statement_semi.one_line_class
   when if mode == "always" then statement_semi.present == omit_statement_semi else if statement_semi.present then statement_semi.redundant || !statement_semi.class_hazard && !statement_semi.same_line && (!statement_semi.hazard_before || !statement_semi.class_field && beforeStatementContinuationChars == "never" && !statement_semi.hazard_after) else !statement_semi.class_field && beforeStatementContinuationChars == "always" && statement_semi.hazard_before
   report at { start: statement_semi.offset, end: if statement_semi.present then statement_semi.end else statement_semi.offset + layout_next_position_len(source, statement_semi.offset) }
   fix at {start:statement_semi.offset, end:statement_semi.end} as if statement_semi.present then "" else ";"

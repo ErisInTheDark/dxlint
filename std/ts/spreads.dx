@@ -67,15 +67,15 @@ fn spread_object_category(n) = {
     else if spread_class_instance(n, arms) then "instance"
     else if spread_class_value(n, arms) then "class" else null
 }
-in ts_spread, ts_jsx_spread_attribute let no_misused_spread_checked true
+in ts_spread, ts_jsx_spread_attribute let no_misused_spread_checked = true
 in ts_spread, ts_jsx_spread_attribute rule es-no-misused-spread {
   option allow (string | type_specifier_file | type_specifier_lib | type_specifier_package)[] = [] "types safe to spread"
-  let object_spread node is ts_jsx_spread_attribute || parent is ts_object
-  let sequence_spread parent is (ts_array, ts_call)
+  let object_spread = node is ts_jsx_spread_attribute || parent is ts_object
+  let sequence_spread = parent is (ts_array, ts_call)
   when object_spread || sequence_spread
-  let subject argument.node
+  let subject = argument.node
   when type_value_allowed(allow, subject) != true
-  let category if object_spread then spread_object_category(subject) else if spread_string(subject) then "string" else null
+  let category = if object_spread then spread_object_category(subject) else if spread_string(subject) then "string" else null
   when category != null
   when no_misused_spread_checked
   warn if category == "promise" then "Using the spread operator on Promise in an object can cause unexpected behavior. Did you forget to await the promise?"

@@ -5,10 +5,10 @@ import .ts/template-fixes
 define {
 
 fn concatenation_string(n) = unparenthesised_node(n) is (ts_string, ts_template)
-in ts_binary let additive operator == "+"
-in ts_binary let string_addition additive && (concatenation_string(left.node) || left.string_addition == true || concatenation_string(right.node) || right.string_addition == true)
-in ts_binary let nonstring_addition additive && ((if left.additive == true then left.nonstring_addition == true else !concatenation_string(left.node)) || (if right.additive == true then right.nonstring_addition == true else !concatenation_string(right.node)))
-in ts_binary, ts_parenthesized let inside_addition parent is ts_binary && parent.additive == true || parent is ts_parenthesized && parent.inside_addition == true
+in ts_binary let additive = operator == "+"
+in ts_binary let string_addition = additive && (concatenation_string(left.node) || left.string_addition == true || concatenation_string(right.node) || right.string_addition == true)
+in ts_binary let nonstring_addition = additive && ((if left.additive == true then left.nonstring_addition == true else !concatenation_string(left.node)) || (if right.additive == true then right.nonstring_addition == true else !concatenation_string(right.node)))
+in ts_binary, ts_parenthesized let inside_addition = parent is ts_binary && parent.additive == true || parent is ts_parenthesized && parent.inside_addition == true
 in ts_parenthesized forward additive, string_addition, nonstring_addition from expression
 
 fn concatenation_starts_curly(n) = {
@@ -96,7 +96,7 @@ fn concatenation_fix(source, n) = if concatenation_legacy_escape(n) then null el
 
 in ts_binary rule es-prefer-template {
   when string_addition && nonstring_addition && !inside_addition
-  let replacement concatenation_fix(source, node)
+  let replacement = concatenation_fix(source, node)
   fix at node if replacement != null as expression_fix_edges(node, replacement)
   warn "Unexpected string concatenation."
 }

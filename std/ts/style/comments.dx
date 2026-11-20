@@ -33,13 +33,13 @@ in ts_comment rule es-ban-linter-comment {
     { name: "eslint", pattern: /^\/\*\s*(?:eslint|eslint-env|globals?|exported)(?:\s|\*\/)/ }
   ] "linter comments to report: a name for the message and a pattern over the whole comment"
   option renames { [rule: string]: string } = {} "dxlint names for ESLint rule ids in converted suppressions, over the built-in mapping"
-  let format first(filter(formats, format => re_test(text, format.pattern)))
+  let format = find(formats, format => re_test(text, format.pattern))
   when format != null
-  let content re_replace(text, /^\/\/|^\/\*|\*\/$/, "")
-  let normalised re_replace(content, /^\s+|\s+$/, "")
+  let content = re_replace(text, /^\/\/|^\/\*|\*\/$/, "")
+  let normalised = re_replace(content, /^\s+|\s+$/, "")
   # ESLint suppressions become dxlint's own; other linter comments go.
-  let suppression eslint_suppression(source, node, normalised, renames)
-  let edit if suppression == "keep" then null
+  let suppression = eslint_suppression(source, node, normalised, renames)
+  let edit = if suppression == "keep" then null
     else if suppression != null then { start: offset, end: end_offset, text: suppression } else linter_comment_edit(source, node)
   warn "{format.name} comment detected: \"{if node is ts_line_comment then '// ' normalised else '/* ' normalised ' */'}\""
   fix at edit if edit != null as edit.text
@@ -57,7 +57,7 @@ fn eslint_suppression(source, n, content, renames) = {
   value alone: re_test(byte_slice(source, position(n.offset).js_line_start, n.offset), /^[ \t]*$/)
   value rest: re_replace(re_replace(content, /^eslint-[a-z-]+/, ""), /\s--[\s\S]*$/, "")
   value ids: filter(split(trim(re_replace(rest, /[\s,]+/, " ")), " "), id => id != "")
-  value names: join(map(ids, id => " " eslint_rule_name(id, renames)))
+  value names: { value ids; map (id) " " eslint_rule_name(id, renames); join }
   value word: get({ disable: "dxlint-ignore-start", enable: "dxlint-ignore-end" }, kind ?? "")
     ?? (if kind == "disable-next-line" && alone || kind == "disable-line" && !alone then "dxlint-ignore" else null)
   value if kind == "disable-next-line" && !alone then "keep"
@@ -79,8 +79,8 @@ in ts_line_comment rule es-triple-slash-reference {
   option lib ("always" | "never") = "always" "When lib directives are allowed."
   option path ("always" | "never") = "never" "When path directives are allowed."
   option types ("always" | "never" | "prefer-import") = "prefer-import" "When types directives are allowed."
-  let directive re_replace(text, /^\/\/\/\s*<reference\s*(types|path|lib)\s*=[\s\S]*$/, "$1")
-  let module re_replace(text, /^\/\/\/\s*<reference\s*(?:types|path|lib)\s*=\s*["'|](.*)["'|][\s\S]*$/, "$1")
+  let directive = re_replace(text, /^\/\/\/\s*<reference\s*(types|path|lib)\s*=[\s\S]*$/, "$1")
+  let module = re_replace(text, /^\/\/\/\s*<reference\s*(?:types|path|lib)\s*=\s*["'|](.*)["'|][\s\S]*$/, "$1")
   when re_test(text, /^\/\/\/\s*<reference\s*(?:types|path|lib)\s*=\s*["'|].*["'|]/)
   when { value source; byte_slice 0 offset; re_test /^(?:\s|\/\/[^\r\n]*(?:\r?\n|$)|\/\*[^*]*\*+(?:[^\/*][^*]*\*+)*\/)*$/ }
   when directive == "lib" && lib == "never" || directive == "path" && path == "never" || directive == "types" && (types == "never" || types == "prefer-import" && { value result: "(?:import|from|require\\s*\\()\\s*[\"']" re_escape(module) "[\"']"; value re_test(source, result) })

@@ -18,7 +18,7 @@ in .t, paren {
             }
             in .t match word /[a-z]+/ {
                 rule nested {
-                    let record { value: 2 }
+                    let record = { value: 2 }
                     when record.value == 2
                       && (if text == "a" then { value [1, 2]; any (item, i) i == 1 } else { value true })
                     warn {

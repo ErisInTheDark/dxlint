@@ -117,7 +117,7 @@ fn nullish_information(n) = {
   }
 }
 
-in nullish_coalescing_expression let nullish_coalescing nullish_information(node)
+in nullish_coalescing_expression let nullish_coalescing = nullish_information(node)
 in ts_program rule es-prefer-nullish-coalescing:strict {
   option allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing boolean = false "Run without strict null checks"
   when ts_compiler_option(node, "strictNullChecks") == false && !allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing
@@ -135,9 +135,9 @@ in nullish_coalescing_expression rule es-prefer-nullish-coalescing {
   option ignoreNumber boolean = false "Ignore number truthiness"
   option ignoreString boolean = false "Ignore string truthiness"
   option ignoreUnknown boolean = false "Ignore unknown truthiness"
-  let replacement nullish_coalescing
+  let replacement = nullish_coalescing
   when replacement != null
-  let domain condition_domain(replacement.subject)
+  let domain = condition_domain(replacement.subject)
   when !replacement.truthiness || replacement.unknown || domain.nullish
   when !(ignoreTernaryTests && replacement.kind == "ternary" || ignoreIfStatements && replacement.kind == "if")
   when !replacement.truthiness || !(ignoreConditionalTests && replacement.conditional || ignoreBooleanCoercion && replacement.boolean || ignoreMixedLogicalExpressions && replacement.mixed)

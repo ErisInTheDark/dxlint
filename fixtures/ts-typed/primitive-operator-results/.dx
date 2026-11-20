@@ -4,9 +4,9 @@ ignore "**/tsconfig.json"
 
 in ts_declarator rule primitive-operator {
   when starts_with(name, "check")
-  let expected if contains(name, "Bigint") then "bigint"
+  let expected = if contains(name, "Bigint") then "bigint"
     else if contains(name, "String") then "string" else "number"
-  let arms value_constituents(init.node)
+  let arms = value_constituents(init.node)
   when arms == null || count(arms) == 0 || !all(arms, arm =>
     any(arm, part => contains(part.traits, expected))
     && !any(arm, part => contains(part.traits, "enum")))

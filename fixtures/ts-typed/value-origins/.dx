@@ -5,7 +5,7 @@ fn origin_has(parts, trait) = parts != null && len(parts) > 0
 
 in ts_declarator {
 rule value-origin-contract warn "value origin or constraint lost" {
-  let parts value_constituents(init.node)
+  let parts = value_constituents(init.node)
   when name == "parameter" && (!origin_has(parts, "parameter") || !(init always string))
     || name == "branded" && (!origin_has(parts, "intersection") || !(init always string))
     || name == "scalar" && (origin_has(parts, "intersection") || !(init always string))
@@ -15,8 +15,8 @@ rule value-origin-contract warn "value origin or constraint lost" {
 }
 
 rule merged-carrier-contract warn "generic argument safety lost across merged declarations" {
-  let sender value_constituents(init.node)
-  let receiver value_constituents(type.node)
+  let sender = value_constituents(init.node)
+  let receiver = value_constituents(type.node)
   when name == "mergedUnsafe" && !assignment_unsafe(sender, receiver, node)
     || name == "mergedSafe" && assignment_unsafe(sender, receiver, node)
     || name == "dynamicSafe" && assignment_unsafe(sender, receiver, node)

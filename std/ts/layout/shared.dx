@@ -20,7 +20,7 @@ fn layout_list_kind(n, field) = when {
     n is ts_enum then "enums"
     else then null
 }
-in ts_node let layout_list_field {
+in ts_node let layout_list_field = {
   value when {
   is ts_variable_declaration.declaration then "declaration"
   is (ts_array.element, ts_array_pattern.element, ts_tuple_type.element) then "element"
@@ -42,7 +42,7 @@ in ts_node let layout_list_field {
   else then null
   }
 }
-in ts_node let layout_syntax_lists {
+in ts_node let layout_syntax_lists = {
   value owner: node
   value children.nodes
   filter (item) item.layout_list_field != null
@@ -120,22 +120,22 @@ fn layout_trailing_sites(n, items, kind, style, policies, edition, tsx, source) 
     }
   }
 }
-in ts_call, ts_new, ts_import_call let layout_dangle_items argument.nodes
-in ts_function, ts_method, ts_arrow, ts_function_type let layout_dangle_items parameter.nodes
-in ts_object let layout_dangle_items property.nodes
-in ts_array, ts_array_pattern, ts_tuple_type let layout_dangle_items element.nodes
-in ts_object_pattern let layout_dangle_items { value property.nodes rest.nodes; sort_by (item) item.offset }
-in ts_import let layout_dangle_items { value specifier.nodes default_import.nodes namespace.nodes; sort_by (item) item.offset }
-in ts_export let layout_dangle_items specifier.nodes
-in ts_enum let layout_dangle_items member.nodes
-in ts_call, ts_new, ts_function, ts_method, ts_arrow, ts_function_type let layout_dangle_kind "functions"
-in ts_object, ts_object_pattern let layout_dangle_kind "objects"
-in ts_array, ts_array_pattern let layout_dangle_kind "arrays"
-in ts_tuple_type let layout_dangle_kind "tuples"
-in ts_import_call let layout_dangle_kind "dynamicImports"
-in ts_import let layout_dangle_kind "imports"
-in ts_export let layout_dangle_kind "exports"
-in ts_enum let layout_dangle_kind "enums"
+in ts_call, ts_new, ts_import_call let layout_dangle_items = argument.nodes
+in ts_function, ts_method, ts_arrow, ts_function_type let layout_dangle_items = parameter.nodes
+in ts_object let layout_dangle_items = property.nodes
+in ts_array, ts_array_pattern, ts_tuple_type let layout_dangle_items = element.nodes
+in ts_object_pattern let layout_dangle_items = { value property.nodes rest.nodes; sort_by (item) item.offset }
+in ts_import let layout_dangle_items = { value specifier.nodes default_import.nodes namespace.nodes; sort_by (item) item.offset }
+in ts_export let layout_dangle_items = specifier.nodes
+in ts_enum let layout_dangle_items = member.nodes
+in ts_call, ts_new, ts_function, ts_method, ts_arrow, ts_function_type let layout_dangle_kind = "functions"
+in ts_object, ts_object_pattern let layout_dangle_kind = "objects"
+in ts_array, ts_array_pattern let layout_dangle_kind = "arrays"
+in ts_tuple_type let layout_dangle_kind = "tuples"
+in ts_import_call let layout_dangle_kind = "dynamicImports"
+in ts_import let layout_dangle_kind = "imports"
+in ts_export let layout_dangle_kind = "exports"
+in ts_enum let layout_dangle_kind = "enums"
 fn layout_dangle_lists(n, style, policies, edition, tsx, source) = {
   value ordinary: if n.layout_dangle_kind != null then layout_trailing_sites(n, n.layout_dangle_items, n.layout_dangle_kind, style, policies, edition, tsx, source) else []
   value if n.type_parameter == null && n.type_argument == null then ordinary else {
@@ -143,7 +143,7 @@ fn layout_dangle_lists(n, style, policies, edition, tsx, source) = {
       ts_method_signature, ts_call_signature, ts_infer) then layout_trailing_sites(n, n.type_parameter.nodes, "generics", style, policies, edition, tsx, source) else []
     value arguments: if n.type_argument != null && n is (ts_class, ts_tagged_template, ts_call, ts_new, ts_instantiation, ts_jsx_opening, ts_type_reference,
       ts_type_query, ts_import_type) then layout_trailing_sites(n, n.type_argument.nodes, "type-arguments", style, policies, edition, tsx, source) else []
-    value concat(concat(ordinary, generics), arguments)
+    value ordinary generics arguments
   }
 }
 # Every list, independent of options: fixtures pin this view.
@@ -169,7 +169,7 @@ fn layout_statement_semicolon(source, n, mode, omit_block, omit_class) = {
   value closing: next.text == "}}"
   value body_open: if closing && (omit_block && n.parent is ts_static_block
     || omit_class && field && n.parent is ts_class)
-    then first(filter(n.parent.token.nodes, token => token.text == "{{")) else null
+    then find(n.parent.token.nodes, token => token.text == "{{") else null
   value {
     present: present,
     offset: if present then last.start else last.end,

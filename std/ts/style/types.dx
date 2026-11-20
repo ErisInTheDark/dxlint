@@ -16,46 +16,46 @@ fn type_restriction_policy(types, name) = {
 fn type_restriction_warning(name, policy) = "Don't use `" name "` as a type." (if policy.message != "" then " " policy.message else "")
 @macro restricted_type_check {
   default option types { [key: string]: restricted_type_policy } = {} "Restricted types and their message/replacement policies."
-  let restricted_policy type_restriction_policy(types, restricted_name)
+  let restricted_policy = type_restriction_policy(types, restricted_name)
   when restricted_policy != null
   warn type_restriction_warning(restricted_name, restricted_policy)
-  let replacement restricted_policy.replacement
+  let replacement = restricted_policy.replacement
   fix at node if replacement != null && expression_fix_retains_comments(node, replacement) as replacement
 }
-in ts_type_reference let restricted_type_shape count(type_argument) > 0
-in ts_type_keyword let restricted_type_shape contains(["bigint", "boolean", "never", "null", "number", "object", "string", "symbol", "undefined", "unknown", "void"], text)
-in ts_tuple_type let restricted_type_shape count(element) == 0
-in ts_type_literal let restricted_type_shape count(member) == 0
+in ts_type_reference let restricted_type_shape = count(type_argument) > 0
+in ts_type_keyword let restricted_type_shape = contains(["bigint", "boolean", "never", "null", "number", "object", "string", "symbol", "undefined", "unknown", "void"], text)
+in ts_tuple_type let restricted_type_shape = count(element) == 0
+in ts_type_literal let restricted_type_shape = count(member) == 0
 in ts_type_reference, ts_type_keyword, ts_tuple_type, ts_type_literal rule es-no-restricted-types {
   when restricted_type_shape
-  let restricted_name re_replace(text, /\s+/, "")
+  let restricted_name = re_replace(text, /\s+/, "")
   @restricted_type_check
 }
 in ts_type_reference.name rule es-no-restricted-types:name {
-  let restricted_name re_replace(text, /\s+/, "")
+  let restricted_name = re_replace(text, /\s+/, "")
   @restricted_type_check
 }
 
 # Array syntax supplies one notation value; mutable and readonly policies are independent.
-in ts_type_keyword, ts_array_type, ts_qualified_name let is_simple_type true
-in ts_type_reference let is_simple_type count(type_argument) == 0 || name == "Array" && count(type_argument) == 1 && first([] type_argument.is_simple_type) == true
+in ts_type_keyword, ts_array_type, ts_qualified_name let is_simple_type = true
+in ts_type_reference let is_simple_type = count(type_argument) == 0 || name == "Array" && count(type_argument) == 1 && first([] type_argument.is_simple_type) == true
 in ts_array_type {
-  let is_array_type true
-  let array_element_simple type.is_simple_type == true
-  let array_element_text type
-  let array_element_node type.node
+  let is_array_type = true
+  let array_element_simple = type.is_simple_type == true
+  let array_element_text = type
+  let array_element_node = type.node
 }
-in ts_type_reference let array_element_node first([] type_argument.node)
-in ts_node let style_type_unwrapped if is ts_parenthesized_type then type.style_type_unwrapped else node
-in ts_type_reference let array_type_notation
+in ts_type_reference let array_element_node = first([] type_argument.node)
+in ts_node let style_type_unwrapped = if is ts_parenthesized_type then type.style_type_unwrapped else node
+in ts_type_reference let array_type_notation =
   if re_test(name, /^(Array|ReadonlyArray|Readonly)$/) && count(type_argument) == 1 && name.reference_kind == null
     && (name != "Readonly" || first([] type_argument.is_array_type) == true)
   then { readonly: name != "Array", named: true, wrapper: name, element: array_element_node, simple: first([] type_argument.is_simple_type) == true, shown: if first([] type_argument.is_simple_type) == true then first([] type_argument) else "T", suffix: if name == "Readonly" then "" else "[]" }
   else null
-in ts_array_type let array_type_notation
+in ts_array_type let array_type_notation =
   if parent is ts_type_operator && parent.operator == "readonly" then null
   else { readonly: false, named: false, wrapper: "Array", element: array_element_node, simple: type.is_simple_type == true, shown: if type.is_simple_type == true then type else "T", suffix: "[]" }
-in ts_type_operator let array_type_notation
+in ts_type_operator let array_type_notation =
   if operator == "readonly" && type.is_array_type == true
   then { readonly: true, named: false, wrapper: "ReadonlyArray", element: type.array_element_node, simple: type.array_element_simple == true, shown: if type.array_element_simple then type.array_element_text else "T", suffix: "[]" }
   else null
@@ -79,7 +79,7 @@ in ts_type_reference, ts_array_type rule es-array-type:mutable {
   when array_type_notation != null && !array_type_notation.readonly
   when array_notation_forbidden(array_type_notation, mode)
   warn array_notation_warning(array_type_notation, mode)
-  let replacement array_notation_replacement(node, array_type_notation)
+  let replacement = array_notation_replacement(node, array_type_notation)
   fix if replacement != null as replacement
 }
 in ts_type_reference, ts_type_operator rule es-array-type:readonly {
@@ -87,7 +87,7 @@ in ts_type_reference, ts_type_operator rule es-array-type:readonly {
   when array_type_notation != null && array_type_notation.readonly
   when array_notation_forbidden(array_type_notation, mode)
   warn array_notation_warning(array_type_notation, mode)
-  let replacement array_notation_replacement(node, array_type_notation)
+  let replacement = array_notation_replacement(node, array_type_notation)
   fix if replacement != null as replacement
 }
 
@@ -101,18 +101,18 @@ in ts_type_reference rule es-no-wrapper-object-types {
 in ts_non_null rule es-no-non-null-assertion {
   warn "Forbidden non-null assertion."
 }
-in ts_declarator let initialised_declaration_end if init != null || {
+in ts_declarator let initialised_declaration_end = if init != null || {
   value name
   len: len
   value slice(text, len)
   trim_start
   starts_with "!"
 } then end_offset else null
-in ts_identifier let binding_initialised_end if parent is ts_declarator then parent.initialised_declaration_end else null
-in ts_identifier let binding_write_end if access == "write" || access == "read_write" then end_offset else null
-in ts_identifier let binding_assignment_history if declaration == null then null else { initialised: declaration.binding_initialised_end, writes: [] declaration.references.binding_write_end }
+in ts_identifier let binding_initialised_end = if parent is ts_declarator then parent.initialised_declaration_end else null
+in ts_identifier let binding_write_end = if access == "write" || access == "read_write" then end_offset else null
+in ts_identifier let binding_assignment_history = if declaration == null then null else { initialised: declaration.binding_initialised_end, writes: [] declaration.references.binding_write_end }
 in ts_parenthesized forward binding_assignment_history from expression
-in ts_non_null, ts_parenthesized let nullish_left if parent is ts_parenthesized then parent.nullish_left else is ts_logical.left && parent.operator == "??"
+in ts_non_null, ts_parenthesized let nullish_left = if parent is ts_parenthesized then parent.nullish_left else is ts_logical.left && parent.operator == "??"
 fn assigned_before(history, end) = history == null || history.initialised != null && history.initialised < end || any(history.writes, n => n != null && n < end)
 in ts_non_null rule es-no-non-null-asserted-nullish-coalescing {
   when nullish_left && assigned_before(expression.binding_assignment_history, end_offset)
@@ -124,28 +124,28 @@ in ts_type_parameter rule es-no-unnecessary-type-constraint {
   warn "Constraining the generic type `{name}` to `{constraint}` does nothing and is unnecessary."
 }
 
-in ts_function let function_declaration { name: "{name}", node: node, body: body != null }
-in ts_method let function_declaration { name: "{key}", node: node, body: body != null }
+in ts_function let function_declaration = { name: "{name}", node: node, body: body != null }
+in ts_method let function_declaration = { name: "{key}", node: node, body: body != null }
 in ts_export forward function_declaration from declaration
-in style_tree_node let function_siblings if is ts_export then parent.function_siblings else [] children.function_declaration
-in ts_function, ts_method let overload_implementation body != null && any(parent.function_siblings, d => (d.node is ts_function) == (is ts_function) && d.name == function_declaration.name && !d.body)
-in style_tree_node let function_overload_context if is (ts_function, ts_method) then overload_implementation else parent.function_overload_context
-in ts_type_keyword let void_keyword text == "void"
-in ts_type_reference let has_void_argument any([] type_argument.void_keyword, v => v == true)
-in style_tree_node let void_union_member if is ts_type_keyword then contains(["void", "never"], text) else if is ts_type_reference then has_void_argument else false
-in ts_union let valid_void_union all([] type.void_union_member, t => t == true)
+in style_tree_node let function_siblings = if is ts_export then parent.function_siblings else [] children.function_declaration
+in ts_function, ts_method let overload_implementation = body != null && any(parent.function_siblings, d => (d.node is ts_function) == (is ts_function) && d.name == function_declaration.name && !d.body)
+in style_tree_node let function_overload_context = if is (ts_function, ts_method) then overload_implementation else parent.function_overload_context
+in ts_type_keyword let void_keyword = text == "void"
+in ts_type_reference let has_void_argument = any([] type_argument.void_keyword, v => v == true)
+in style_tree_node let void_union_member = if is ts_type_keyword then contains(["void", "never"], text) else if is ts_type_reference then has_void_argument else false
+in ts_union let valid_void_union = all([] type.void_union_member, t => t == true)
 in ts_type_keyword {
-  let void_type_context if is ts_node.return_type then "return" else if is ts_node.type_argument then (if parent is ts_type_reference then "generic" else if parent is ts_call then "other" else "generic-other") else if is ts_type_parameter.default then "default" else if parent is ts_parameter && parent.name == "this" then "this" else if parent is ts_union then (if parent.valid_void_union || parent.function_overload_context == true then "return" else "union") else "other"
-  let void_type_generic_name { value parent.name.nonempty ?? ""; re_replace /\s+/ "" }
-  let no_invalid_void_type_checked !contains(["generic", "generic-other", "default"], void_type_context)
+  let void_type_context = if is ts_node.return_type then "return" else if is ts_node.type_argument then (if parent is ts_type_reference then "generic" else if parent is ts_call then "other" else "generic-other") else if is ts_type_parameter.default then "default" else if parent is ts_parameter && parent.name == "this" then "this" else if parent is ts_union then (if parent.valid_void_union || parent.function_overload_context == true then "return" else "union") else "other"
+  let void_type_generic_name = { value parent.name.nonempty ?? ""; re_replace /\s+/ "" }
+  let no_invalid_void_type_checked = !contains(["generic", "generic-other", "default"], void_type_context)
 }
 in ts_type_keyword rule es-no-invalid-void-type {
   option allowAsThisParameter boolean = false "Whether a `this` parameter may be `void`."
   option allowInGenericTypeArguments boolean | string[] = true "Whether `void` may be a generic type argument: for every type, or only those listed."
   when text == "void" && void_type_context != "return"
-  let any_generic allowInGenericTypeArguments != false
-  let listed_generic if type_of(allowInGenericTypeArguments) == "list" then any(allowInGenericTypeArguments, entry => re_replace(entry, /\s+/, "") == void_type_generic_name) else false
-  let checked_option when {
+  let any_generic = allowInGenericTypeArguments != false
+  let listed_generic = if type_of(allowInGenericTypeArguments) == "list" then any(allowInGenericTypeArguments, entry => re_replace(entry, /\s+/, "") == void_type_generic_name) else false
+  let checked_option = when {
     void_type_context == "generic" then !any_generic || type_of(allowInGenericTypeArguments) == "list" && listed_generic != true
     void_type_context == "generic-other" then allowInGenericTypeArguments != true
     void_type_context == "default" then !any_generic
@@ -156,39 +156,39 @@ in ts_type_keyword rule es-no-invalid-void-type {
   warn if void_type_context == "generic" && any_generic then void_type_generic_name " may not have void as a type argument." else if void_type_context == "union" && any_generic then "void is not valid as a constituent in a union type" else if any_generic && allowAsThisParameter != true then "void is only valid as a return type or generic type argument." else if any_generic then "void is only valid as a return type or generic type argument or the type of a `this` parameter." else if allowAsThisParameter == true then "void is only valid as return type or type of `this` parameter." else "void is only valid as a return type."
 }
 
-in ts_parameter let rest_function_parameter name is ts_rest && parent is (ts_function, ts_arrow, ts_method, ts_method_signature, ts_call_signature, ts_function_type)
+in ts_parameter let rest_function_parameter = name is ts_rest && parent is (ts_function, ts_arrow, ts_method, ts_method_signature, ts_call_signature, ts_function_type)
 fn rest_parameter_annotation(n) =
   n is ts_parameter.type && n.parent.rest_function_parameter == true
   || n is ts_type_operator.type && n.parent.operator == "readonly" && n.parent is ts_parameter.type && n.parent.parent.rest_function_parameter == true
-in ts_array_type let rest_array_argument rest_parameter_annotation(node)
-in ts_type_reference let rest_array_argument contains(["Array", "ReadonlyArray"], name) && rest_parameter_annotation(node)
-in ts_type_keyword let no_explicit_any_checked true
+in ts_array_type let rest_array_argument = rest_parameter_annotation(node)
+in ts_type_reference let rest_array_argument = contains(["Array", "ReadonlyArray"], name) && rest_parameter_annotation(node)
+in ts_type_keyword let no_explicit_any_checked = true
 in ts_type_keyword rule es-no-explicit-any {
   option fixToUnknown boolean = false "Replace explicit any with unknown automatically."
   option ignoreRestArgs boolean = false "Allow any in rest parameter arrays."
   when text == "any"
   when no_explicit_any_checked && (!ignoreRestArgs || parent.rest_array_argument != true)
-  let keyof_any parent is ts_type_operator && parent.operator == "keyof"
-  let fix_target if keyof_any then parent.node else node
-  let replacement if keyof_any then "PropertyKey" else if node is ts_parameter.type && parent.rest_function_parameter == true then "unknown[]" else "unknown"
+  let keyof_any = parent is ts_type_operator && parent.operator == "keyof"
+  let fix_target = if keyof_any then parent.node else node
+  let replacement = if keyof_any then "PropertyKey" else if node is ts_parameter.type && parent.rest_function_parameter == true then "unknown[]" else "unknown"
   warn "Unexpected any. Specify a different type."
   fix at fix_target if fixToUnknown && expression_fix_retains_comments(fix_target, replacement) as replacement
 }
 
-in ts_number, ts_string let delete_literal_key true
-in ts_number let delete_numeric_key true
+in ts_number, ts_string let delete_literal_key = true
+in ts_number let delete_numeric_key = true
 in ts_parenthesized forward delete_literal_key, delete_numeric_key from expression
-in ts_unary let delete_literal_key operator == "-" && argument.delete_numeric_key == true
-in ts_index, ts_parenthesized let delete_operand if parent is ts_parenthesized then parent.delete_operand else parent is ts_unary && parent.operator == "delete"
+in ts_unary let delete_literal_key = operator == "-" && argument.delete_numeric_key == true
+in ts_index, ts_parenthesized let delete_operand = if parent is ts_parenthesized then parent.delete_operand else parent is ts_unary && parent.operator == "delete"
 in ts_index rule es-no-dynamic-delete {
   when delete_operand && index.delete_literal_key != true
   report at unparenthesised_node(index.node)
   warn "Do not delete dynamically computed property keys."
 }
 
-in ts_namespace let namespace_is_declared contains([] modifier, "declare")
-in style_tree_node let namespace_declared namespace_is_declared == true || parent.namespace_declared == true
-in ts_namespace let no_namespace_checked !re_test(file, /\.d\.[cm]?ts$/)
+in ts_namespace let namespace_is_declared = contains([] modifier, "declare")
+in style_tree_node let namespace_declared = namespace_is_declared == true || parent.namespace_declared == true
+in ts_namespace let no_namespace_checked = !re_test(file, /\.d\.[cm]?ts$/)
 in ts_namespace rule es-no-namespace {
   when kind != "global" && name != "global" && !re_test(name, /^["']/)
   when no_namespace_checked
@@ -200,41 +200,41 @@ in ts_enum_member rule es-prefer-enum-initializers {
   warn "The value of the member '{text}' should be explicitly defined."
 }
 
-in ts_enum let enum_keys [] member.static_name
-in ts_enum_member let enum_scope { name: parent.name, keys: parent.enum_keys }
-in ts_identifier, ts_member, ts_index, ts_unary, ts_binary, ts_parenthesized let enum_scope parent.enum_scope
+in ts_enum let enum_keys = [] member.static_name
+in ts_enum_member let enum_scope = { name: parent.name, keys: parent.enum_keys }
+in ts_identifier, ts_member, ts_index, ts_unary, ts_binary, ts_parenthesized let enum_scope = parent.enum_scope
 in ts_number, ts_string, ts_bigint, ts_boolean, ts_null, ts_regex {
-  let enum_literal_value true
-  let enum_bitwise_value true
-  let enum_bitwise_operand true
+  let enum_literal_value = true
+  let enum_bitwise_value = true
+  let enum_bitwise_operand = true
 }
 in ts_template {
-  let enum_literal_value count(expression) == 0
-  let enum_bitwise_value enum_literal_value
-  let enum_bitwise_operand enum_literal_value
+  let enum_literal_value = count(expression) == 0
+  let enum_bitwise_value = enum_literal_value
+  let enum_bitwise_operand = enum_literal_value
 }
-in ts_identifier let enum_bitwise_operand contains(enum_scope.keys, text)
-in ts_member, ts_index let enum_bitwise_operand "{object}" == "{enum_scope.name}" && contains(enum_scope.keys, static_name)
+in ts_identifier let enum_bitwise_operand = contains(enum_scope.keys, text)
+in ts_member, ts_index let enum_bitwise_operand = "{object}" == "{enum_scope.name}" && contains(enum_scope.keys, static_name)
 in ts_unary {
-  let enum_literal_value contains(["+", "-"], operator) && argument.enum_literal_value == true
-  let enum_bitwise_value if operator == "~" then argument.enum_bitwise_operand == true else contains(["+", "-"], operator) && argument.enum_bitwise_value == true
-  let enum_bitwise_operand contains(["+", "-", "~"], operator) && argument.enum_bitwise_operand == true
+  let enum_literal_value = contains(["+", "-"], operator) && argument.enum_literal_value == true
+  let enum_bitwise_value = if operator == "~" then argument.enum_bitwise_operand == true else contains(["+", "-"], operator) && argument.enum_bitwise_value == true
+  let enum_bitwise_operand = contains(["+", "-", "~"], operator) && argument.enum_bitwise_operand == true
 }
 in ts_binary {
-  let enum_bitwise_value contains(["&", "^", "<<", ">>", ">>>", "|"], operator) && left.enum_bitwise_operand == true && right.enum_bitwise_operand == true
-  let enum_bitwise_operand enum_bitwise_value
+  let enum_bitwise_value = contains(["&", "^", "<<", ">>", ">>>", "|"], operator) && left.enum_bitwise_operand == true && right.enum_bitwise_operand == true
+  let enum_bitwise_operand = enum_bitwise_value
 }
 in ts_parenthesized forward enum_literal_value, enum_bitwise_value, enum_bitwise_operand from expression
-in ts_enum_member let enum_literal_value init == null || init.enum_literal_value == true
-in ts_enum_member let enum_bitwise_value init == null || init.enum_bitwise_value == true
+in ts_enum_member let enum_literal_value = init == null || init.enum_literal_value == true
+in ts_enum_member let enum_bitwise_value = init == null || init.enum_bitwise_value == true
 in ts_enum_member.name rule es-prefer-literal-enum-member {
   option allowBitwiseExpressions boolean = false "Allow bitwise expressions using literals and enum members."
   when !(if allowBitwiseExpressions then parent.enum_bitwise_value else parent.enum_literal_value)
   warn "Explicit enum value must only be a literal value (string or number){if allowBitwiseExpressions then ' or a bitwise expression' else ''}."
 }
 
-in ts_declarator let no_this_alias_checked name is ts_identifier
-in ts_assignment let no_this_alias_checked left is ts_identifier
+in ts_declarator let no_this_alias_checked = name is ts_identifier
+in ts_assignment let no_this_alias_checked = left is ts_identifier
 in ts_declarator.name rule es-no-this-alias {
   option allowDestructuring boolean = true "Allow destructuring, such as `const { props, state } = this`."
   option allowedNames string[] = [] "Names allowed to alias this."
@@ -254,21 +254,21 @@ in ts_assignment.left rule es-no-this-alias:assignment {
 }
 
 fn property_modifiers(xs) = { value ["public", "protected", "private", "readonly"]; filter (m) contains(xs, m); join " " }
-in ts_parameter, ts_class_property let parameter_modifiers property_modifiers([] modifier)
-in ts_parameter, ts_class_property let parameter_properties_checked true
+in ts_parameter, ts_class_property let parameter_modifiers = property_modifiers([] modifier)
+in ts_parameter, ts_class_property let parameter_properties_checked = true
 in ts_parameter rule es-parameter-properties {
   option prefer ("class-property" | "parameter-property") = "class-property" "Preferred property declaration."
   when parameter_properties_checked
   when prefer == "class-property" && parameter_modifiers != ""
   warn "Property {name} should be declared as a class property."
 }
-in ts_member let plain_this_property object is ts_this && property is ts_identifier
-in ts_assignment let parameter_assignment_name if left.plain_this_property == true && right is ts_identifier then "{right}" else null
-in ts_expression_statement let leading_parameter_assignment if expression.parameter_assignment_name != null && (previous == null || previous.leading_parameter_assignment != null) then expression.parameter_assignment_name else null
-in ts_block let leading_parameter_assignments [] body.leading_parameter_assignment
-in ts_parameter let convertible_parameter if init == null && parameter_modifiers == "" then { name: "{name}", annotation: "{type}" } else null
-in ts_method let property_conversion_constructor if key == "constructor" && body != null then { parameters: [] parameter.convertible_parameter, assignments: body.leading_parameter_assignments } else null
-in ts_class let property_conversion_constructors [] member.property_conversion_constructor
+in ts_member let plain_this_property = object is ts_this && property is ts_identifier
+in ts_assignment let parameter_assignment_name = if left.plain_this_property == true && right is ts_identifier then "{right}" else null
+in ts_expression_statement let leading_parameter_assignment = if expression.parameter_assignment_name != null && (previous == null || previous.leading_parameter_assignment != null) then expression.parameter_assignment_name else null
+in ts_block let leading_parameter_assignments = [] body.leading_parameter_assignment
+in ts_parameter let convertible_parameter = if init == null && parameter_modifiers == "" then { name: "{name}", annotation: "{type}" } else null
+in ts_method let property_conversion_constructor = if key == "constructor" && body != null then { parameters: [] parameter.convertible_parameter, assignments: body.leading_parameter_assignments } else null
+in ts_class let property_conversion_constructors = [] member.property_conversion_constructor
 fn conversion_parameter(parameters, name) = find(parameters, p => p.name == name)
 fn property_conversion_matches(constructors, name, annotation) = any(constructors, c => conversion_parameter(c.parameters, name) != null && conversion_parameter(c.parameters, name).annotation == annotation && contains(c.assignments, name))
 in ts_class_property rule es-parameter-properties:class {
@@ -280,7 +280,7 @@ in ts_class_property rule es-parameter-properties:class {
 }
 
 fn empty_object_message(subject, option) = subject " allows any non-nullish value, including literals like `0` and `\"\"`.\n- If that's what you want, disable this lint rule with an inline comment or configure the '" option "' rule option.\n- If you want a type meaning \"any object\", you probably want `object` instead.\n- If you want a type meaning \"any value\", you probably want `unknown` instead."
-in ts_interface, ts_type_literal let no_empty_object_type_checked true
+in ts_interface, ts_type_literal let no_empty_object_type_checked = true
 in ts_interface.name rule es-no-empty-object-type:interface {
   option allowInterfaces ("always" | "never" | "with-single-extends") = "never" "Whether to allow empty interfaces."
   option allowWithName regex | null = null "Allow matching interface and type alias names."
@@ -302,16 +302,16 @@ in ts_type_literal rule es-no-empty-object-type:object {
 }
 
 # A type literal or interface that is only an index signature.
-in ts_type_alias, ts_interface let indexed_type_name name.offset
-in style_tree_node let indexed_type_scope if is (ts_type_alias, ts_interface) then indexed_type_name else if is (ts_index_signature, ts_property_signature, ts_parameter, ts_declarator, ts_class_property, ts_method, ts_function, ts_function_type, ts_call_signature, ts_method_signature) then null else parent.indexed_type_scope
-in ts_identifier let indexed_syntax_refs [] declaration.offset
-in ts_type_literal, ts_interface let indexed_syntax_refs { value [] member.indexed_type_refs; fold ([]) (ids, child) ids child }
-in ts_type_alias, ts_index_signature, ts_mapped_type, ts_parenthesized_type let indexed_syntax_refs type.indexed_type_refs.nonempty ?? []
-in ts_union, ts_intersection, ts_indexed_access, ts_conditional_type, ts_type_reference let indexed_syntax_refs { value [] children.indexed_type_refs; fold ([]) (ids, child) ids child }
-in style_tree_node let indexed_type_refs indexed_syntax_refs.nonempty ?? []
-in ts_type_alias, ts_interface let indexed_type_entry { id: name.offset, refs: indexed_type_refs }
-in style_tree_node let indexed_type_entries [] indexed_type_entry { value [] children.indexed_type_entries; fold ([]) (entries, child) entries child }
-in style_tree_node let indexed_type_graph if is ts_program then indexed_type_entries else parent.indexed_type_graph
+in ts_type_alias, ts_interface let indexed_type_name = name.offset
+in style_tree_node let indexed_type_scope = if is (ts_type_alias, ts_interface) then indexed_type_name else if is (ts_index_signature, ts_property_signature, ts_parameter, ts_declarator, ts_class_property, ts_method, ts_function, ts_function_type, ts_call_signature, ts_method_signature) then null else parent.indexed_type_scope
+in ts_identifier let indexed_syntax_refs = [] declaration.offset
+in ts_type_literal, ts_interface let indexed_syntax_refs = { value [] member.indexed_type_refs; fold ([]) (ids, child) ids child }
+in ts_type_alias, ts_index_signature, ts_mapped_type, ts_parenthesized_type let indexed_syntax_refs = type.indexed_type_refs.nonempty ?? []
+in ts_union, ts_intersection, ts_indexed_access, ts_conditional_type, ts_type_reference let indexed_syntax_refs = { value [] children.indexed_type_refs; fold ([]) (ids, child) ids child }
+in style_tree_node let indexed_type_refs = indexed_syntax_refs.nonempty ?? []
+in ts_type_alias, ts_interface let indexed_type_entry = { id: name.offset, refs: indexed_type_refs }
+in style_tree_node let indexed_type_entries = [] indexed_type_entry { value [] children.indexed_type_entries; fold ([]) (entries, child) entries child }
+in style_tree_node let indexed_type_graph = if is ts_program then indexed_type_entries else parent.indexed_type_graph
 fn expand_graph_refs(graph, ids) = { value ids { value graph; filter (entry) contains(ids, entry.id); fold ([]) (refs, entry) refs entry.refs }; unique }
 fn expanded_graph_state(previous_state, ids, target) = { ids: ids, done: ids == previous_state.ids || contains(ids, target) }
 fn type_reaches(graph, ids, target) = target != null && {
@@ -321,29 +321,29 @@ fn type_reaches(graph, ids, target) = target != null && {
   value final_state.ids
   contains target
 }
-in ts_parameter let indexed_parameter name is ts_identifier && type != null
-in ts_index_signature let indexed_signature type != null && any([] parameter.indexed_parameter, p => p == true)
-in ts_type_literal, ts_interface let record_shape count(member) == 1 && first([] member.indexed_signature) == true
-in ts_identifier let indexed_type_uses [] references.access
-in ts_type_operator let indexed_keyof operator == "keyof"
-in ts_type_parameter let indexed_key_parameter name != null && !contains(name.indexed_type_uses, "type") && constraint.indexed_keyof != true
-in ts_mapped_type let record_shape type_parameter.indexed_key_parameter == true
-in ts_type_literal, ts_interface, ts_mapped_type let indexed_record_eligible record_shape && !{
+in ts_parameter let indexed_parameter = name is ts_identifier && type != null
+in ts_index_signature let indexed_signature = type != null && any([] parameter.indexed_parameter, p => p == true)
+in ts_type_literal, ts_interface let record_shape = count(member) == 1 && first([] member.indexed_signature) == true
+in ts_identifier let indexed_type_uses = [] references.access
+in ts_type_operator let indexed_keyof = operator == "keyof"
+in ts_type_parameter let indexed_key_parameter = name != null && !contains(name.indexed_type_uses, "type") && constraint.indexed_keyof != true
+in ts_mapped_type let record_shape = type_parameter.indexed_key_parameter == true
+in ts_type_literal, ts_interface, ts_mapped_type let indexed_record_eligible = record_shape && !{
   value ids: if is ts_mapped_type then parent.indexed_type_refs else indexed_type_refs
   value type_reaches(indexed_type_graph, ids, indexed_type_scope)
 }
-in ts_parameter let indexed_parameter_type type.node
-in ts_index_signature let indexed_conversion {
+in ts_parameter let indexed_parameter_type = type.node
+in ts_index_signature let indexed_conversion = {
   key: first([] parameter.indexed_parameter_type), value: type.node,
   readonly: contains([] modifier, "readonly"), optional: null
 }
-in ts_type_literal, ts_interface let indexed_conversion first([] member.indexed_conversion)
-in ts_type_literal, ts_interface let indexed_first_member first([] member.node)
-in ts_mapped_type let indexed_conversion {
+in ts_type_literal, ts_interface let indexed_conversion = first([] member.indexed_conversion)
+in ts_type_literal, ts_interface let indexed_first_member = first([] member.node)
+in ts_mapped_type let indexed_conversion = {
   key: type_parameter.constraint.style_type_unwrapped, value: type.node,
   readonly: contains([] modifier, "readonly") || contains([] modifier, "+readonly"), optional: optional
 }
-in ts_type_reference let indexed_conversion {
+in ts_type_reference let indexed_conversion = {
   key: first([] type_argument.node), value: last([] type_argument.node), readonly: false, optional: null
 }
 fn indexed_notation_replacement(source, owner, info) = {
@@ -373,40 +373,40 @@ in ts_type_literal rule es-consistent-indexed-object-style {
   default option mode ("record" | "index-signature") = "record" "Preferred indexed object notation."
   when mode == "record" && indexed_record_eligible
   warn "A record is preferred over an index signature."
-  let replacement indexed_notation_replacement(source, node, indexed_conversion)
+  let replacement = indexed_notation_replacement(source, node, indexed_conversion)
   fix if replacement != null as replacement
 }
 in ts_interface rule es-consistent-indexed-object-style:interface {
   default option mode ("record" | "index-signature") = "record" "Preferred indexed object notation."
   when mode == "record" && indexed_record_eligible
   warn "A record is preferred over an index signature."
-  let replacement indexed_notation_replacement(source, node, indexed_conversion)
+  let replacement = indexed_notation_replacement(source, node, indexed_conversion)
   fix if replacement != null as replacement
 }
 in ts_mapped_type rule es-consistent-indexed-object-style:mapped {
   default option mode ("record" | "index-signature") = "record" "Preferred indexed object notation."
   when mode == "record" && indexed_record_eligible
   warn "A record is preferred over an index signature."
-  let replacement indexed_notation_replacement(source, node, indexed_conversion)
+  let replacement = indexed_notation_replacement(source, node, indexed_conversion)
   fix if replacement != null as replacement
 }
 in ts_type_reference rule es-consistent-indexed-object-style:record {
   default option mode ("record" | "index-signature") = "record" "Preferred indexed object notation."
   when mode == "index-signature" && name == "Record" && count(type_argument) == 2
   warn "An index signature is preferred over a record."
-  let replacement indexed_notation_replacement(source, node, indexed_conversion)
+  let replacement = indexed_notation_replacement(source, node, indexed_conversion)
   fix if replacement != null as replacement
 }
 
-in ts_type_literal let is_type_literal true
-in ts_parenthesized_type let is_type_literal type.is_type_literal == true
-in ts_type_alias let aliases_type_literal type.is_type_literal == true
-in ts_type_alias let type_definition_annotation type.node
-in ts_type_alias let type_definition_literal type.style_type_unwrapped
-in ts_type_alias, ts_interface let type_definition_keyword name.node.token_neighbours.before
-in ts_interface let type_definition_name name.text
-in ts_interface let type_definition_name_end name.end_offset
-in ts_interface let type_definition_heritage [] extends.text
+in ts_type_literal let is_type_literal = true
+in ts_parenthesized_type let is_type_literal = type.is_type_literal == true
+in ts_type_alias let aliases_type_literal = type.is_type_literal == true
+in ts_type_alias let type_definition_annotation = type.node
+in ts_type_alias let type_definition_literal = type.style_type_unwrapped
+in ts_type_alias, ts_interface let type_definition_keyword = name.node.token_neighbours.before
+in ts_interface let type_definition_name = name.text
+in ts_interface let type_definition_name_end = name.end_offset
+in ts_interface let type_definition_heritage = [] extends.text
 fn type_definition_edit(source, start, end, edits) = {
   value original: byte_slice(source, start, end)
   value replacement: expression_fix_edits(original, start, edits)
@@ -454,14 +454,14 @@ in ts_type_alias.name rule es-consistent-type-definitions {
   default option mode ("interface" | "type") = "interface" "Preferred object type definition."
   when mode == "interface" && parent.aliases_type_literal
   warn "Use an `interface` instead of a `type`."
-  let edit type_definition_interface(source, parent.node)
+  let edit = type_definition_interface(source, parent.node)
   fix at { start: edit.start ?? offset, end: edit.end ?? offset } if edit != null as edit.text
 }
 in ts_interface.name rule es-consistent-type-definitions:interface {
   default option mode ("interface" | "type") = "interface" "Preferred object type definition."
   when mode == "type"
   warn "Use a `type` instead of an `interface`."
-  let edit type_definition_type(source, parent.node)
+  let edit = type_definition_type(source, parent.node)
   fix at { start: edit.start ?? offset, end: edit.end ?? offset } if edit != null as edit.text
 }
 

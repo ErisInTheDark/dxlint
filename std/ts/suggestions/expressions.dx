@@ -3,20 +3,20 @@ import .ts/javascript
 
 define {
 
-in ts_binary let arithmetic_operator if contains(["+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^"], operator) then operator else null
-in ts_binary let strict_left_reference_key left.reference_key_strict
-in ts_binary let strict_right_reference_key right.reference_key_strict
+in ts_binary let arithmetic_operator = if contains(["+", "-", "*", "/", "%", "**", "<<", ">>", ">>>", "&", "|", "^"], operator) then operator else null
+in ts_binary let strict_left_reference_key = left.reference_key_strict
+in ts_binary let strict_right_reference_key = right.reference_key_strict
 in ts_parenthesized forward arithmetic_operator, strict_left_reference_key, strict_right_reference_key from expression
 
 # Comma operators, except loop init/update and explicitly grouped expressions.
 in ts_sequence rule es-no-sequences {
   option allowInParentheses boolean = true "allow explicitly parenthesised sequences"
-  let enclosed walk(node, current => if current.parent is ts_parenthesized then current.parent.node else null)
-  let outside last(enclosed)
+  let enclosed = walk(node, current => if current.parent is ts_parenthesized then current.parent.node else null)
+  let outside = last(enclosed)
   when outside not (ts_for.init, ts_for.update)
-  let paren_count count(enclosed) - 1
+  let paren_count = count(enclosed) - 1
   when !allowInParentheses || paren_count == 0 || paren_count == 1 && outside is ts_arrow.body
-  let comma_offset opener.ts_comma.offset
+  let comma_offset = opener.ts_comma.offset
   when comma_offset != null
   report at opener.ts_comma.node
   warn "Unexpected use of comma operator."
@@ -42,8 +42,8 @@ fn concat_endpoint(n, right_side) = { value n; walk (current) concat_endpoint_ne
 
 in ts_binary rule es-no-useless-concat {
   when operator == "+"
-  let left_endpoint concat_endpoint(left.node, true)
-  let right_endpoint concat_endpoint(right.node, false)
+  let left_endpoint = concat_endpoint(left.node, true)
+  let right_endpoint = concat_endpoint(right.node, false)
   when left_endpoint is (ts_string, ts_template) && right_endpoint is (ts_string, ts_template)
   when !{ value source; byte_slice left_endpoint.end_offset right_endpoint.offset; re_test /[\r\n\u{2028}\u{2029}]/ }
   report at { start: operator.offset, end: operator.end_offset }
@@ -69,11 +69,11 @@ fn ternary_fix_boolean(n, consequent, alternate) = {
 }
 
 in ts_conditional rule es-no-unneeded-ternary {
-  let consequent_value consequent.literal_value
-  let alternate_value alternate.literal_value
+  let consequent_value = consequent.literal_value
+  let alternate_value = alternate.literal_value
   when consequent_value.type == "boolean" && alternate_value.type == "boolean"
   warn "Unnecessary use of boolean literals in conditional expression."
-  let replacement ternary_fix_boolean(node, consequent_value.value, alternate_value.value)
+  let replacement = ternary_fix_boolean(node, consequent_value.value, alternate_value.value)
   fix if replacement != null && expression_fix_retains_comments(node, replacement)
     && unparenthesised_node(consequent.node) is ts_boolean && unparenthesised_node(alternate.node) is ts_boolean as expression_fix_edges(node, replacement)
 }
@@ -82,10 +82,10 @@ in ts_conditional rule es-no-unneeded-ternary:default-assignment {
   option defaultAssignment boolean = true "allow conditional expressions used as default assignments"
   when !defaultAssignment && (test.unwrapped_node.nonempty ?? test.node) is ts_identifier && (consequent.unwrapped_node.nonempty ?? consequent.node) is ts_identifier && (test.unwrapped_text.nonempty ?? "{test}") == (consequent.unwrapped_text.nonempty ?? "{consequent}")
   warn "Unnecessary use of conditional expression for default assignment."
-  let operand alternate.node
-  let bare unparenthesised_node(operand)
-  let grouped operand not ts_parenthesized && (bare.precedence < 4 || bare is (ts_as, ts_satisfies, ts_type_assertion) || bare is ts_logical && bare.operator == "??")
-  let replacement test " || " expression_fix_wrap(operand.text, grouped)
+  let operand = alternate.node
+  let bare = unparenthesised_node(operand)
+  let grouped = operand not ts_parenthesized && (bare.precedence < 4 || bare is (ts_as, ts_satisfies, ts_type_assertion) || bare is ts_logical && bare.operator == "??")
+  let replacement = test " || " expression_fix_wrap(operand.text, grouped)
   fix if expression_fix_retains_comments(node, replacement) as expression_fix_edges(node, replacement)
 }
 
@@ -169,13 +169,13 @@ in ts_unary, ts_binary, ts_assignment, ts_template rule es-no-implicit-coercion 
   option string boolean = true "check string conversions"
   option disallowTemplateShorthand boolean = false "check single-expression templates"
   option allow string[] = [] "shorthand operators to allow"
-  let coercion_info suggestion_implicit_coercion(source, node)
+  let coercion_info = suggestion_implicit_coercion(source, node)
   when coercion_info != null
   when coercion_info.kind == "boolean" && boolean || coercion_info.kind == "number" && number || coercion_info.kind == "string" && string || coercion_info.kind == "template" && disallowTemplateShorthand
   when coercion_info.kind == "template" || !contains(allow, coercion_info.operator)
   warn "Unexpected implicit coercion encountered. Use `{coercion_info.recommendation}` instead."
-  let program ts_module_program(node)
-  let coercion_boolean_fixable coercion_info.operator == "!!" && ts_global_visible(node, "Boolean") == false
+  let program = ts_module_program(node)
+  let coercion_boolean_fixable = coercion_info.operator == "!!" && ts_global_visible(node, "Boolean") == false
     && contains(["readonly", "writable"], ts_global_setting(program, "Boolean"))
     && !contains(program.ts_global_written, "Boolean")
     && expression_fix_retains_comments(node, coercion_info.recommendation)
@@ -220,11 +220,11 @@ fn assignment_fix_text(source, n, mode, shorthand) = {
 }
 in ts_assignment rule es-operator-assignment {
   default option mode ("always" | "never") = "always" "compound arithmetic assignment policy"
-  let assigned_key left.reference_key_strict
-  let shorthand if operator == "=" && right.arithmetic_operator != null && assigned_key != null && (assigned_key == right.strict_left_reference_key || contains(["*", "&", "^", "|"], right.arithmetic_operator) && assigned_key == right.strict_right_reference_key) then right.arithmetic_operator "=" else null
+  let assigned_key = left.reference_key_strict
+  let shorthand = if operator == "=" && right.arithmetic_operator != null && assigned_key != null && (assigned_key == right.strict_left_reference_key || contains(["*", "&", "^", "|"], right.arithmetic_operator) && assigned_key == right.strict_right_reference_key) then right.arithmetic_operator "=" else null
   when if mode == "never" then operator != "=" && !contains(["&&=", "||=", "??="], operator) else shorthand != null
   warn if mode == "never" then "Unexpected operator assignment ({operator}) shorthand." else "Assignment (=) can be replaced with operator assignment ({shorthand})."
-  let replacement assignment_fix_text(source, node, mode, shorthand)
+  let replacement = assignment_fix_text(source, node, mode, shorthand)
   fix if replacement != null && expression_fix_retains_comments(node, replacement) as replacement
 }
 

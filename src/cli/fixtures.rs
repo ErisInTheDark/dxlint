@@ -45,7 +45,7 @@ fn inputs(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         if kind.is_dir() {
             if !matches!(name.to_str(), Some("actual" | "expected" | "edits" | ".git")) { inputs(&entry.path(), found)? }
-        } else if kind.is_file() && name != FILE_NAME && Path::new(&name).extension().is_none_or(|ext| ext != "dx") {
+        } else if kind.is_file() && name != FILE_NAME && name != ".dx" {
             found.push(entry.path());
         }
     }
@@ -277,6 +277,9 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
     if !project.config_ok { return Err("configuration failed".into()); }
     let mut files = Vec::new();
     inputs(root, &mut files)?;
+    // The scenario's config files set it up; other `.dx` files are linted.
+    let config: BTreeSet<PathBuf> = project.linter.sources.files().filter_map(|(_, file)| file.path.clone()).collect();
+    files.retain(|file| !config.contains(&crate::config::source::normalize_path(file)));
     files.sort();
     let marker = root.join(FILE_NAME);
     if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_symlink()) {

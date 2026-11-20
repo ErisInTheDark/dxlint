@@ -75,13 +75,13 @@ in ts_function, ts_arrow, ts_method rule es-require-await {
 }
 
 group promise_function_async_function ts_function, ts_arrow, ts_method
-in promise_function_async_function let promise_function_async_kind
+in promise_function_async_function let promise_function_async_kind =
   if is ts_arrow then "arrow"
   else if is ts_method then if parent is ts_class then "method" else "expression"
   else if parent is (ts_program, ts_block, ts_export, ts_case, ts_if, ts_labeled) then "declaration"
   else "expression"
-in promise_function_async_function let promise_function_async_checked true
-in ts_method let promise_function_async_exempt
+in promise_function_async_function let promise_function_async_checked = true
+in ts_method let promise_function_async_exempt =
   contains(["get", "set"], kind)
   || parent is ts_class && !contains([] modifier, "static") && key not ts_computed_key && static_name == "constructor"
 fn promise_function_async_edit(n) = {
@@ -96,18 +96,18 @@ in promise_function_async_function rule es-promise-function-async {
   when body != null && !contains([] modifier, "async")
   when !(promise_function_async_exempt.nonempty ?? false)
   when promise_function_async_checked
-  let names ("Promise" allowedPromiseNames)
-  let policy promise_async_policy(node, names)
+  let names = ("Promise" allowedPromiseNames)
+  let policy = promise_async_policy(node, names)
   when policy.known
-  let disallowed_unknown !allowAny && policy.dynamic
+  let disallowed_unknown = !allowAny && policy.dynamic
   when disallowed_unknown || policy.required
   report at function_head_site(node)
   warn if !disallowed_unknown && policy.mixed then "Functions that return promises must be async. Consider adding an explicit return type annotation if the function is intended to return a union of promise and non-promise types." else "Functions that return promises must be async."
-  let edit promise_function_async_edit(node)
+  let edit = promise_function_async_edit(node)
   fix at { start: edit.start, end: edit.start } if !disallowed_unknown as edit.text
 }
 
-in ts_node let only_throw_error_checked true
+in ts_node let only_throw_error_checked = true
 in ts_throw.argument rule es-only-throw-error {
   option allow (string | type_specifier_file | type_specifier_lib | type_specifier_package)[] = [] "Additional allowed thrown types"
   option allowRethrowing boolean = true "Allow rethrowing catch and Promise rejection parameters"
@@ -123,36 +123,36 @@ in ts_throw.argument rule es-only-throw-error {
   warn if ts_error_value.kind == "undefined" then "Do not throw undefined." else "Expected an error object to be thrown."
 }
 
-in ts_identifier let rejection_global_promise text == "Promise" && resolved == "global" && global != "off"
-in ts_identifier, ts_member, ts_index let rejection_constructor
+in ts_identifier let rejection_global_promise = text == "Promise" && resolved == "global" && global != "off"
+in ts_identifier, ts_member, ts_index let rejection_constructor =
   if re_test(file, /\.[cm]?tsx?$/) then ts_value_builtin_constructor(node, ["Promise"]) == true else rejection_global_promise.nonempty ?? false
-in ts_identifier, ts_member, ts_index let rejection_receiver
+in ts_identifier, ts_member, ts_index let rejection_receiver =
   rejection_constructor || re_test(file, /\.[cm]?tsx?$/) && ts_value_builtin_type(node, ["Promise"]) == true
-in ts_member, ts_index let rejection_member static_name == "reject" && object.rejection_receiver == true
+in ts_member, ts_index let rejection_member = static_name == "reject" && object.rejection_receiver == true
 in ts_parenthesized forward rejection_global_promise, rejection_constructor, rejection_receiver, rejection_member from expression
-in ts_new let rejection_promise_constructor callee.rejection_constructor == true
-in ts_function, ts_arrow, ts_parenthesized let rejection_executor
+in ts_new let rejection_promise_constructor = callee.rejection_constructor == true
+in ts_function, ts_arrow, ts_parenthesized let rejection_executor =
   if parent is ts_parenthesized then parent.rejection_executor
   else is ts_new.argument && index == 0 && parent.rejection_promise_constructor
-in ts_parameter let rejection_parameter index == 1 && init == null && parent.rejection_executor == true
-in ts_identifier let rejection_binding is ts_parameter.name && parent.rejection_parameter == true
-in ts_call let rejection_call
+in ts_parameter let rejection_parameter = index == 1 && init == null && parent.rejection_executor == true
+in ts_identifier let rejection_binding = is ts_parameter.name && parent.rejection_parameter == true
+in ts_call let rejection_call =
   callee.rejection_member == true || any(callee.declarations, d => d.rejection_binding == true)
 fn rejection_reason_subject(n) = if n is ts_await then ts_awaited_value(n, n.argument.node) ?? n else n
-in ts_node let rejection_reason
+in ts_node let rejection_reason =
   {possible: could_be_error && error_undefined_global != true, kind: error_kind_at(node, rejection_reason_subject(node)),
     subject: rejection_reason_subject(node)}
 fn rejection_reason_known(n) = value_parts(n) != null || unparenthesised_node(n) is ts_array
   || unparenthesised_node(n) is ts_assignment && contains(["-=", "*=", "/=", "%=", "**=", "<<=", ">>=", ">>>=", "|=", "&=", "^="],
     unparenthesised_node(n).operator)
-in ts_call let prefer_promise_reject_errors_checked true
+in ts_call let prefer_promise_reject_errors_checked = true
 in ts_call rule es-prefer-promise-reject-errors {
   option allowEmptyReject boolean = false "Allow rejection without a reason"
   option allow (string | type_specifier_file | type_specifier_lib | type_specifier_package)[] = [] "Additional allowed rejection types"
   option allowThrowingAny boolean = false "Allow any values"
   option allowThrowingUnknown boolean = false "Allow unknown values"
   when rejection_call
-  let reason first([] argument.rejection_reason)
+  let reason = first([] argument.rejection_reason)
   when reason != null || !allowEmptyReject
   when reason == null || (if re_test(file, /\.[cm]?tsx?$/) then rejection_reason_known(reason.subject) && reason.kind != "error" && !(allowThrowingAny && reason.kind == "any") && !(allowThrowingUnknown && reason.kind == "unknown") && type_value_allowed(allow, reason.subject) == false else !reason.possible)
   when prefer_promise_reject_errors_checked
@@ -247,19 +247,19 @@ fn stringification_literal_array(n, ignored, check_unknown) = {
   value if spread then null
     else stringification_union(map(elements, element => stringification_certainty(n, element, ignored, check_unknown, [])))
 }
-in ts_call let stringification_subjects
+in ts_call let stringification_subjects =
   if callee is ts_identifier && global_callee == "String" then [{node: { value argument.nodes; first; unparenthesised_node }, join: false}]
   else if callee is ts_member && callee.property is ts_identifier && contains(["toString", "toLocaleString", "join"], callee.property.text) then [{node: unparenthesised_node(callee.object.node), join: callee.property.text == "join"}]
   else []
-in ts_binary, ts_assignment let stringification_subjects
+in ts_binary, ts_assignment let stringification_subjects =
   if contains(["+", "+="], operator) && ts_value_string_like(left.node) == true then [{node: unparenthesised_node(right.node), join: false}]
   else if contains(["+", "+="], operator) && ts_value_string_like(right.node) == true && left not ts_private_name then [{node: unparenthesised_node(left.node), join: false}]
   else []
-in ts_template let stringification_subjects if parent is ts_tagged_template then [] else map(expression.nodes, n => {node: unparenthesised_node(n), join: false})
+in ts_template let stringification_subjects = if parent is ts_tagged_template then [] else map(expression.nodes, n => {node: unparenthesised_node(n), join: false})
 in ts_call, ts_binary, ts_assignment, ts_template rule es-no-base-to-string {
   option ignoredTypeNames string[] = ["Error", "RegExp", "URL", "URLSearchParams"] "Types whose string conversion is permitted"
   option checkUnknown boolean = false "Check explicit unknown and unconstrained type parameters"
-  let findings map(stringification_subjects, subject => {
+  let findings = map(stringification_subjects, subject => {
     node: subject.node,
     join: subject.join,
     certainty: if stringification_ignored_alias(subject.node, ignoredTypeNames) then 0 else if subject.join then stringification_join(subject.node, ignoredTypeNames, checkUnknown) else if subject.node is ts_array && value_parts(subject.node) == null then stringification_literal_array(subject.node, ignoredTypeNames, checkUnknown) else stringification_certainty(subject.node, subject.node, ignoredTypeNames, checkUnknown, [])
@@ -274,25 +274,25 @@ in ts_call, ts_binary, ts_assignment, ts_template rule es-no-base-to-string {
 }
 
 in ts_identifier {
-  let eval_name text
-  let eval_identifier true
-  let eval_core_root if contains(["global", "globalThis", "window", "self"], text) && global != null && global != "off" then text else null
-  let eval_timer_global resolved == "global" && (re_test(file, /\.[cm]?tsx?$/) || global != null && global != "off")
-  let eval_constructor ts_value_builtin_type(node, ["FunctionConstructor"]) == true || ts_value_has_trait(node, "any") == true || ts_value_opaque(node) && reference_kind == null
+  let eval_name = text
+  let eval_identifier = true
+  let eval_core_root = if contains(["global", "globalThis", "window", "self"], text) && global != null && global != "off" then text else null
+  let eval_timer_global = resolved == "global" && (re_test(file, /\.[cm]?tsx?$/) || global != null && global != "off")
+  let eval_constructor = ts_value_builtin_type(node, ["FunctionConstructor"]) == true || ts_value_has_trait(node, "any") == true || ts_value_opaque(node) && reference_kind == null
 }
 in ts_member, ts_index {
-  let eval_name static_name
-  let eval_core_root if object.eval_core_root != null && static_name == object.eval_core_root then object.eval_core_root else null
-  let eval_timer_global if re_test(file, /\.[cm]?tsx?$/) then object is ts_identifier && contains(["global", "globalThis", "window"], object) else object.eval_core_root != null
-  let eval_constructor ts_value_builtin_type(node, ["FunctionConstructor"]) == true || ts_value_has_trait(node, "any") == true || ts_value_opaque(node)
+  let eval_name = static_name
+  let eval_core_root = if object.eval_core_root != null && static_name == object.eval_core_root then object.eval_core_root else null
+  let eval_timer_global = if re_test(file, /\.[cm]?tsx?$/) then object is ts_identifier && contains(["global", "globalThis", "window"], object) else object.eval_core_root != null
+  let eval_constructor = ts_value_builtin_type(node, ["FunctionConstructor"]) == true || ts_value_has_trait(node, "any") == true || ts_value_opaque(node)
 }
-in ts_member let eval_bind_member property == "bind"
+in ts_member let eval_bind_member = property == "bind"
 in ts_parenthesized {
-  let eval_name expression.eval_name
-  let eval_identifier expression.eval_identifier
-  let eval_core_root expression.eval_core_root
-  let eval_timer_global expression.eval_timer_global
-  let eval_constructor expression.eval_constructor
+  let eval_name = expression.eval_name
+  let eval_identifier = expression.eval_identifier
+  let eval_core_root = expression.eval_core_root
+  let eval_timer_global = expression.eval_timer_global
+  let eval_constructor = expression.eval_constructor
 }
 group typed_simple_expression ts_identifier, ts_private_name, ts_this, ts_super, ts_null, ts_boolean,
   ts_number, ts_bigint, ts_string, ts_regex, ts_template, ts_tagged_template, ts_array, ts_object,
@@ -301,7 +301,7 @@ group typed_simple_expression ts_identifier, ts_private_name, ts_this, ts_super,
   ts_non_null, ts_type_assertion, ts_function, ts_arrow, ts_class, ts_instantiation, ts_meta_property,
   ts_import_call
 in typed_simple_expression, ts_binary {
-  let eval_callback ts_value_callable(node) || ts_value_builtin_type(node, ["Function"]) == true
+  let eval_callback = ts_value_callable(node) || ts_value_builtin_type(node, ["Function"]) == true
 }
 fn eval_constant_string(n) = ts_runtime_string(n) != null && {
   value arms: value_trait_parts(n, ["string", "enum"])
@@ -309,19 +309,19 @@ fn eval_constant_string(n) = ts_runtime_string(n) != null && {
   value part != null && contains(part.traits, "string") && !contains(part.traits, "enum")
 }
 in typed_simple_expression {
-  let eval_string is (ts_string, ts_template)
+  let eval_string = is (ts_string, ts_template)
     || eval_constant_string(node)
 }
 in ts_call {
-  let eval_callback ts_value_callable(node) || ts_value_builtin_type(node, ["Function"]) == true || callee.eval_bind_member == true || callee is ts_identifier && callee == "bind"
-  let eval_string eval_constant_string(node) || callee.global_value == "String" && ts_runtime_string(first(argument.nodes)) != null
+  let eval_callback = ts_value_callable(node) || ts_value_builtin_type(node, ["Function"]) == true || callee.eval_bind_member == true || callee is ts_identifier && callee == "bind"
+  let eval_string = eval_constant_string(node) || callee.global_value == "String" && ts_runtime_string(first(argument.nodes)) != null
 }
-in ts_binary let eval_string eval_constant_string(node) || operator == "+" && (left.eval_string == true || right.eval_string == true)
+in ts_binary let eval_string = eval_constant_string(node) || operator == "+" && (left.eval_string == true || right.eval_string == true)
 in ts_parenthesized {
-  let eval_callback expression.eval_callback
-  let eval_string expression.eval_string
+  let eval_callback = expression.eval_callback
+  let eval_string = expression.eval_string
 }
-in ts_call, ts_new let eval_timer (contains(["setTimeout", "setInterval", "execScript"], callee.eval_name) || callee.eval_name == "setImmediate" && re_test(file, /\.[cm]?tsx?$/)) && callee.eval_timer_global == true
+in ts_call, ts_new let eval_timer = (contains(["setTimeout", "setInterval", "execScript"], callee.eval_name) || callee.eval_name == "setImmediate" && re_test(file, /\.[cm]?tsx?$/)) && callee.eval_timer_global == true
 in ts_call.argument, ts_new.argument rule es-no-implied-eval {
   when index == 0 && parent.eval_timer == true && re_test(file, /\.[cm]?tsx?$/) && eval_callback != true
   warn "Implied eval. Consider passing a function."
@@ -447,7 +447,7 @@ fn non_null_style_fix(source, n) = {
 in ts_as, ts_type_assertion rule es-non-nullable-type-assertion-style {
   when type.text != "const" && assertion_non_null_style(node) == true
   warn "Use a ! assertion to more succinctly remove null and undefined from the type."
-  let edit non_null_style_fix(source, node)
+  let edit = non_null_style_fix(source, node)
   fix at edit.target if edit != null as edit.text
 }
 in ts_method.return_type, ts_method_signature.return_type rule es-related-getter-setter-pairs {
@@ -460,9 +460,9 @@ in ts_await rule es-await-thenable {
   when ts_value_nonthenable(argument.node) == true
   warn "Unexpected `await` of a non-Promise (non-\"Thenable\") value."
 }
-in ts_member, ts_index let promise_aggregate_member contains(["all", "allSettled", "race", "any"], static_name) && object.global_value == "Promise"
-in ts_call let is_promise_aggregator callee.promise_aggregate_member == true
-in ts_array let is_promise_aggregator_argument parent.is_promise_aggregator == true
+in ts_member, ts_index let promise_aggregate_member = contains(["all", "allSettled", "race", "any"], static_name) && object.global_value == "Promise"
+in ts_call let is_promise_aggregator = callee.promise_aggregate_member == true
+in ts_array let is_promise_aggregator_argument = parent.is_promise_aggregator == true
 in ts_array.element rule es-await-thenable:aggregate {
   when not ts_hole && parent.is_promise_aggregator_argument
     && (if is ts_spread then ts_await_nonawaitable_iterable(argument.node) else ts_value_nonthenable(node) == true)
@@ -490,8 +490,8 @@ in ts_declarator.init rule es-await-thenable:using {
 }
 
 # ---- template interpolation ----------------------------------------------------
-in ts_template let tagged_template parent is ts_tagged_template
-in ts_node let restrict_template_expressions_type_checks template_type_checks
+in ts_template let tagged_template = parent is ts_tagged_template
+in ts_node let restrict_template_expressions_type_checks = template_type_checks
 in ts_template.expression rule es-restrict-template-expressions {
   option allowAny boolean = true "Allow any values"
   option allowArray boolean = false "Allow arrays whose elements can be interpolated"
@@ -501,11 +501,11 @@ in ts_template.expression rule es-restrict-template-expressions {
   option allowRegExp boolean = true "Allow regular expressions"
   option allowNever boolean = false "Allow never values"
   option allow string[] | null = null "Allowed types and values; null keeps standard library Error, URL and URLSearchParams"
-  let enabled_template_options ["string"] (if allowAny then ["any"] else []) (if allowArray then ["array"] else []) (if allowBoolean then ["boolean"] else []) (if allowNullish then ["nullish"] else []) (if allowNumber then ["number"] else []) (if allowRegExp then ["regexp"] else []) (if allowNever then ["never"] else [])
+  let enabled_template_options = ["string"] (if allowAny then ["any"] else []) (if allowArray then ["array"] else []) (if allowBoolean then ["boolean"] else []) (if allowNullish then ["nullish"] else []) (if allowNumber then ["number"] else []) (if allowRegExp then ["regexp"] else []) (if allowNever then ["never"] else [])
   when parent.tagged_template != true
   when template_type_checks != null
   when any(restrict_template_expressions_type_checks, clause => !any(clause, gate => contains(enabled_template_options, gate.option) || gate.name != null && (if allow == null then gate.from == "lib" && contains(["Error", "URL", "URLSearchParams"], gate.name) else contains(allow, gate.name))))
-  let template_display_parts value_constituents(node)
+  let template_display_parts = value_constituents(node)
   when template_display_parts != null
   warn "Invalid type \"{ts_value_print_type(node)}\" of template literal expression."
 }
@@ -516,15 +516,15 @@ fn typed_unary_type(n) = if (n is ts_template) && count(n.expression.nodes) == 0
 in ts_unary rule es-no-unsafe-unary-minus {
   when operator == "-" && !ts_value_opaque(argument.node)
     && !any(["any", "number", "bigint", "enum"], trait => ts_value_has_trait(argument.node, trait) == true)
-  let operand_type value_constituents(argument.node)
+  let operand_type = value_constituents(argument.node)
   when operand_type != null && count(operand_type) > 0
   warn "Argument of unary negation should be assignable to number | bigint but is {typed_unary_type(argument.node)} instead."
 }
 
-in ts_member, ts_index let object_array_type ts_value_array_like(object.node)
-in ts_parenthesized let object_array_type expression.object_array_type
-in ts_member, ts_index let array_literal_object object is ts_array
-in ts_parenthesized let array_literal_object expression.array_literal_object
+in ts_member, ts_index let object_array_type = ts_value_array_like(object.node)
+in ts_parenthesized let object_array_type = expression.object_array_type
+in ts_member, ts_index let array_literal_object = object is ts_array
+in ts_parenthesized let array_literal_object = expression.array_literal_object
 in ts_unary rule es-no-array-delete {
   when operator == "delete" && (argument.array_literal_object == true || argument.object_array_type == true)
   warn "Using the `delete` operator with an array expression is unsafe."
@@ -548,18 +548,18 @@ in ts_program rule es-no-useless-default-assignment:strict {
 
 in ts_as, ts_type_assertion rule es-no-unsafe-type-assertion {
   when type.text != "const"
-  let operand value_constituents(expression.node)
-  let annotation value_constituents(type.node)
+  let operand = value_constituents(expression.node)
+  let annotation = value_constituents(type.node)
   when operand != null && annotation != null
-  let from_any !assignment_empty_map(expression.node) && (assignment_unsafe(operand, annotation, node) || annotation == [] && ts_value_category(operand) != null)
-  let to_any (operand == [] || ts_value_trait(operand, "unknown")) && ts_value_category(annotation) != null || assignment_unsafe(annotation, operand, node)
-  let narrowing if from_any || to_any then null else assertion_unsafe_narrowing(node)
-  let label if from_any then if ts_value_category(operand) == "error" then "error typed" else "`any`" else if to_any then if ts_value_category(annotation) == "error" then "error typed" else "`any`" else narrowing.label
+  let from_any = !assignment_empty_map(expression.node) && (assignment_unsafe(operand, annotation, node) || annotation == [] && ts_value_category(operand) != null)
+  let to_any = (operand == [] || ts_value_trait(operand, "unknown")) && ts_value_category(annotation) != null || assignment_unsafe(annotation, operand, node)
+  let narrowing = if from_any || to_any then null else assertion_unsafe_narrowing(node)
+  let label = if from_any then if ts_value_category(operand) == "error" then "error typed" else "`any`" else if to_any then if ts_value_category(annotation) == "error" then "error typed" else "`any`" else narrowing.label
   when from_any || to_any || narrowing != null && !re_test(label, /\bunknown\b/)
   warn if from_any then "Unsafe assertion from {label} detected: consider using type guards or a safer assertion." else if to_any then "Unsafe assertion to {label} detected: consider using a more specific type to ensure safety." else if narrowing.kind == "narrow" then "Unsafe type assertion: type '{label}' is more narrow than the original type." else if narrowing.kind == "unconstrained" then "Unsafe type assertion: '{label}' could be instantiated with an arbitrary type which could be unrelated to the original type." else "Unsafe type assertion: the original type is assignable to the constraint of type '{label}', but '{label}' could be instantiated with a different subtype of its constraint."
 }
 
-in ts_member let object_string_array_type ts_value_string_array(object.node)
+in ts_member let object_string_array_type = ts_value_string_array(object.node)
 in ts_call rule es-require-array-sort-compare {
   option ignoreStringArrays boolean = true "Ignore arrays whose elements are all strings"
   when count(argument) == 0 && re_test(callee, /\??\.\s*(sort|toSorted)$/)
@@ -571,7 +571,7 @@ in ts_call rule es-require-array-sort-compare {
 in ts_unary rule es-no-meaningless-void-operator {
   option checkNever boolean = false "Also check calls returning never"
   when operator == "void" && argument != "0"
-  let underlying {
+  let underlying = {
     value argument.node
     walk (current) if current is (ts_parenthesized, ts_as, ts_satisfies, ts_non_null, ts_type_assertion)
       then current.expression.node
@@ -579,17 +579,17 @@ in ts_unary rule es-no-meaningless-void-operator {
     last
   }
   when underlying not ts_assignment
-  let call underlying is (ts_call, ts_new)
+  let call = underlying is (ts_call, ts_new)
   when if call then ts_value_trait(value_constituent_traits(argument.node, ["undefined"]), "undefined")
     || checkNever && value_parts(argument.node) == [] else value_has_member(argument.node, "then", null) != true
-  let operand_type if call then value_constituents(argument.node) else []
+  let operand_type = if call then value_constituents(argument.node) else []
   when !call || operand_type != null
   warn if call then "void operator shouldn't be used on {ts_value_print(operand_type)}; it should convey that a return value is being ignored" else "void operator is useless here; it should only discard a call's return value"
-  let operand argument.node
-  let parens expression_fix_parens(source, node, operand)
-  let replacement expression_fix_wrap(operand.text, parens > 0)
-  let statement expression_fix_statement(node)
-  let semicolon if statement != null && expression_fix_continuation(replacement)
+  let operand = argument.node
+  let parens = expression_fix_parens(source, node, operand)
+  let replacement = expression_fix_wrap(operand.text, parens > 0)
+  let statement = expression_fix_statement(node)
+  let semicolon = if statement != null && expression_fix_continuation(replacement)
     then expression_fix_asi(statement, token_neighbours.before, expression_fix_before_nodes(node), replacement) else false
   fix if parens != null && semicolon != null && expression_fix_clean({ offset: offset, end_offset: operand.offset }) as
     (if semicolon then ";" else "") expression_fix_edges(node, replacement)

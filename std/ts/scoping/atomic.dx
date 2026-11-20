@@ -1,6 +1,6 @@
 define {
 
-in ts_node let scoping_atomic_target
+in ts_node let scoping_atomic_target =
   if is ts_assignment.left then { owner: parent.node, property: false }
   else if is ts_parenthesized.expression then parent.scoping_atomic_target
   else if is (ts_member.object, ts_index.object) && parent.scoping_atomic_target != null

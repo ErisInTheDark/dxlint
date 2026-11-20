@@ -83,6 +83,6 @@ fn typed_template_checks(n) = {
   value if clauses == null then null else map(clauses, clause => [] clause aliases)
 }
 
-in ts_node let template_type_checks typed_template_checks(node)
+in ts_node let template_type_checks = typed_template_checks(node)
 
 }

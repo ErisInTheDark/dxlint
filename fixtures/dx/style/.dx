@@ -1,0 +1,3 @@
+# Every config lints its project's `.dx` files with the `dx-*` rules (its
+# prelude): `sample.dx` here is such a file, not part of this config.
+lang t "*.t"

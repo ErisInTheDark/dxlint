@@ -16,8 +16,8 @@ fn enum_member_bad(n, name) = {
       || contains(part.traits, "falsy") || contains(part.traits, "truthy"))
 }
 in ts_enum_member rule declaration-origin {
-  let origin declaration_identity(parent.node)
-  let parts enum_parts(node)
+  let origin = declaration_identity(parent.node)
+  let parts = enum_parts(node)
   when enum_member_bad(node, name.text)
     || !any(parts, part => contains(part.traits, "enum") && part.carrier.file == origin.file
       && part.carrier.node == origin.node)

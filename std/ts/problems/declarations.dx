@@ -24,7 +24,7 @@ in ts_unary rule es-no-delete-var {
   warn "Variables should not be deleted."
 }
 
-in ts_variable_declaration let declares_loop_variable parent is (ts_for_of, ts_for_in)
+in ts_variable_declaration let declares_loop_variable = parent is (ts_for_of, ts_for_in)
 # `let x;` that is read but never written.
 in ts_declarator rule es-no-unassigned-vars {
   when init == null && is_identifier(name) && ts_variable_declaration.kind != "const"
@@ -46,12 +46,12 @@ in ts_identifier rule es-no-undef {
   warn "'{text}' is not defined."
 }
 # The operand of `typeof`, through parentheses.
-in ts_identifier, ts_parenthesized let under_typeof parent is ts_unary && parent.operator == "typeof" || parent is ts_parenthesized && parent.under_typeof == true
+in ts_identifier, ts_parenthesized let under_typeof = parent is ts_unary && parent.operator == "typeof" || parent is ts_parenthesized && parent.under_typeof == true
 
-in ts_node let problem_in_try
+in ts_node let problem_in_try =
   if is (ts_program, ts_function, ts_arrow, ts_method, ts_static_block) then false
   else if is ts_try.block then true else parent.problem_in_try
-in ts_node let problem_assignment_export_read
+in ts_node let problem_assignment_export_read =
   any(references, reference => reference is ts_export_specifier.local)
   || ts_usage_global(ts_usage_binding, scoping_program) && contains(ts_exported_names(scoping_program), identifier_name)
 

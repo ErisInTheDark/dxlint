@@ -3,40 +3,40 @@
 define {
 
 # Statement properties stay lazy: rules request only the shape they need.
-in ts_if, ts_for, ts_for_in, ts_for_of, ts_while, ts_with, ts_labeled let unmatched_tail curly_unmatched_tail(node)
-in ts_if, ts_for, ts_for_in, ts_for_of, ts_while, ts_with, ts_labeled, ts_block let enclosing_else_boundary curly_enclosing_else(node)
-in ts_block let else_block is ts_if.alternate
+in ts_if, ts_for, ts_for_in, ts_for_of, ts_while, ts_with, ts_labeled let unmatched_tail = curly_unmatched_tail(node)
+in ts_if, ts_for, ts_for_in, ts_for_of, ts_while, ts_with, ts_labeled, ts_block let enclosing_else_boundary = curly_enclosing_else(node)
+in ts_block let else_block = is ts_if.alternate
 
-in ts_return let return_end true
-in ts_block let return_end last(body.nodes) is ts_return
-in ts_return let branch_exit true
-in ts_if let branch_exit consequent.return_end == true && alternate.return_end == true
-in ts_return, ts_if let returning_branch branch_exit == true
-in ts_block let returning_branch any([] body.branch_exit, r => r == true)
-in ts_if let chain_else_node when {
+in ts_return let return_end = true
+in ts_block let return_end = last(body.nodes) is ts_return
+in ts_return let branch_exit = true
+in ts_if let branch_exit = consequent.return_end == true && alternate.return_end == true
+in ts_return, ts_if let returning_branch = branch_exit == true
+in ts_block let returning_branch = any([] body.branch_exit, r => r == true)
+in ts_if let chain_else_node = when {
   consequent.returning_branch != true || alternate == null then null
   alternate is ts_if then alternate.chain_else_node
   else then alternate.node
 }
-in ts_if let chain_else_offset chain_else_node.offset
+in ts_if let chain_else_offset = chain_else_node.offset
 
-in ts_unary let negative_test operator == "!"
-in ts_binary let negative_test operator == "!=" || operator == "!=="
-in ts_parenthesized let negative_test expression.negative_test == true
-in ts_continue let continue_guard true
-in ts_block let continue_guard count([] body) == 1 && first(body.nodes) is ts_continue
-in ts_if let conditional_continue consequent.continue_guard == true
-in ts_block let guarded_iteration count([] body) == 0 || first(body.nodes) is ts_if && (count([] body) == 1 || first([] body.conditional_continue) == true)
+in ts_unary let negative_test = operator == "!"
+in ts_binary let negative_test = operator == "!=" || operator == "!=="
+in ts_parenthesized let negative_test = expression.negative_test == true
+in ts_continue let continue_guard = true
+in ts_block let continue_guard = count(body) == 1 && first(body.nodes) is ts_continue
+in ts_if let conditional_continue = consequent.continue_guard == true
+in ts_block let guarded_iteration = count(body) == 0 || first(body.nodes) is ts_if && (count(body) == 1 || first([] body.conditional_continue) == true)
 
-in ts_variable_declaration let async_resource_declaration kind == "await using"
-in ts_for_of let asynchronous_iteration contains([] modifier, "await")
-in ts_labeled let declared_label "{label}"
-in ts_node let repeated_evaluation when {
+in ts_variable_declaration let async_resource_declaration = kind == "await using"
+in ts_for_of let asynchronous_iteration = contains([] modifier, "await")
+in ts_labeled let declared_label = "{label}"
+in ts_node let repeated_evaluation = when {
   parent is ts_function_like || parent is ts_for_of && parent.asynchronous_iteration == true then false
   is (ts_for.body, ts_for.test, ts_for.update, ts_for_in.body, ts_for_of.body) || is (ts_for_in.left, ts_for_of.left) && async_resource_declaration == true || is (ts_while.body, ts_while.test, ts_do_while.body, ts_do_while.test) then true
   else then parent.repeated_evaluation == true
 }
-in ts_node let nearest_break_target when {
+in ts_node let nearest_break_target = when {
   is (ts_loop, ts_switch) then { label: if parent is ts_labeled then parent.declared_label else null }
   is ts_function_like || is ts_labeled && declared_label == get(parent.nearest_break_target, "label") then null
   else then parent.nearest_break_target
@@ -52,12 +52,12 @@ in ts_case rule es-default-case-last {
   warn "Default clause should be the last clause."
 }
 
-in ts_switch let empty_switch count(case) == 0
+in ts_switch let empty_switch = count(case) == 0
 in ts_block, ts_switch rule es-no-empty {
   option allowEmptyCatch boolean = false "allow empty catch blocks"
   when parent not (ts_function_like, ts_static_block)
   when !allowEmptyCatch || not ts_try.handler
-  let empty_start if is ts_switch then opener.ts_open_brace.offset else offset
+  let empty_start = if is ts_switch then opener.ts_open_brace.offset else offset
   when empty_start != null
   when if is ts_switch then empty_switch && !{ value descendants(ts_comment); any (comment) comment.offset > empty_start && comment.end_offset < end_offset } else uncommented_empty_block
   report at { start: empty_start, end: end_offset }
@@ -65,7 +65,7 @@ in ts_block, ts_switch rule es-no-empty {
 }
 
 in ts_block rule es-no-lone-blocks {
-  let nested parent is ts_block
+  let nested = parent is ts_block
   when nested || parent is ts_program || parent is ts_case && count(parent.body) != 1
   when nested && count(parent.body) == 1 || !any(body.nodes, statement => if statement is ts_variable_declaration then statement.kind != "var" else statement is ts_class || statement is ts_function && statement.scoping_strict_code)
   warn if nested then "Nested block is redundant." else "Block is redundant."
@@ -86,7 +86,7 @@ fn suggestion_lonely_if_fix(source, n) = {
 in ts_if rule es-no-lonely-if {
   when parent.else_block == true && parent.statement_count == 1
   when !(unmatched_tail && parent.enclosing_else_boundary == true)
-  let lonely_if_fix suggestion_lonely_if_fix(source, node)
+  let lonely_if_fix = suggestion_lonely_if_fix(source, node)
   fix at parent.node if lonely_if_fix != null as lonely_if_fix
   warn "Unexpected if as the only statement in an else block."
 }
@@ -100,7 +100,7 @@ in ts_if, ts_conditional rule es-no-negated-condition {
 in ts_switch rule es-default-case {
   option commentPattern regex | null = null "comments that allow a missing default"
   when count(case) > 0 && !any(case.nodes, branch => branch.test.node == null)
-  let final_comment switch_default_comment
+  let final_comment = switch_default_comment
   when final_comment == null || !{
     value final_comment.structure_comment_body
     trim: trim
@@ -179,12 +179,12 @@ fn suggestion_else_fix(body, declarations) = {
 in ts_if rule es-no-else-return {
   option allowElseIf boolean = true "allow returning else-if branches"
   when parent is (ts_program, ts_block, ts_case) && consequent.returning_branch == true && alternate != null
-  let else_report if allowElseIf then chain_else_offset else alternate.offset
+  let else_report = if allowElseIf then chain_else_offset else alternate.offset
   when else_report != null
   report at else_report
   warn "Unnecessary 'else' after 'return'."
-  let body if allowElseIf then chain_else_node else alternate.node
-  let replacement suggestion_else_fix(body, ts_program.binding_declarations)
+  let body = if allowElseIf then chain_else_node else alternate.node
+  let replacement = suggestion_else_fix(body, ts_program.binding_declarations)
   fix at replacement ?? node if replacement != null as replacement.text
 }
 
@@ -195,7 +195,7 @@ in ts_labeled rule es-no-label-var {
 
 group unreachable_loop ts_while, ts_do_while, ts_for, ts_for_in, ts_for_of
 in unreachable_loop rule es-no-unreachable-loop {
-  let continued flow_exits(body.node, "continued")
+  let continued = flow_exits(body.node, "continued")
   when reachable(body.node) == true && flow_normal(body.node) == false
   when continued != null && !any(continued, effect => effect.target == node)
   warn "Invalid loop. Its body allows only one iteration."

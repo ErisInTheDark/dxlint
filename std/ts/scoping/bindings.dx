@@ -2,9 +2,9 @@ define {
 
 fn scoping_within(inner, outer) = inner != null && outer != null
   && outer.offset <= inner.offset && inner.end_offset <= outer.end_offset
-in ts_node let scoping_program parent.scoping_program
-in ts_program let scoping_program node
-in ts_node let scoping_site_kind
+in ts_node let scoping_program = parent.scoping_program
+in ts_program let scoping_program = node
+in ts_node let scoping_site_kind =
   if is ts_function then "function"
   else if is ts_class then "class"
   else if is ts_interface then "interface"
@@ -15,11 +15,11 @@ in ts_node let scoping_site_kind
   else if is ts_type_parameter then "type_parameter"
   else if is (ts_import, ts_import_specifier) then "import"
   else parent.scoping_site_kind
-in ts_variable_declaration let scoping_site_kind kind
-in ts_node let scoping_declaration_scopes name_scopes(node, "declaration")
-in ts_identifier let scoping_lexical_declaration ts_name_declared
-in ts_node let scoping_reference_scopes name_scopes(node, "reference")
-in ts_node let scoping_lexical_scopes name_scopes(node, "lexical")
+in ts_variable_declaration let scoping_site_kind = kind
+in ts_node let scoping_declaration_scopes = name_scopes(node, "declaration")
+in ts_identifier let scoping_lexical_declaration = ts_name_declared
+in ts_node let scoping_reference_scopes = name_scopes(node, "reference")
+in ts_node let scoping_lexical_scopes = name_scopes(node, "lexical")
 fn scoping_value_scope(scope) =
   any(scope.classes, class => contains(["module", "function", "block", "catch", "class"], class))
 fn scoping_script_scope(scope) = scope.owner is ts_program
@@ -35,14 +35,14 @@ fn scoping_function_scope(n, role) = {
   filter (scope) contains(scope.classes, "function")
   first
 }
-in ts_node let scoping_execution_scope
+in ts_node let scoping_execution_scope =
   scoping_function_scope(node, "reference") ?? scoping_function_scope(node, "lexical")
-in ts_node let scoping_execution_owner scoping_execution_scope.owner
-in ts_identifier let scoping_binding_execution_scope scoping_function_scope(node, "declaration")
-in ts_identifier let scoping_write_execution_scope
+in ts_node let scoping_execution_owner = scoping_execution_scope.owner
+in ts_identifier let scoping_binding_execution_scope = scoping_function_scope(node, "declaration")
+in ts_identifier let scoping_write_execution_scope =
   scoping_binding_execution_scope ?? scoping_execution_scope
-in ts_program let scoping_reference_catalog descendants(ts_identifier)
-in ts_node let scoping_reference_catalog parent.scoping_reference_catalog
+in ts_program let scoping_reference_catalog = descendants(ts_identifier)
+in ts_node let scoping_reference_catalog = parent.scoping_reference_catalog
 fn scoping_binding_references(reference) =
   if reference.declaration != null then reference.declaration.references
   else if reference.resolved == "global" && contains(["readonly", "writable"], reference.global) then {
@@ -50,7 +50,7 @@ fn scoping_binding_references(reference) =
     filter (other) other.resolved == "global" && other.identifier_name == reference.identifier_name
       && contains(["readonly", "writable"], other.global)
   } else []
-in ts_node let scoping_binding_declarator
+in ts_node let scoping_binding_declarator =
   if is ts_declarator then node
   else if is (ts_function_like, ts_program) then null
   else parent.scoping_binding_declarator
@@ -91,7 +91,7 @@ fn scoping_outside_definitions(reference) =
 fn scoping_definition_next(n) =
   if n is (ts_declarator, ts_class, ts_function_like, ts_import, ts_export, ts_try) then null
   else n.parent.node
-in ts_identifier let scoping_definition_owners walk(node, current => scoping_definition_next(current))
+in ts_identifier let scoping_definition_owners = walk(node, current => scoping_definition_next(current))
 fn scoping_definition_separate(reference, boundary) = {
   value walk(reference, current => if current.parent.node == boundary then null else current.parent.node)
   any (current) current.parent.node != boundary
@@ -121,6 +121,6 @@ fn scoping_definition_context(reference) = if reference.reference_kind == null t
     else { kind: reference.reference_kind, before: !decorated && (reference.end_offset < declaration.end_offset || initialized),
       separate: separate, export: reference.parent is ts_export_specifier }
 }
-in ts_identifier let scoping_definition_use scoping_definition_context(node)
+in ts_identifier let scoping_definition_use = scoping_definition_context(node)
 
 }

@@ -9,11 +9,11 @@ language .js {
 }
 in ts_identifier rule environment-setting {
   when is ts_expression_statement.expression
-  let program ts_module_program(node)
-  let setting ts_global_setting(program, text)
-  let implicit ts_global_implicit(program, text)
-  let commented ts_global_commented(program, text)
-  let source ts_source_type(program)
+  let program = ts_module_program(node)
+  let setting = ts_global_setting(program, text)
+  let implicit = ts_global_implicit(program, text)
+  let commented = ts_global_commented(program, text)
+  let source = ts_source_type(program)
   warn "{text}: {setting ?? 'absent'}, implicit={implicit}, comment={commented}, source={source}"
 }
 in ts_program rule environment-mentions {

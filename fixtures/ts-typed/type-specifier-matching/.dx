@@ -1,11 +1,11 @@
 import .ts
 
 in ts_program rule type-specifier-contract {
-  let directory program_directory(node)
-  let local {name: "Local", from: "file", path: directory "/local.ts"}
-  let remote {name: "Remote", from: "package", package: "@types/scope__remote", path: directory "/node_modules/@types/scope__remote/index.d.ts"}
-  let library {name: "Library", from: "lib", path: "/typescript/lib.d.ts"}
-  let failures filter([
+  let directory = program_directory(node)
+  let local = {name: "Local", from: "file", path: directory "/local.ts"}
+  let remote = {name: "Remote", from: "package", package: "@types/scope__remote", path: directory "/node_modules/@types/scope__remote/index.d.ts"}
+  let library = {name: "Library", from: "lib", path: "/typescript/lib.d.ts"}
+  let failures = filter([
     {name: "file origin", pass: type_is_allowed([{from: "file", name: "Local"}], [[local]], node)},
     {name: "file exact normalised path", pass: type_is_allowed([{from: "file", name: "Local", path: "./nested/../local.ts"}], [[local]], node)},
     {name: "file wrong path", pass: !type_is_allowed([{from: "file", name: "Local", path: "other.ts"}], [[local]], node)},

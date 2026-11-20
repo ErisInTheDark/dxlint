@@ -1,0 +1,29 @@
+in ts_call let bare = value
+in ts_call let named = value
+# let in a comment stays
+let quoted = "let in a string stays"
+
+fn nested(xs) = count(filter(xs, x => x))
+fn joined(xs) = join(map(xs, x => x), ", ")
+fn piped(xs) = { value xs; filter (x) x; count }
+fn lists(a, b, c) = concat(concat(a, b), c)
+fn pair(a, b) = concat(a, b)
+
+fn chain(n) =
+  if n == 1 then "a"
+  else if n == 2 then "b"
+  else if n == 3 then "c"
+  else "d"
+fn short(n) = if n == 1 then "a" else if n == 2 then "b" else "c"
+
+rule separate {
+  let first = if p then 1 else if q then 2 else 3
+  let second = if p then 1 else if q then 2 else 3
+}
+
+rule scoped {
+  when ends_with(file, ".wts") && kind == "x"
+}
+
+fn split_lines(x) = lines(x)
+fn counted(x) = count(x.nodes)

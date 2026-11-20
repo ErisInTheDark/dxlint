@@ -15,7 +15,7 @@ in .t, paren {
             fn choose(flag, value) = if flag then "fixed" else value
             fn recurse(value) = recurse(value)
             in .t match word /[a-z]+/
-            in word let cycle cycle
+            in word let cycle = cycle
             in word {
                 rule constants {
                     option value string = "x"

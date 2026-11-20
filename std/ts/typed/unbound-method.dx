@@ -25,11 +25,13 @@ fn unbound_type_only(n) = {
 fn unbound_source(n, path, bound) = if n == null then [] else [{node: n, path: path, bound: bound}]
 fn unbound_literal_keys(n) = {
   value arms: value_constituents(n)
-  value keys: flat_map(arms ?? [], arm => map(filter(arm, part =>
-    part.identity_known && part.identity.kind == "value"
-      && contains(["str", "num"], type_of(part.identity.value))
-      && (contains(part.traits, "string") || contains(part.traits, "number"))),
-    part => part.identity.value))
+  value keys: flat_map(arms ?? [], arm => {
+    value arm
+    filter (part) part.identity_known && part.identity.kind == "value"
+      && type_of(part.identity.value) in ["str", "num"]
+      && ("string" in part.traits || "number" in part.traits)
+    map (part) part.identity.value
+  })
   value unique(keys)
 }
 fn unbound_pattern_sources(n) = {
@@ -126,19 +128,19 @@ fn unbound_warning(danger) = {
 
 in ts_member, ts_index, ts_pattern_property.key, ts_property.key, ts_computed_key.expression rule es-unbound-method {
   option ignoreStatic boolean = false "Allow extracting static methods"
-  let pattern_property if is ts_pattern_property.key then parent.node
+  let pattern_property = if is ts_pattern_property.key then parent.node
     else if is ts_property.key && parent.parent is ts_assignment.left then parent.node
     else if is ts_computed_key.expression && parent.parent is ts_pattern_property then parent.parent.node else null
-  let pattern pattern_property != null
+  let pattern = pattern_property != null
   when pattern || is (ts_member, ts_index)
   when if pattern then is ts_identifier && !unbound_type_only(node) else !unbound_safe_use(node)
   when pattern || !(is ts_member) || property.node is ts_identifier
-  let keys if pattern then [if parent is ts_computed_key then text else pattern_property.static_name] else if is ts_member then [static_name]
+  let keys = if pattern then [if parent is ts_computed_key then text else pattern_property.static_name] else if is ts_member then [static_name]
     else unbound_literal_keys(node.index.node)
   when count(keys) > 0
-  let key_node if pattern then node else if is ts_member then property.node else node.index.node
-  let sources if pattern then unbound_pattern_sources(pattern_property.parent.node) else unbound_source(object.node, [], true)
-  let profiles {
+  let key_node = if pattern then node else if is ts_member then property.node else node.index.node
+  let sources = if pattern then unbound_pattern_sources(pattern_property.parent.node) else unbound_source(object.node, [], true)
+  let profiles = {
     value sources
     map (source) {
       value {
@@ -149,7 +151,7 @@ in ts_member, ts_index, ts_pattern_property.key, ts_property.key, ts_computed_ke
       }
     }
   }
-  let danger {
+  let danger = {
     value keys
     flat_map (key) if any(profiles, source => source.bound && (source.direct && unbound_global(source.node, key_node) != false
       || count(source.profiles) > 0 && all(source.profiles, profile => unbound_builtin_type(profile, source.node, key)))) then []

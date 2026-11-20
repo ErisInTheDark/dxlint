@@ -21,8 +21,8 @@ in ts_declarator.init rule preserved-return {
 }
 in ts_arrow rule contextual-return {
   when parent.name.text == "contextual" || parent.name.text == "booleanContext"
-  let headers { value call_results(node); flat_map (arm) arm }
-  let parts { value headers; flat_map (header) header.result; flat_map (arm) arm }
+  let headers = { value call_results(node); flat_map (arm) arm }
+  let parts = { value headers; flat_map (header) header.result; flat_map (arm) arm }
   when count(headers) > 0 && all(headers, header => header.result_known)
   when count(parts) > 0 && all(parts, part => contains(part.traits, "truthy")
     && !contains(part.traits, "falsy"))
@@ -33,7 +33,7 @@ in ts_arrow rule contextual-return {
   warn "Context preserves the unit return."
 }
 in ts_return rule wrapped-return {
-  let owner ts_effects_function_owner(node)
+  let owner = ts_effects_function_owner(node)
   when contains(["asyncWide", "generatorWide", "asyncContext", "generatorContext"], owner.parent.name.text)
   when return_trait(node, "number")
   when if ends_with(owner.parent.name.text, "Context") then return_trait(node, "literal")

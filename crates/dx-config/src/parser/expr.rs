@@ -9,18 +9,47 @@ use super::super::lexer::{decode_escapes, lex, Tk, Token};
 use super::super::source::Span;
 use super::Parser;
 
+/// Words that may follow a value and end it (`set` ends a rule line's
+/// message: `rule x error "..." set never`).
+const ENDS_VALUE: &[&str] = &["then", "else", "fix", "rewrite", "as", "if", "is", "not", "could", "always", "by", "from", "in", "when", "class", "set"];
+
+/// One `at span as text` of an `edit` block as a `{start, end, text}`
+/// record: `span` is a node (its offsets) or a `{start, end}` record.
+fn span_edit(at: Expr, text: Expr) -> Expr {
+    let span = at.span.to(text.span);
+    let name = |text: &str| Name { text: text.into(), span };
+    let var = |path: &[&str]| Expr { kind: ExprKind::Var(path.iter().map(|part| name(part)).collect()), span };
+    let bound = |offset: &str, key: &str| {
+        let keyed = Expr { kind: ExprKind::Call(name("get"), vec![var(&["_edit_at"]), Expr { kind: ExprKind::Str(key.into()), span }]), span };
+        Expr { kind: ExprKind::Nullish(Box::new(var(&["_edit_at", offset])), Box::new(keyed)), span }
+    };
+    let record = Expr { kind: ExprKind::Record(vec![(name("start"), bound("offset", "start")), (name("end"), bound("end_offset", "end")), (name("text"), text)]), span };
+    Expr { kind: ExprKind::Pipeline(vec![
+        PipelineStep { label: None, stage: PipelineStage::Value(at), span },
+        PipelineStep { label: None, stage: PipelineStage::Then(name("_edit_at"), record), span },
+    ]), span }
+}
+
 impl Parser<'_> {
     pub(super) fn expr(&mut self) -> Option<Expr> {
         let t = self.operand_peek()?;
         if t.is_ident("if") {
-            self.ts.next_raw();
-            let cond = self.expr()?;
-            self.expect_kw("then")?;
-            let then = self.expr()?;
-            self.expect_kw("else")?;
-            let other = self.expr()?;
-            let span = t.span.to(other.span);
-            return Some(Expr { kind: ExprKind::If(Box::new(cond), Box::new(then), Box::new(other)), span });
+            // `if a then x else if b then y else z`: read as one chain.
+            let mut links = Vec::new();
+            while let Some(head) = self.operand_peek().filter(|head| head.is_ident("if")) {
+                self.ts.next_raw();
+                let cond = self.expr()?;
+                self.expect_kw("then")?;
+                let then = self.expr()?;
+                self.expect_kw("else")?;
+                links.push((head.span, cond, then));
+            }
+            let mut value = self.expr()?;
+            for (head, cond, then) in links.into_iter().rev() {
+                let span = head.to(value.span);
+                value = Expr { kind: ExprKind::If(Box::new(cond), Box::new(then), Box::new(value)), span };
+            }
+            return Some(value);
         }
         if t.is_ident("when") && self.ts.peek_raw(1).is_some_and(|next| next.kind == Tk::LBrace) {
             self.ts.next_raw();
@@ -279,6 +308,13 @@ impl Parser<'_> {
             let span = lhs.span.to(self.ts.last_span.unwrap_or(keyword.span));
             return Some(Expr { kind: ExprKind::Trait(Box::new(lhs), quantifier, names), span });
         }
+        // `item in list`, `part in text`: `contains(list, item)`.
+        if !self.no_in && next == Some(Tk::Ident) && self.ts.peek_raw(0).is_some_and(|t| t.is_ident("in")) {
+            let keyword = self.ts.next_raw().expect("peeked");
+            let rhs = self.e_join()?;
+            let span = lhs.span.to(rhs.span);
+            return Some(Expr { kind: ExprKind::Call(Name { text: "contains".into(), span: keyword.span }, vec![rhs, lhs]), span });
+        }
         let op = match next {
             Some(Tk::EqEq) => BinOp::Eq,
             Some(Tk::Ne) => BinOp::Ne,
@@ -411,10 +447,115 @@ impl Parser<'_> {
         if kind == Tk::LBrace { return self.pipeline_marker_at(1); }
         self.ts.peek_raw(0).is_some_and(|t| match t.kind {
             Tk::Str | Tk::Num | Tk::Regex | Tk::LBrack | Tk::LParen | Tk::InvOpen => true,
-            // `set` ends a rule line's message: `rule x error "..." set never`.
-            Tk::Ident => !matches!(&*t.text, "then" | "else" | "fix" | "rewrite" | "as" | "if" | "is" | "not" | "could" | "always" | "by" | "from" | "in" | "when" | "class" | "set"),
+            Tk::Ident => !ENDS_VALUE.contains(&&*t.text),
             _ => false,
         })
+    }
+
+    /// Whether word `t` (peeked) begins an expression of its own (`match x
+    /// {`, `edit n {`) rather than naming a value: an operand follows it,
+    /// apart from it. `match != null` and `edit.text` stay names.
+    fn starts_keyword_expression(&mut self, t: &Token) -> bool {
+        self.ts.peek_raw(1).is_some_and(|next| !t.touches(next) && match next.kind {
+            Tk::Str | Tk::Num | Tk::LParen | Tk::LBrack => true,
+            Tk::Ident => !ENDS_VALUE.contains(&&*next.text),
+            _ => false,
+        })
+    }
+
+    /// `match subject { value then a; (v1, v2) then b; else then c }` after
+    /// `match`: the first arm one of whose values equals `subject`.
+    fn match_arms(&mut self, start: Span) -> Option<Expr> {
+        let subject = self.e_join()?;
+        self.skip(false, true);
+        self.expect(Tk::LBrace, "`{` after `match x`")?;
+        self.arms(start, "match x { ... }", |p, t| {
+            let values = if t.kind == Tk::LParen {
+                p.ts.next_raw();
+                p.comma_list(Tk::RParen, "`)`")?
+            } else {
+                vec![p.e_join()?]
+            };
+            let equals = |value: Expr| {
+                let span = value.span;
+                Expr { kind: ExprKind::Binary(BinOp::Eq, Box::new(subject.clone()), Box::new(value)), span }
+            };
+            let condition = values.into_iter().map(equals).reduce(|a, b| {
+                let span = a.span.to(b.span);
+                Expr { kind: ExprKind::Binary(BinOp::Or, Box::new(a), Box::new(b)), span }
+            });
+            if condition.is_none() {
+                p.errors.push(ConfigError::new(t.span, "`()` lists no values to match"));
+            }
+            condition
+        })
+    }
+
+    /// `edit node { at span as text; each x in list { ... } }` after `edit`:
+    /// the node's text with those spans (nodes or `{start, end}`, inside it,
+    /// apart) replaced, as `splice` does.
+    fn edit_block(&mut self, start: Span) -> Option<Expr> {
+        let base = self.e_primary()?;
+        self.skip(false, true);
+        let open = self.expect(Tk::LBrace, "`{` after `edit node`")?;
+        let depth = std::mem::replace(&mut self.expr_depth, 0);
+        let step = self.pipe_step.take();
+        let in_arms = std::mem::replace(&mut self.in_arms, false);
+        let edits = self.edit_parts(&open);
+        self.expr_depth = depth;
+        self.pipe_step = step;
+        self.in_arms = in_arms;
+        let edits = edits?;
+        let span = start.to(self.ts.last_span.unwrap_or(start));
+        let name = |text: &str| Name { text: text.into(), span };
+        let node = |key: Option<&str>| Expr { kind: ExprKind::Var([Some("_edit_node"), key].into_iter().flatten().map(name).collect()), span };
+        let text = Expr { kind: ExprKind::Call(name("str"), vec![node(None)]), span };
+        let splice = Expr { kind: ExprKind::Call(name("splice"), vec![text, node(Some("offset")), edits]), span };
+        let steps = vec![
+            PipelineStep { label: None, stage: PipelineStage::Value(base), span },
+            PipelineStep { label: None, stage: PipelineStage::Then(name("_edit_node"), splice), span },
+        ];
+        Some(Expr { kind: ExprKind::Pipeline(steps), span })
+    }
+
+    /// The parts of an `edit` block after `open`, up to its `}`: a list of
+    /// `{start, end, text}` records and, for `each`, lists of them.
+    fn edit_parts(&mut self, open: &Token) -> Option<Expr> {
+        let mut parts = Vec::new();
+        loop {
+            self.skip(true, true);
+            let Some(t) = self.ts.next_raw() else {
+                self.errors.push(ConfigError::new(open.span, "unclosed `edit` block"));
+                return None;
+            };
+            if t.kind == Tk::RBrace {
+                break;
+            }
+            if t.is_ident("at") {
+                let at = self.e_join()?;
+                self.expect_kw("as")?;
+                let text = self.expr()?;
+                parts.push(span_edit(at, text));
+            } else if t.is_ident("each") {
+                let item = self.ident("a name for each item")?;
+                if !self.word("in") {
+                    self.error_here(format!("expected `in`: `each {} in <list> {{ ... }}`", item.text));
+                    return None;
+                }
+                let list = self.e_join()?;
+                self.skip(false, true);
+                let brace = self.expect(Tk::LBrace, "`{` after `each x in list`")?;
+                let inner = self.edit_parts(&brace)?;
+                let span = t.span.to(inner.span);
+                let lambda = Expr { kind: ExprKind::Lambda(vec![item], Box::new(inner)), span };
+                parts.push(Expr { kind: ExprKind::Call(Name { text: "map".into(), span: t.span }, vec![list, lambda]), span });
+            } else {
+                self.errors.push(ConfigError::new(t.span, "expected `at <span> as <text>` or `each x in list { ... }` in an `edit` block"));
+                return None;
+            }
+        }
+        let span = open.span.to(self.ts.last_span.unwrap_or(open.span));
+        Some(Expr { kind: ExprKind::List(parts), span })
     }
 
     fn e_add(&mut self) -> Option<Expr> {
@@ -441,8 +582,21 @@ impl Parser<'_> {
         self.e_unary()
     }
 
+    /// `*`, `%`, and ` / `, which divides as `float_divide` does.
     fn e_mul(&mut self) -> Option<Expr> {
-        self.binary(&[(Tk::Star, BinOp::Mul), (Tk::Percent, BinOp::Rem)], Self::e_unary)
+        let mut lhs = self.e_unary()?;
+        while let Some(kind) = self.op_peek().filter(|kind| matches!(kind, Tk::Star | Tk::Percent | Tk::Slash)) {
+            let op = self.spaced_op();
+            let rhs = self.e_unary()?;
+            let span = lhs.span.to(rhs.span);
+            let (a, b) = (Box::new(lhs), Box::new(rhs));
+            lhs = Expr { span, kind: match kind {
+                Tk::Star => ExprKind::Binary(BinOp::Mul, a, b),
+                Tk::Percent => ExprKind::Binary(BinOp::Rem, a, b),
+                _ => ExprKind::Call(Name { text: "float_divide".into(), span: op.span }, vec![*a, *b]),
+            } };
+        }
+        Some(lhs)
     }
 
     fn e_unary(&mut self) -> Option<Expr> {
@@ -569,6 +723,14 @@ impl Parser<'_> {
                     self.ts.next_raw();
                     self.ts.next_raw();
                     self.when_arms(t.span)
+                }
+                "match" if self.starts_keyword_expression(&t) => {
+                    self.ts.next_raw();
+                    self.match_arms(t.span)
+                }
+                "edit" if self.starts_keyword_expression(&t) => {
+                    self.ts.next_raw();
+                    self.edit_block(t.span)
                 }
                 _ if self.ts.is_macro(&t.text) => {
                     self.ts.expand(&mut self.errors);

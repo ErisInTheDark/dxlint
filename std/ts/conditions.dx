@@ -5,7 +5,7 @@ import .ts/values/inspection
 
 define {
 
-in ts_switch let switch_default_comment {
+in ts_switch let switch_default_comment = {
   value case_end: last([] case.end_offset)
   value if count(case) == 0 then null else {
     value descendants(ts_comment)
@@ -114,8 +114,11 @@ fn condition_access_domains(n) = {
   value condition_domains(if arms == null then null else map(arms, arm => arm.parts))
 }
 fn condition_predicate_union(n, descriptor, parts) = {
-  value sources: walk([descriptor.target_source], source =>
-    map(filter(source.sites ?? [], site => site.kind != "ts_type_parameter"), site => site_sources(n, site)))
+  value sources: walk([descriptor.target_source], source => {
+    value source.sites ?? []
+    filter (site) site.kind != "ts_type_parameter"
+    map (site) site_sources(n, site)
+  })
   value kinds: unique(map(parts ?? [], arm =>
     find(["null", "undefined", "boolean", "number", "string", "bigint", "symbol"], trait =>
       any(arm, part => contains(part.traits, trait)))))
@@ -128,7 +131,7 @@ fn condition_predicate_union(n, descriptor, parts) = {
 fn condition_predicate_choice(n, choice, target_choice) = {
   value descriptions: flat_map(value_parts(choice.at) ?? [], arm =>
     map(arm.parts, part => part.carrier.description))
-  value descriptor: first(filter(descriptions, description => description.kind == "predicate"))
+  value descriptor: find(descriptions, description => description.kind == "predicate")
   value index: descriptor.parameter_index
   value if descriptor == null || index == null then null
   else {
@@ -161,7 +164,7 @@ fn condition_predicate(n) = {
   value if binding == null || binding.uncertain || predicate == null
     || !all(predicates, other => other == predicate) then null else predicate
 }
-in ts_call let condition_predicate condition_predicate(node)
+in ts_call let condition_predicate = condition_predicate(node)
 fn condition_boolean_use(n) = {
   value n
   walk (current) if current.parent is (ts_logical, ts_parenthesized) then current.parent else null
@@ -208,7 +211,7 @@ fn condition_callback(n) = if n is (ts_arrow, ts_function) then when {
   else then null
 } else null
 fn condition_array_method(n) = n.callee is (ts_member, ts_index) && contains(["every", "filter", "find", "findIndex", "findLast", "findLastIndex", "some"], n.callee.static_name)
-in ts_call let condition_array_call condition_array_method(node)
+in ts_call let condition_array_call = condition_array_method(node)
 fn condition_array_callback(n) = condition_array_method(n) && strict_boolean_array(n.callee.object.node)
 fn condition_literal_arm(arm) = {
   value parts: filter(arm, part => part.identity.kind == "value")
@@ -271,15 +274,15 @@ fn condition_structural_truthy(arms) = arms != null && count(arms) > 0 && all(ar
     && (!any(part.traits, trait => contains(["boolean", "number", "bigint", "string"], trait))
       || contains(part.traits, "truthy"))))
 
-in ts_binary let condition_comparison { left: left.node, right: right.node, operator: operator, report: node }
-in ts_case let condition_comparison { left: parent.discriminant.node, right: test.node, operator: "===", report: test.node }
+in ts_binary let condition_comparison = { left: left.node, right: right.node, operator: operator, report: node }
+in ts_case let condition_comparison = { left: parent.discriminant.node, right: test.node, operator: "===", report: test.node }
 
 @macro condition_boolean_policy {
   when checked.node != null && (checked.subject not ts_logical || checked.subject.operator == "??")
-  let values value_constituent_traits(checked.subject, ["any", "unknown", "error", "null", "undefined", "falsy", "boolean", "number", "bigint", "string", "truthy", "structural", "object"])
-  let never_value values != null && count(values) == 0
-  let certainly_truthy condition_structural_truthy(values) || checked.subject always truthy
-  let certainly_falsy if certainly_truthy then false else checked.subject always falsy
+  let values = value_constituent_traits(checked.subject, ["any", "unknown", "error", "null", "undefined", "falsy", "boolean", "number", "bigint", "string", "truthy", "structural", "object"])
+  let never_value = values != null && count(values) == 0
+  let certainly_truthy = condition_structural_truthy(values) || checked.subject always truthy
+  let certainly_falsy = if certainly_truthy then false else checked.subject always falsy
   when condition_unchecked_index(checked.subject) == false && !(ts_compiler_option(node, "noUncheckedIndexedAccess") == true && condition_access(checked.subject).from_index)
   when never_value || certainly_truthy || certainly_falsy
   report at { start: checked.node.offset, end: checked.node.end_offset }
@@ -291,24 +294,24 @@ in ts_case let condition_comparison { left: parent.discriminant.node, right: tes
 }
 
 in ts_if.test, ts_conditional.test rule es-no-unnecessary-condition {
-  let checked condition_boolean(node)
+  let checked = condition_boolean(node)
   @condition_boolean_policy
 }
 in ts_while.test, ts_do_while.test, ts_for.test rule es-no-unnecessary-condition:loop {
   option allowConstantLoopConditions ("always" | "never" | "only-allowed-literals") = "never" "Allow selected constant loop conditions"
   when !{ value node; unparenthesised_node; condition_loop_allowed allowConstantLoopConditions }
-  let checked condition_boolean(node)
+  let checked = condition_boolean(node)
   @condition_boolean_policy
 }
 in ts_logical, ts_assignment rule es-no-unnecessary-condition:logical {
   when contains(["&&", "||", "&&=", "||="], operator)
-  let checked condition_boolean(left.node)
+  let checked = condition_boolean(left.node)
   @condition_boolean_policy
 }
 in ts_logical, ts_assignment rule es-no-unnecessary-condition:nullish {
   when contains(["??", "??="], operator)
-  let subject unparenthesised_node(left.node)
-  let domain condition_domain(subject)
+  let subject = unparenthesised_node(left.node)
+  let domain = condition_domain(subject)
   when condition_known(domain)
   when condition_never(domain) || !domain.non_nullish && ts_value_has_void(subject) == false || !domain.nullish && condition_unchecked_index(subject) == false && condition_array_origin(subject) == false && !condition_index_fallback(subject, ts_compiler_option(node, "noUncheckedIndexedAccess") == true) && !condition_access(subject).optional
   report at { start: subject.offset, end: subject.end_offset }
@@ -320,18 +323,18 @@ in ts_logical, ts_assignment rule es-no-unnecessary-condition:nullish {
 }
 in ts_member, ts_index, ts_call rule es-no-unnecessary-condition:optional {
   when optional != null
-  let subject condition_base(node)
-  let domain condition_access_domains(subject)
+  let subject = condition_base(node)
+  let domain = condition_access_domains(subject)
   when condition_known(domain) && !domain.nullish && condition_unchecked_index(subject) == false && (condition_array_origin(node) == false || ts_compiler_option(node, "noUncheckedIndexedAccess") == true) && !condition_index_fallback(subject, ts_compiler_option(node, "noUncheckedIndexedAccess") == true)
   report at { start: optional.offset, end: optional.end_offset }
   warn "Unnecessary optional chain on a non-nullish value."
 }
-in ts_call let no_unnecessary_condition_truthiness_assertion_checked false
-in ts_call let no_unnecessary_condition_predicate_checked false
+in ts_call let no_unnecessary_condition_truthiness_assertion_checked = false
+in ts_call let no_unnecessary_condition_predicate_checked = false
 in ts_call rule es-no-unnecessary-condition:truthiness-assertion {
   when no_unnecessary_condition_truthiness_assertion_checked
   when condition_predicate.asserts && condition_predicate.target == null
-  let checked {
+  let checked = {
     value argument.nodes
     slice condition_predicate.argument_index (condition_predicate.argument_index + 1)
     first
@@ -341,15 +344,15 @@ in ts_call rule es-no-unnecessary-condition:truthiness-assertion {
 }
 in ts_call rule es-no-unnecessary-condition:predicate {
   when no_unnecessary_condition_predicate_checked
-  let predicate condition_predicate
+  let predicate = condition_predicate
   when predicate.target != null && condition_known(predicate.argument) && predicate.to_target && (predicate.from_target || predicate.target_union)
-  let subject { value argument.nodes; slice predicate.argument_index (predicate.argument_index + 1); first }
+  let subject = { value argument.nodes; slice predicate.argument_index (predicate.argument_index + 1); first }
   report at { start: subject.offset, end: subject.end_offset }
   warn "Unnecessary conditional, expression already has the type being checked by the " (if predicate.asserts then "assertion function" else "type guard") "."
 }
 in ts_call rule es-no-unnecessary-condition:callback {
   when condition_array_callback(node) && count(argument.nodes) > 0
-  let checked {
+  let checked = {
     value argument.nodes
     first
     condition_callback
@@ -359,8 +362,8 @@ in ts_call rule es-no-unnecessary-condition:callback {
 }
 in ts_call rule es-no-unnecessary-condition:callback-return {
   when condition_array_callback(node) && count(argument.nodes) > 0 && { value argument.nodes; first; condition_callback } == null
-  let subject first(argument.nodes)
-  let returns condition_returns(subject)
+  let subject = first(argument.nodes)
+  let returns = condition_returns(subject)
   when count(returns) > 0 && all(returns, domain => condition_known(domain))
   when all(returns, domain => !domain.falsy) || all(returns, domain => !domain.truthy)
   report at { start: subject.offset, end: subject.end_offset }
@@ -373,22 +376,22 @@ in ts_program rule es-no-unnecessary-condition:strict {
   warn "This rule requires the `strictNullChecks` compiler option to be turned on to function correctly."
 }
 in ts_binary, ts_case rule es-no-unnecessary-condition:comparison {
-  let comparison condition_comparison
+  let comparison = condition_comparison
   when comparison.right != null && contains(["==", "===", "!=", "!==", "<", ">", "<=", ">="], comparison.operator)
-  let left_value condition_literal(comparison.left)
-  let right_value condition_literal(comparison.right)
+  let left_value = condition_literal(comparison.left)
+  let right_value = condition_literal(comparison.right)
   when left_value != null && right_value != null
-  let answer condition_compare(left_value, right_value, comparison.operator)
+  let answer = condition_compare(left_value, right_value, comparison.operator)
   report at { start: comparison.report.offset, end: comparison.report.end_offset }
   warn "Unnecessary conditional, comparison is always " answer ", since `" condition_literal_text(left_value) " " comparison.operator " " condition_literal_text(right_value) "` is " answer "."
 }
 in ts_binary, ts_case rule es-no-unnecessary-condition:overlap {
-  let comparison condition_comparison
+  let comparison = condition_comparison
   when ts_compiler_option(node, "strictNullChecks") != false && comparison.right != null && contains(["==", "===", "!=", "!==", "<", ">", "<=", ">="], comparison.operator)
-  let left_value condition_literal(comparison.left)
-  let right_value condition_literal(comparison.right)
+  let left_value = condition_literal(comparison.left)
+  let right_value = condition_literal(comparison.right)
   when left_value == null || right_value == null
-  let loose contains(["==", "!="], comparison.operator)
+  let loose = contains(["==", "!="], comparison.operator)
   when !condition_comparable_nullish(left_value, comparison.right, loose) || !condition_comparable_nullish(right_value, comparison.left, loose)
   report at { start: comparison.report.offset, end: comparison.report.end_offset }
   warn "Unnecessary conditional, the types have no overlap."
@@ -404,7 +407,7 @@ in ts_binary, ts_case rule es-no-unnecessary-condition:overlap {
   option allowNumber boolean = true "Allow numbers and bigints"
   option allowString boolean = true "Allow strings"
   option allowRuleToRunWithoutStrictNullChecksIKnowWhatIAmDoing boolean = false "Run without strict null checks"
-  let strict_boolean_settings {
+  let strict_boolean_settings = {
     any: allowAny, boolean: allowNullableBoolean, enum: allowNullableEnum,
     number: allowNullableNumber, object: allowNullableObject, string: allowNullableString,
     primitive_number: allowNumber, primitive_string: allowString
@@ -502,11 +505,11 @@ fn strict_boolean_callback_variants(n) = {
 
 in ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test, ts_unary.argument, ts_logical.left, ts_logical.right, ts_call.argument rule es-strict-boolean-expressions {
   @strict_boolean_options
-  let subject unparenthesised_node(node)
+  let subject = unparenthesised_node(node)
   when strict_boolean_use(subject) && (subject not ts_logical || subject.operator == "??")
-  let variants { value subject; value_constituents; strict_boolean_value_variants }
+  let variants = { value subject; value_constituents; strict_boolean_value_variants }
   when variants != null
-  let failure strict_boolean_report(variants, strict_boolean_settings)
+  let failure = strict_boolean_report(variants, strict_boolean_settings)
   when failure != null
   report at { start: subject.offset, end: subject.end_offset }
   warn strict_boolean_message(failure, "conditional")
@@ -514,11 +517,11 @@ in ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_conditional.test
 in ts_call rule es-strict-boolean-expressions:callback {
   @strict_boolean_options
   when condition_array_method(node) && strict_boolean_array(callee.object.node) && count(argument.nodes) > 0
-  let subject { value argument.nodes; first; unparenthesised_node }
-  let asynchronous subject is (ts_arrow, ts_function) && contains(subject.modifier, "async")
-  let variants strict_boolean_callback_variants(subject)
+  let subject = { value argument.nodes; first; unparenthesised_node }
+  let asynchronous = subject is (ts_arrow, ts_function) && contains(subject.modifier, "async")
+  let variants = strict_boolean_callback_variants(subject)
   when asynchronous || variants != null
-  let failure if asynchronous then "async" else strict_boolean_report(variants, strict_boolean_settings)
+  let failure = if asynchronous then "async" else strict_boolean_report(variants, strict_boolean_settings)
   when failure != null
   report at { start: subject.offset, end: subject.end_offset }
   warn if asynchronous then "Predicate function should not be 'async'; expected a boolean return type." else strict_boolean_message(failure, "array predicate return type")

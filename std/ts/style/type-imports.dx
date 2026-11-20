@@ -7,22 +7,22 @@ import .ts/scoping/usage
 define {
 
 fn word_list(xs) = if count(xs) == 1 then first(xs) else { value xs; slice 0 -1; join ', ' } " and " last(xs)
-in ts_program let import_decorator_metadata ts_compiler_option(node, "experimentalDecorators") == true && ts_compiler_option(node, "emitDecoratorMetadata") == true && { value descendants(ts_decorator); count } > 0
+in ts_program let import_decorator_metadata = ts_compiler_option(node, "experimentalDecorators") == true && ts_compiler_option(node, "emitDecoratorMetadata") == true && { value descendants(ts_decorator); count } > 0
 in ts_identifier {
-  let import_use if value_uses != null && value_uses > 0 then "value"
+  let import_use = if value_uses != null && value_uses > 0 then "value"
     else if scoping_program.ts_usage_jsx_present && ts_usage_jsx_used(name_binding(node), scoping_program) then "value"
     else if uses == null then null else if uses == 0 then "unused" else if value_uses == 0 then "type" else "value"
-  let type_only_name if import_use == "type" then '"' text '"' else null
+  let type_only_name = if import_use == "type" then '"' text '"' else null
 }
 in ts_import_specifier {
-  let import_use if kind != null then "inline" else if local != null then local.import_use else imported.import_use
-  let type_only_name if kind != null then null else if local != null then local.type_only_name else imported.type_only_name
+  let import_use = if kind != null then "inline" else if local != null then local.import_use else imported.import_use
+  let type_only_name = if kind != null then null else if local != null then local.type_only_name else imported.type_only_name
 }
 in ts_import {
-  let import_uses compact([default_import.import_use, namespace.import_use] specifier.import_use)
-  let type_only_names compact([default_import.type_only_name, namespace.type_only_name] specifier.type_only_name)
-  let import_type_named kind == "type" && default_import == null && namespace == null && import_named_open != null
-  let import_has_attributes { value overlapping(ts_import_attributes, offset, end_offset); count } > 0
+  let import_uses = compact([default_import.import_use, namespace.import_use] specifier.import_use)
+  let type_only_names = compact([default_import.type_only_name, namespace.type_only_name] specifier.type_only_name)
+  let import_type_named = kind == "type" && default_import == null && namespace == null && import_named_open != null
+  let import_has_attributes = { value overlapping(ts_import_attributes, offset, end_offset); count } > 0
 }
 fn import_remove_type(source, n) = {
   value gap: byte_slice(source, n.kind.end_offset, n.end_offset)
@@ -68,7 +68,7 @@ fn import_default_text(source, n) = {
   value byte_slice(source, n.default_import.offset, n.default_import.token_neighbours.after.start)
   trim_end
 }
-in ts_node let import_merge_groups {
+in ts_node let import_merge_groups = {
   value node.body.nodes
   filter (other) other is ts_import && other.import_type_named && !other.import_has_attributes
   group_by (other) other.from.literal_value.value
@@ -142,7 +142,7 @@ in ts_import rule es-consistent-type-imports {
   option prefer ("type-imports" | "no-type-imports") = "type-imports" "Preferred import kind."
   when prefer == "no-type-imports" && kind == "type" || prefer == "type-imports" && kind == null && contains(import_uses, "type")
   when prefer == "no-type-imports" || !ts_program.import_decorator_metadata
-  let import_fix import_policy_fix(source, node, fixStyle, prefer)
+  let import_fix = import_policy_fix(source, node, fixStyle, prefer)
   warn if prefer == "no-type-imports" then "Use an `import` instead of an `import type`." else if !contains(import_uses, "value") && !contains(import_uses, "unused") then "All imports in the declaration are only used as types. Use `import type`." else "Imports {word_list(type_only_names)} are only used as type."
   fix at import_fix.target if import_fix != null as import_fix.text
 }
@@ -151,7 +151,7 @@ in ts_import_specifier rule es-consistent-type-imports:inline {
   option fixStyle ("inline-type-imports" | "separate-type-imports") = "separate-type-imports" "Preferred fix style."
   option prefer ("type-imports" | "no-type-imports") = "type-imports" "Preferred import kind."
   when prefer == "no-type-imports" && kind == "type"
-  let edit import_remove_type(source, node)
+  let edit = import_remove_type(source, node)
   warn "Use an `import` instead of an `import type`."
   fix at { start: edit.start, end: edit.end } as ""
 }

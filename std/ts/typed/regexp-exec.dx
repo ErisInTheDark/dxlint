@@ -36,7 +36,7 @@ fn regexp_match_exec_offset(n) = {
       value if input != null && regexp_mode_error(n, input, "") == null then method.property.offset ?? method.index.offset else null
     } else if regexp_exec_argument(argument) then method.property.offset ?? method.index.offset else null
 }
-in ts_call let regexp_match_exec_offset regexp_match_exec_offset(node)
+in ts_call let regexp_match_exec_offset = regexp_match_exec_offset(node)
 
 fn regexp_exec_literal(text) = {
   value characters: split(text, "")
@@ -70,9 +70,9 @@ fn regexp_exec_fix(n) = {
 
 in ts_call rule es-prefer-regexp-exec {
   when regexp_match_exec_offset != null
-  let method unparenthesised_node(callee.node)
+  let method = unparenthesised_node(callee.node)
   report at method.property.node ?? method.index.node
-  let replacement regexp_exec_fix(node)
+  let replacement = regexp_exec_fix(node)
   fix at node if replacement != null as expression_fix_edges(node, replacement)
   warn "Use the `RegExp#exec()` method instead."
 }

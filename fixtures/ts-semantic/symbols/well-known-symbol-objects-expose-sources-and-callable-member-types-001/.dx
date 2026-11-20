@@ -6,7 +6,7 @@ import .ts/values/inspection
                 warn "resolved source"
             }
             in ts_declarator.init rule member-known {
-                let member value_lookup(node, {global: "Symbol", class: "value", path: ["dispose"]}).member
+                let member = value_lookup(node, {global: "Symbol", class: "value", path: ["dispose"]}).member
                 when member != null && promise_returns_thenable(promise_return_arms(value_signatures(member)))
                 warn "resolved callable"
             }

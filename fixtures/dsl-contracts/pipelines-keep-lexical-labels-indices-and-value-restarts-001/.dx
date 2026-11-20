@@ -20,8 +20,8 @@ in .t, paren {
             }
             in .t match word /[a-z]+/ {
                 rule pipeline {
-                    let seed count(text) + 9
-                    let result collected(seed)
+                    let seed = count(text) + 9
+                    let result = collected(seed)
                     when { value result; then (value) first(value) == 4 }
                     warn "{result}"
                 }

@@ -31,15 +31,15 @@ fn ts_global_real_entry(entry) = {
 }
 
 define {
-in ts_program let ts_environment_settings environment.settings
-in ts_identifier let global {
+in ts_program let ts_environment_settings = environment.settings
+in ts_identifier let global = {
   value classes: name_role_classes(node, "reference")
   value program: ts_module_program(node)
   value key: ts_module_name(node)
   value if classes != null && contains(classes, "value") && scope_declaration == null
     then ts_global_setting(program, key) else null
 }
-in ts_program let ts_global_editions [
+in ts_program let ts_global_editions = [
   {edition: 3, names: [
     "Array", "Boolean", "constructor", "Date", "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent",
     "Error", "escape", "eval", "EvalError", "Function", "hasOwnProperty", "Infinity", "isFinite", "isNaN",
@@ -63,13 +63,13 @@ in ts_block_comment match ts_global_directive /\s*globals?\s+/ until /(?=\*\/)/
 in ts_global_directive match ts_global_entry name:/[^\s,:*\/]+/ (/\s*:\s*/ setting:/[^\s,*\/]+/)?
 in ts_block_comment match ts_exported_directive /\s*exported\s+/ until /(?=\*\/)/
 in ts_exported_directive match ts_exported_entry /[^\s,*\/]+/
-in ts_program let ts_global_exported_entries {
+in ts_program let ts_global_exported_entries = {
   value descendants(ts_exported_entry)
   filter (entry) ts_global_real_entry(entry)
   map (entry) entry.text
   unique
 }
-in ts_program let ts_global_comment_entries {
+in ts_program let ts_global_comment_entries = {
   value descendants(ts_global_entry)
   filter (entry) ts_global_real_entry(entry)
   map (entry) {
