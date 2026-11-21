@@ -544,10 +544,10 @@ struct Walked {
 /// (named roots are walked whatever it ignores).
 fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs::PathGlobs) -> Walked {
     let found: std::sync::Mutex<Vec<(u64, PathBuf)>> = std::sync::Mutex::default();
-    let (base, ignores) = (base.to_path_buf(), ignores.clone());
+    let (folder, ignores) = (base.to_path_buf(), ignores.clone());
     walker(roots, jobs, move |entry| {
         entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir())
-            || entry.path().strip_prefix(&base).map_or(true, |rel| !ignores.matches(rel))
+            || entry.path().strip_prefix(&folder).map_or(true, |rel| !ignores.matches(rel))
     }).build_parallel().run(|| {
         let found = &found;
         Box::new(move |entry| {
@@ -564,7 +564,7 @@ fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs
     files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
     files.dedup_by(|a, b| a.1 == b.1);
     let mut nested: Vec<PathBuf> = files.iter().map(|(_, path)| path)
-        .filter(|path| path.file_name().is_some_and(|n| n == crate::config::CONFIG_NAME) && path.parent().is_some_and(|dir| !roots.iter().any(|r| r == dir)))
+        .filter(|path| path.file_name().is_some_and(|n| n == crate::config::CONFIG_NAME) && path.parent().is_some_and(|dir| dir != base && !roots.iter().any(|r| r == dir)))
         .map(|path| normalize_path(path))
         .collect();
     nested.sort();

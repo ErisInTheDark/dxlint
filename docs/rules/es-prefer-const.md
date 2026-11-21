@@ -49,6 +49,8 @@ rule es-prefer-const {
 
 ## Differences from upstream
 
+- An `export let` directly inside a namespace is never reported: other files can assign it as a member (`Ns.value = 2`), which this file can't see.
+
 - Two corpus cases use another ESLint plugin's `markVariableAsUsed` hook. dxlint does not run ESLint plugins.
 - One corpus case depends on ESLint inline configuration. dxlint uses its own configuration syntax.
 

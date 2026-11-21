@@ -949,6 +949,14 @@ fn named_files_use_their_nearest_config() {
 }
 
 #[test]
+fn naming_the_project_config_keeps_its_folder_in_the_project() {
+    let dir = project("cli-named-root-config", &[(".dx", RULES), ("a.t", "LOUD\n")]);
+    let out = dxlint(&dir, &["--format", "jsonl", ".dx", "a.t"]);
+    let lines = stdout(&out);
+    assert!(lines.lines().any(|l| l.contains("\"file\":\"a.t\"")), "{lines}");
+}
+
+#[test]
 fn paths_under_a_folding_config_lint_with_the_config_it_folds_into() {
     let root = format!("{RULES}command echo \"node --version\"\n");
     let dir = project("cli-fold-named", &[(".dx", root.as_str()), ("sub/.dx", NESTED), ("sub/a.t", "LOUD\n")]);

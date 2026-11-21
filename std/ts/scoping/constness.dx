@@ -12,6 +12,7 @@ fn scoping_const_base(n) = n.scoping_site_kind == "let" && n.declaration.node ==
   value variable: declarator.parent.node
   value if scope == null || declarator == null || variable is ts_for.init then false
     else !(scoping_script_scope(scope) && contains(ts_exported_names(n.scoping_program), n.text))
+      && !(variable.parent is ts_export && variable.parent.parent.parent is ts_namespace)
 }
 fn scoping_const_pattern_children(n) =
   if n is ts_assignment_pattern then n.left.node
