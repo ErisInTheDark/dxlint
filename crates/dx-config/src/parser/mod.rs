@@ -115,6 +115,9 @@ pub struct Parser<'a> {
     conditions: Vec<Expr>,
     /// Items started so far, nested ones included.
     items_started: usize,
+    /// Items started and sources read before the configuration's own text
+    /// (the prelude's: fixed text, so equal for every configuration).
+    before_entry: (usize, usize),
     /// Inside `files "glob" { ... }` (or a folded nested config): the
     /// `Config::scopes` index its rule lines apply to.
     scope: Option<usize>,
@@ -178,6 +181,7 @@ impl<'a> Parser<'a> {
             defining: 0,
             conditions: Vec::new(),
             items_started: 0,
+            before_entry: (0, 0),
             scope: None,
             parent_files: HashSet::new(),
             fold_head: None,
@@ -237,6 +241,9 @@ impl<'a> Parser<'a> {
     pub fn parse_prelude(&mut self) {
         self.push_source("prelude".into(), None, "import .dx\nrule dx-*\n".into());
         self.items();
+        if self.errors.is_empty() {
+            self.before_entry = (self.items_started, self.sources.files().count());
+        }
     }
 
     /// Parses in-memory text (tests, `--rules` snippets).
@@ -1633,7 +1640,8 @@ impl<'a> Parser<'a> {
                 return;
             }
             match text {
-                Some(text) if self.items_started == 1 && self.errors.is_empty() && self.ts.macros.is_empty() && self.sources.files().count() == 1 => {
+                Some(text) if self.items_started == self.before_entry.0 + 1 && self.errors.is_empty() && self.ts.macros.is_empty()
+                    && self.sources.files().count() == self.before_entry.1 + 1 => {
                     self.library_import(key, text, span);
                 }
                 Some(text) => {
@@ -3088,6 +3096,23 @@ mod tests {
         let replayed = library("import .core\nignore \"x\"\n");
         assert_eq!(cached, in_place);
         assert_eq!(replayed, in_place);
+    }
+
+    #[test]
+    fn library_imports_right_after_the_prelude_replay() {
+        LIBRARY_PARSES.with(|parses| parses.clear());
+        let parse = || {
+            let mut sources = SourceMap::default();
+            let mut parser = Parser::new(&mut sources, &super::super::source::Disk);
+            parser.parse_prelude();
+            parser.parse_text("test.dx", "import .core\nignore \"x\"\n");
+            assert!(parser.errors.is_empty(), "{:#?}", parser.errors);
+        };
+        let kept = || LIBRARY_PARSES.with(|parses| parses.len());
+        parse();
+        assert_eq!(kept(), 2, "the prelude's import and the config's first import are kept");
+        parse();
+        assert_eq!(kept(), 2, "a second config replays both");
     }
 
     fn parents(m: &MatcherDef) -> Vec<String> {

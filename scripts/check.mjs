@@ -20,12 +20,14 @@ let failed = false;
 const step = (name, command, commandArgs, extraEnv = {}, stderr = "inherit") => {
   const started = Date.now();
   const result = spawnSync(command, commandArgs, { cwd: root, env: { ...env, ...extraEnv }, stdio: ["ignore", "pipe", stderr], encoding: "utf8", maxBuffer: 1 << 30 });
-  const seconds = ((Date.now() - started) / 1000).toFixed(1);
-  return { ...result, done: ok => {
+  const seconds = (Date.now() - started) / 1000;
+  return { ...result, seconds, done: ok => {
     failed ||= !ok;
-    console.log(`${ok ? "ok  " : "FAIL"} ${name} (${seconds} s)`);
+    console.log(`${ok ? "ok  " : "FAIL"} ${name} (${seconds.toFixed(1)} s)`);
   } };
 };
+// Full fixtures ran at ~45 ms per scenario on one core (2026-11).
+const SCENARIO_BUDGET_MS = 90;
 
 const build = step("build", "cargo", ["test", "--workspace", "--lib", "-j", "1", "--no-run", "--message-format=json-render-diagnostics"]);
 // Each crate's test binary, by crate name.
@@ -58,6 +60,13 @@ if (!flags.has("--no-fixtures")) {
   console.log(`     ${summary?.trim() ?? "no summary"}; failures in ${path.relative(root, details)}`);
   // Every scenario passes, or the check fails: a known red one is still red.
   run.done(/scenarios, 0 failed/.test(summary ?? ""));
+  // Per scenario, so a slower engine shows on any subset; a busy machine
+  // can trip it too, so it warns instead of failing.
+  const scenarios = Number(/(\d+) scenarios/.exec(summary ?? "")?.[1] ?? 0);
+  const perScenario = scenarios > 0 ? run.seconds * 1000 / scenarios : 0;
+  if (scenarios >= 50 && perScenario > SCENARIO_BUDGET_MS) {
+    console.log(`SLOW fixtures: ${perScenario.toFixed(0)} ms per scenario, budget ${SCENARIO_BUDGET_MS} ms: find what got heavier (DXLINT_SAMPLE on the test binary, scratch/tools/dbg.ps1)`);
+  }
 }
 
 // Ungated known gaps (known-gaps/README.md): reported, never failing; one
