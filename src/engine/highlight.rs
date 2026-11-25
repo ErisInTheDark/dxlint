@@ -47,6 +47,12 @@ pub fn legend() -> Vec<String> {
     TOKEN_TYPES.iter().chain(SCOPES.iter()).map(|t| token_type_id(t)).collect()
 }
 
+/// A token type's position in [`legend`]; none for one no editor knows
+/// (a config with an unknown one fails to build).
+pub fn legend_index(token_type: &str) -> Option<u32> {
+    TOKEN_TYPES.iter().chain(SCOPES.iter()).position(|t| *t == token_type).map(|at| at as u32)
+}
+
 /// A stretch of a file to colour, by byte range.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Highlight {

@@ -4,6 +4,7 @@ const path = require("path");
 const vscode = require("vscode");
 const { LanguageClient } = require("vscode-languageclient/node");
 const tokens = require("./tokens");
+const { DocumentColours } = require("./colours");
 
 const EXE = process.platform === "win32" ? ".exe" : "";
 const PLATFORM_BINARY = `dxlint-${process.platform}-${process.arch}${EXE}`;
@@ -13,11 +14,11 @@ const REBUILD_SETTLE_MS = 500;
 // Binaries are polled rather than watched: `files.watcherExclude` often
 // excludes `node_modules`, and polling works before a file exists.
 const BUILD_POLL_MS = 1000;
-// When to register the highlight provider again after starting (see
-// `registerHighlights`): around when language servers finish loading projects.
-const PROJECT_LOAD_RETRIES_MS = [3000, 10000, 30000];
 
 let client;
+// The running client once a start settles (undefined if it failed); a
+// restart replaces it at once, so asks made meanwhile wait for the new one.
+let ready = Promise.resolve(undefined);
 // Where binaries are copied to before running (per workspace).
 let copiesDir;
 // Identity of the package binary the server runs.
@@ -221,7 +222,14 @@ function sendFocus() {
   }
 }
 
-async function start() {
+// A start is under way: asks wait for it. Returns what settles it.
+function starting() {
+  let settle;
+  ready = new Promise((resolve) => { settle = resolve; });
+  return settle;
+}
+
+async function start(settle = starting()) {
   const configured = vscode.workspace.getConfiguration("dxlint").get("path");
   let command = configured || "dxlint";
   runningBuild = undefined;
@@ -231,14 +239,20 @@ async function start() {
     client = createClient(server);
     await client.start();
     runningBuild = server.build && server.build.key;
+    settle(client);
     // A config reload may change both what files wear and how they're coloured.
     client.onNotification("dxlint/decorationsChanged", () => {
       decorationsChanged.fire(undefined);
-      highlightsChanged.fire();
+      recolour();
     });
     decorationsChanged.fire(undefined);
+    // A new server may name other token types.
+    legend = client.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes ?? [];
+    recolour();
     sendFocus();
   } catch (error) {
+    settle(undefined);
+    uncolour();
     // Not awaited: activation shouldn't block on the user dismissing this.
     const openSettings = "Open Settings";
     vscode.window
@@ -274,40 +288,104 @@ const decorations = {
   },
 };
 
-// What the `.dx` `highlight`s colour in a document, as
-// `{ line, character, length, tokenType }`; none when the server can't say.
-async function highlightsOf(uri) {
-  if (!client || !client.isRunning()) {
+// The token types the running server's highlights name.
+let legend = [];
+
+// What the `.dx` `highlight`s colour in a document (`.dx` files: their own
+// words), as token data over `legend`, from the server once it runs.
+async function serverTokens(uri) {
+  const running = await ready;
+  if (!running) {
     return [];
   }
-  try {
-    return (await client.sendRequest("dxlint/highlights", { textDocument: { uri } })).tokens;
-  } catch {
-    return [];
-  }
+  return (await running.sendRequest("dxlint/semanticTokens", { textDocument: { uri: running.code2ProtocolConverter.asUri(uri) } })).data;
 }
 
-// `.dx` files, and files a `.dx` highlights, are coloured by dxlint alone
-// (the server knows the dx language; the extension ships no grammar for
-// it, so new syntax needs no extension release): VS Code shows one
-// provider's semantic tokens, the first of the best-matching ones that has
-// tokens, and between equal matches the latest registered goes first. So the
-// provider registers again whenever another (TypeScript 7's, for a file it
-// maps) may have registered since; files with no highlights fall through to
-// the others.
-const highlightsChanged = new vscode.EventEmitter();
-let highlightProvider;
+// Other servers' tokens for the whole document, through their range
+// providers (the document provider for it is dxlint's alone), in `legend`.
+async function otherTokens(document, entry) {
+  const range = new vscode.Range(0, 0, document.lineCount, 0);
+  const [found, theirs] = await Promise.all([
+    vscode.commands.executeCommand("vscode.provideDocumentRangeSemanticTokens", document.uri, range),
+    entry.theirLegend ?? vscode.commands.executeCommand("vscode.provideDocumentRangeSemanticTokensLegend", document.uri, range),
+  ]);
+  entry.theirLegend = theirs;
+  return found && theirs ? tokens.translate(found.data, theirs, legend) : [];
+}
 
-function registerHighlights(tokenTypes) {
-  highlightProvider?.dispose();
-  const legend = new vscode.SemanticTokensLegend(tokenTypes, []);
-  highlightProvider = vscode.languages.registerDocumentSemanticTokensProvider({ scheme: "file" }, {
-    onDidChangeSemanticTokens: highlightsChanged.event,
-    async provideDocumentSemanticTokens(document) {
-      const highlights = await highlightsOf(client.code2ProtocolConverter.asUri(document.uri));
-      return highlights.length ? new vscode.SemanticTokens(new Uint32Array(tokens.merge([], tokenTypes, highlights))) : undefined;
+// Files a `.dx` highlights, and `.dx` files, are coloured by dxlint (the
+// server knows the dx language; the extension ships no grammar, so new
+// syntax needs no extension release), with other servers' tokens passed
+// through. By file: its colours, and its provider while it is highlighted.
+const coloured = new Map();
+
+function registerColours(key, changed) {
+  return vscode.languages.registerDocumentSemanticTokensProvider(
+    // `exclusive` (a VS Code filter field outside its published API): only
+    // this provider is asked for the file, so another's answer can neither
+    // replace dxlint's nor hold it back.
+    { scheme: "file", pattern: vscode.Uri.parse(key).fsPath, exclusive: true },
+    {
+      onDidChangeSemanticTokens: changed.event,
+      async provideDocumentSemanticTokens(asked) {
+        try {
+          return new vscode.SemanticTokens(new Uint32Array(await coloured.get(key).colours.tokens(asked.version)));
+        } catch {
+          // The editor keeps the colours it shows.
+          throw new vscode.CancellationError();
+        }
+      },
     },
-  }, legend);
+    new vscode.SemanticTokensLegend(legend, []),
+  );
+}
+
+// Asks whether a visible file is highlighted (`again`: once more, as what
+// colours it changed), and keeps its provider to match. A provider stays
+// registered meanwhile, so the editor keeps the file's colours.
+function colour(document, again = false) {
+  const key = document.uri.toString();
+  const old = coloured.get(key);
+  if (document.uri.scheme !== "file" || !legend.length || (old && !again)) {
+    return;
+  }
+  const entry = { ...(old ?? { changed: new vscode.EventEmitter() }), document, theirLegend: undefined };
+  entry.colours = new DocumentColours({
+    ours: () => serverTokens(document.uri),
+    theirs: () => otherTokens(document, entry),
+    refresh: () => entry.changed.fire(),
+  });
+  coloured.set(key, entry);
+  entry.colours.ours(document.version).then((data) => {
+    if (coloured.get(key) !== entry) {
+      return;
+    }
+    const legendKey = data.length ? legend.join() : undefined;
+    if (entry.legendKey !== legendKey) {
+      entry.registration?.dispose();
+      entry.registration = legendKey && registerColours(key, entry.changed);
+      entry.legendKey = legendKey;
+    }
+    // Also asks again after an ask already running (of the providers before this one).
+    entry.changed.fire();
+  }, () => coloured.get(key) === entry && forget(key));
+}
+
+function forget(key) {
+  const entry = coloured.get(key);
+  entry?.registration?.dispose();
+  entry?.changed.dispose();
+  coloured.delete(key);
+}
+
+function uncolour() {
+  [...coloured.keys()].forEach(forget);
+}
+
+// What files are highlighted, and how, may have changed (a config reload, a new server).
+function recolour() {
+  [...coloured.values()].forEach((entry) => colour(entry.document, true));
+  vscode.window.visibleTextEditors.forEach((editor) => colour(editor.document));
 }
 
 // A dxlint fix or suggestion left a name to choose (`placeholder(...)` in
@@ -321,10 +399,11 @@ async function renamePlaceholder(uri, position) {
 }
 
 async function restart() {
+  const settle = starting();
   if (client && client.needsStop()) {
     await client.stop();
   }
-  await start();
+  await start(settle);
 }
 
 async function activate(context) {
@@ -343,29 +422,17 @@ async function activate(context) {
     // The package binary is only used once the workspace is trusted.
     vscode.workspace.onDidGrantWorkspaceTrust(restart),
     vscode.window.onDidChangeActiveTextEditor(sendFocus),
-    vscode.window.onDidChangeVisibleTextEditors(sendFocus),
+    vscode.window.onDidChangeVisibleTextEditors((editors) => {
+      sendFocus();
+      editors.forEach((editor) => colour(editor.document));
+    }),
+    vscode.workspace.onDidCloseTextDocument((document) => forget(document.uri.toString())),
     vscode.window.tabGroups.onDidChangeTabs(sendFocus),
     decorationsChanged,
     vscode.window.registerFileDecorationProvider(decorations),
+    { dispose: uncolour },
   );
   await start();
-  // Servers that answer `dxlint/highlights` say which token types they use.
-  const tokenTypes = client?.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes;
-  if (tokenTypes) {
-    registerHighlights(tokenTypes);
-    context.subscriptions.push(
-      highlightsChanged,
-      { dispose: () => highlightProvider?.dispose() },
-      vscode.workspace.onDidOpenTextDocument(() => registerHighlights(tokenTypes)),
-      vscode.window.onDidChangeActiveTextEditor(() => registerHighlights(tokenTypes)),
-    );
-    // TypeScript 7 registers for the files it maps once its project loads,
-    // which no editor event marks.
-    for (const delay of PROJECT_LOAD_RETRIES_MS) {
-      const timer = setTimeout(() => registerHighlights(tokenTypes), delay);
-      context.subscriptions.push({ dispose: () => clearTimeout(timer) });
-    }
-  }
 }
 
 function deactivate() {

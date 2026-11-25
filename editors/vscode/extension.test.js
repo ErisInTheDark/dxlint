@@ -19,9 +19,10 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
       isTrusted: true, workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
       getConfiguration: () => ({ get: (name, fallback) => name === "path" ? configured : fallback }),
       onDidChangeWorkspaceFolders: noop, onDidChangeConfiguration: noop,
-      onDidGrantWorkspaceTrust: noop, createFileSystemWatcher: noop, onDidOpenTextDocument: noop,
+      onDidGrantWorkspaceTrust: noop, createFileSystemWatcher: noop, onDidCloseTextDocument: noop,
     },
     window: {
+      visibleTextEditors: [],
       onDidChangeActiveTextEditor: noop, onDidChangeVisibleTextEditors: noop, registerFileDecorationProvider: noop,
       tabGroups: { onDidChangeTabs: noop }, showErrorMessage: text => { errors.push(text); return Promise.resolve(); },
     },
@@ -50,6 +51,7 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
   const context = { module: { exports: {} }, process: { platform: "win32", arch: "x64", env: { DXLINT_LIBRARY: "inherited-library" } },
     setTimeout, clearTimeout, require: name => ({
       fs: io, path, vscode, "vscode-languageclient/node": { LanguageClient },
+      "./tokens": require("./tokens"), "./colours": require("./colours"),
     })[name] };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "extension.js"), "utf8"), context);
   await context.module.exports.activate({ storageUri: { fsPath: path.resolve("extension-storage") }, subscriptions: [] });

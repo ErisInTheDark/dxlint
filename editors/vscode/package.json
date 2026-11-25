@@ -2,7 +2,7 @@
   "name": "dxlint",
   "displayName": "dxlint",
   "description": "let you and your agents own your linter",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publisher": "ErisInTheDark",
   "license": "MIT",
   "repository": {
@@ -30,7 +30,7 @@
     "onLanguage:dx"
   ],
   "scripts": {
-    "test": "node --test extension.test.js tokens.test.js",
+    "test": "node --test \"*.test.js\"",
     "package": "vsce package --out dxlint.vsix"
   },
   "contributes": {

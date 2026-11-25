@@ -1,8 +1,6 @@
-// dxlint's highlights as semantic tokens: on their own, or merged into
-// another server's (an editor shows one provider's tokens per file).
+// Semantic token data (LSP's encoding: five numbers a token, positions
+// relative to the previous one) and how other servers' tokens join dxlint's.
 
-// LSP token data (5 numbers a token, positions relative to the previous
-// one) as absolute tokens.
 function decode(data) {
   const tokens = [];
   let line = 0, character = 0;
@@ -14,7 +12,7 @@ function decode(data) {
   return tokens;
 }
 
-// Absolute tokens, sorted, as LSP token data.
+// Absolute tokens, sorted, as token data.
 function encode(tokens) {
   const data = [];
   let line = 0, character = 0;
@@ -28,26 +26,67 @@ function encode(tokens) {
 
 const byPosition = (a, b) => a.line - b.line || a.character - b.character;
 
-// `highlights` (`dxlint/highlights` tokens: `{ line, character, length,
-// tokenType }`) as absolute tokens of `tokenTypes`; types it lacks are left
-// out, as are tokens outside `range` (`{ start, end }` positions) if given.
-function fromHighlights(highlights, tokenTypes, range) {
-  const inside = (h) => !range
-    || (h.line > range.start.line || h.line === range.start.line && h.character + h.length > range.start.character)
-    && (h.line < range.end.line || h.line === range.end.line && h.character < range.end.character);
-  return highlights
-    .filter(inside)
-    .map((h) => ({ line: h.line, character: h.character, length: h.length, type: tokenTypes.indexOf(h.tokenType), modifiers: 0 }))
-    .filter((token) => token.type >= 0);
+// Standard token types as the TextMate scopes VS Code itself falls back to
+// for them, in dxlint's legend (scopes with `-` for `.`). dxlint's scope
+// types carry a `source` root that themes' "inside code" rules match;
+// standard types reach no such rule, so tokens passed through use these.
+const STANDARD_AS_SCOPES = {
+  namespace: "entity-name-namespace",
+  class: "entity-name-type-class",
+  enum: "entity-name-type",
+  interface: "entity-name-type",
+  struct: "entity-name-type",
+  type: "entity-name-type",
+  typeParameter: "entity-name-type",
+  parameter: "variable-parameter",
+  variable: "variable-other",
+  property: "variable-other-property",
+  event: "variable-other-property",
+  enumMember: "variable-other-constant",
+  function: "entity-name-function",
+  method: "entity-name-function",
+  macro: "entity-name-function",
+  decorator: "entity-name-function",
+  keyword: "keyword-other",
+  modifier: "storage-modifier",
+  comment: "comment-line",
+  string: "string-quoted",
+  number: "constant-numeric",
+  regexp: "string-regexp",
+  operator: "keyword-operator",
+};
+// A readonly variable or property reads as a constant, as in VS Code's own fallback.
+const READONLY_AS_SCOPES = { variable: "variable-other-constant" };
+
+// Another server's tokens (`data` over its `legend`: `{ tokenTypes,
+// tokenModifiers }`) as absolute tokens of `tokenTypes` (dxlint's legend),
+// without modifiers; types with no place there are left out.
+function translate(data, legend, tokenTypes) {
+  const readonlyAt = legend.tokenModifiers.indexOf("readonly");
+  const readonly = readonlyAt < 0 ? 0 : 1 << readonlyAt;
+  return decode(data).flatMap((token) => {
+    const name = legend.tokenTypes[token.type];
+    const scope = (token.modifiers & readonly && READONLY_AS_SCOPES[name]) || STANDARD_AS_SCOPES[name] || name;
+    const type = tokenTypes.indexOf(scope);
+    return type < 0 ? [] : [{ ...token, type, modifiers: 0 }];
+  });
 }
 
-// `data` (another server's tokens) with `highlights` added where it has no
-// token: its tokens (names it resolved) win over dxlint's syntax colours.
-function merge(data, tokenTypes, highlights, range) {
-  const theirs = decode(data);
-  const overlaps = (a, b) => a.line === b.line && a.character < b.character + b.length && b.character < a.character + a.length;
-  const ours = fromHighlights(highlights, tokenTypes, range).filter((token) => !theirs.some((other) => overlaps(token, other)));
-  return encode([...theirs, ...ours].sort(byPosition));
+// dxlint's token data with `theirs` (absolute tokens of the same legend)
+// added: where both colour the same text, theirs win (names a server
+// resolved, where dxlint knows only syntax).
+function merge(ours, theirs) {
+  if (!theirs.length) {
+    return ours;
+  }
+  const lines = new Map();
+  for (const token of theirs) {
+    const line = lines.get(token.line);
+    line ? line.push(token) : lines.set(token.line, [token]);
+  }
+  const overlaps = (a, b) => a.character < b.character + b.length && b.character < a.character + a.length;
+  const kept = decode(ours).filter((token) => !(lines.get(token.line) ?? []).some((other) => overlaps(token, other)));
+  return encode([...theirs, ...kept].sort(byPosition));
 }
 
-module.exports = { decode, encode, fromHighlights, merge };
+module.exports = { decode, encode, translate, merge };

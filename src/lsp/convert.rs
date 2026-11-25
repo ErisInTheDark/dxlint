@@ -17,24 +17,31 @@ pub fn range(text: &str, lines: &LineIndex, start: usize, end: usize) -> Value {
     json!({ "start": { "line": sl, "character": sc }, "end": { "line": el, "character": ec } })
 }
 
-/// Highlights as editor tokens: `{ line, character, length, tokenType }`
-/// in UTF-16 units, split at line ends (a token never spans lines).
-pub fn highlights(text: &str, found: &[Highlight]) -> Value {
+/// Highlights (in text order) as LSP semantic token data: five numbers a
+/// token (line and start relative to the previous token, length, index in
+/// the advertised legend, no modifiers), in UTF-16 units, split at line
+/// ends (a token never spans lines).
+pub fn semantic_tokens(text: &str, found: &[Highlight]) -> Value {
     let lines = LineIndex::new(text);
-    let mut tokens = Vec::new();
+    let mut indexes: HashMap<&str, Option<u32>> = HashMap::new();
+    let mut data: Vec<u32> = Vec::with_capacity(found.len() * 5);
+    let (mut last_line, mut last_start) = (0, 0);
     for h in found {
+        let Some(index) = *indexes.entry(&h.token_type).or_insert_with(|| crate::engine::highlight::legend_index(&h.token_type)) else { continue };
         let mut from = h.start;
         while from < h.end {
             let line_end = text[from..h.end].find('\n').map_or(h.end, |at| from + at);
             let to = if text[..line_end].ends_with('\r') { line_end - 1 } else { line_end };
             let ((line, character), (_, end)) = (lines.to_utf16(text, from), lines.to_utf16(text, to.max(from)));
             if end > character {
-                tokens.push(json!({ "line": line, "character": character, "length": end - character, "tokenType": crate::engine::highlight::token_type_id(&h.token_type) }));
+                let start = if line == last_line { character - last_start } else { character };
+                data.extend([line - last_line, start, end - character, index, 0]);
+                (last_line, last_start) = (line, character);
             }
             from = line_end + 1;
         }
     }
-    Value::Array(tokens)
+    json!({ "data": data })
 }
 
 fn severity(s: Severity) -> u8 {

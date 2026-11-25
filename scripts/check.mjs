@@ -1,6 +1,6 @@
-// Checks a change with one compile on one core: builds every workspace
-// crate's test binary, runs their tests, then rule fixtures and self-lint
-// from the dxlint crate's binary.
+// Checks a change with one compile on one core: runs the editor extension's
+// tests, builds every workspace crate's test binary, runs their tests, then
+// rule fixtures and self-lint from the dxlint crate's binary.
 // Usage: npm run check [-- [--no-tests] [--no-fixtures] [fixture paths...]]
 // Fixture paths default to all of fixtures/.
 import { spawnSync } from "node:child_process";
@@ -29,7 +29,14 @@ const step = (name, command, commandArgs, extraEnv = {}, stderr = "inherit") => 
 // Full fixtures ran at ~45 ms per scenario on one core (2026-11).
 const SCENARIO_BUDGET_MS = 90;
 
-const build = step("build", "cargo", ["test", "--workspace", "--lib", "-j", "1", "--no-run", "--message-format=json-render-diagnostics"]);
+// The VS Code extension's own tests (node only, a second or so).
+if (!flags.has("--no-tests")) {
+  const extension = step("extension tests", process.execPath, ["--test", "editors/vscode/*.test.js"], {}, "pipe");
+  extension.done(extension.status === 0);
+  if (extension.status !== 0) console.log(extension.stdout.split("\n").filter(line => /^not ok|Error|expected|actual/.test(line.trim())).slice(0, 20).join("\n"));
+}
+
+const build = step("build", "cargo",["test", "--workspace", "--lib", "-j", "1", "--no-run", "--message-format=json-render-diagnostics"]);
 // Each crate's test binary, by crate name.
 const binaries = new Map(build.stdout.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line))
   .filter(message => message.reason === "compiler-artifact" && message.target?.kind?.includes("lib") && message.profile?.test && message.executable)

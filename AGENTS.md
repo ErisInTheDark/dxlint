@@ -4,7 +4,7 @@ Rust linter; rules in `.dx` (docs/advanced.md). Binary `dxlint`.
 
 ## Commands
 
-- check a change: `npm run check [-- fixture paths...]` (one compile: builds every crate's test binary, runs their tests, then fixtures and self-lint from dxlint's; never build twice to validate)
+- check a change: `npm run check [-- fixture paths...]` (VS Code extension tests first, then one compile: builds every crate's test binary, runs their tests, then fixtures and self-lint from dxlint's; never build twice to validate)
 - test: `cargo test --workspace --lib` (plain `cargo test` compiles the top crate a second time for a bin with no tests; stable Rust owners only: VM, parser, patterns/DFA, cache/reads, type APIs, CLI/LSP; rule behaviour lives in fixtures)
 - rule fixtures: `dxlint fixtures [paths...] [--bless]` (default `fixtures/`)
 - package binaries: `npm run build:binaries` (Windows, Linux, macOS; setup in its header); any change to `src/`, `crates/` or Cargo files ships with it in the same batch (publishing refuses binaries whose `package/source.sha256` stamp is stale)

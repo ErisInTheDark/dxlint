@@ -344,6 +344,20 @@ fn suggestions_are_offered_as_quick_fixes_that_rename_their_placeholder() {
     c.shutdown();
 }
 
+/// A file's `dxlint/semanticTokens` as absolute `(line, character, length,
+/// token type)`, through the advertised legend.
+fn semantic_tokens(c: &mut Client, path: &Path) -> Vec<(u64, u64, u64, String)> {
+    let found = c.request("dxlint/semanticTokens", json!({ "textDocument": { "uri": uri(path) } }));
+    let data: Vec<u64> = found["data"].as_array().expect("data").iter().map(|n| n.as_u64().expect("number")).collect();
+    let legend = crate::engine::highlight::legend();
+    let (mut line, mut character) = (0, 0);
+    data.chunks(5).map(|token| {
+        line += token[0];
+        character = if token[0] == 0 { character + token[1] } else { token[1] };
+        (line, character, token[2], legend[token[3] as usize].clone())
+    }).collect()
+}
+
 #[test]
 fn highlights_are_served_per_line_in_utf16() {
     let dir = project("lsp-highlights");
@@ -353,12 +367,9 @@ fn highlights_are_served_per_line_in_utf16() {
     // A string over two lines, after a character two UTF-16 units wide.
     c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&open), "languageId": "t", "version": 1, "text": "\u{1F600}\"a\nb\" BAD\n" } }));
     c.diagnostics_for(&open);
-    let found = c.request("dxlint/highlights", json!({ "textDocument": { "uri": uri(&open) } }));
-    assert_eq!(found["tokens"], json!([
-        { "line": 0, "character": 2, "length": 2, "tokenType": "string" },
-        { "line": 1, "character": 0, "length": 2, "tokenType": "string" },
-        { "line": 1, "character": 3, "length": 3, "tokenType": "keyword" },
-    ]));
+    let string = || "string".to_string();
+    let keyword = || "keyword".to_string();
+    assert_eq!(semantic_tokens(&mut c, &open), [(0, 2, 2, string()), (1, 0, 2, string()), (1, 3, 3, keyword())]);
     // After an edit, the colours follow the new text (the editor's lint of it
     // coloured it already).
     c.notify("textDocument/didChange", json!({
@@ -366,9 +377,8 @@ fn highlights_are_served_per_line_in_utf16() {
         "contentChanges": [{ "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 3 } }, "text": "BAD " }]
     }));
     c.diagnostics_for(&open);
-    let found = c.request("dxlint/highlights", json!({ "textDocument": { "uri": uri(&open) } }));
-    assert_eq!(found["tokens"][2], json!({ "line": 1, "character": 3, "length": 3, "tokenType": "keyword" }));
-    assert_eq!(found["tokens"][3], json!({ "line": 1, "character": 7, "length": 3, "tokenType": "keyword" }));
+    let found = semantic_tokens(&mut c, &open);
+    assert_eq!(found[2..], [(1, 3, 3, keyword()), (1, 7, 3, keyword())]);
     c.shutdown();
 }
 
@@ -381,11 +391,9 @@ fn dx_files_are_coloured_by_what_their_words_are() {
     let mut c = Client::start(&dir);
     c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&config), "languageId": "dx", "version": 1, "text": text } }));
     let colours = |c: &mut Client| {
-        let found = c.request("dxlint/highlights", json!({ "textDocument": { "uri": uri(&config) } }));
-        let tokens = found["tokens"].as_array().cloned().unwrap_or_default();
-        move |line: u32, character: u32, length: u32| {
-            tokens.iter().find(|t| t["line"] == line && t["character"] == character && t["length"] == length)
-                .and_then(|t| t["tokenType"].as_str()).unwrap_or("none").to_string()
+        let tokens = semantic_tokens(c, &config);
+        move |line: u64, character: u64, length: u64| {
+            tokens.iter().find(|t| (t.0, t.1, t.2) == (line, character, length)).map_or("none".to_string(), |t| t.3.clone())
         }
     };
     let at = colours(&mut c);

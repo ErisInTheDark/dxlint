@@ -293,7 +293,7 @@ impl Server {
                     "codeAction/resolve" => self.out.respond(id, self.resolve_action(params)),
                     "textDocument/formatting" => self.out.respond(id, self.format(params)),
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
-                    "dxlint/highlights" => self.out.respond(id, self.highlights(params)),
+                    "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
                     "dxlint/decoration" => self.out.respond(id, self.decoration(params)),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
@@ -635,8 +635,8 @@ impl Server {
                 "referencesProvider": true,
                 "documentSymbolProvider": true,
                 "completionProvider": { "triggerCharacters": [".", " ", "\"", "["] },
-                // `dxlint/highlights`: what a file's `highlight`s colour, by
-                // token type name; the client merges them with other tokens.
+                // `dxlint/semanticTokens`: what a file's `highlight`s colour,
+                // as semantic token data over this legend.
                 "experimental": { "highlights": { "tokenTypes": crate::engine::highlight::legend() } },
             },
             "serverInfo": { "name": "dxlint", "version": env!("CARGO_PKG_VERSION") },
@@ -1013,25 +1013,29 @@ impl Server {
         }
     }
 
-    /// `dxlint/highlights`: what the file's `highlight`s colour (a `.dx`
-    /// file: its own words), as `{ tokens: [{ line, character, length,
-    /// tokenType }] }` (UTF-16, never across a line end), in text order.
-    fn highlights(&self, params: &Value) -> Value {
-        let none = || json!({ "tokens": [] });
+    /// `dxlint/semanticTokens`: what the file's `highlight`s colour (a `.dx`
+    /// file: its own words), as `{ data }` in LSP's semantic token encoding
+    /// over the advertised legend.
+    fn semantic_tokens(&self, params: &Value) -> Value {
+        let none = || json!({ "data": [] });
         let Some((path, _)) = Self::doc_path(params) else { return none() };
         if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(config::CONFIG_NAME)) {
             let text = self.text_of(&path).unwrap_or_default();
             let built = self.projects.config_file(&path);
             let built = built.as_ref().map(|(symbols, file)| config_highlights::Built { symbols, file: *file });
-            return json!({ "tokens": convert::highlights(&text, &config_highlights::colour(&text, built)) });
+            return convert::semantic_tokens(&text, &config_highlights::colour(&text, built));
         }
         let Some(linter) = self.projects.linter_for(&path).filter(|linter| linter.highlights_anything()) else { return none() };
         let text = self.text_of(&path).unwrap_or_default();
-        // The editor's lint of this very text coloured it already.
+        // Kept per text: by the editor's lint of it, or by an earlier ask.
         let stamp = convert::text_stamp(&text);
         let kept = self.shared.highlights.lock().expect("lock").get(&path).filter(|(of, _)| *of == stamp).map(|(_, kept)| kept.clone());
-        let found = kept.unwrap_or_else(|| linter.highlights(&path, &text));
-        json!({ "tokens": convert::highlights(&text, &found) })
+        let found = kept.unwrap_or_else(|| {
+            let found = linter.highlights(&path, &text);
+            self.shared.highlights.lock().expect("lock").insert(path.clone(), (stamp, found.clone()));
+            found
+        });
+        convert::semantic_tokens(&text, &found)
     }
 
     /// `dxlint/decoration`: how editors mark the file (`decorate` items), as

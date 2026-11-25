@@ -1,26 +1,35 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { decode, merge } = require("./tokens");
+const { decode, encode, translate, merge } = require("./tokens");
 
-const TS_TYPES = ["namespace", "class", "enum", "interface", "typeParameter", "type", "parameter", "variable", "property", "enumMember", "function", "method", "string", "keyword", "number", "operator"];
-const at = (line, character, length, type, modifiers = 0) => ({ line, character, length, type: TS_TYPES.indexOf(type), modifiers });
+// A slice of dxlint's legend, and the other server's own.
+const OURS = ["keyword", "variable-other", "variable-other-constant", "variable-other-property", "entity-name-type-class", "comment-line"];
+const THEIRS = { tokenTypes: ["class", "variable", "property", "label"], tokenModifiers: ["declaration", "readonly"] };
+const at = (line, character, length, type) => ({ line, character, length, type: OURS.indexOf(type), modifiers: 0 });
 
-test("highlights fill in where the other server has no token, and its tokens win", () => {
-  // `\tstate quality = 1;` / `\tstate other = 2;`: TypeScript colours the names.
-  const theirs = [0, 7, 7, 8, 1, 1, 7, 5, 8, 1];
-  const highlights = [
-    { line: 0, character: 1, length: 5, tokenType: "keyword" },
-    { line: 0, character: 7, length: 7, tokenType: "variable" },
-    { line: 1, character: 1, length: 5, tokenType: "keyword" },
-    { line: 1, character: 15, length: 1, tokenType: "comment" },
-  ];
-  assert.deepEqual(decode(merge(theirs, TS_TYPES, highlights)), [
-    at(0, 1, 5, "keyword"), at(0, 7, 7, "property", 1), at(1, 1, 5, "keyword"), at(1, 7, 5, "property", 1),
+test("other servers' standard types become dxlint's scope types, readonly variables constants", () => {
+  const theirs = encode([
+    { line: 0, character: 0, length: 4, type: 0, modifiers: 1 },
+    { line: 0, character: 5, length: 1, type: 1, modifiers: 0 },
+    { line: 1, character: 2, length: 3, type: 1, modifiers: 2 | 1 },
+    { line: 1, character: 6, length: 3, type: 2, modifiers: 2 },
+    { line: 2, character: 0, length: 5, type: 3, modifiers: 0 },
+  ]);
+  assert.deepEqual(translate(theirs, THEIRS, OURS), [
+    at(0, 0, 4, "entity-name-type-class"), at(0, 5, 1, "variable-other"),
+    at(1, 2, 3, "variable-other-constant"), at(1, 6, 3, "variable-other-property"),
   ]);
 });
 
-test("a range request gets only the highlights inside it", () => {
-  const highlights = [0, 1, 2].map((line) => ({ line, character: 0, length: 5, tokenType: "keyword" }));
-  const range = { start: { line: 1, character: 0 }, end: { line: 1, character: 10 } };
-  assert.deepEqual(decode(merge([], TS_TYPES, highlights, range)), [at(1, 0, 5, "keyword")]);
+test("where both colour the same text the other server's token wins, elsewhere dxlint's stay", () => {
+  // `\tstate quality = 1; // q` / `\tstate other = 2;`: dxlint colours the words, the server the names.
+  const ours = encode([
+    at(0, 1, 5, "keyword"), at(0, 7, 7, "variable-other"), at(0, 19, 4, "comment-line"),
+    at(1, 1, 5, "keyword"), at(1, 7, 5, "variable-other"),
+  ]);
+  const theirs = [at(0, 7, 7, "variable-other-property"), at(1, 7, 5, "variable-other-property")];
+  assert.deepEqual(decode(merge(ours, theirs)), [
+    at(0, 1, 5, "keyword"), at(0, 7, 7, "variable-other-property"), at(0, 19, 4, "comment-line"),
+    at(1, 1, 5, "keyword"), at(1, 7, 5, "variable-other-property"),
+  ]);
 });
