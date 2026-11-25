@@ -15,6 +15,9 @@
 //! `dxlint-payload <args>` (or `dxlint-error <args>`, the rest being why)
 //! line.
 //!
+//! A whole-project lint starts kept runs whose inputs changed as it begins
+//! ([`Commands::prefetch`]), so they overlap the lint instead of waiting for
+//! the first file that asks.
 //! A language server runs commands off its lint threads ([`Commands::run_in_background`]):
 //! until a run finishes, its answer is pending, and the lints that asked
 //! read a marker that changes when it finishes.
@@ -183,6 +186,19 @@ pub struct Commands {
     finished: Condvar,
     pub lanes: Lanes,
     mode: Mutex<Mode>,
+    /// Each run this process made: its command and how long it took.
+    times: Mutex<Vec<(String, Duration)>>,
+}
+
+/// Runs [`Commands::prefetch`] started; [`Prefetch::wait`] before keeping
+/// runs, so a save keeps theirs.
+#[must_use]
+pub struct Prefetch(Vec<std::thread::JoinHandle<()>>);
+
+impl Prefetch {
+    pub fn wait(self) {
+        for thread in self.0 { let _ = thread.join(); }
+    }
 }
 
 #[derive(Default)]
@@ -251,6 +267,36 @@ impl Commands {
         }
     }
 
+    /// Starts again, each on its own thread, the kept runs whose inputs
+    /// changed and whose marker `asked` says a saved result read: the lints
+    /// that ask wait on them instead of starting them late in the run.
+    pub fn prefetch(self: &Arc<Self>, asked: impl Fn(&Path) -> bool) -> Prefetch {
+        if !matches!(*self.mode.lock().expect("command mode"), Mode::Inline) { return Prefetch(Vec::new()) }
+        let mut runs = self.runs.lock().expect("command runs");
+        let stale: Vec<Key> = runs.iter().filter_map(|(key, slot)| match slot {
+            Slot::Done(run) if !run.inputs.iter().all(|(path, hash)| reads::disk_hash(path) == *hash) && asked(&self.marker(key)) => Some(key.clone()),
+            _ => None,
+        }).collect();
+        let mut threads = Vec::new();
+        for key in stale {
+            let Some(declared) = self.declared.get(&key.0) else { continue };
+            runs.insert(key.clone(), Slot::Running);
+            let (commands, argv) = (self.clone(), declared.argv.clone());
+            threads.push(std::thread::spawn(move || {
+                let claim = Claim { commands: &commands, key: &key };
+                let run = Arc::new(commands.run(&key.0, &argv, &key.1));
+                commands.runs.lock().expect("command runs").insert(key.clone(), Slot::Done(run));
+                drop(claim);
+            }));
+        }
+        Prefetch(threads)
+    }
+
+    /// Each run this process made, with how long it took.
+    pub fn run_times(&self) -> Vec<(String, Duration)> {
+        self.times.lock().expect("command times").clone()
+    }
+
     /// `name`'s output for `args`, recording what it depends on.
     pub fn answer(self: &Arc<Self>, name: &str, args: &[String]) -> Answer {
         let _timed = super::timing::enter(super::timing::Phase::Commands);
@@ -297,7 +343,7 @@ impl Commands {
                 let claim = Claim { commands: self, key: &key };
                 let run = {
                     let _blocked = self.lanes.block();
-                    Arc::new(self.run(&declared.argv, args))
+                    Arc::new(self.run(name, &declared.argv, args))
                 };
                 self.runs.lock().expect("command runs").insert(key.clone(), Slot::Done(run.clone()));
                 drop(claim);
@@ -310,7 +356,7 @@ impl Commands {
                     runs.insert(key.clone(), Slot::Running);
                     let (commands, argv) = (self.clone(), declared.argv.clone());
                     std::thread::spawn(move || {
-                        let run = Arc::new(commands.run(&argv, &key.1));
+                        let run = Arc::new(commands.run(&key.0, &argv, &key.1));
                         let done = format!("{:?}", run.result.as_ref().map(|payload| reads::hash_bytes(payload.as_bytes())));
                         commands.runs.lock().expect("command runs").insert(key, Slot::Done(run));
                         reads::set_buffer(&marker, &done);
@@ -346,8 +392,11 @@ impl Commands {
         }
     }
 
-    fn run(&self, argv: &[String], args: &[String]) -> Run {
-        match execute(&self.root, argv, args) {
+    fn run(&self, name: &str, argv: &[String], args: &[String]) -> Run {
+        let started = Instant::now();
+        let output = execute(&self.root, argv, args);
+        self.times.lock().expect("command times").push((name.to_owned(), started.elapsed()));
+        match output {
             Ok(stdout) => {
                 let (inputs, payload) = split_output(&stdout);
                 let inputs = inputs.into_iter().map(|path| {
@@ -533,6 +582,34 @@ mod tests {
         assert_eq!(runs(), 2);
         assert!(matches!(commands.answer("fail", &[]), Answer::Failed(why) if why.contains("boom")));
         assert!(matches!(commands.answer("nope", &[]), Answer::Failed(why) if why.contains("no command `nope`")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prefetch_reruns_only_stale_runs_a_saved_result_read_and_askers_take_them() {
+        let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-prefetch-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("input.txt"), "a").expect("input");
+        let script = "const fs = require('fs'); fs.appendFileSync('runs.txt', 'x'); process.stdout.write('dxlint-input input.txt\\n' + fs.readFileSync('input.txt', 'utf8'))";
+        let process = || Arc::new(Commands::new(dir.clone(), [("read".to_owned(), Declared { argv: vec!["node".to_owned(), "-e".to_owned(), script.to_owned()], batch: false })]));
+        let runs = || std::fs::read_to_string(dir.join("runs.txt")).map_or(0, |runs| runs.len());
+        let first = process();
+        assert_eq!(first.answer("read", &[]), Answer::Ready("a".into()));
+        let kept = first.kept_runs();
+        std::fs::write(dir.join("input.txt"), "b").expect("input");
+
+        let next = process();
+        next.restore(kept);
+        next.prefetch(|_| false).wait();
+        assert_eq!(runs(), 1, "no saved result read its marker: nothing to start");
+        let prefetch = next.prefetch(|marker| marker.ends_with("read"));
+        assert_eq!(next.answer("read", &[]), Answer::Ready("b".into()), "the asker waits for the prefetched run");
+        prefetch.wait();
+        assert_eq!(runs(), 2);
+        next.prefetch(|_| true).wait();
+        assert_eq!(runs(), 2, "a run whose inputs hold isn't started again");
+        assert_eq!(next.run_times().len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

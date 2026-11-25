@@ -613,6 +613,10 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     let root = linter.root.clone();
     let Scope { roots, named, whole, walked, exiting } = scope;
     let jobs = args.jobs.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |n| n.get());
+    // The whole project relints every file that read a stale command run:
+    // start those runs now. A lint of some files may ask none of them.
+    let prefetch = cache.as_ref().filter(|_| whole && sources.is_none())
+        .map(|cache| linter.commands.prefetch(|marker| cache.read_by_saved(marker)));
 
     let packed = sources.map(|sources| sources.files.iter().filter(|(_, path)| linter.wants(path)).cloned().collect::<Vec<_>>());
 
@@ -771,6 +775,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     }
     let cached = cache.as_ref().map_or(0, Cache::hits);
     let (partly, rules_rerun) = cache.as_ref().map_or((0, 0), Cache::partly);
+    if let Some(prefetch) = prefetch { prefetch.wait() }
     if let Some(cache) = cache {
         if let Err(e) = cache.save(whole && sources.is_none()) {
             render::error(output, &format!("cannot write {}: {e}", cache::FILE_NAME));
@@ -795,6 +800,11 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
         let phases: Vec<String> = build_phases.iter().map(|(name, time)| format!("{name} {:.1}", time.as_secs_f64() * 1000.0)).collect();
         output.err(format_args!("  config build phases (ms): {}", phases.join(", ")));
         output.err(format_args!("  {}", crate::engine::timing::summary()));
+        let runs = linter.commands.run_times();
+        if !runs.is_empty() {
+            let runs: Vec<String> = runs.iter().map(|(name, took)| format!("{name} {:.1} s", took.as_secs_f64())).collect();
+            output.err(format_args!("  command runs: {}", runs.join(", ")));
+        }
         if !linter.scopes.is_empty() {
             output.err(format_args!("  files blocks: {} rule copies for their option values", linter.scopes.copies()));
         }

@@ -183,6 +183,11 @@ impl Cache {
         self
     }
 
+    /// Whether some saved result read `path`'s text.
+    pub fn read_by_saved(&self, path: &Path) -> bool {
+        self.saved.deps.iter().any(|dep| matches!(dep, Dep::Text(read, _) if **read == *path))
+    }
+
     /// Whether a save would have something new to write.
     pub fn has_new(&self) -> bool {
         self.changed.load(Ordering::Relaxed)

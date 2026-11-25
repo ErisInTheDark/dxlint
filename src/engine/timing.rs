@@ -19,7 +19,7 @@ pub enum Phase {
 }
 
 const PHASES: usize = 4;
-const NAMES: [&str; PHASES] = ["cache checks", "parsing", "program setup", "commands"];
+const NAMES: [&str; PHASES] = ["cache checks", "parsing", "program setup", "waiting on commands"];
 
 static NANOS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];
 static COUNTS: [AtomicU64; PHASES] = [const { AtomicU64::new(0) }; PHASES];

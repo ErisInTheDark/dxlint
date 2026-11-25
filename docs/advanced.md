@@ -760,6 +760,11 @@ followed by why that one failed. Each `command_output` call gets its section.
 Every `dxlint-input`, `dxlint-payload` or `dxlint-error` line is progress and
 restarts the 60 s clock, so a long batch that prints its inputs early and each
 section as it finishes gets 60 s per section.
+A whole-project lint starts every kept run whose files changed, and that a
+cached result asked for, as it begins, so the run overlaps the lint instead of
+starting when the first file asks; a lint of named paths never does. `--stats`
+lists each run and how long it took (`command runs`), apart from the time lints
+spent waiting on them.
 The language server runs commands in the background: until a run finishes the
 answer is `pending`, and the files that asked are linted again once it does.
 Editors show each `command` line as information, and VS Code runs none in
