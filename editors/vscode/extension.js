@@ -319,15 +319,17 @@ async function otherTokens(document, entry) {
 // through. By file: its colours, and its provider while it is highlighted.
 const coloured = new Map();
 
-function registerColours(key, changed) {
-  return vscode.languages.registerDocumentSemanticTokensProvider(
-    // `exclusive` (a VS Code filter field outside its published API): only
-    // this provider is asked for the file, so another's answer can neither
-    // replace dxlint's nor hold it back.
-    { scheme: "file", pattern: vscode.Uri.parse(key).fsPath, exclusive: true },
+// VS Code uses the answer of the newest among equally matching providers
+// (another server's registration for the file's pattern matches as well), so
+// dxlint registers again whenever another provider came first.
+function registerColours(key, entry) {
+  entry.registration?.dispose();
+  entry.registration = vscode.languages.registerDocumentSemanticTokensProvider(
+    { scheme: "file", pattern: vscode.Uri.parse(key).fsPath },
     {
-      onDidChangeSemanticTokens: changed.event,
+      onDidChangeSemanticTokens: entry.changed.event,
       async provideDocumentSemanticTokens(asked) {
+        stayFirst(key, asked.uri);
         try {
           return new vscode.SemanticTokens(new Uint32Array(await coloured.get(key).colours.tokens(asked.version)));
         } catch {
@@ -338,6 +340,20 @@ function registerColours(key, changed) {
     },
     new vscode.SemanticTokensLegend(legend, []),
   );
+}
+
+async function stayFirst(key, uri) {
+  let first;
+  try {
+    first = await vscode.commands.executeCommand("vscode.provideDocumentSemanticTokensLegend", uri);
+  } catch {
+    return;
+  }
+  const entry = coloured.get(key);
+  if (first && entry?.registration && first.tokenTypes.join() !== entry.legendKey) {
+    registerColours(key, entry);
+    entry.changed.fire();
+  }
 }
 
 // Asks whether a visible file is highlighted (`again`: once more, as what
@@ -362,13 +378,17 @@ function colour(document, again = false) {
     }
     const legendKey = data.length ? legend.join() : undefined;
     if (entry.legendKey !== legendKey) {
-      entry.registration?.dispose();
-      entry.registration = legendKey && registerColours(key, entry.changed);
       entry.legendKey = legendKey;
+      if (legendKey) {
+        registerColours(key, entry);
+      } else {
+        entry.registration?.dispose();
+        entry.registration = undefined;
+      }
     }
     // Also asks again after an ask already running (of the providers before this one).
     entry.changed.fire();
-  }, () => coloured.get(key) === entry && forget(key));
+  }).catch(() => coloured.get(key) === entry && forget(key));
 }
 
 function forget(key) {

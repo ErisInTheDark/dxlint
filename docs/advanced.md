@@ -1599,13 +1599,15 @@ an imported highlight colours. `when`, `let`,
 `each` and `files` work as in rules; `rule name off` turns one off. Linting
 never runs highlights: the language server answers them when the editor asks.
 
-In VS Code, dxlint is the only provider of semantic tokens for a file some
-highlight colours, so its highlights should cover the whole syntax; other
-files keep their language's colours. The language's own server still
-contributes where it serves token ranges (TypeScript 7 does, for files it
-maps): its tokens join dxlint's, translated to the same scopes, and win
-where both colour the same text, since they come from resolved names.
-dxlint's colours never wait for them. `.dx` files are
+In VS Code, dxlint's semantic tokens are the ones shown for a file some
+highlight colours (it registers again whenever another provider for the file
+came first), so its highlights should cover the whole syntax; other files
+keep their language's colours. The language's own server still contributes
+where it serves token ranges (TypeScript 7 does, for files it maps): its
+tokens join dxlint's, translated to the same scopes, and win where both
+colour the same text, since they come from resolved names. A late answer
+from it is merged on the next fetch, but VS Code itself asks both servers
+together, so a file's colours appear once the slower of the two answers. `.dx` files are
 coloured the same way, by the language server's own lexer and name
 resolution, so the extension ships no grammar for them. The extension
 turns semantic highlighting on, as some themes leave it off. std's
