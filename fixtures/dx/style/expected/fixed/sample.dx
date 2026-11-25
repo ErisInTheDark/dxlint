@@ -82,7 +82,12 @@ fn stepped(xs) = { value xs; map (x) when {
   x == 3 then "c"
   else then "d"
 }; join }
-@macro pick(n) (if n == 1 then "a" else if n == 2 then "b" else if n == 3 then "c" else "d")
+@macro pick(n) (when {
+  n == 1 then "a"
+  n == 2 then "b"
+  n == 3 then "c"
+  else then "d"
+})
 fn two(n) = if n == 1 then "a" else if n == 2 then "b" else "c"
 
 rule separate {

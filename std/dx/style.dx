@@ -3,10 +3,6 @@
 # `import rules:dx-off` turns them off. Every rule here has a fix
 # (AGENTS.md): a fix skips shapes it can't rewrite safely, never a rule.
 
-# Only `.dx` files: a rule another language's files could not meet would
-# still make them build every pattern layer.
-@macro dx_files files "*.dx" ".dx"
-
 # What fixes look past: a container's nested brackets, strings, comments
 # and regexes. Matchers here look ahead at brackets instead of consuming
 # them, so every bracket stays a node.
@@ -109,14 +105,12 @@ fn dx_delta(source, indent, at) = byte_len(indent) + 2 - byte_len(dx_indent(sour
 define {
   in dx_code match dx_bare_let /(?<![^\n])[ \t]*(?:override[ \t]+)?(?:in[ \t][^#"\n]*[ \t])?let[ \t]+[a-z_][a-z0-9_]*[ \t]+(?!=)/
   in dx_bare_let rule dx-let-equals warn "Write `let name = value`, as `fn` and `option` defaults do." {
-    @dx_files
     report at { start: end_offset, end: end_offset }
     fix as text "= "
   }
 
   in dx_code match dx_nested_collection_call /\b(?:join|any)(?=\([ \t]*map\()|\b(?:count|map|first)(?=\([ \t]*filter\()/
   in dx_nested_collection_call rule dx-pipeline-calls warn "`{text}({inner}(...` reads inside out: {advice}." {
-    @dx_files
     let inner = if text in ["join", "any"] then "map" else "filter"
     let advice = match text {
       "first" then "`find(xs, x => ...)` gives the first item that passes"
@@ -147,7 +141,6 @@ define {
 
   in dx_code match dx_nested_concat /\bconcat(?=\([ \t]*concat\()/
   in dx_nested_concat rule dx-concat-join warn "Lists join side by side: write `[] a b c` instead of nested `concat`." {
-    @dx_files
     # The outermost call of a nest reports: its fix flattens the whole nest.
     when !(parent is dx_parentheses && any(overlapping(dx_nested_concat, parent.offset - 1, parent.offset), c => c.end_offset == parent.offset))
     let call = dx_call(end_offset)
@@ -164,7 +157,6 @@ define {
 
   in dx_code match dx_else_if /\belse[ \t]+if\b/
   in dx_else_if rule dx-when-arms warn "Three or more conditions in one `if ... else if` chain: write `when {{ condition then value }}` arms, one per line." {
-    @dx_files
     # Reported once per chain, from its first `else if` (one that another
     # `else if` continues): the fix rewrites the whole chain.
     let earlier = {
@@ -221,17 +213,13 @@ define {
       value arms
       map (a) "{dx_piece(source, a.condition, dx_delta(source, indent, a.line))} then {dx_value_piece(source, masked, from, a.value, dx_delta(source, indent, a.line))}"
     }, ["else then {dx_value_piece(source, masked, from, last_value, dx_delta(source, indent, tail))}"])
-    # Not in a macro body: an argument starting a `when` arm doesn't parse
-    # there yet.
-    let in_macro = re_test(re_find(byte_slice(source, 0, head), /[^\n]*$/), /^[ \t]*@macro\b/)
-    let rewrite = if safe && !in_macro then "when {{\n{indent}  " join(rows, "\n{indent}  ") "\n{indent}}}" else null
+    let rewrite = if safe then "when {{\n{indent}  " join(rows, "\n{indent}  ") "\n{indent}}}" else null
     report at { start: head, end: if shape == null then end_offset else head + 2 }
     fix at { start: head, end: finish } if rewrite != null as rewrite
   }
 
   in dx_code match dx_file_extension_when /\bwhen\b(?=[^\n]*\bends_with\(file,[ \t]*"[^"\n]*"\))/
   in dx_file_extension_when rule dx-files-clause warn "Use `files \"*{extension}\"`: other files are skipped before they are parsed." {
-    @dx_files
     let line = trim_end(re_find(byte_slice(source, offset), /^[^\n]*/))
     let extension = re_replace(re_find(line, /ends_with\(file,[ \t]*"[^"\n]*"/), /^[^"]*"|"$/, "")
     # Only a rule's own `when` line, all of whose other conditions `&&` joins.
@@ -252,7 +240,6 @@ define {
 
   in dx_code match dx_split_lines /\bsplit(?=\([ \t]*re_replace\([^()\n]*,[ \t]*"\\r\\n",[ \t]*"\\n"\),[ \t]*"\\n"\))/
   in dx_split_lines rule dx-lines warn "`lines(text)` splits on any line ending." {
-    @dx_files
     let call = dx_call(end_offset)
     report at { start: offset, end: call.end_offset }
     fix at { start: offset, end: call.end_offset } as "lines(" re_replace(byte_slice(source, call.offset + 1, call.end_offset), /^[ \t]*re_replace\(([^(),\n]*),[\s\S]*$/, "$1") ")"
@@ -260,7 +247,6 @@ define {
 
   in dx_code match dx_count_null_list /\bcount(?=\(\[\][ \t]+)/
   in dx_count_null_list rule dx-count-null warn "`count` already counts null as 0: drop the `[]`." {
-    @dx_files
     let call = dx_call(end_offset)
     let gap_end = call.offset + 3 + byte_len(re_find(byte_slice(source, call.offset + 3, call.end_offset), /^[ \t]+/))
     report at { start: offset, end: gap_end }

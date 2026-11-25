@@ -1,0 +1,7 @@
+a.t:1:1-1:4 words#0 1 picked true -
+a.t:1:10-1:13 words#0 0 picked true feline
+a.t:1:14-1:19 words#0 0 picked true -
+a.t:1:5-1:9 words#0 2 picked true -
+a.t:2:1-2:2 numbers#0 small small
+a.t:2:3-2:5 numbers#0 medium medium
+a.t:2:6-2:9 numbers#0 large large

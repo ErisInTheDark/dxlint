@@ -505,6 +505,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     let attrs = Attributes::new(attrs, &forwards, &grammar);
     phase("attribute lowering");
     let reach = grammar.reach();
+    let occurs = grammar.occurs(&reach);
     phase("reach");
     // Reads of a layer also select its specialisations (`x like y`).
     let mut unit_layers: Vec<u32> = unit_reads.layers.iter().flat_map(|&layer| grammar.specialisations(layer).iter().copied()).collect();
@@ -546,6 +547,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         unit_child_layers: !unit_reads.all_tokens && !unit_reads.own_tokens,
         semantic_layers: unit_layers.iter().copied().filter(|&m| grammar.native_kind(m).is_none()).collect(),
         reach,
+        occurs,
         grammar,
         names,
         language_options,

@@ -31,6 +31,6 @@ fn size_name(n) = when {
 }
 ```
 
-It reports once per chain, at its `if`. The fix writes the arms one per line under the chain's line, bracketing a value that holds an `if` of its own. A chain with a comment inside a condition, or in a macro body, stays reported only.
+It reports once per chain, at its `if`. The fix writes the arms one per line under the chain's line, bracketing a value that holds an `if` of its own. A chain with a comment inside a condition stays reported only.
 
 A chain comparing one value with literals reads best as `match value { "a" then ...; else then ... }`.

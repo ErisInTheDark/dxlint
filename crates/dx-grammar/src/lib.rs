@@ -370,6 +370,23 @@ impl Grammar {
             .collect()
     }
 
+    /// Per language, per matcher: can nodes of it (or of a specialisation)
+    /// appear in that language's files? Their trees start at the language's
+    /// layers and its front end's kinds; `reach` is [`Grammar::reach`].
+    pub fn occurs(&self, reach: &[Vec<bool>]) -> Vec<Vec<bool>> {
+        self.langs.iter().enumerate().map(|(li, lang)| {
+            let fronts = self.natives.iter().filter(|front| front.lang == li)
+                .flat_map(|front| front.base..front.base + front.frontend.kinds().len() as u32);
+            let mut seen = vec![false; self.matchers.len()];
+            for root in lang.children.iter().chain(&lang.overlays).copied().chain(fronts) {
+                for (seen, &reached) in seen.iter_mut().zip(&reach[root as usize]) {
+                    *seen |= reached;
+                }
+            }
+            (0..self.matchers.len()).map(|m| self.specialisations(m as u32).iter().any(|&s| seen[s as usize])).collect()
+        }).collect()
+    }
+
     /// The pattern of a pure matcher (one a DFA can inline).
     pub fn pure_pat(&self, name: &str) -> Option<&Pat> {
         let m = &self.matchers[self.matcher(name)? as usize];

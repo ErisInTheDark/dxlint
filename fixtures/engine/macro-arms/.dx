@@ -1,0 +1,38 @@
+lang t "*.t"
+in .t match word /[a-z]+/
+in .t match number /[0-9]+/
+
+# Arms may start with a macro's parameter.
+@macro size(n) (when {
+  n < 10 then "small"
+  n < 100 then "medium"
+  else then "large"
+})
+@macro size_again(n) @size(n)
+@macro named(w) (match w {
+  "one" then 1
+  ("two", "pair") then 2
+  else then 0
+})
+@macro kind_of(k) (when node is {
+  k then "picked"
+  else then "other"
+})
+@macro is_kind(k) (node is k && text != "")
+# An argument may also be a whole arm.
+@macro with_default(arm) (when {
+  arm
+  else then "-"
+})
+
+in word rule words warn "{named} {kind} {is_word} {animal}" {
+  let named = @named(text)
+  let kind = @kind_of(word)
+  let is_word = @is_kind(word)
+  let animal = @with_default(text == "cat" then "feline")
+}
+
+in number rule numbers warn "{size} {again}" {
+  let size = @size(num(text))
+  let again = @size_again(num(text))
+}

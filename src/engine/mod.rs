@@ -217,20 +217,24 @@ impl Rule {
 
     /// Whether the rule runs on `rel` at `severity` (its own, or the file's
     /// `files` block one).
-    fn applies_to(&self, rel: &Path, lang: usize, severity: Severity) -> bool {
+    fn applies_to(&self, rel: &Path, lang: usize, occurs: &[bool], severity: Severity) -> bool {
         if severity == Severity::Off {
             return false;
         }
-        if self.other_languages(lang) {
+        if self.other_languages(lang, occurs) {
             return false;
         }
         (self.files.is_empty() || self.files.matches(rel)) && !self.ignore.matches(rel)
     }
 
-    /// Whether the rule is only on other languages' files: it has nothing
-    /// to do here, whatever else it says.
-    fn other_languages(&self, lang: usize) -> bool {
-        self.targets.iter().all(|t| matches!(t, Target::Lang(Some(l)) if *l != lang))
+    /// Whether the rule is only on other languages' files: none of its
+    /// targets can appear in `lang`'s (`occurs`: [`Grammar::occurs`] for
+    /// it), so it has nothing to do here, whatever else it says.
+    fn other_languages(&self, lang: usize, occurs: &[bool]) -> bool {
+        self.targets.iter().all(|t| match *t {
+            Target::Lang(l) => l.is_some_and(|l| l != lang),
+            Target::Matcher(m) | Target::Field(m, _) | Target::Nodes(m, _) => !occurs[m as usize],
+        })
     }
 }
 
@@ -275,6 +279,8 @@ pub struct Compiled {
     decorations: Vec<(PathGlobs, crate::config::ast::Decoration)>,
     /// See [`Grammar::reach`].
     reach: Vec<Vec<bool>>,
+    /// See [`Grammar::occurs`]: per language.
+    occurs: Vec<Vec<bool>>,
     by_matcher: Vec<Vec<usize>>,
     by_field: crate::fx_hash::FxHashMap<(u32, u16), Vec<usize>>,
     by_selection: crate::fx_hash::FxHashMap<u32, Vec<(NodeSelection, Vec<usize>)>>,
@@ -1059,9 +1065,10 @@ impl Linter {
         // A rule whose `requires` the text misses is off here: when that
         // leaves nothing, the file is never parsed.
         let mut gated = false;
+        let occurs = &self.occurs[lang];
         let active: Vec<bool> = self.rules.iter().enumerate()
             .map(|(i, f)| {
-                let on = only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, severity(i));
+                let on = only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, occurs, severity(i));
                 let passes = f.requires.iter().all(|regex| regex.is_match(text));
                 gated |= on && !passes;
                 on && passes
@@ -1070,7 +1077,7 @@ impl Linter {
         if let (Some(meeting), Some(only)) = (met, only) {
             // One kept off here by its own `files`, `ignore` or severity could
             // apply after an edit of it: as good as met.
-            for (i, _) in self.rules.iter().enumerate().filter(|&(i, f)| only[i] && !active[i] && !f.other_languages(lang)) {
+            for (i, _) in self.rules.iter().enumerate().filter(|&(i, f)| only[i] && !active[i] && !f.other_languages(lang, occurs)) {
                 meeting.met[i].store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }
@@ -1097,6 +1104,9 @@ impl Linter {
         // A layer some active rule targets or reads by name (`opener.x`,
         // `descendants(x)`): its nodes must be built.
         let mut need = |m: u32, targets: &mut [bool]| {
+            if !occurs[m as usize] {
+                return;
+            }
             if self.grammar.native_kind(m).is_some() {
                 if let Some(k) = token_kind(m) {
                     token_kinds[k] = true;

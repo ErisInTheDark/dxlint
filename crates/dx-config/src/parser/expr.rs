@@ -159,7 +159,7 @@ impl Parser<'_> {
         let mut arms = Vec::new();
         let mut otherwise = None;
         loop {
-            self.skip(true, true);
+            self.arm_gap();
             let Some(t) = self.ts.peek_raw(0).cloned() else {
                 self.errors.push(ConfigError::new(start, format!("unclosed `{form}`")));
                 return None;
@@ -189,6 +189,46 @@ impl Parser<'_> {
             value = Expr { kind: ExprKind::If(Box::new(condition), Box::new(then), Box::new(value)), span };
         }
         Some(Expr { span: start.to(end), ..value })
+    }
+
+    /// Skips what lies between arms: line breaks, and the invisible brackets
+    /// of a macro that spliced in arms. A macro argument's own brackets
+    /// starting an arm (`n == 1 then ...`, `n` a parameter) stay: the operand
+    /// they hold reads them.
+    fn arm_gap(&mut self) {
+        loop {
+            self.skip(true, false);
+            match self.ts.peek_raw(0).map(|t| t.kind) {
+                Some(Tk::InvClose) => {}
+                Some(Tk::InvOpen) if self.operand_group() => break,
+                Some(Tk::InvOpen) => {}
+                _ => break,
+            }
+            self.ts.next_raw();
+        }
+    }
+
+    /// Whether the bracket group opening here closes before any line break
+    /// or `then` of its own: one operand, not spliced arms.
+    fn operand_group(&mut self) -> bool {
+        let mut depth = 0usize;
+        let mut i = 0;
+        while let Some(t) = self.ts.peek_raw(i) {
+            match t.kind {
+                Tk::LParen | Tk::LBrace | Tk::LBrack | Tk::InvOpen => depth += 1,
+                Tk::RParen | Tk::RBrace | Tk::RBrack | Tk::InvClose => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return true;
+                    }
+                }
+                Tk::Newline if depth == 1 => return false,
+                Tk::Ident if depth == 1 && t.is_ident("then") => return false,
+                _ => {}
+            }
+            i += 1;
+        }
+        false
     }
 
     fn expect_kw(&mut self, kw: &str) -> Option<()> {
@@ -384,7 +424,22 @@ impl Parser<'_> {
     /// The layer or group names after `is` / `not` (`kw`): one, or several
     /// in parentheses.
     pub(super) fn is_names(&mut self, kw: &Token) -> Option<Vec<IsName>> {
-        self.skip(false, true);
+        // A macro argument's invisible brackets around the names: closed
+        // after them, so what follows the test reads on.
+        let mut opened = 0;
+        while let Some(kind) = self.ts.peek_raw(0).map(|t| t.kind).filter(|k| matches!(k, Tk::InvOpen | Tk::InvClose)) {
+            if kind == Tk::InvOpen { opened += 1 } else { opened = 0 }
+            self.ts.next_raw();
+        }
+        let names = self.is_name_list(kw)?;
+        for _ in 0..opened {
+            if !self.ts.peek_raw(0).is_some_and(|t| t.kind == Tk::InvClose) { break }
+            self.ts.next_raw();
+        }
+        Some(names)
+    }
+
+    fn is_name_list(&mut self, kw: &Token) -> Option<Vec<IsName>> {
         let mut names = Vec::new();
         match self.ts.peek_raw(0).map(|t| t.kind) {
             Some(Tk::LParen) => {
@@ -457,7 +512,7 @@ impl Parser<'_> {
     /// apart from it. `match != null` and `edit.text` stay names.
     fn starts_keyword_expression(&mut self, t: &Token) -> bool {
         self.ts.peek_raw(1).is_some_and(|next| !t.touches(next) && match next.kind {
-            Tk::Str | Tk::Num | Tk::LParen | Tk::LBrack => true,
+            Tk::Str | Tk::Num | Tk::LParen | Tk::LBrack | Tk::InvOpen => true,
             Tk::Ident => !ENDS_VALUE.contains(&&*next.text),
             _ => false,
         })
