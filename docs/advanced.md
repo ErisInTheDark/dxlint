@@ -1607,7 +1607,10 @@ where it serves token ranges (TypeScript 7 does, for files it maps): its
 tokens join dxlint's, translated to the same scopes, and win where both
 colour the same text, since they come from resolved names. A late answer
 from it is merged on the next fetch, but VS Code itself asks both servers
-together, so a file's colours appear once the slower of the two answers. `.dx` files are
+together, so a file's colours appear once the slower of the two answers;
+a server the config declares (see [Editor servers](#editor-servers))
+answers VS Code with nothing at once instead, and dxlint asks it for its
+tokens itself, so dxlint's colours never wait. `.dx` files are
 coloured the same way, by the language server's own lexer and name
 resolution, so the extension ships no grammar for them. The extension
 turns semantic highlighting on, as some themes leave it off. std's
@@ -1620,9 +1623,13 @@ files "*.wts" {
 }
 ```
 
-Leave such an extension out of `files.associations`: associated with
-`typescript` too, VS Code syncs each document to TypeScript 7 twice, and
-TypeScript applies every edit twice.
+While TypeScript 7's own extension serves such an extension, leave it out of
+`files.associations`: associated with `typescript` too, VS Code syncs each
+document to TypeScript 7 twice, and TypeScript applies every edit twice. With
+TypeScript hosted by a `server` block instead (see
+[Editor servers](#editor-servers)), whose `files` name patterns rather than
+languages, associate it (`"*.wts": "typescript"`) for TypeScript's file icon,
+grammar and editing behaviour.
 
 ### File badges
 
@@ -1658,6 +1665,48 @@ well as the files they lint:
   the cursor and their facts
 
 Normal CLI linting compiles enabled rules and reachable helpers only. Errors in off-rule bodies and unreachable function bodies are deferred until activation. Parse errors and configured option errors still report. `dxlint check`, tooling commands and the language server keep full compilation and validation.
+
+### Editor servers
+
+The root config may declare language servers for the VS Code extension to
+run (trusted workspaces only, like `command`s), in place of the extensions
+that would run them:
+
+```dx
+server typescript {
+  run "node_modules/@typescript/typescript-win32-x64/lib/tsc.exe --lsp --stdio"
+  files "**/*.{ts,tsx,mts,cts,js,jsx,mjs,cjs}"
+  options "{ \"runExternalCode\": true, \"codeLensShowLocationsCommandName\": \"dxlint.showLocations\" }"
+  settings "js/ts", "typescript", "javascript" merged
+  command "Sort Imports" source_action "source.sortImports"
+  command "Remove Unused Imports" source_action "source.removeUnusedImports"
+  command "Go to Source Definition" locations "custom/textDocument/sourceDefinition"
+}
+```
+
+- `run`: the program and its arguments (split like `command`'s); one written
+  as a path runs from the config's folder
+- `files`: the files the editor attaches to it; files the server registers
+  for itself (TypeScript 7's content-mapped extensions) attach too
+- `options`: its initialization options, as JSON
+- `settings`: editor settings sections it is sent (pushed on change, and
+  answered when it asks); `merged` sends all of them merged under each name,
+  anything set beating any default and earlier sections beating later ones
+- `command "Title"`: listed by **dxlint: Run a server command** for files
+  it serves: `source_action "kind"` applies its first code action of that
+  kind, `locations "method"` asks that request at the cursor and goes to the
+  locations it answers
+- `dxlint.showLocations` shows the locations a code lens passes it, for
+  servers that take a command name for that
+- servers announcing Visual Studio's auto insert (`_vs_onAutoInsert`, such as
+  closing tags) get it as you type
+
+Everything else they offer works as with any language client. Turn off the
+extensions that would start the same server (for TypeScript 7: *TypeScript 7*
+and the built-in *TypeScript and JavaScript Language Features*, for the
+workspace), or both run. **dxlint: Restart hosted servers** restarts them;
+each has its own output channel. VS Code features still behind proposed APIs
+(multi-file highlights, hover verbosity) are not available to them.
 
 ### Packed sources
 

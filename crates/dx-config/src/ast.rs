@@ -31,6 +31,41 @@ pub struct CommandDef {
     pub span: Span,
 }
 
+/// `server name { ... }`: a language server editors run for the project.
+#[derive(Clone, Debug)]
+pub struct ServerDef {
+    pub name: Name,
+    /// `run "program args"`, split like a command line.
+    pub argv: Vec<String>,
+    /// `files "glob"...`: the files the editor attaches to it.
+    pub files: Vec<String>,
+    /// `options "json"`: its initialization options (a JSON value).
+    pub options: Option<String>,
+    /// `settings "section"... [merged]`: editor settings it is sent;
+    /// `merged`: all sections merged, sent under each section's name.
+    pub settings: Vec<String>,
+    pub merged_settings: bool,
+    pub commands: Vec<ServerCommand>,
+    pub span: Span,
+}
+
+/// `command "Title" ...` in a `server` block: an editor command.
+#[derive(Clone, Debug)]
+pub struct ServerCommand {
+    pub title: String,
+    pub action: ServerAction,
+}
+
+#[derive(Clone, Debug)]
+pub enum ServerAction {
+    /// `source_action "kind"`: applies the server's first code action of
+    /// that kind.
+    SourceAction(String),
+    /// `locations "method"`: asks the request at the cursor and shows the
+    /// locations it answers.
+    Locations(String),
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct Config {
     pub langs: Vec<LangDef>,
@@ -57,6 +92,9 @@ pub struct Config {
     /// `command name "program args"`: programs rules may run
     /// (`command_output`), declared only in the root config.
     pub commands: Vec<CommandDef>,
+    /// `server name { ... }`: language servers editors run, declared only in
+    /// the root config.
+    pub servers: Vec<ServerDef>,
     /// `files "glob" { ... }` blocks (and nested configs folded into this
     /// one): the files their `RuleConfig`s apply to.
     pub scopes: Vec<FilesScope>,

@@ -295,6 +295,7 @@ impl Server {
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
                     "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
                     "dxlint/decoration" => self.out.respond(id, self.decoration(params)),
+                    "dxlint/servers" => self.out.respond(id, self.servers()),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
                     "textDocument/documentSymbol" => self.out.respond(id, self.in_config(params, |c| c.outline())),
@@ -1036,6 +1037,37 @@ impl Server {
             found
         });
         convert::semantic_tokens(&text, &found)
+    }
+
+    /// `dxlint/servers`: the language servers loaded root configs declare
+    /// (none in an untrusted workspace), for the editor to run. A program
+    /// written as a path runs from the config's folder.
+    fn servers(&self) -> Value {
+        if self.projects.commands.is_none() {
+            return json!([]);
+        }
+        let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().map(move |server| {
+            use crate::config::ast::ServerAction;
+            let mut argv = server.argv.clone();
+            if argv[0].contains(['/', '\\']) {
+                argv[0] = normalize_path(&linter.root.join(&argv[0])).to_string_lossy().into_owned();
+            }
+            let commands: Vec<Value> = server.commands.iter().map(|command| match &command.action {
+                ServerAction::SourceAction(kind) => json!({ "title": command.title, "sourceAction": kind }),
+                ServerAction::Locations(method) => json!({ "title": command.title, "locations": method }),
+            }).collect();
+            json!({
+                "name": server.name.text,
+                "cwd": linter.root,
+                "argv": argv,
+                "files": server.files,
+                "options": server.options.as_deref().and_then(|o| serde_json::from_str::<Value>(o).ok()),
+                "settings": server.settings,
+                "mergedSettings": server.merged_settings,
+                "commands": commands,
+            })
+        })).collect::<Vec<_>>();
+        Value::Array(servers)
     }
 
     /// `dxlint/decoration`: how editors mark the file (`decorate` items), as

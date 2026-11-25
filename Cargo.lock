@@ -153,6 +153,7 @@ dependencies = [
  "memchr",
  "regex-automata",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

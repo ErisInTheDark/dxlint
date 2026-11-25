@@ -51,7 +51,7 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
   const context = { module: { exports: {} }, process: { platform: "win32", arch: "x64", env: { DXLINT_LIBRARY: "inherited-library" } },
     setTimeout, clearTimeout, require: name => ({
       fs: io, path, vscode, "vscode-languageclient/node": { LanguageClient },
-      "./tokens": require("./tokens"), "./colours": require("./colours"),
+      "./tokens": require("./tokens"), "./colours": require("./colours"), "./servers": require("./servers"),
     })[name] };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, "extension.js"), "utf8"), context);
   await context.module.exports.activate({ storageUri: { fsPath: path.resolve("extension-storage") }, subscriptions: [] });

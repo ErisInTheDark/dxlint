@@ -277,6 +277,8 @@ pub struct Compiled {
     ignores: PathGlobs,
     /// `decorate` items, in order: the last matching one marks a file.
     decorations: Vec<(PathGlobs, crate::config::ast::Decoration)>,
+    /// `server` items: language servers editors run from the root's folder.
+    pub servers: Vec<crate::config::ast::ServerDef>,
     /// See [`Grammar::reach`].
     reach: Vec<Vec<bool>>,
     /// See [`Grammar::occurs`]: per language.

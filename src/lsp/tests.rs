@@ -425,6 +425,20 @@ fn dx_files_are_coloured_by_what_their_words_are() {
 }
 
 #[test]
+fn servers_run_programs_named_by_path_from_their_config_folder() {
+    let dir = project("lsp-servers");
+    std::fs::write(dir.join(".dx"), format!("{CONFIG}\nserver ls {{\n  run \"bin/ls --lsp\"\n  files \"**/*.t\"\n  options \"{{ \\\"a\\\": 1 }}\"\n}}\nserver path {{\n  run \"ls\"\n  files \"*\"\n}}\n")).expect("config");
+    let mut c = Client::start(&dir);
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&dir.join("a.t")), "languageId": "t", "version": 1, "text": "BAD\n" } }));
+    c.diagnostics_for(&dir.join("a.t"));
+    let servers = c.request("dxlint/servers", json!({}));
+    assert_eq!(servers[0]["argv"], json!([crate::config::source::normalize_path(&dir.join("bin/ls")), "--lsp"]), "{servers:#?}");
+    assert_eq!(servers[0]["options"], json!({ "a": 1 }));
+    assert_eq!(servers[1]["argv"], json!(["ls"]), "a bare name stays for PATH");
+    c.shutdown();
+}
+
+#[test]
 fn decorations_mark_matching_files() {
     let dir = project("lsp-decorate");
     std::fs::write(dir.join(".dx"), format!("{CONFIG}\ndecorate \"*.t\" badge \"T\" color \"charts.purple\"\n")).expect("config");

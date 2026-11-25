@@ -44,7 +44,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 /// Other words items and clauses start with.
 const ITEM_WORDS: &[&str] = &[
     "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
-    "skip", "keys", "product", "apparent", "module_resolution", "decorate", "command", "severity", "default", "suggest", "requires",
+    "skip", "keys", "product", "apparent", "module_resolution", "decorate", "command", "server", "severity", "default", "suggest", "requires",
     "by", "from", "not", "highlight", "transform", "edit",
 ];
 
@@ -555,6 +555,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "ignore") => self.ignore(),
             (Tk::Ident, "decorate") if ctx.is_none() => self.decorate(),
             (Tk::Ident, "command") if ctx.is_none() => self.command(),
+            (Tk::Ident, "server") if ctx.is_none() => self.server(),
             (Tk::Ident, "severity") if ctx.is_none() => self.severity_item(),
             (Tk::Ident, "files") if ctx.is_none() && self.defining == 0 => self.files_block(),
             (Tk::Ident, "drop") => self.drop_item(),
@@ -3027,7 +3028,113 @@ impl<'a> Parser<'a> {
         self.config.commands.push(CommandDef { name, argv, batch, span });
         self.end_of_item();
     }
+
+    /// `server name { run "..." files "glob"... [options "json"]
+    /// [settings "section", ... [merged]] [command "Title" source_action|locations "x"] }`.
+    /// Root config only, like `command`: editors run the program.
+    fn server(&mut self) {
+        let kw = self.bump().expect("peeked");
+        let Some(name) = self.ident("a server name") else { return };
+        self.skip(false, true);
+        if self.expect(Tk::LBrace, "`{` after the server name").is_none() { return }
+        let mut server = ServerDef {
+            name, argv: Vec::new(), files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
+            commands: Vec::new(), span: kw.span,
+        };
+        loop {
+            let Some(token) = self.peek() else {
+                self.errors.push(ConfigError::new(kw.span, "unclosed server"));
+                break;
+            };
+            if token.kind == Tk::RBrace {
+                server.span = kw.span.to(token.span);
+                self.bump();
+                break;
+            }
+            let before = self.errors.len();
+            self.server_line(&mut server, &token);
+            if self.errors.len() > before { self.recover(); } else { self.end_of_item(); }
+        }
+        if Some(kw.span.file) != self.root || self.defining > 0 {
+            self.errors.push(ConfigError::new(server.span, "only the root config can declare servers")
+                .note("editors run a server's program, so only the `.dx` linting starts from may declare one"));
+            return;
+        }
+        if server.argv.is_empty() {
+            self.errors.push(ConfigError::new(server.name.span, "a server needs `run \"program args\"`"));
+            return;
+        }
+        if server.files.is_empty() {
+            self.errors.push(ConfigError::new(server.name.span, "a server needs `files \"glob\"`: the files editors attach to it"));
+            return;
+        }
+        if let Some(first) = self.config.servers.iter().find(|s| s.name.text == server.name.text) {
+            self.errors.push(ConfigError::new(server.name.span, format!("server `{}` is already declared", server.name.text)).related(first.name.span, "first declared here"));
+            return;
+        }
+        self.config.servers.push(server);
+    }
+
+    /// One line of a `server` block.
+    fn server_line(&mut self, server: &mut ServerDef, token: &Token) {
+        if token.kind != Tk::Ident {
+            self.errors.push(ConfigError::new(token.span, SERVER_LINES));
+            return;
+        }
+        self.bump();
+        match &*token.text {
+            "run" => {
+                let Some((line, span)) = self.string("the program and its arguments") else { return };
+                server.argv = split_command_line(&line);
+                if server.argv.is_empty() {
+                    self.errors.push(ConfigError::new(span, "a server needs a program to run"));
+                }
+            }
+            "files" => server.files.extend(self.globs("a path glob").into_iter().map(|(glob, _)| glob)),
+            "options" => {
+                let Some((json, span)) = self.string("its initialization options as JSON") else { return };
+                if let Err(e) = serde_json::from_str::<serde_json::Value>(&json) {
+                    self.errors.push(ConfigError::new(span, format!("server options are not JSON: {e}")));
+                    return;
+                }
+                server.options = Some(json);
+            }
+            "settings" => loop {
+                let Some((section, _)) = self.string("an editor settings section") else { return };
+                server.settings.push(section);
+                self.skip(false, true);
+                match self.ts.peek_raw(0).cloned() {
+                    Some(t) if t.kind == Tk::Comma => { self.ts.next_raw(); }
+                    Some(t) if t.is_ident("merged") => {
+                        self.ts.next_raw();
+                        server.merged_settings = true;
+                        return;
+                    }
+                    _ => return,
+                }
+            },
+            "command" => {
+                let Some((title, _)) = self.string("the command's title") else { return };
+                self.skip(false, true);
+                let Some(kind) = self.ident("`source_action` or `locations`") else { return };
+                let action = match &*kind.text {
+                    "source_action" => self.string("a code action kind").map(|(k, _)| ServerAction::SourceAction(k)),
+                    "locations" => self.string("the request method").map(|(m, _)| ServerAction::Locations(m)),
+                    _ => {
+                        self.errors.push(ConfigError::new(kind.span, "a server command is `source_action \"kind\"` or `locations \"method\"`"));
+                        None
+                    }
+                };
+                if let Some(action) = action {
+                    server.commands.push(ServerCommand { title, action });
+                }
+            }
+            word => self.errors.push(ConfigError::new(token.span, format!("`{word}` is not a server line")).note(SERVER_LINES)),
+        }
+    }
 }
+
+const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings` or `command`";
 
 /// Words of a command line: whitespace separates them, double quotes keep
 /// one together (no other expansion happens).
@@ -3078,6 +3185,25 @@ mod tests {
         assert!(!config.commands[0].batch && config.commands[1].batch);
         assert!(errors.iter().any(|e| e.message.contains("only the root config")), "{errors:#?}");
         assert!(errors.iter().any(|e| e.message.contains("already declared")), "{errors:#?}");
+    }
+
+    #[test]
+    fn servers_hold_their_lines_and_stay_out_of_definitions() {
+        let config = ok(concat!(
+            "server ts {\n  run \"bin/ls --lsp\"\n  files \"**/*.ts\" \"**/*.js\"\n  options \"{ \\\"a\\\": true }\"\n",
+            "  settings \"x\", \"y\" merged\n  command \"Sort\" source_action \"source.sort\"\n",
+            "  command \"Source\" locations \"custom/source\"\n}\n",
+        ));
+        let [server] = &config.servers[..] else { panic!("{:#?}", config.servers) };
+        assert_eq!((server.argv.as_slice(), server.files.len(), server.options.as_deref()), (&["bin/ls".to_string(), "--lsp".into()][..], 2, Some("{ \"a\": true }")));
+        assert!(server.merged_settings && server.settings == ["x", "y"]);
+        assert!(matches!(&server.commands[..], [ServerCommand { action: ServerAction::SourceAction(_), .. }, ServerCommand { action: ServerAction::Locations(_), .. }]));
+
+        let (config, errors, _) = parse_str("define {\n  server a {\n    run \"x\"\n    files \"*\"\n  }\n}\nserver b {\n  files \"*\"\n}\nserver c {\n  run \"x\"\n  files \"*\"\n  options \"{nope\"\n}\n");
+        assert_eq!(config.servers.len(), 1, "{:#?}", config.servers);
+        for expected in ["only the root config", "needs `run", "not JSON"] {
+            assert!(errors.iter().any(|e| e.message.contains(expected)), "{expected}: {errors:#?}");
+        }
     }
 
     #[test]

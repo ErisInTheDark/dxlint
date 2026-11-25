@@ -555,6 +555,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         inert,
         ignores,
         decorations,
+        servers: config.servers.clone(),
         by_matcher,
         by_field,
         by_selection,

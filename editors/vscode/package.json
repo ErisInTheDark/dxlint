@@ -2,7 +2,7 @@
   "name": "dxlint",
   "displayName": "dxlint",
   "description": "let you and your agents own your linter",
-  "version": "0.1.3",
+  "version": "0.1.2",
   "publisher": "ErisInTheDark",
   "license": "MIT",
   "repository": {
@@ -209,6 +209,14 @@
       {
         "command": "dxlint.restart",
         "title": "dxlint: Restart language server"
+      },
+      {
+        "command": "dxlint.restartServers",
+        "title": "dxlint: Restart hosted servers"
+      },
+      {
+        "command": "dxlint.serverCommand",
+        "title": "dxlint: Run a server command"
       }
     ]
   },

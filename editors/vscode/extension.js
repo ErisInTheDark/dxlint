@@ -5,6 +5,7 @@ const vscode = require("vscode");
 const { LanguageClient } = require("vscode-languageclient/node");
 const tokens = require("./tokens");
 const { DocumentColours } = require("./colours");
+const servers = require("./servers");
 
 const EXE = process.platform === "win32" ? ".exe" : "";
 const PLATFORM_BINARY = `dxlint-${process.platform}-${process.arch}${EXE}`;
@@ -240,16 +241,19 @@ async function start(settle = starting()) {
     await client.start();
     runningBuild = server.build && server.build.key;
     settle(client);
-    // A config reload may change both what files wear and how they're coloured.
+    // A config reload may change what files wear, how they're coloured and
+    // which servers run.
     client.onNotification("dxlint/decorationsChanged", () => {
       decorationsChanged.fire(undefined);
       recolour();
+      hostServers(client);
     });
     decorationsChanged.fire(undefined);
     // A new server may name other token types.
     legend = client.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes ?? [];
     recolour();
     sendFocus();
+    hostServers(client);
   } catch (error) {
     settle(undefined);
     uncolour();
@@ -301,9 +305,13 @@ async function serverTokens(uri) {
   return (await running.sendRequest("dxlint/semanticTokens", { textDocument: { uri: running.code2ProtocolConverter.asUri(uri) } })).data;
 }
 
-// Other servers' tokens for the whole document, through their range
-// providers (the document provider for it is dxlint's alone), in `legend`.
+// Other servers' tokens for the whole document, in `legend`: a hosted
+// server's own answer, else other extensions' range providers.
 async function otherTokens(document, entry) {
+  const own = await hosted.tokens(document);
+  if (own) {
+    return tokens.translate(own.data, own.legend, legend);
+  }
   const range = new vscode.Range(0, 0, document.lineCount, 0);
   const [found, theirs] = await Promise.all([
     vscode.commands.executeCommand("vscode.provideDocumentRangeSemanticTokens", document.uri, range),
@@ -318,6 +326,37 @@ async function otherTokens(document, entry) {
 // syntax needs no extension release), with other servers' tokens passed
 // through. By file: its colours, and its provider while it is highlighted.
 const coloured = new Map();
+
+// Language servers the project's `.dx` declares, run here (see servers.js).
+const outputs = new Map();
+const hosted = new servers.HostedServers({
+  vscode,
+  LanguageClient,
+  isColoured: (document) => coloured.get(document.uri.toString())?.legendKey !== undefined,
+  output: (name) => outputs.get(name) ?? outputs.set(name, vscode.window.createOutputChannel(`dxlint: ${name}`)).get(name),
+});
+
+async function hostServers(running) {
+  try {
+    await hosted.update(await running.sendRequest("dxlint/servers"));
+  } catch {
+    // An older server has no `dxlint/servers`; the hosted ones keep running.
+  }
+}
+
+// `.dx`-declared commands of the servers serving the active file, picked by title.
+async function serverCommand() {
+  const editor = vscode.window.activeTextEditor;
+  const found = hosted.commandsFor(editor?.document);
+  if (!found.length) {
+    vscode.window.showInformationMessage("dxlint: no server declares a command for this file");
+    return;
+  }
+  const picked = await vscode.window.showQuickPick(found.map((item) => ({ label: item.command.title, item })));
+  if (picked) {
+    await servers.runCommand(vscode, picked.item, editor);
+  }
+}
 
 // VS Code uses the answer of the newest among equally matching providers
 // (another server's registration for the file's pattern matches as well), so
@@ -434,6 +473,9 @@ async function activate(context) {
     vscode.workspace.onDidChangeWorkspaceFolders(watchBuilds),
     vscode.commands.registerCommand("dxlint.restart", restart),
     vscode.commands.registerCommand("dxlint.renamePlaceholder", renamePlaceholder),
+    vscode.commands.registerCommand("dxlint.serverCommand", serverCommand),
+    vscode.commands.registerCommand("dxlint.restartServers", () => hosted.restart()),
+    vscode.commands.registerCommand("dxlint.showLocations", (uri, position, locations) => servers.showLocations(vscode, uri, position, locations)),
     vscode.workspace.onDidChangeConfiguration(async (e) => {
       if (e.affectsConfiguration("dxlint")) {
         await restart();
@@ -458,7 +500,7 @@ async function activate(context) {
 function deactivate() {
   clearTimeout(rebuildTimer);
   unwatchBuilds();
-  return client && client.needsStop() ? client.stop() : undefined;
+  return Promise.all([hosted.dispose(), client && client.needsStop() ? client.stop() : undefined]);
 }
 
 module.exports = { activate, deactivate };
