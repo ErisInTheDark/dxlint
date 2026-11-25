@@ -1,0 +1,42 @@
+# Documentation comments of declarations: the `/** ... */` before them, and
+# their `@tag text` lines.
+
+define {
+# The doc comment ending `leading` (the code before a declaration), its
+# `*` margins removed; null when there is none.
+fn ts_doc_comment(leading) = {
+  value doc: if leading == null then null else re_find(leading, /\/\*\*(?:[^*]|\*+[^*/])*\*\/\s*$/)
+  value if doc == null then null else {
+    value doc
+    re_replace /^\s*\/\*\*/ ""
+    re_replace /\*\/\s*$/ ""
+    re_replace /\r\n?/ "\n"
+    re_replace /(?m)^[ \t]*\*?[ \t]?/ ""
+    trim
+  }
+}
+# The doc comment of declaration `site`, or of what owns it: its `export`,
+# or the declarator and `const` list a variable's name sits in.
+fn ts_doc(n, site) = {
+  value owners: walk([site], current => {
+    value parent: site_parent(n, current)
+    value if parent != null && (parent.kind == "ts_export"
+      || current.kind == "ts_identifier" && parent.kind == "ts_declarator"
+      || current.kind == "ts_declarator" && parent.kind == "ts_variable_declaration")
+      then parent else null
+  })
+  value owners
+  map (owner) ts_doc_comment(site_text(n, owner).leading)
+  find (doc) doc != null
+}
+# `@tag` in a doc comment: `{reason}`, the text after it up to the next tag
+# (empty when none); null without the tag.
+fn ts_doc_tag(doc, tag) =
+  if doc == null || !re_test(doc, "(?m)^@" tag "\\b") then null
+  else {reason: {
+    value doc
+    re_find ("(?m)^@" tag "[^\\n]*(?:\\n[^@\\n][^\\n]*)*")
+    re_replace ("^@" tag "[ \\t]*") ""
+    trim
+  }}
+}

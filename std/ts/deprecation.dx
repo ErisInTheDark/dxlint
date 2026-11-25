@@ -2,44 +2,14 @@
 
 import .ts/type-specifiers
 import .ts/constants
+import .ts/docs
 
 define {
-fn deprecation_tag(doc) =
-  if doc == null || !re_test(doc, /(?m)^@deprecated\b/) then null
-  else {reason: {
-    value doc
-    re_find /(?m)^@deprecated[^\n]*(?:\n[^@\n][^\n]*)*/
-    re_replace /^@deprecated[ \t]*/ ''
-    trim
-  }}
 fn deprecation_first(docs) = {
   value docs
-  map (doc) deprecation_tag(doc)
+  map (doc) ts_doc_tag(doc, "deprecated")
   filter (reason) reason != null
   first
-}
-fn deprecation_leading_doc(leading) = {
-  value doc: if leading == null then null else re_find(leading, /\/\*\*(?:[^*]|\*+[^*/])*\*\/\s*$/)
-  value if doc == null then null else {
-    value doc
-    re_replace /^\s*\/\*\*/ ""
-    re_replace /\*\/\s*$/ ""
-    re_replace /\r\n?/ "\n"
-    re_replace /(?m)^[ \t]*\*?[ \t]?/ ""
-    trim
-  }
-}
-fn deprecation_doc(n, site) = {
-  value owners: walk([site], current => {
-    value parent: site_parent(n, current)
-    value if parent != null && (parent.kind == "ts_export"
-      || current.kind == "ts_identifier" && parent.kind == "ts_declarator"
-      || current.kind == "ts_declarator" && parent.kind == "ts_variable_declaration")
-      then parent else null
-  })
-  value owners
-  map (owner) deprecation_leading_doc(site_text(n, owner).leading)
-  find (doc) doc != null
 }
 # The documentation an imported name carries on the way: the export
 # specifier or `export default` that publishes it, then its declaration.
@@ -50,7 +20,7 @@ fn import_remote_site(n, site) = {
 fn import_deprecation_doc(n, site) = {
   value owners: walk([site], current => site_parent(n, current))
   value owners
-  map (owner) deprecation_leading_doc(site_text(n, owner).leading)
+  map (owner) ts_doc_comment(site_text(n, owner).leading)
   find (doc) doc != null
 }
 fn import_remote_sites(n, sites) = filter(sites ?? [], site => import_remote_site(n, site))
@@ -66,7 +36,7 @@ fn import_specifier_docs(n, site, name) = if !site_mentions(n, site, "@deprecate
   value exports: filter(site_field(n, root, "body") ?? [], statement => statement.kind == "ts_export")
   value flat_map(exports, statement => flat_map(
     filter(site_field(n, statement, "specifier") ?? [], specifier => export_specifier_named(n, specifier, name)),
-    specifier => [deprecation_leading_doc(site_text(n, specifier).leading), deprecation_leading_doc(site_text(n, statement).leading)]))
+    specifier => [ts_doc_comment(site_text(n, specifier).leading), ts_doc_comment(site_text(n, statement).leading)]))
 }
 # `declarations`: whether the declarations' own docs count, beside the export
 # specifiers'; a call with one selected signature reads only that signature's.
@@ -84,7 +54,7 @@ fn deprecation_local_doc(n) = {
   value owner: find(walk([] n.declaration, current =>
     if current is (ts_declarator, ts_identifier) then current.parent.node else null),
     current => current is ts_variable_declaration)
-  value if owner == null then null else deprecation_leading_doc(owner.deprecation_leading)
+  value if owner == null then null else ts_doc_comment(owner.deprecation_leading)
 }
 # From the code before it: comments are children only under some configs.
 in ts_variable_declaration let deprecation_leading = {
@@ -169,7 +139,7 @@ fn deprecation_reason(n) = {
     !contains(["ts_function", "ts_arrow", "ts_method", "ts_function_type", "ts_method_signature", "ts_call_signature"], site.kind))
   value signatures: if call != null && selection != null && !selection.uncertain && count(selection.selected) == 1
     then selection.selected else []
-  value docs: map(unique([] signatures owners), site => deprecation_doc(subject, site))
+  value docs: map(unique([] signatures owners), site => ts_doc(subject, site))
   # A namespace import's member: the module's export specifiers may carry
   # the tag (`imported.X` with `export { /** @deprecated */ X }`).
   value namespace: subject is ts_member && subject.object is ts_identifier

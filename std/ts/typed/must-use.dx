@@ -1,0 +1,72 @@
+# Values and results documented `@mustUse` that an expression statement drops.
+
+import .ts/docs
+
+define {
+
+# Where a statement's value comes from: both sides of `a, b`, either branch
+# of `c ? a : b`, the right of `a && b` (the left is used as the condition).
+# `void x` drops on purpose.
+fn must_use_leaves(n) = {
+  value n
+  walk (current) when {
+    current is ts_parenthesized then current.expression.node
+    current is ts_sequence then current.expression.nodes
+    current is ts_conditional then [current.consequent.node, current.alternate.node]
+    current is ts_logical then current.right.node
+    else then null
+  }
+  filter (leaf) leaf is (ts_call, ts_new, ts_await)
+}
+# The `@mustUse` tag of a declaration, read only when its text mentions one.
+fn must_use_site_tag(n, site) = if !site_mentions(n, site, "@mustUse") then null else ts_doc_tag(ts_doc(n, site), "mustUse")
+# A class or interface the value could be an instance of, or one of its
+# bases, documented `@mustUse`: its name and reason.
+fn must_use_type(leaf) = {
+  value arms: if leaf is ts_await then value_parts(ts_awaited_value(leaf, leaf.argument.node)) else value_parts(leaf)
+  value tagged: {
+    value arms ?? []
+    flat_map (arm) arm.parts
+    filter (part) part.carrier_known && part.carrier != null && part.carrier.description.kind == "named"
+    map (part) {name: part.carrier.description.name, tag: must_use_ancestry_tag(leaf, part)}
+    find (entry) entry.tag != null
+  }
+  value if tagged == null then null else {name: tagged.name, call: false, reason: tagged.tag.reason}
+}
+fn must_use_ancestry_tag(n, part) = {
+  value ts_value_ancestry(part).parts
+  filter (base) base.carrier_known && base.carrier != null && base.carrier.description.kind == "named"
+  map (base) must_use_site_tag(n, {file: base.carrier.file, node: base.carrier.node})
+  find (tag) tag != null
+}
+# A called function or method documented `@mustUse` (its one selected
+# signature): its name and reason.
+fn must_use_call(leaf) = {
+  value call: if leaf is ts_await then unparenthesised_node(leaf.argument.node) else leaf
+  value selection: if call is ts_call then call_selection(call) else null
+  value sites: if selection == null || selection.uncertain || count(selection.selected) != 1 then [] else selection.selected
+  value tag: {
+    value sites
+    map (site) must_use_site_tag(call, site)
+    find (tag) tag != null
+  }
+  value if tag == null then null else {
+    value callee: unparenthesised_node(call.callee.node)
+    value {name: callee.static_name ?? callee.text, call: true, reason: tag.reason}
+  }
+}
+fn must_use_finding(n) = {
+  value must_use_leaves(n)
+  map (leaf) must_use_call(leaf) ?? must_use_type(leaf)
+  find (found) found != null
+}
+
+in ts_expression_statement.expression rule es-must-use {
+  let found = must_use_finding(node)
+  when found != null
+  report at parent.node
+  let subject = if found.call then "The result of `{found.name}()`" else "This `{found.name}`"
+  let reason = if found.reason == "" then "" else " " found.reason
+  warn "{subject} is discarded: use it, or drop it with `void`.{reason}"
+}
+}

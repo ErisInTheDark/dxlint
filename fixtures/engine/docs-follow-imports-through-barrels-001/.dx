@@ -2,7 +2,7 @@ import .ts
 in ts_identifier rule d {
   let sources = value_sources(node)
   let sites = walk(sources.sites ?? [], site => site_sources(node, site).sites ?? [])
-  let doc = first(map(sites, site => deprecation_doc(node, site)))
+  let doc = first(map(sites, site => ts_doc(node, site)))
   when imported_name != null && doc != null
   info "{text}: {doc}"
 }

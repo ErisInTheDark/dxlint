@@ -1,6 +1,6 @@
 # Rules
 
-Every rule dxlint ships, 447 in all. Turn one on with `rule <name>` after importing its language; see [basic.md](../basic.md).
+Every rule dxlint ships, 448 in all. Turn one on with `rule <name>` after importing its language; see [basic.md](../basic.md).
 
 - **Types**: the rule reads type information (from your `tsconfig.json`; TypeScript itself never runs).
 - **Fix**: `autofix` rules are fixed by `dxlint --fix` and by the editor's quick fixes.
@@ -123,6 +123,7 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 | [es-module-only-used-from](es-module-only-used-from.md) | Reports modules that only certain code uses, so they can move next to it. |  |  |  |  |
 | [es-multiline-comment-style](es-multiline-comment-style.md) | Reports multiline comments that do not follow the selected shape. |  | autofix |  | 95.5% |
 | [es-multiline-ternary](es-multiline-ternary.md) | Reports missing or unwanted line breaks between conditional expression operands. |  | autofix |  | 100% |
+| [es-must-use](es-must-use.md) | Reports a statement that drops a value whose type, or a call whose function, is documented `@mustUse`: a failure result, a handle that must be closed, a ticket that must be redeemed. | yes |  |  |  |
 | [es-naming-convention](es-naming-convention.md) | Reports names that do not follow the convention for their declaration kind. |  |  |  | 97.8% |
 | [es-new-cap](es-new-cap.md) | Reports lowercase constructor names and capitalised functions called without `new`. |  |  |  | 100% |
 | [es-new-parens](es-new-parens.md) | Reports missing or unwanted empty parentheses in constructor calls. |  | autofix | formatting | 100% |

@@ -1,0 +1,4 @@
+import .ts
+rule es-must-use
+# Only the file using the tagged declarations is linted.
+ignore "results.ts"
