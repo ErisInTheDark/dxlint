@@ -66,18 +66,28 @@ fn ts_mapper_tuple(p, segment) = if p.kind == "mirror" then segment [0, 0] else 
 
 fn ts_mapper_piece(p, cuts) = if p.kind == "renamed" then ts_mapper_alias(p, cuts) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s))
 
+# Made-up text from `start` to `end`, right after verbatim piece `before`: an
+# atom on the source before it. TypeScript reads a cursor at a segment's end
+# as in the segment starting there, so after a word (`target|.$into(`) a
+# zero-length verbatim marker comes first, keeping completions and
+# auto-imports at the word's end; the atom starts a byte later, since equal
+# starts sort in no fixed order.
+fn ts_mapper_word_end(text, p) = p.kind != "mirror" && p.kind != "renamed" && re_test(byte_char(text, p.source.end_offset, true), /[A-Za-z0-9_$]/)
+fn ts_mapper_after(text, before, start, end, cuts) = if !ts_mapper_word_end(text, before) then [ts_mapper_atom(start, end, ts_mapper_tail(before, cuts))]
+  else [[start, 0, before.source.end_offset, 0, 0]] (if end > start + 1 then [ts_mapper_atom(start + 1, end, ts_mapper_tail(before, cuts))] else [])
+
 # Made-up text before piece `p` (after `before`, or from the start): an atom
 # on the source of the piece before it, or of `p` when it is the first.
-fn ts_mapper_gap(before, p, cuts) = when {
+fn ts_mapper_gap(text, before, p, cuts) = when {
   before == null && p.output.offset > 0 then [ts_mapper_atom(0, p.output.offset, ts_mapper_head(p, cuts))]
-  before != null && p.output.offset > before.output.end_offset then [ts_mapper_atom(before.output.end_offset, p.output.offset, ts_mapper_tail(before, cuts))]
+  before != null && p.output.offset > before.output.end_offset then ts_mapper_after(text, before, before.output.end_offset, p.output.offset, cuts)
   else then []
 }
 
 # Made-up text after the last piece (or all of it, with no piece).
-fn ts_mapper_end(last_piece, cuts, length) = when {
+fn ts_mapper_end(text, last_piece, cuts, length) = when {
   last_piece == null && length > 0 then [ts_mapper_atom(0, length, { start: 0, end: 0 })]
-  last_piece != null && length > last_piece.output.end_offset then [ts_mapper_atom(last_piece.output.end_offset, length, ts_mapper_tail(last_piece, cuts))]
+  last_piece != null && length > last_piece.output.end_offset then ts_mapper_after(text, last_piece, last_piece.output.end_offset, length, cuts)
   else then []
 }
 
@@ -85,7 +95,7 @@ fn ts_mapper_end(last_piece, cuts, length) = when {
 fn ts_mapper_mappings(text, pieces, length) = {
   value pairs: zip([null] pieces, pieces)
   value cuts: ts_mapper_cuts(pieces, ts_mapper_lines(text, pieces, pairs, length))
-  value { value pairs; flat_map (pair) ts_mapper_gap(first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts) } ts_mapper_end(last(pieces), cuts, length)
+  value { value pairs; flat_map (pair) ts_mapper_gap(text, first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts) } ts_mapper_end(text, last(pieces), cuts, length)
 }
 
 fn ts_content_mapping(mapped, content) = {

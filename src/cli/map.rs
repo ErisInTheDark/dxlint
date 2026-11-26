@@ -539,7 +539,8 @@ mod tests {
     /// equal or disjoint (TypeScript's rule), verbatim text matching, the
     /// mirror taking part in no feature, and every byte of the output
     /// mapped: made-up text as featureless atoms over the source before it,
-    /// so TypeScript always has a place for an error in it.
+    /// so TypeScript always has a place for an error in it, after a word
+    /// behind a zero-length marker of the word's end.
     #[test]
     fn the_typescript_adapter_translates_pieces_into_valid_span_maps() {
         let dir = dir("typescript", CONFIG, TEXT);
@@ -557,11 +558,19 @@ mod tests {
         assert_eq!(result["diagnostics"], json!([]), "{result}");
         let segments: Vec<Vec<u64>> = serde_json::from_value(result["mappings"].clone()).unwrap();
         let mut originals: Vec<(u64, u64)> = Vec::new();
+        let mut markers = Vec::new();
         let mut covered = 0;
         for segment in &segments {
             let (virtual_start, length, original_start, original_length) = (segment[0] as usize, segment[1] as usize, segment[2] as usize, segment[3] as usize);
             assert_eq!(virtual_start, covered, "every output byte is mapped, in order: {segments:?}");
             covered = virtual_start + length;
+            if length == 0 {
+                assert_eq!((original_length, segment[4]), (0, 0), "a word-end marker is zero-length verbatim: {segment:?}");
+                markers.push(original_start);
+                // The made-up byte after it starts nothing, so no segment shares its start.
+                covered += 1;
+                continue;
+            }
             match segment[4] {
                 0 => assert_eq!(&output[virtual_start..covered], &TEXT[original_start..original_start + original_length]),
                 1 => assert_eq!(segment.get(5), Some(&0), "made-up text maps as a featureless atom: {segment:?}"),
@@ -570,6 +579,8 @@ mod tests {
             originals.push((segment[2], segment[2] + segment[3]));
         }
         assert_eq!(covered, output.len());
+        // The copied `x` is followed by made-up text: a cursor at its end stays in the word.
+        assert_eq!(markers, [TEXT.find("x =").unwrap() + 1], "{segments:?}");
         originals.sort_unstable();
         originals.dedup();
         assert!(originals.windows(2).all(|pair| pair[0].1 <= pair[1].0), "{originals:?}");
