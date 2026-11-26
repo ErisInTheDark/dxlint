@@ -834,6 +834,7 @@ impl Server {
         let Some((path, u)) = Self::doc_path(params) else { return };
         self.docs.remove(&path);
         self.shared.highlights.lock().expect("lock").remove(&path);
+        self.shared.shown.lock().expect("lock").remove(&path);
         // A gitignored tab stays the request loop's to lint.
         if !self.ignored_tabs.contains(&path) {
             self.shared.editor.lock().expect("lock").remove(&path);
@@ -907,12 +908,19 @@ impl Server {
         }
     }
 
-    /// The open file with every fix applied: one edit of its whole text, and
-    /// where the file moves to.
+    /// The open file with the fixes of its shown problems applied, in one
+    /// pass: one edit of its whole text, and where the file moves to. Never
+    /// lints (saving waits on this), so problems shown for an older text, or
+    /// none shown yet, fix nothing.
     fn fix_all(&self, path: &Path, moves: Moves) -> Option<(Value, Option<PathBuf>)> {
         let doc = self.docs.get(path).filter(|d| d.lint)?;
         let linter = self.projects.linter_for(path)?;
-        let fixed = linter.fix(path, &doc.text, moves);
+        let stamp = convert::text_stamp(&doc.text);
+        let shown: Vec<crate::engine::Diagnostic> = self.shared.shown.lock().expect("lock").get(path)
+            .filter(|(of, _)| *of == stamp)?.1.iter()
+            .filter(|d| moves == Moves::Follow || d.fix.as_ref().is_none_or(|fix| fix.moved.is_none()))
+            .cloned().collect();
+        let fixed = linter.fix_pass(path, &doc.text, &shown);
         (fixed.applied > 0 && (fixed.text != doc.text || fixed.moved.is_some())).then(|| (convert::whole_document_edit(&doc.text, &fixed.text), fixed.moved))
     }
 

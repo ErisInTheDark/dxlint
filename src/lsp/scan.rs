@@ -54,6 +54,9 @@ pub struct Shared {
     /// Each editor file's highlights from its latest lint, with the text
     /// they colour ([`convert::text_stamp`]): the editor asks for them next.
     pub highlights: Mutex<HashMap<PathBuf, (String, Vec<crate::engine::highlight::Highlight>)>>,
+    /// Each editor file's fixable problems as last shown, with the text they
+    /// fit: fixing on save applies these and never lints.
+    pub shown: Mutex<HashMap<PathBuf, (String, Vec<crate::engine::Diagnostic>)>>,
 }
 
 /// `DXLINT_RELINT_CHECK=1`: files on disk an edit's dependency check let
@@ -325,7 +328,7 @@ pub fn edit(shared: &Arc<Shared>, out: &Outbox, lint: EditorLint) {
                 }
                 None => None,
             };
-            let diags = match text {
+            let (diags, shown) = match text {
                 Some(text) => {
                     let saved = lint.unedited.then(|| Cache::open(&lint.linter))
                         .and_then(|cache| saved_result(&cache, &lint.linter, &lint.path, text, &shared));
@@ -333,13 +336,18 @@ pub fn edit(shared: &Arc<Shared>, out: &Outbox, lint: EditorLint) {
                     if std::env::var_os("DXLINT_EDITOR_CHECK").is_some() {
                         check_against_fresh(&lint.linter, &lint.path, text, &found);
                     }
-                    convert::diagnostics(text, &found, &lint.linter)
+                    let fixable = found.iter().filter(|d| d.fix.is_some()).cloned().collect();
+                    (convert::diagnostics(text, &found, &lint.linter), Some((convert::text_stamp(text), fixable)))
                 }
-                None => json!([]),
+                None => (json!([]), None),
             };
             // A newer text is queued, or the editor let go of the file.
             let newer = shared.editing.lock().expect("lock").queue.iter().any(|queued| queued.path == lint.path);
             if !newer && shared.editor.lock().expect("lock").contains(&lint.path) {
+                match shown {
+                    Some(shown) => shared.shown.lock().expect("lock").insert(lint.path.clone(), shown),
+                    None => shared.shown.lock().expect("lock").remove(&lint.path),
+                };
                 shared.publish(&out, &lint.uri, lint.version, diags);
             }
             crate::alloc::trim();

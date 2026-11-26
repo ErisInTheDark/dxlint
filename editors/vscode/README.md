@@ -7,7 +7,7 @@ Runs [dxlint](https://github.com/ErisInTheDark/dxlint) as a language server, for
 - diagnostics for open files on every edit, from the unsaved buffer
 - the rest of the workspace linted in the background, streamed file by file, reusing `.dxcache`
 - an edit re-lints the other files it affects (an importer of a changed export): open ones as you type, the rest when you save
-- quick fixes, "Fix all dxlint problems", and Format Document applying every fix
+- quick fixes, and "Fix all dxlint problems" / Format Document applying the fixes of the problems shown (instantly: saving never waits for a lint)
 - a rule's suggestions as extra quick fixes, never applied by fix-all; one that leaves a name to choose starts renaming it right away
 - every diagnostic's rule code links to where the rule is defined
 

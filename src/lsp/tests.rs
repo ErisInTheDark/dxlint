@@ -744,13 +744,15 @@ fn gitignored_files_lint_only_under_gitignored_configs() {
     assert_eq!(c.diagnostics_for(&tab)[0]["message"], "scratch says no");
 
     // Buffers: a gitignored file is only linted (and fixed) by a gitignored
-    // config, never by the tracked root one.
-    let mut format = |path: &Path| {
-        c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(path), "languageId": "t", "version": 1, "text": "BAD\n" } }));
-        c.request("textDocument/formatting", json!({ "textDocument": { "uri": uri(path) }, "options": {} }))
-    };
-    assert_eq!(format(&dir.join("scratch").join("plain.t")), json!([]));
-    assert_eq!(format(&scratch.join("open.t"))[0]["newText"], "good\n");
+    // config, never by the tracked root one. Formatting applies the fixes
+    // of the problems shown.
+    let plain = dir.join("scratch").join("plain.t");
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&plain), "languageId": "t", "version": 1, "text": "BAD\n" } }));
+    assert_eq!(c.request("textDocument/formatting", json!({ "textDocument": { "uri": uri(&plain) }, "options": {} })), json!([]));
+    let open = scratch.join("open.t");
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&open), "languageId": "t", "version": 1, "text": "BAD\n" } }));
+    c.diagnostics_for(&open);
+    assert_eq!(c.request("textDocument/formatting", json!({ "textDocument": { "uri": uri(&open) }, "options": {} }))[0]["newText"], "good\n");
     c.shutdown();
 }
 
