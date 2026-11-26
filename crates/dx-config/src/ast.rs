@@ -88,11 +88,15 @@ pub struct Config {
     /// Global `ignore "glob"` items: files never linted.
     pub ignores: Vec<(String, Span)>,
     /// `command name "program args"`: programs rules may run
-    /// (`command_output`), declared only in the root config.
+    /// (`command_output`), declared only in the root config or a file it
+    /// imports `with commands`.
     pub commands: Vec<CommandDef>,
-    /// `server name { ... }`: language servers editors run, declared only in
-    /// the root config.
+    /// `server name { ... }`: language servers editors run, declared where
+    /// `command`s may be.
     pub servers: Vec<ServerDef>,
+    /// `import with commands path`: each such line, letting its file declare
+    /// commands and servers, with the path as written.
+    pub command_imports: Vec<(Span, String)>,
     /// `files "glob" { ... }` blocks (and nested configs folded into this
     /// one): the files their `RuleConfig`s apply to.
     pub scopes: Vec<FilesScope>,

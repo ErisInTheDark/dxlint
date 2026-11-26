@@ -736,11 +736,20 @@ in ts_class_body rule late-member warn "out of order" {
 
 ### Commands
 
-The root config (the `.dx` linting starts from; never an import, a library
-file or a nested config) may declare programs for rules to run:
+The root config (the `.dx` linting starts from; never a library file or a
+nested config) may declare programs for rules to run:
 
 ```dx
 command snapshot "node scripts/snapshot.mjs"
+```
+
+A plain import may not. The root opts a file in with `import with commands`,
+and that file may then declare commands and [servers](#editor-servers) and
+pass the right on the same way; anywhere else, `import with commands` is an
+error. Programs run from the root's directory whichever file declares them:
+
+```dx
+import with commands lint/programs
 ```
 
 `command_output(node, "snapshot", ["arg"])` runs `node scripts/snapshot.mjs arg`
@@ -768,8 +777,8 @@ lists each run and how long it took (`command runs`), apart from the time lints
 spent waiting on them.
 The language server runs commands in the background: until a run finishes the
 answer is `pending`, and the files that asked are linted again once it does.
-Editors show each `command` line as information, and VS Code runs none in
-untrusted workspaces (`disabled`). `shared-frozen-file` seals use commands to
+Editors show each `command`, `server` and `import with commands` line as
+information, and VS Code runs none in untrusted workspaces (`disabled`). `shared-frozen-file` seals use commands to
 freeze what a program produces.
 
 ## Debugging rules
@@ -845,6 +854,7 @@ drop ignore "static/**"
 | `import .ts`, `.rs`, `.py`, `.c`, `.toml`, `.md`, `.css`, `.json`, `.dx` | a built-in language: its layers, and every rule written for it, off |
 | `import rules:recommended` | a built-in ruleset: `rule` lines turning on a category of rules |
 | `import some/path` | another `.dx` file, relative to this one (`.dx` is added when there is no extension; quotes are optional) |
+| `import with commands some/path` | the same, and the file may declare `command`s and `server`s, see [Commands](#commands) |
 
 Every language also brings the shared building blocks: `parentheses`,
 `brackets`, `braces` (nesting), `whitespace`, `space`, `identifier`, `number`,
@@ -990,7 +1000,7 @@ in rs_function.name rule fn-snake-case warn "function names are snake_case" fix 
 | `ignore "glob" "!glob"` | never lint matching files (`!` takes some back; the last matching glob decides) |
 | `files "glob" "!glob" { lines }` | `rule` lines, `severity` and ruleset imports for matching files only, see [Turning rules on](#turning-rules-on-and-configuring-them) |
 | `skip narrowing, selection` | trade type precision for speed: reads keep their declared value (`narrowing`), conditional types are unknown (`selection`) |
-| `import .ts`, `import rules:recommended`, `import some/path` | a built-in language, a built-in ruleset, or another `.dx` file, see [Imports](#imports-and-macros) |
+| `import .ts`, `import rules:recommended`, `import some/path` | a built-in language, a built-in ruleset, or another `.dx` file, see [Imports](#imports-and-macros); `import with commands some/path` lets that file declare commands and servers |
 | `@macro name tokens`, `@macro name(args) { lines }` | define a macro; call it with `@name` |
 
 `#` starts a comment, and `#` lines right above a definition are its
@@ -1657,9 +1667,9 @@ Normal CLI linting compiles enabled rules and reachable helpers only. Errors in 
 
 ### Editor servers
 
-The root config may declare language servers for the VS Code extension to
-run (trusted workspaces only, like `command`s), in place of the extensions
-that would run them:
+The root config, or a file it imports `with commands`, may declare language
+servers for the VS Code extension to run (trusted workspaces only, like
+`command`s), in place of the extensions that would run them:
 
 ```dx
 server typescript {
@@ -1674,7 +1684,7 @@ server typescript {
 ```
 
 - `run`: the program and its arguments (split like `command`'s); one written
-  as a path runs from the config's folder
+  as a path runs from the root config's folder
 - `files`: the files the editor attaches to it; files the server registers
   for itself (TypeScript 7's content-mapped extensions) attach too
 - `options`: its initialization options, as JSON

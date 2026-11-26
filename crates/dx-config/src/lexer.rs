@@ -149,9 +149,21 @@ fn lex_text(file: FileId, text: &str, base: usize, errors: &mut Vec<ConfigError>
                     && out.last().is_none_or(|t| matches!(t.kind, Tk::Newline | Tk::LBrace | Tk::RBrace));
                 push(&mut out, Tk::Ident, start, i, &text[start..i]);
                 if item_start && &text[start..i] == "import" {
-                    let mut at = i;
-                    while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
-                        at += 1;
+                    let blanks = |mut at: usize| {
+                        while at < bytes.len() && matches!(bytes[at], b' ' | b'\t') {
+                            at += 1;
+                        }
+                        at
+                    };
+                    let mut at = blanks(i);
+                    // `import with commands x`: two words, then the path.
+                    let commands = blanks(at + "with".len());
+                    if text[at..].starts_with("with") && commands > at + "with".len() && text[commands..].starts_with("commands")
+                        && bytes.get(commands + "commands".len()).is_some_and(|b| matches!(b, b' ' | b'\t')) {
+                        push(&mut out, Tk::Ident, at, at + "with".len(), "with");
+                        i = commands + "commands".len();
+                        push(&mut out, Tk::Ident, commands, i, "commands");
+                        at = blanks(i);
                     }
                     if at > i && at < bytes.len() && !matches!(bytes[at], b'"' | b'\'' | b'\n' | b'\r' | b';' | b'#') {
                         let path_start = at;
@@ -446,9 +458,9 @@ mod tests {
     #[test]
     fn import_takes_a_bare_path() {
         let mut errors = Vec::new();
-        let toks = lex(FileId(0), "import ../a/b-c.dx # x\nimport rules:recommended\nimport \"q\"\nrule es-no-unassigned-import {}", 0, &mut errors);
+        let toks = lex(FileId(0), "import ../a/b-c.dx # x\nimport rules:recommended\nimport \"q\"\nimport with commands a/x\nimport with\nrule es-no-unassigned-import {}", 0, &mut errors);
         let paths: Vec<&str> = toks.iter().filter(|t| t.kind == Tk::Path).map(|t| &*t.text).collect();
-        assert_eq!(paths, vec!["../a/b-c.dx", "rules:recommended"]);
+        assert_eq!(paths, vec!["../a/b-c.dx", "rules:recommended", "a/x", "with"]);
         assert!(toks.iter().any(|t| t.kind == Tk::Str), "quoted paths stay strings");
     }
 

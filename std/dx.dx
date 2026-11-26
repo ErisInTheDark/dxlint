@@ -29,8 +29,8 @@ in dx_code {
   match dx_single_string /'/ until /'/
 }
 in dx_string, dx_single_string, dx_block_string match dx_escape /\\(?:.|\n)/
-# `import some/path`: a bare path, not a regex.
-in dx_code match dx_import_path /(?<=\bimport[ \t]+)[^\s#"']+/
+# `import [with commands] some/path`: a bare path, not a regex.
+in dx_code match dx_import_path /(?<=\bimport[ \t]+(?:with[ \t]+commands[ \t]+)?)(?!with[ \t])[^\s#"']+/
 
 # Regex literals. ` / ` after a value (a name, number, string or closing
 # bracket, then a space) divides instead.

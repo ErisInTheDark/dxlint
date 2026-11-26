@@ -25,8 +25,9 @@ pub struct Built {
     /// Still an `Option` for existing callers.
     pub linter: Option<Linter>,
     pub errors: Vec<ConfigError>,
-    /// Things worth knowing that are not mistakes (each declared command,
-    /// which runs a program); editors show them as information.
+    /// Things worth knowing that are not mistakes (each command, server and
+    /// `import with commands`, which run programs); editors show them as
+    /// information.
     pub notices: Vec<ConfigError>,
     pub sources: std::sync::Arc<SourceMap>,
     /// Every name, its definitions and uses; absent in runtime-only builds.
@@ -533,6 +534,10 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     let notices = config.commands.iter()
         .map(|command| ConfigError::new(command.span, format!("runs `{}` when a rule asks for command `{}`{}", command.argv.join(" "), command.name.text,
             if command.batch { " (once for every argument list)" } else { "" })))
+        .chain(config.servers.iter().map(|server| ConfigError::new(crate::config::source::Span { end: server.name.span.end, ..server.span },
+            format!("editors run `{}` for {}", server.argv.join(" "), server.files.join(" ")))))
+        .chain(config.command_imports.iter().map(|(span, path)| ConfigError::new(*span,
+            format!("lets `{path}` declare commands and servers, which run programs"))))
         .collect();
     let commands = commands(&config, root.clone());
     let rule_states = rules.iter().map(|rule| rule_state(&rule.name, &config)).collect();

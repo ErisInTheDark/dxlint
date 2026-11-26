@@ -45,7 +45,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 const ITEM_WORDS: &[&str] = &[
     "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
     "skip", "keys", "product", "apparent", "module_resolution", "command", "server", "severity", "default", "suggest", "requires", "defer",
-    "by", "from", "not", "highlight", "transform", "edit",
+    "by", "from", "not", "highlight", "transform", "edit", "with", "commands",
 ];
 
 /// Whether `word` has a meaning of its own in `.dx` (editors colour it as
@@ -90,8 +90,10 @@ pub struct Parser<'a> {
     imported: HashSet<String>,
     pub config: Config,
     /// The config loading starts from (not the prelude, an import or a
-    /// folded nested config): the only file that may declare commands.
+    /// folded nested config): it may declare commands and servers.
     root: Option<super::source::FileId>,
+    /// Files imported `with commands` by a file that may declare them.
+    command_files: HashSet<super::source::FileId>,
     /// Bracket depth inside expressions; operators may only continue onto
     /// the next line while it is above zero.
     expr_depth: usize,
@@ -171,6 +173,7 @@ impl<'a> Parser<'a> {
             imported: HashSet::new(),
             config: Config::default(),
             root: None,
+            command_files: HashSet::new(),
             expr_depth: 0,
             pipe_step: None,
             in_arms: false,
@@ -1595,10 +1598,19 @@ impl<'a> Parser<'a> {
 
     /// `import .ts` (a built-in language), `import rules:recommended` (a
     /// built-in ruleset), or `import some/path` (a file, relative to this
-    /// one; quotes optional).
+    /// one; quotes optional). `import with commands some/path` also lets the
+    /// file declare commands and servers.
     fn import(&mut self) {
         let kw = self.bump().expect("peeked");
         self.skip(false, true);
+        let with_commands = self.ts.peek_raw(0).is_some_and(|t| t.is_ident("with"));
+        if with_commands {
+            // The lexer splits off `with` only when `commands` follows.
+            for _ in ["with", "commands"] {
+                self.ts.next_raw();
+                self.skip(false, true);
+            }
+        }
         let (path, span) = match self.ts.peek_raw(0).cloned() {
             Some(t) if t.kind == Tk::Path => {
                 self.ts.next_raw();
@@ -1622,6 +1634,17 @@ impl<'a> Parser<'a> {
             Some(name) if name.starts_with(|c: char| c.is_ascii_alphabetic()) => Some(("std", std_lib::long_name(name))),
             _ => path.split_once(':').map(|(ns, name)| (ns, name.to_string())),
         };
+        if with_commands {
+            if builtin.is_some() {
+                self.errors.push(ConfigError::new(span, "`with commands` imports a file of yours: built-in imports declare no commands"));
+                return;
+            }
+            if !self.may_run(kw.span.file) {
+                self.errors.push(ConfigError::new(kw.span.to(span), "only a file that may declare commands can import `with commands`")
+                    .note("the root config grants it: `import with commands` there, or in a file it imports that way"));
+                return;
+            }
+        }
         if let Some((namespace, name)) = builtin {
             let (key, text) = match namespace {
                 "std" => (format!("std/{name}"), std_lib::get(&name)),
@@ -1688,6 +1711,10 @@ impl<'a> Parser<'a> {
             Ok(text) => {
                 let id = self.push_source(full.display().to_string(), Some(full), text);
                 self.config.uses.push(Use::Import(span, id));
+                if with_commands {
+                    self.command_files.insert(id);
+                    self.config.command_imports.push((kw.span.to(span), path));
+                }
             }
             Err(e) => self.errors.push(ConfigError::new(span, format!("cannot import `{}`: {e}", full.display()))),
         }
@@ -2983,9 +3010,15 @@ impl<'a> Parser<'a> {
         self.end_of_item();
     }
 
-    /// `command name [batch] "program args"`. Only the root config (the file
-    /// loading starts from) may run programs: never an import, a library
-    /// file or a folded nested config.
+    /// Whether items of `file` may run programs: the root config (the file
+    /// loading starts from) and files it imports `with commands`, outside
+    /// `define { }`. Never a plain import, a library file or a folded nested
+    /// config.
+    fn may_run(&self, file: super::source::FileId) -> bool {
+        self.defining == 0 && (Some(file) == self.root || self.command_files.contains(&file))
+    }
+
+    /// `command name [batch] "program args"`, where [`Self::may_run`].
     fn command(&mut self) {
         let kw = self.bump().expect("peeked");
         let Some(name) = self.ident("a command name") else { return };
@@ -2994,9 +3027,9 @@ impl<'a> Parser<'a> {
         if batch { self.ts.next_raw(); }
         let Some((line, line_span)) = self.string("the command line") else { return };
         let span = kw.span.to(line_span);
-        if Some(kw.span.file) != self.root || self.defining > 0 {
-            self.errors.push(ConfigError::new(span, "only the root config can declare commands")
-                .note("commands run programs, so only the `.dx` linting starts from may declare them"));
+        if !self.may_run(kw.span.file) {
+            self.errors.push(ConfigError::new(span, "only the root config, or a file it imports `with commands`, can declare commands")
+                .note("commands run programs, so the `.dx` linting starts from opts in to each file declaring them"));
             return;
         }
         if let Some(first) = self.config.commands.iter().find(|c| c.name.text == name.text) {
@@ -3014,7 +3047,7 @@ impl<'a> Parser<'a> {
 
     /// `server name { run "..." files "glob"... [options "json"]
     /// [settings "section", ... [merged]] [command "Title" source_action|locations "x"] }`.
-    /// Root config only, like `command`: editors run the program.
+    /// Where [`Self::may_run`], like `command`: editors run the program.
     fn server(&mut self) {
         let kw = self.bump().expect("peeked");
         let Some(name) = self.ident("a server name") else { return };
@@ -3038,9 +3071,9 @@ impl<'a> Parser<'a> {
             self.server_line(&mut server, &token);
             if self.errors.len() > before { self.recover(); } else { self.end_of_item(); }
         }
-        if Some(kw.span.file) != self.root || self.defining > 0 {
-            self.errors.push(ConfigError::new(server.span, "only the root config can declare servers")
-                .note("editors run a server's program, so only the `.dx` linting starts from may declare one"));
+        if !self.may_run(kw.span.file) {
+            self.errors.push(ConfigError::new(server.span, "only the root config, or a file it imports `with commands`, can declare servers")
+                .note("editors run a server's program, so the `.dx` linting starts from opts in to each file declaring one"));
             return;
         }
         if server.argv.is_empty() {
@@ -3187,6 +3220,42 @@ mod tests {
         for expected in ["only the root config", "needs `run", "not JSON"] {
             assert!(errors.iter().any(|e| e.message.contains(expected)), "{expected}: {errors:#?}");
         }
+    }
+
+    #[test]
+    fn only_imports_with_commands_may_declare_programs() {
+        struct Files(Vec<(PathBuf, String)>);
+        impl SourceProvider for Files {
+            fn read(&self, path: &Path) -> std::io::Result<String> {
+                let path = normalize_path(path);
+                self.0.iter().find(|(name, _)| *name == path).map(|(_, text)| text.clone())
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
+            }
+        }
+        let programs = |name: &str| format!("command {name} \"x\"\nserver {name} {{\n  run \"x\"\n  files \"*\"\n}}\n");
+        let provider = Files([
+            (".dx", "import with commands granted\nimport plain\n".to_string()),
+            ("granted.dx", format!("import with commands deeper\nimport refused\n{}", programs("granted"))),
+            ("deeper.dx", programs("deeper")),
+            ("refused.dx", programs("refused")),
+            ("plain.dx", "import with commands sneaky\nimport with commands .ts\n".to_string()),
+            ("sneaky.dx", programs("sneaky")),
+        ].into_iter().map(|(name, text)| (normalize_path(&Path::new("/p").join(name)), text)).collect());
+        let mut sources = SourceMap::default();
+        let mut parser = Parser::new(&mut sources, &provider);
+        parser.parse_entry(Path::new("/p/.dx"));
+        let mut commands: Vec<_> = parser.config.commands.iter().map(|c| c.name.text.as_str()).collect();
+        let mut servers: Vec<_> = parser.config.servers.iter().map(|s| s.name.text.as_str()).collect();
+        commands.sort();
+        servers.sort();
+        assert_eq!((commands, servers), (vec!["deeper", "granted"], vec!["deeper", "granted"]), "{:#?}", parser.errors);
+        let refusals = |what: &str| parser.errors.iter().filter(|e| e.message.ends_with(&format!("can declare {what}"))).count();
+        // `refused` (a plain import); `sneaky` is not read: its grant came from a file without the right.
+        assert_eq!((refusals("commands"), refusals("servers")), (1, 1), "{:#?}", parser.errors);
+        assert!(parser.errors.iter().any(|e| e.message.contains("only a file that may declare commands")), "{:#?}", parser.errors);
+        assert!(parser.errors.iter().any(|e| e.message.contains("built-in imports")), "{:#?}", parser.errors);
+        let granted: Vec<_> = parser.config.command_imports.iter().map(|(_, path)| path.as_str()).collect();
+        assert_eq!(granted, ["granted", "deeper"]);
     }
 
     #[test]

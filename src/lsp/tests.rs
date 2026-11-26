@@ -782,7 +782,7 @@ fn config_errors_show_up_in_the_config_and_recover() {
         json!({ "textDocument": { "uri": uri(&config), "version": 2 }, "contentChanges": [{ "text": renamed }] }),
     );
     assert!(c.diagnostics_for(&config).is_empty());
-    let diags = c.diagnostics_for(&file);
-    assert_eq!(diags[0]["message"], "BAD is not allowed");
+    // The broken config's own relint of the file may still be on its way.
+    while c.diagnostics_for(&file)[0]["message"] != "BAD is not allowed" {}
     c.shutdown();
 }
