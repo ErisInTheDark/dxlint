@@ -1,6 +1,6 @@
 # Rules
 
-Every rule dxlint ships, 448 in all. Turn one on with `rule <name>` after importing its language; see [basic.md](../basic.md).
+Every rule dxlint ships, 443 in all. Turn one on with `rule <name>` after importing its language; see [basic.md](../basic.md).
 
 - **Types**: the rule reads type information (from your `tsconfig.json`; TypeScript itself never runs).
 - **Fix**: `autofix` rules are fixed by `dxlint --fix` and by the editor's quick fixes.
@@ -110,7 +110,6 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 | [es-logical-assignment-operators](es-logical-assignment-operators.md) | Reports assignments that can use `\|\|=`, `&&=`, or `??=`. |  | autofix |  | 100% |
 | [es-max-classes-per-file](es-max-classes-per-file.md) | Reports files containing more classes than the configured limit. |  |  |  | 94.7% |
 | [es-max-depth](es-max-depth.md) | Reports control-flow blocks nested beyond the limit. |  |  |  | 100% |
-| [es-max-len](es-max-len.md) | Reports lines longer than the configured limit. |  |  |  | 100% |
 | [es-max-lines-per-function](es-max-lines-per-function.md) | Reports functions with too many lines. |  |  |  | 100% |
 | [es-max-lines](es-max-lines.md) | Reports files with too many lines. |  |  |  | 100% |
 | [es-max-nested-callbacks](es-max-nested-callbacks.md) | Reports callbacks nested beyond the configured limit. |  |  |  | 100% |
@@ -222,7 +221,6 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 | [es-no-multi-assign](es-no-multi-assign.md) | Reports chained assignments. |  |  |  | 100% |
 | [es-no-multi-spaces](es-no-multi-spaces.md) | Reports repeated spaces between code tokens, rather than indentation or spaces inside strings and comments. |  | autofix | formatting | 100% |
 | [es-no-multi-str](es-no-multi-str.md) | Reports quoted strings continued across physical lines with a backslash. |  |  |  | 100% |
-| [es-no-multiple-empty-lines](es-no-multiple-empty-lines.md) | Limits runs of blank lines to reduce unnecessary scrolling. |  | autofix | formatting | 100% |
 | [es-no-namespace](es-no-namespace.md) | Reports TypeScript namespaces and old-style named modules in ordinary source files. |  |  | style | 100% |
 | [es-no-negated-condition](es-no-negated-condition.md) | Reports negated conditions in ternaries and `if` statements with an `else` branch. |  |  |  | 100% |
 | [es-no-nested-ternary](es-no-nested-ternary.md) | Reports ternary expressions nested inside another ternary's result branches. |  |  |  | 100% |
@@ -264,7 +262,6 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 | [es-no-shadow](es-no-shadow.md) | Reports declarations that hide names from an outer scope. |  |  |  | 100% |
 | [es-no-sparse-arrays](es-no-sparse-arrays.md) | Reports holes in array literals, often caused by an accidental extra comma. |  |  | bugs | 100% |
 | [es-no-sync](es-no-sync.md) | Reports calls to `Sync`-suffixed methods inside functions. |  |  |  |  |
-| [es-no-tabs](es-no-tabs.md) | Reports tab characters anywhere in a file, including comments and strings. |  |  |  | 100% |
 | [es-no-template-curly-in-string](es-no-template-curly-in-string.md) | Reports `${...}` placeholders inside ordinary quoted strings. |  |  | suspicious | 100% |
 | [es-no-ternary](es-no-ternary.md) | Reports conditional expressions using `? |  |  |  | 100% |
 | [es-no-this-alias](es-no-this-alias.md) | Reports variables used to alias `this`. |  |  | style | 100% |
@@ -450,12 +447,10 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 | [rs-try-spacing](rs-try-spacing.md) | Disallows horizontal whitespace before Rust's `?` operator. |  | autofix | formatting |  |
 | [rs-unary-spacing](rs-unary-spacing.md) | Disallows horizontal whitespace after Rust unary operators and reference markers. |  | autofix | formatting |  |
 | [rs-use-list-breaks](rs-use-list-breaks.md) | Requires one item per line in Rust `use` lists containing paths, globs or nested lists. |  |  | formatting |  |
-| [shared-blank-lines](shared-blank-lines.md) | Limits consecutive blank lines. |  | autofix |  |  |
 | [shared-eol-last](shared-eol-last.md) | Require a final newline in non-empty files, or forbid final newlines. |  | autofix | formatting | 90.9% |
-| [shared-final-newline](shared-final-newline.md) | Require exactly one final newline in non-empty files. |  | autofix |  |  |
 | [shared-frozen-file](shared-frozen-file.md) | Seal files that must not change. |  | autofix, suggestion |  |  |
 | [shared-linebreak-style](shared-linebreak-style.md) | Reports line endings that differ from the selected style. |  | autofix |  | 92.9% |
-| [shared-max-line-length](shared-max-line-length.md) | Reports text lines longer than the configured character limit. |  |  |  |  |
+| [shared-max-len](shared-max-len.md) | Reports lines longer than the configured limit, in every language. |  |  |  | 100% |
+| [shared-no-multiple-empty-lines](shared-no-multiple-empty-lines.md) | Limits runs of blank lines to reduce unnecessary scrolling, in every language. |  | autofix | formatting | 100% |
+| [shared-no-tabs](shared-no-tabs.md) | Reports tab characters anywhere in a file of any language, including comments and strings. |  |  |  | 100% |
 | [shared-no-trailing-spaces](shared-no-trailing-spaces.md) | Reports whitespace at the end of a line. |  | autofix |  | 100% |
-| [shared-tab-indent](shared-tab-indent.md) | Reports tabs in leading indentation and replaces each tab with a fixed number of spaces. |  | autofix |  |  |
-| [shared-trailing-whitespace](shared-trailing-whitespace.md) | Removes spaces and tabs at line ends, including whitespace-only lines. |  | autofix |  |  |

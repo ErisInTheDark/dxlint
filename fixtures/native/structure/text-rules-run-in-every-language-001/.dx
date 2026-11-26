@@ -1,0 +1,5 @@
+import .css
+import .markdown
+rule shared-max-len { set options [12] }
+rule shared-no-tabs
+rule shared-no-multiple-empty-lines { set max 1 }

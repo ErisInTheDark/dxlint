@@ -43,7 +43,7 @@ ignore "dist" "coverage" "src/generated/**"
 | `import .py`, `.c`, `.toml` | Python, C, TOML (structure and text rules) |
 | `import .dx` | `.dx` files |
 
-Every language also brings the text rules `shared-trailing-whitespace`, `shared-max-line-length`, `shared-tab-indent`, `shared-blank-lines` and `shared-final-newline`.
+Every language also brings the text rules `shared-no-trailing-spaces`, `shared-eol-last`, `shared-max-len`, `shared-no-tabs`, `shared-no-multiple-empty-lines` and `shared-linebreak-style`.
 
 ## Rulesets
 

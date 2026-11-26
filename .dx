@@ -11,14 +11,14 @@ ignore "fixtures"
 
 # Hygiene everywhere, except the rule pages showing what these rules report.
 # Long lines are a judgement call here, not a rule.
-rule shared-trailing-whitespace
-rule shared-tab-indent
-rule shared-blank-lines
-rule shared-final-newline
+rule shared-no-trailing-spaces
+rule shared-no-tabs
+rule shared-no-multiple-empty-lines { set maxEOF 0 }
+rule shared-eol-last
 files "docs/rules/**" {
-  rule shared-trailing-whitespace off
-  rule shared-tab-indent off
-  rule shared-blank-lines off
+  rule shared-no-trailing-spaces off
+  rule shared-no-tabs off
+  rule shared-no-multiple-empty-lines off
 }
 
 # ---- rust ---------------------------------------------------------------

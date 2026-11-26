@@ -1,6 +1,6 @@
-# es-no-tabs
+# shared-no-tabs
 
-Reports tab characters anywhere in a file, including comments and strings. Indentation tabs can be allowed separately.
+Reports tab characters anywhere in a file of any language, including comments and strings. Indentation tabs can be allowed separately.
 
 | | |
 | --- | --- |
@@ -14,7 +14,7 @@ Reports tab characters anywhere in a file, including comments and strings. Inden
 
 ```dx
 import .ts
-rule es-no-tabs
+rule shared-no-tabs
 ```
 
 ## Examples
@@ -40,7 +40,7 @@ var a = 2;
 | `allowIndentationTabs` | `boolean` | `false` | Allow tabs at the start of a line. |
 
 ```dx
-rule es-no-tabs {
+rule shared-no-tabs {
   set allowIndentationTabs true
 }
 ```

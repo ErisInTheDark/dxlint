@@ -4,6 +4,29 @@
 @macro core_block_comment_pattern /\/\*[^*]*\*+(?:[^/*][^*]*\*+)*\//
 @macro core_html_comment_pattern /<!--/ until /-->/
 
+# A line's width with tabs to stops every `width` columns.
+fn core_expanded_line_length(parts, extra, width) = (if width == 0 then sum(parts) else {
+  value result: len(parts) - 1
+  value slice(parts, 0, result)
+  map (part) part - part % width + width
+  sum
+} + last(parts)) - extra
+# `content` (starting at `start`) without the comments that end it.
+fn core_strip_comments(content, start, comments) = {
+  value comments
+  reversed: reverse
+  value initial_end: byte_len(content)
+  value reversed
+  end: fold initial_end (end, comment) if comment.start >= start && comment.start <= start + end && comment.end >= start + end
+  then {
+    value content
+    byte_slice 0 (comment.start - start)
+    trim_end
+    byte_len
+  } else end
+  value byte_slice(content, 0, end)
+}
+
 define {
   match core_line @core_line_pattern
   match core_line_comment @core_line_comment_pattern
@@ -39,6 +62,98 @@ define {
     }))
     when !core_raw_space
     fix as ""
+  }
+
+  in core_line let core_line_content = re_replace(text, /(?:\r\n|[\n\r\u{2028}\u{2029}])$/, "")
+  in core_line let core_line_end = offset + byte_len(core_line_content)
+  # Language adapters (`override` per language): the line's comment spans,
+  # and whether it touches a string, template text or a regex.
+  in core_line let core_line_comments = { value overlapping(core_comment); map (comment) { start: comment.offset, end: comment.end_offset } }
+  in core_line let core_line_string = false
+  in core_line let core_line_template = false
+  in core_line let core_line_regex = false
+  in core_line let core_last_comment = last(core_line_comments)
+  in core_line let core_full_comment = core_last_comment != null && core_last_comment.end >= core_line_end
+    && (core_last_comment.start <= offset || { value core_line_content; byte_slice 0 (core_last_comment.start - offset); trim } == "")
+
+  in core_line rule shared-max-len {
+    option options (number | { code?: number; comments?: number; tabWidth?: number; ignorePattern?: string; ignoreComments?: boolean; ignoreStrings?: boolean; ignoreUrls?: boolean; ignoreTemplateLiterals?: boolean; ignoreRegExpLiterals?: boolean; ignoreTrailingComments?: boolean })[] = [] "line limits, tab stops and exemptions"
+    let settings = last(options)
+    let code_limit = if { value options; first; type_of } == "num" then first(options) else settings.code.nonempty ?? 80
+    let second = { value options; slice 1; first }
+    let tab_width = if type_of(second) == "num" then second else settings.tabWidth.nonempty ?? 4
+    let comment_limit = settings.comments.nonempty ?? 0
+    let strip_comments = settings.ignoreTrailingComments || settings.ignoreComments
+    when !settings.ignoreComments || !core_full_comment
+    when !settings.ignoreStrings || !core_line_string
+    when !settings.ignoreTemplateLiterals || !core_line_template
+    when !settings.ignoreRegExpLiterals || !core_line_regex
+    let measured = if strip_comments && !core_full_comment then core_strip_comments(core_line_content, offset, core_line_comments) else core_line_content
+    when !settings.ignoreUrls || !re_test(measured, /[^:/?#]:\/\/[^?#]/)
+    when !settings.ignorePattern || !re_test(measured, settings.ignorePattern)
+    let parts = { value measured; split "\t"; map (part) utf16_len(part) }
+    let length = if !contains(measured, "\t") then len(measured) else { value extra: utf16_len(measured) - len(measured); value core_expanded_line_length(parts, extra, tab_width) }
+    let comment_applies = comment_limit > 0 && core_full_comment
+    let limit = if comment_applies then comment_limit else code_limit
+    when length > limit
+    report at { start: offset, end: offset + byte_len(measured) }
+    warn if comment_applies then "This line has a comment length of {length}. Maximum allowed is {limit}." else "This line has a length of {length}. Maximum allowed is {limit}."
+  }
+
+  in core_line match core_tab_run /\t+/
+  in core_tab_run rule shared-no-tabs {
+    option allowIndentationTabs boolean = false "allow tabs at the start of a line"
+    when !allowIndentationTabs || !{ value parent.text; byte_slice 0 (offset - parent.offset); re_test /^[ \t]*$/ }
+    warn "Unexpected tab character."
+  }
+
+  # Non-BOF runs include the previous line ending: physical boundaries without lookbehind.
+  in .* layer core_blank_lines match core_blank_run (
+    /\A(?:(?:[^\S\r\n]*[\r\n])+(?:[^\S\r\n]+\z)?|[^\S\r\n]+\z)/
+    or /(?:\r\n[^\S\r\n]*[\r\n]|\n[^\S\r\n]*[\r\n]|\r\r|\r[^\S\r\n]+[\r\n])(?:[^\S\r\n]*[\r\n])*(?:[^\S\r\n]+\z)?/
+    or /(?:\r\n|[\r\n])[^\S\r\n]+\z/
+  )
+  # Language adapter: blank lines inside text that keeps them (template text).
+  in core_blank_run let core_blank_raw = false
+  in core_blank_run rule shared-no-multiple-empty-lines {
+    option max int(0..) = 2 "maximum consecutive blank lines"
+    option maxEOF int(0..) | null = null "maximum final blank lines"
+    option maxBOF int(0..) | null = null "maximum initial blank lines"
+    let blank_prefix = when {
+      offset == 0 then 0
+      starts_with(text, "\r\n") then 2
+      else then 1
+    }
+    let blank_text = byte_slice(text, blank_prefix)
+    let blank_kind = when {
+      offset == 0 then "bof"
+      end_offset == byte_len(source) then "eof"
+      else then "middle"
+    }
+    let blank_count = re_count(blank_text, /\r\n|[\n\r]/) + (if re_test(blank_text, /[\r\n]\z/) then 0 else 1)
+    let blank_limit = when {
+      blank_kind == "bof" then maxBOF.nonempty ?? max
+      blank_kind == "eof" then maxEOF.nonempty ?? max
+      else then max
+    }
+    when blank_count > blank_limit
+    # Adapters may search the syntax tree, which costs more than counting.
+    when !core_blank_raw
+    # Blank whitespace cannot contain NUL; split after line endings to retain their byte lengths.
+    let blank_parts = { value blank_text; re_replace /(\r\n|[\r\n])/ "$1\0"; split "\0" }
+    let blank_remove = { value blank_parts; slice 0 (blank_count - blank_limit); join ""; byte_len }
+    fix at { start: offset + blank_prefix, end: offset + blank_prefix + blank_remove } as ""
+    report at { start: offset + blank_prefix + {
+      value blank_parts
+      slice 0 blank_limit
+      join ""
+      byte_len
+    }, end: end_offset }
+    warn when {
+      blank_kind == "bof" then "Too many blank lines at the beginning of file. Max of {blank_limit} allowed."
+      blank_kind == "eof" then "Too many blank lines at the end of file. Max of {blank_limit} allowed."
+      else then "More than {blank_limit} blank {if blank_limit == 1 then 'line' else 'lines'} not allowed."
+    }
   }
 
   in core_line match core_line_break /\r\n|[\n\r\u{2028}\u{2029}]/

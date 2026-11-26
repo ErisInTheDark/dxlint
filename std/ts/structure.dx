@@ -318,61 +318,6 @@ in structure_lexical_scope, ts_variable_declaration rule es-one-var {
 group structure_template ts_template, ts_template_type
 group structure_literal ts_string, ts_regex
 in ts_comment let structure_comment_span = if parent is ts_jsx_expression && parent.expression == null && !re_test(parent.text, /[\n\r\u{2028}\u{2029}]/) then { start: parent.offset, end: parent.end_offset } else { start: offset, end: end_offset }
-in ts_line let structure_line_content = re_replace(text, /(?:\r\n|[\n\r\u{2028}\u{2029}])$/, "")
-in ts_line let structure_line_end = offset + byte_len(structure_line_content)
-in ts_line let structure_line_comments = { value overlapping(ts_comment); map (comment) comment.structure_comment_span }
-in ts_line let structure_last_comment = last(structure_line_comments)
-in ts_line let structure_full_comment = structure_last_comment != null && structure_last_comment.end >= structure_line_end
-  && (structure_last_comment.start <= offset || { value structure_line_content; byte_slice 0 (structure_last_comment.start - offset); trim } == "")
-in ts_line let structure_line_template = {
-  value overlapping(structure_template)
-  any (template) any(template.quasi.node, quasi => quasi.offset <= structure_line_end && quasi.end_offset >= offset)
-}
-
-fn expanded_line_length(parts, extra, width) = (if width == 0 then sum(parts) else {
-  value result: len(parts) - 1
-  value slice(parts, 0, result)
-  map (part) part - part % width + width
-  sum
-} + last(parts)) - extra
-fn structure_strip_comments(content, start, comments) = {
-  value comments
-  reversed: reverse
-  value initial_end: byte_len(content)
-  value reversed
-  end: fold initial_end (end, comment) if comment.start >= start && comment.start <= start + end && comment.end >= start + end
-  then {
-    value content
-    byte_slice 0 (comment.start - start)
-    trim_end
-    byte_len
-  } else end
-  value byte_slice(content, 0, end)
-}
-
-in ts_line rule es-max-len {
-  option options (number | { code?: number; comments?: number; tabWidth?: number; ignorePattern?: string; ignoreComments?: boolean; ignoreStrings?: boolean; ignoreUrls?: boolean; ignoreTemplateLiterals?: boolean; ignoreRegExpLiterals?: boolean; ignoreTrailingComments?: boolean })[] = [] "line limits, tab stops and exemptions"
-  let settings = last(options)
-  let code_limit = if { value options; first; type_of } == "num" then first(options) else settings.code.nonempty ?? 80
-  let second = { value options; slice 1; first }
-  let tab_width = if type_of(second) == "num" then second else settings.tabWidth.nonempty ?? 4
-  let comment_limit = settings.comments.nonempty ?? 0
-  let strip_comments = settings.ignoreTrailingComments || settings.ignoreComments
-  when !settings.ignoreComments || !structure_full_comment
-  when !settings.ignoreStrings || { value overlapping(ts_string); count } == 0
-  when !settings.ignoreTemplateLiterals || !structure_line_template
-  when !settings.ignoreRegExpLiterals || { value overlapping(ts_regex); count } == 0
-  let measured = if strip_comments && !structure_full_comment then structure_strip_comments(structure_line_content, offset, structure_line_comments) else structure_line_content
-  when !settings.ignoreUrls || !re_test(measured, /[^:/?#]:\/\/[^?#]/)
-  when !settings.ignorePattern || !re_test(measured, settings.ignorePattern)
-  let parts = { value measured; split "\t"; map (part) utf16_len(part) }
-  let length = if !contains(measured, "\t") then len(measured) else { value extra: utf16_len(measured) - len(measured); value expanded_line_length(parts, extra, tab_width) }
-  let comment_applies = comment_limit > 0 && structure_full_comment
-  let limit = if comment_applies then comment_limit else code_limit
-  when length > limit
-  report at { start: offset, end: offset + byte_len(measured) }
-  warn if comment_applies then "This line has a comment length of {length}. Maximum allowed is {limit}." else "This line has a length of {length}. Maximum allowed is {limit}."
-}
 
 fn structure_is_directive(body) = re_test(body, /^(?:eslint|jscs|\/ <reference|\/ <amd-)/)
   || re_test(body, /^(?:@ts-expect-error|@ts-ignore|@ts-nocheck|@ts-check|prettier-ignore)(?:[^\p{Alphabetic}\p{Number}_-]|$)/)
@@ -406,13 +351,13 @@ in ts_line_comment rule es-line-comment-position {
 }
 in ts_comment let structure_style_eligible = !structure_directive && !structure_comment_beside
 in ts_block_comment let structure_multiline = structure_first_row.offset != structure_last_row.offset
-in ts_block_comment let structure_block_first = byte_slice(source, offset + 2, structure_first_row.structure_line_end)
+in ts_block_comment let structure_block_first = byte_slice(source, offset + 2, structure_first_row.core_line_end)
 in ts_block_comment let structure_block_last = byte_slice(source, structure_last_row.offset, end_offset - 2)
 in ts_block_comment let structure_block_middle = {
   value overlapping(ts_line)
   filter (row) row.offset > structure_first_row.offset && row.offset < structure_last_row.offset
 }
-in ts_block_comment let structure_block_padded = all(structure_block_middle, row => re_test(row.structure_line_content, /^\s/) && contains(row.structure_line_content, " "))
+in ts_block_comment let structure_block_padded = all(structure_block_middle, row => re_test(row.core_line_content, /^\s/) && contains(row.core_line_content, " "))
 in ts_block_comment let structure_block_jsdoc = starts_with(structure_block_first, "*") && { value structure_block_first; slice 1; trim } == "" && structure_block_padded && trim(structure_block_last) == ""
 in ts_block_comment let structure_block_exclamation = starts_with(structure_block_first, "!") && { value structure_block_first; slice 1; trim } == "" && structure_block_padded && trim(structure_block_last) == ""
 
@@ -472,18 +417,18 @@ fn structure_comment_format(lines, indent, mode) = {
 in ts_block_comment let structure_style_reference = {
   value comment: node
   value overlapping(ts_line)
-  filter (line) { value if line.offset == comment.structure_first_row.offset then comment.structure_block_first else if line.offset == comment.structure_last_row.offset then comment.structure_block_last else line.structure_line_content; trim } != ""
+  filter (line) { value if line.offset == comment.structure_first_row.offset then comment.structure_block_first else if line.offset == comment.structure_last_row.offset then comment.structure_block_last else line.core_line_content; trim } != ""
   first
 }
 fn structure_comment_alignment(row, comment, source) = {
   value reference: comment.structure_style_reference
-  value starred: re_test(row.structure_line_content, /^\s*\*/)
-  value leading: re_find(row.structure_line_content, /^\s*\*?/)
-  value original_prefix: re_find(reference.structure_line_content, /^\s*(?:\/?\*)?\s*/)
+  value starred: re_test(row.core_line_content, /^\s*\*/)
+  value leading: re_find(row.core_line_content, /^\s*\*?/)
+  value original_prefix: re_find(reference.core_line_content, /^\s*(?:\/?\*)?\s*/)
   value padding: if contains(original_prefix, "*") then re_replace(original_prefix, /^\s*\/?\*/, "") else ""
   value prefix_size: len(original_prefix)
   value extra: slice(leading, prefix_size)
-  value missing: (if trim(row.structure_line_content) != "" && !re_test(reference.structure_line_content, /^\s*\/?\*\s/) then " " else "") extra padding
+  value missing: (if trim(row.core_line_content) != "" && !re_test(reference.core_line_content, /^\s*\/?\*\s/) then " " else "") extra padding
   value prefix: structure_comment_indent(comment, source) " *"
   value { start: row.offset, end: row.offset + byte_len(leading), text: prefix (if starred then "" else missing) }
 }
@@ -492,10 +437,10 @@ in ts_block_comment rule es-multiline-comment-style:shape {
   @structure_comment_style_options
   when structure_style_eligible && structure_multiline
   when if mode == "bare-block" then trim(structure_block_first) == "" && trim(structure_block_last) == ""
-    && all(structure_block_middle, row => { value row.structure_line_content; trim_start; starts_with "*" })
+    && all(structure_block_middle, row => { value row.core_line_content; trim_start; starts_with "*" })
     && !structure_block_jsdoc && !structure_block_exclamation
     else mode == "separate-lines"
-      && { value source; byte_slice end_offset structure_last_row.structure_line_end; trim } == ""
+      && { value source; byte_slice end_offset structure_last_row.core_line_end; trim } == ""
       && (checkJSDoc || !structure_block_jsdoc) && (checkExclamation || !structure_block_exclamation)
   let style_indent = structure_comment_indent(node, source)
   let style_lines = structure_comment_block_lines(node, style_indent)
@@ -594,16 +539,9 @@ in ts_question, ts_colon rule es-multiline-ternary {
   warn if mode == "never" then "Unexpected newline between {operands} of ternary expression." else "Expected newline between {operands} of ternary expression."
 }
 
-in ts_line match structure_tab_run /\t+/
-in structure_tab_run rule es-no-tabs {
-  option allowIndentationTabs boolean = false "allow tabs at the start of a line"
-  when !allowIndentationTabs || !{ value parent.text; byte_slice 0 (offset - parent.offset); re_test /^[ \t]*$/ }
-  warn "Unexpected tab character."
-}
-
 in ts_line rule es-no-mixed-spaces-and-tabs {
   default option mode "default" | "smart-tabs" = "default"
-  let indentation = re_find(structure_line_content, /^[ \t]+/)
+  let indentation = re_find(core_line_content, /^[ \t]+/)
   let mixed = if indentation == null then null
     else if mode == "smart-tabs" then re_find(indentation, /^\t* +\t/)
     else re_find(indentation, /^(?: +\t|\t+ )/)

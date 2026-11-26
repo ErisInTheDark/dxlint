@@ -1,2 +1,2 @@
 import .ts
-rule es-no-multiple-empty-lines
+rule shared-no-multiple-empty-lines

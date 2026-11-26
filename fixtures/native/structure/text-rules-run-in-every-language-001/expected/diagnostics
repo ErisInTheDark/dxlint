@@ -1,0 +1,7 @@
+a.css:2:1-2:13 shared-max-len#1
+a.css:2:1-2:2 shared-no-tabs#0
+a.css:5:1-7:1 shared-no-multiple-empty-lines#2
+a.css:7:1-7:23 shared-max-len#1
+a.md:3:1-4:1 shared-no-multiple-empty-lines#2
+a.md:4:1-4:28 shared-max-len#1
+a.md:5:1-5:2 shared-no-tabs#0

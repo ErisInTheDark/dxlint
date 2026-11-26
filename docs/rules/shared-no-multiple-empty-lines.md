@@ -1,6 +1,6 @@
-# es-no-multiple-empty-lines
+# shared-no-multiple-empty-lines
 
-Limits runs of blank lines to reduce unnecessary scrolling. Separate limits can apply at the beginning and end of a file; blank lines inside template literals are preserved.
+Limits runs of blank lines to reduce unnecessary scrolling, in every language. Separate limits can apply at the beginning and end of a file; blank lines inside JavaScript and TypeScript template literals are preserved.
 
 | | |
 | --- | --- |
@@ -14,7 +14,7 @@ Limits runs of blank lines to reduce unnecessary scrolling. Separate limits can 
 
 ```dx
 import .ts
-rule es-no-multiple-empty-lines
+rule shared-no-multiple-empty-lines
 ```
 
 ## Examples
@@ -46,7 +46,7 @@ const bar = 3;
 | `maxBOF` | `int(0..) \| null` | `null` | Beginning-of-file limit; `null` uses `max`. |
 
 ```dx
-rule es-no-multiple-empty-lines {
+rule shared-no-multiple-empty-lines {
   set max 1
   set maxEOF 0
   set maxBOF 0

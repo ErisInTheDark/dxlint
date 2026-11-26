@@ -1,6 +1,6 @@
-# es-max-len
+# shared-max-len
 
-Reports lines longer than the configured limit. Separate comment limits and exemptions let you avoid reporting text that cannot usefully be wrapped.
+Reports lines longer than the configured limit, in every language. Separate comment limits and exemptions let you avoid reporting text that cannot usefully be wrapped; the string, template and regex exemptions apply where the language has them (JavaScript and TypeScript).
 
 | | |
 | --- | --- |
@@ -14,7 +14,7 @@ Reports lines longer than the configured limit. Separate comment limits and exem
 
 ```dx
 import .ts
-rule es-max-len
+rule shared-max-len
 ```
 
 ## Examples
@@ -57,7 +57,7 @@ The first two numbers set `code` and `tabWidth`. An object accepts these fields:
 | `ignoreRegExpLiterals` | `boolean` | `false` | Skip lines containing regular expressions. |
 
 ```dx
-rule es-max-len {
+rule shared-max-len {
   set options [100, { ignoreUrls: true }]
 }
 ```

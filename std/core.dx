@@ -25,7 +25,6 @@ match number /\b\d[\d_]*(?:\.\d+)?/
 @macro newline (if contains(source, "\r\n") then "\r\n" else "\n")
 
 # Language-neutral hygiene rules, defined (off) for every language.
-import .whitespace
 import .core/lines
 import .core/lists
 import .core/frozen

@@ -1,5 +1,5 @@
 import .ts
-rule es-no-multiple-empty-lines {
+rule shared-no-multiple-empty-lines {
   set max 0
   set maxBOF 0
   set maxEOF 0

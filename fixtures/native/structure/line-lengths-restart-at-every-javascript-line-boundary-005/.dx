@@ -1,2 +1,2 @@
 import .ts
-rule es-max-len { set options [12] }
+rule shared-max-len { set options [12] }

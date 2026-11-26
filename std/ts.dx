@@ -49,6 +49,14 @@ define {
     value overlapping(ts_template)
     any (template) any(template.quasi.node, quasi => offset >= quasi.offset && end_offset <= quasi.end_offset)
   }
+  override in core_line let core_line_comments = { value overlapping(ts_comment); map (comment) comment.structure_comment_span }
+  override in core_line let core_line_string = { value overlapping(ts_string); count } > 0
+  override in core_line let core_line_regex = { value overlapping(ts_regex); count } > 0
+  override in core_line let core_line_template = {
+    value overlapping(structure_template)
+    any (template) any(template.quasi.node, quasi => quasi.offset <= core_line_end && quasi.end_offset >= offset)
+  }
+  override in core_blank_run let core_blank_raw = containing(ts_template.quasi) != null || containing(ts_template_type.quasi) != null
 }
 import .ts/comments
 import .ts/tokens

@@ -96,7 +96,7 @@ body line (`warn "..."`). The message can use everything an expression can
 values filled in and other holes left as written.
 
 **Names.** A rule name may be `family:variant` (`es-semi:never`,
-`es-no-multiple-empty-lines:eof`): several rules that make up one. `rule
+`shared-eol-last:never`): several rules that make up one. `rule
 es-semi` turns on and configures `es-semi` and every `es-semi:*` variant, `rule
 es-semi:* off` reaches every variant, and suppressing `es-semi` suppresses the
 whole family. A second definition with a name already in use is an error;
@@ -848,8 +848,10 @@ drop ignore "static/**"
 Every language also brings the shared building blocks: `parentheses`,
 `brackets`, `braces` (nesting), `whitespace`, `space`, `identifier`, `number`,
 the `newline` macro (the file's own line break), and the language-neutral
-rules `shared-trailing-whitespace`, `shared-max-line-length`, `shared-tab-indent`, `shared-blank-lines`
-and `shared-final-newline`.
+text rules `shared-no-trailing-spaces`, `shared-eol-last`, `shared-max-len`, `shared-no-tabs`,
+`shared-no-multiple-empty-lines` and `shared-linebreak-style` (`std/core/lines.dx`). A language
+tunes them through adapter `let`s (`override in core_line let core_line_comments = ...`): which
+spans are comments, strings, template text or regexes on a line.
 
 | language | contents |
 |---|---|
@@ -1028,7 +1030,7 @@ lang rust "*.rs" {
     match braces                                 # braces nest
     match rs_string /"/ until /"/ {
       match rs_escape /\\./
-      rule es-no-tabs warn "tab in a string" { when contains(text, "\t") }
+      rule rs-string-tabs warn "tab in a string" { when contains(text, "\t") }
     }
   }
 }
