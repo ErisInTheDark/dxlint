@@ -1450,7 +1450,7 @@ navigation, debugging) by them:
 | copy | `{node}` in a `rewrite` template, or `copy(node)` | to that node: errors in it point there, and tools take you to it for the node |
 | mirror | `mirror(node)` | errors point at the node; tools don't take you here, so a second copy doesn't compete with the first |
 | renamed | `renamed(node, "$_{node}")` | the whole text stands for the node under another name, so errors about `$_x` can name `x` |
-| made up | everything else (`"private $_"`, `{str(node)}`, joined or replaced text) | nowhere |
+| made up | everything else (`"private $_"`, `{str(node)}`, joined or replaced text) | nowhere; TypeScript reports an error in it on the source of the piece before it, with its own message |
 
 `copy`, `mirror` and `renamed` work in any expression, so a transform can
 build its output in `fn`s and still keep where each piece came from:

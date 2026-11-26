@@ -537,7 +537,9 @@ mod tests {
 
     /// std's TypeScript adapter: segments split so original spans are
     /// equal or disjoint (TypeScript's rule), verbatim text matching, the
-    /// mirror taking part in no feature.
+    /// mirror taking part in no feature, and every byte of the output
+    /// mapped: made-up text as featureless atoms over the source before it,
+    /// so TypeScript always has a place for an error in it.
     #[test]
     fn the_typescript_adapter_translates_pieces_into_valid_span_maps() {
         let dir = dir("typescript", CONFIG, TEXT);
@@ -555,16 +557,23 @@ mod tests {
         assert_eq!(result["diagnostics"], json!([]), "{result}");
         let segments: Vec<Vec<u64>> = serde_json::from_value(result["mappings"].clone()).unwrap();
         let mut originals: Vec<(u64, u64)> = Vec::new();
+        let mut covered = 0;
         for segment in &segments {
             let (virtual_start, length, original_start, original_length) = (segment[0] as usize, segment[1] as usize, segment[2] as usize, segment[3] as usize);
-            assert_eq!(segment[4], 0, "{segment:?}");
-            assert_eq!(&output[virtual_start..virtual_start + length], &TEXT[original_start..original_start + original_length]);
+            assert_eq!(virtual_start, covered, "every output byte is mapped, in order: {segments:?}");
+            covered = virtual_start + length;
+            match segment[4] {
+                0 => assert_eq!(&output[virtual_start..covered], &TEXT[original_start..original_start + original_length]),
+                1 => assert_eq!(segment.get(5), Some(&0), "made-up text maps as a featureless atom: {segment:?}"),
+                kind => panic!("kind {kind}: {segment:?}"),
+            }
             originals.push((segment[2], segment[2] + segment[3]));
         }
+        assert_eq!(covered, output.len());
         originals.sort_unstable();
         originals.dedup();
         assert!(originals.windows(2).all(|pair| pair[0].1 <= pair[1].0), "{originals:?}");
-        let mirrors: Vec<&Vec<u64>> = segments.iter().filter(|segment| segment.len() == 6).collect();
+        let mirrors: Vec<&Vec<u64>> = segments.iter().filter(|segment| segment[4] == 0 && segment.len() == 6).collect();
         assert_eq!(mirrors.len(), 1);
         assert_eq!(mirrors[0][5], 0);
         std::fs::remove_dir_all(dir).ok();

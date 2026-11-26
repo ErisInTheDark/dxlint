@@ -5,6 +5,7 @@ use crate::grammar::UserFn;
 use std::cell::Cell;
 
 const NEEDS_NODE: &str = "needs a node to evaluate";
+const OUT_OF_STEPS: &str = "stopped: too many steps without finishing (an endless loop, or work that grows too fast with its input)";
 const MAX_FN_VISITS: usize = 4096;
 
 pub(super) struct StaticEval<'a> {
@@ -41,7 +42,7 @@ impl Frame<'_, '_> {
         // shared bodies. All nested frames spend the same attempt's budget.
         if !self.calls.is_empty() {
             let remaining = self.owner.remaining.get();
-            if remaining == 0 { return Err(NEEDS_NODE.into()); }
+            if remaining == 0 { return Err(OUT_OF_STEPS.into()); }
             self.owner.remaining.set(remaining - 1);
         }
         let eval = |e: &CExpr| self.eval(e);

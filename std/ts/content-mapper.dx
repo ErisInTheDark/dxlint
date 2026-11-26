@@ -5,6 +5,9 @@
 # (mirrors take part in no language feature, so tools land on the copy),
 # renamed text is an alias; segments split where another piece's span
 # starts or ends, as TypeScript wants original spans equal or disjoint.
+# Made-up text maps too, as an atom with no language features over the
+# source just before it: TypeScript then reports an error in it there, with
+# its own message, instead of on the file as "no corresponding location".
 
 protocol typescript {
   method initialize (params) = { protocolVersion: 1, positionEncoding: "utf-8", diagnosticSource: "dxlint" }
@@ -20,28 +23,55 @@ fn ts_mapper_cuts(pieces) = { value pieces; flat_map (p) [p.source.offset, p.sou
 # A same-text piece as segments split at every cut inside its span:
 # `[virtual start, length, original start, length]`.
 fn ts_mapper_segments(p, cuts) = {
-  value inside: { value cuts; filter (c) c > p.source.offset && c < p.source.end_offset }
+  value inside: between(cuts, p.source.offset, p.source.end_offset)
   value starts: [p.source.offset] inside
   value { value starts; zip (inside [p.source.end_offset]) (start, end) [p.output.offset + start - p.source.offset, end - start, start, end - start] }
 }
 
-# Renamed text maps as a whole; across a cut it maps nowhere.
-fn ts_mapper_alias(p, cuts) = if any(cuts, c => c > p.source.offset && c < p.source.end_offset) then []
+# The first and the last stretch between two cuts in a piece's source. A
+# whole stretch is equal to or apart from every segment, as TypeScript needs.
+fn ts_mapper_head(p, cuts) = { start: p.source.offset, end: first(between(cuts, p.source.offset, p.source.end_offset)) ?? p.source.end_offset }
+fn ts_mapper_tail(p, cuts) = { start: last(between(cuts, p.source.offset, p.source.end_offset)) ?? p.source.offset, end: p.source.end_offset }
+
+# Kind 1 maps output to a source stretch as a whole; a sixth element 0 turns
+# every language feature off (TypeScript still reports errors in it).
+fn ts_mapper_atom(start, end, at) = [start, end - start, at.start, at.end - at.start, 1, 0]
+
+# Renamed text maps as a whole; across a cut, only as an atom on its last stretch.
+fn ts_mapper_alias(p, cuts) = if count(between(cuts, p.source.offset, p.source.end_offset)) > 0 then [ts_mapper_atom(p.output.offset, p.output.end_offset, ts_mapper_tail(p, cuts))]
   else [[p.output.offset, p.output.end_offset - p.output.offset, p.source.offset, p.source.end_offset - p.source.offset, 2]]
 
-# Kind 0 is verbatim; a sixth element 0 turns every language feature off.
+# Kind 0 is verbatim.
 fn ts_mapper_tuple(p, segment) = if p.kind == "mirror" then segment [0, 0] else segment [0]
 
-fn ts_mapper_mappings(pieces) = {
+fn ts_mapper_piece(p, cuts) = if p.kind == "renamed" then ts_mapper_alias(p, cuts) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s))
+
+# Made-up text before piece `p` (after `before`, or from the start): an atom
+# on the source of the piece before it, or of `p` when it is the first.
+fn ts_mapper_gap(before, p, cuts) = when {
+  before == null && p.output.offset > 0 then [ts_mapper_atom(0, p.output.offset, ts_mapper_head(p, cuts))]
+  before != null && p.output.offset > before.output.end_offset then [ts_mapper_atom(before.output.end_offset, p.output.offset, ts_mapper_tail(before, cuts))]
+  else then []
+}
+
+# Made-up text after the last piece (or all of it, with no piece).
+fn ts_mapper_end(last_piece, cuts, length) = when {
+  last_piece == null && length > 0 then [ts_mapper_atom(0, length, { start: 0, end: 0 })]
+  last_piece != null && length > last_piece.output.end_offset then [ts_mapper_atom(last_piece.output.end_offset, length, ts_mapper_tail(last_piece, cuts))]
+  else then []
+}
+
+# Pieces come in output order; so do the segments.
+fn ts_mapper_mappings(pieces, length) = {
   value cuts: ts_mapper_cuts(pieces)
-  value pieces
-  flat_map (p) if p.kind == "renamed" then ts_mapper_alias(p, cuts) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s))
+  value pairs: zip([null] pieces, pieces)
+  value { value pairs; flat_map (pair) ts_mapper_gap(first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts) } ts_mapper_end(last(pieces), cuts, length)
 }
 
 fn ts_content_mapping(mapped) = {
   text: mapped.text,
   extension: ".ts",
-  mappings: ts_mapper_mappings(mapped.pieces),
+  mappings: ts_mapper_mappings(mapped.pieces, byte_len(mapped.text)),
   diagnostics: map(mapped.problems, p => { messageText: p.message, start: p.offset, length: p.end_offset - p.offset }),
 }
 

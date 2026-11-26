@@ -750,6 +750,19 @@ pub static FUNCTIONS: &[Function] = &[
         },
     },
     Function {
+        name: "between",
+        signature: "between(sorted_list, low, high)",
+        doc: "the items of an ascending list strictly between `low` and `high`, found by binary search",
+        min: 3,
+        max: 3,
+        call: |a| {
+            let items = a[0].item_slice();
+            let from = items.partition_point(|item| item.compare(&a[1]) != std::cmp::Ordering::Greater);
+            let to = items.partition_point(|item| item.compare(&a[2]) == std::cmp::Ordering::Less).max(from);
+            Ok(Value::list(items[from..to].to_vec()))
+        },
+    },
+    Function {
         name: "unique",
         signature: "unique(list)",
         doc: "list without repeated items (first one wins)",
@@ -1098,6 +1111,15 @@ mod tests {
         assert_eq!(call("join", &[sorted, ",".into()]), Value::from("a,b"));
         assert_eq!(call("count", &[Value::Null]), Value::from(0usize));
         assert_eq!(call("max", &[Value::list(vec![1.0.into(), 5.0.into()])]), Value::from(5.0));
+    }
+
+    #[test]
+    fn between_keeps_items_strictly_inside_the_bounds() {
+        let sorted = Value::list(vec![1.0.into(), 3.0.into(), 3.0.into(), 5.0.into(), 8.0.into()]);
+        let nums = |v: Value<'static>| v.item_slice().iter().map(|n| n.num().unwrap()).collect::<Vec<_>>();
+        assert_eq!(nums(call("between", &[sorted.clone(), 1.0.into(), 8.0.into()])), [3.0, 3.0, 5.0]);
+        assert_eq!(nums(call("between", &[sorted.clone(), 3.0.into(), 5.0.into()])), Vec::<f64>::new());
+        assert_eq!(nums(call("between", &[sorted, 6.0.into(), 2.0.into()])), Vec::<f64>::new());
     }
 
     #[test]
