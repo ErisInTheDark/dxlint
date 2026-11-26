@@ -193,6 +193,22 @@ fn importers_stay_valid_while_edits_stay_inside_annotated_bodies() {
     for path in [config, a, signature, inferred] { drop_buffer(path) }
 }
 
+/// A program's files bring in what their leading references name, rooted
+/// paths included; one rooted reference leaves the relative ones working.
+#[test]
+fn rooted_reference_paths_bring_in_their_globals() {
+    use super::reads::{drop_buffer, set_buffer};
+    let l = native_linter("in ts_call rule typed info \"{if node always number then 'number' else 'other'}\"");
+    let (config, user, rooted, near) = (Path::new("/refs/tsconfig.json"), Path::new("/refs/user.ts"), Path::new("/elsewhere/rooted.d.ts"), Path::new("/refs/near.d.ts"));
+    set_buffer(config, r#"{ "compilerOptions": { "lib": [] }, "files": ["user.ts"] }"#);
+    set_buffer(rooted, "declare function rooted(): number;\n");
+    set_buffer(near, "declare function near(): number;\n");
+    let text = "/// <reference path=\"/elsewhere/rooted.d.ts\" />\n/// <reference path=\"./near.d.ts\" />\nrooted();\nnear();\nexport {};\n";
+    set_buffer(user, text);
+    assert_eq!(l.lint(user, text).iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["number", "number"]);
+    for path in [config, user, rooted, near] { drop_buffer(path) }
+}
+
 #[test]
 fn new_files_break_only_lookups_they_could_answer() {
     use super::reads::{drop_buffer, set_buffer};

@@ -95,8 +95,11 @@ import .ts/comments
       # Reference directives count only in the file's leading comments, never
       # inside a block comment (matched whole, so it holds no directive).
       leading "\\A(?:[\\s\\uFEFF]+|//[^\\n]*|/\\*[\\s\\S]*?\\*/)*"
+      # A reference path is relative to its file unless it has a root
+      # (`/x`, `C:/x`, either slash).
       leading_pulls {
-        "./{found}" ["/\\*[\\s\\S]*?\\*/|///\\s*<reference\\s+path\\s*=\\s*[\"']([^\"']+)[\"']"]
+        "{found}" ["/\\*[\\s\\S]*?\\*/|///\\s*<reference\\s+path\\s*=\\s*[\"']((?:[A-Za-z]:)?[/\\\\][^\"']*)[\"']"]
+        "./{found}" ["/\\*[\\s\\S]*?\\*/|///\\s*<reference\\s+path\\s*=\\s*[\"']([^\"'/\\\\A-Za-z][^\"']*|[A-Za-z](?:[^:\"'][^\"']*)?)[\"']"]
         "types:{found}" ["/\\*[\\s\\S]*?\\*/|///\\s*<reference\\s+types\\s*=\\s*[\"']([^\"']+)[\"']"]
         "lib:{found}" ["/\\*[\\s\\S]*?\\*/|///\\s*<reference\\s+lib\\s*=\\s*[\"']([^\"']+)[\"']"]
       }

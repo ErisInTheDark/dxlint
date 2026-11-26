@@ -397,6 +397,16 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
             None => (name, std::iter::once("").chain(known.iter().map(|value| &**value)).collect()),
         };
         extensions.dedup();
+        // Templates join as text: a name with a root joins as a path first
+        // (an absolute one replaces `dir`, a rooted one keeps its drive).
+        let joined = Path::new(base).has_root().then(|| dir.join(base));
+        let (dir, base) = match &joined {
+            Some(path) => match (path.parent(), path.file_name().and_then(|name| name.to_str())) {
+                (Some(parent), Some(name)) => (parent, name),
+                _ => return Ok(None),
+            },
+            None => (dir, base),
+        };
         for template in &self.settings.candidates {
             for extension in &extensions {
                 spend(question)?;
@@ -580,7 +590,7 @@ pub enum Origin {
 }
 
 fn is_relative(specifier: &str) -> bool {
-    Path::new(specifier).is_absolute() || specifier.starts_with("./") || specifier.starts_with("../")
+    Path::new(specifier).has_root() || specifier.starts_with("./") || specifier.starts_with("../")
 }
 
 impl Settings {
@@ -891,6 +901,21 @@ mod tests {
         assert_eq!(resolve(&settings), Known::Yes(None));
         settings.config.extensions = "contentMappers[].extensions[]".into();
         assert_eq!(resolve(&settings), Known::Yes(Some(mapped)));
+    }
+
+    /// A specifier with a root names its own file wherever the importer is,
+    /// with the usual extensions and substitutions.
+    #[test]
+    fn rooted_specifiers_resolve_to_their_own_file() {
+        let mut files = Files::default();
+        let importer = files.add("/app/src/main.ts", "");
+        let globals = files.add("/lib/globals.ts", "");
+        files.add("/app/src/lib/globals.ts", "");
+        let settings = settings();
+        let resolve = |specifier| Resolver { host: &files, settings: &settings }.resolve(importer.file, specifier, &[], &QueryContext::default());
+        assert_eq!(resolve("/lib/globals.ts"), Known::Yes(Some(globals)));
+        assert_eq!(resolve("/lib/globals"), Known::Yes(Some(globals)));
+        assert_eq!(resolve("/lib/globals.js"), Known::Yes(Some(globals)));
     }
 
     #[test]
