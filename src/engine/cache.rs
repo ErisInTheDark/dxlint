@@ -41,7 +41,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCG";
+const MAGIC: &[u8; 4] = b"ZLCH";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -134,6 +134,105 @@ pub struct Cache {
     rules_rerun: AtomicUsize,
     /// Whose finished runs the file keeps, whatever else invalidates it.
     commands: Arc<super::commands::Commands>,
+    /// The config items the key counts, saved so a later run can say which
+    /// changed ([`Cold`]).
+    items: ConfigItems,
+    /// Why nothing saved could be used, when a cache was there.
+    cold: Option<Cold>,
+}
+
+/// Why a run found no saved results it could use.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Cold {
+    /// No `.dxcache` yet.
+    Missing,
+    /// Written in another format, or unreadable.
+    Format,
+    /// Written by another dxlint executable.
+    Dxlint,
+    /// Items every result depends on changed: the edited or added ones as
+    /// they read now, and the removed ones as they read then. Both empty:
+    /// only their order changed.
+    Config { changed: Vec<String>, removed: Vec<String> },
+}
+
+impl std::fmt::Display for Cold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let first = |list: &[String], what: &str| match list {
+            [] => String::new(),
+            [one] => format!("{what} {one}"),
+            [one, rest @ ..] => format!("{what} {one} (+{} more)", rest.len()),
+        };
+        match self {
+            Cold::Missing => write!(f, "no cache yet"),
+            Cold::Format => write!(f, "cache in another format"),
+            Cold::Dxlint => write!(f, "dxlint changed"),
+            Cold::Config { changed, removed } if changed.is_empty() && removed.is_empty() => write!(f, "shared config items moved"),
+            Cold::Config { changed, removed } => {
+                let parts: Vec<String> = [first(changed, "changed"), first(removed, "removed")].into_iter().filter(|part| !part.is_empty()).collect();
+                write!(f, "shared config {}", parts.join(", "))
+            }
+        }
+    }
+}
+
+/// The config items a cache's key counts, labelled when written.
+#[derive(Clone)]
+struct ConfigItems {
+    items: Arc<[crate::config::ast::SharedItem]>,
+    sources: Arc<crate::config::source::SourceMap>,
+}
+
+impl ConfigItems {
+    fn of(linter: &Linter) -> ConfigItems {
+        ConfigItems { items: linter.shared_items.clone(), sources: linter.sources.clone() }
+    }
+
+    /// Each item as ``path:line `its first line` ``, with its hash. Paths
+    /// below `root` are relative to it.
+    fn labelled(&self, root: &Path) -> Vec<(String, u64)> {
+        const HEAD: usize = 60;
+        self.items.iter().map(|item| {
+            let file = self.sources.get(item.at.file);
+            let path = file.path.as_deref().map_or_else(|| file.name.clone(), |path| {
+                path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/")
+            });
+            let start = (item.at.start as usize).min(file.text.len());
+            let line = file.lines().line_of(start);
+            let rest = &file.text[start..file.lines().line_end(&file.text, line).max(start)];
+            let head: String = rest.trim_end().chars().take(HEAD).collect();
+            (format!("{path}:{} `{head}`", line + 1), item.hash)
+        }).collect()
+    }
+}
+
+/// Which items differ between the `then` and `now` lists, matched by hash
+/// (a moved item counts as unchanged). An edited item is only `changed`: a
+/// removed item pairs with a changed one in its file.
+fn config_changes(then: &[(String, u64)], now: &[(String, u64)]) -> Cold {
+    fn counts(list: &[(String, u64)]) -> HashMap<u64, usize> {
+        let mut counts = HashMap::new();
+        for (_, hash) in list { *counts.entry(*hash).or_default() += 1 }
+        counts
+    }
+    fn missing(list: &[(String, u64)], mut other: HashMap<u64, usize>) -> Vec<String> {
+        list.iter().filter_map(|(label, hash)| match other.get_mut(hash) {
+            Some(left) if *left > 0 => { *left -= 1; None }
+            _ => Some(label.clone()),
+        }).collect()
+    }
+    fn file(label: &str) -> &str {
+        let at = label.split_once(" `").map_or(label, |(at, _)| at);
+        at.rsplit_once(':').map_or(at, |(path, _)| path)
+    }
+    let changed = missing(now, counts(then));
+    let mut unpaired: HashMap<&str, usize> = HashMap::new();
+    for label in &changed { *unpaired.entry(file(label)).or_default() += 1 }
+    let removed = missing(then, counts(now)).into_iter().filter(|old| match unpaired.get_mut(file(old)) {
+        Some(left) if *left > 0 => { *left -= 1; false }
+        _ => true,
+    }).collect();
+    Cold::Config { changed, removed }
 }
 
 impl Cache {
@@ -145,7 +244,20 @@ impl Cache {
         let bytes = std::fs::read(&path).ok();
         let opened = bytes.as_deref().map(hash_bytes);
         if let Some(runs) = bytes.as_deref().and_then(decode_runs) { linter.commands.restore(runs) }
-        let saved = bytes.and_then(|bytes| decode(&bytes, key, &linter.root)).unwrap_or_default();
+        let items = ConfigItems::of(linter);
+        let saved = bytes.as_deref().and_then(|bytes| decode(bytes, key, &linter.root));
+        let cold = match (&bytes, &saved) {
+            (_, Some(_)) => None,
+            (None, None) => Some(Cold::Missing),
+            (Some(bytes), None) => Some(why_cold(bytes, key, &items, &linter.root)),
+        };
+        if let Some(Cold::Config { changed, removed }) = &cold {
+            if std::env::var_os("DXLINT_RELINT_WHY").is_some() {
+                for label in changed { eprintln!("relint all: changed {label}") }
+                for label in removed { eprintln!("relint all: removed {label}") }
+            }
+        }
+        let saved = saved.unwrap_or_default();
         let mut rules_now: RuleStates = linter.rules.iter().map(|rule| rule.name.clone()).zip(linter.rule_states.iter().copied()).collect();
         rules_now.sort_unstable();
         rules_now.dedup();
@@ -173,7 +285,14 @@ impl Cache {
             hits: AtomicUsize::new(0),
             partly: AtomicUsize::new(0),
             rules_rerun: AtomicUsize::new(0),
+            items,
+            cold,
         }
+    }
+
+    /// Why no saved result could be used, if none could.
+    pub fn cold(&self) -> Option<&Cold> {
+        self.cold.as_ref()
     }
 
     /// For a whole run that never asks what a result read ([`Self::reads_of`]):
@@ -503,7 +622,8 @@ impl Cache {
         // The newest mappings any writer saved.
         let mapped = std::fs::read(&self.path).ok().and_then(|bytes| sections(&bytes).map(|s| s.mapped.to_vec())).unwrap_or_default();
         let mut header = Vec::new();
-        w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), &mapped);
+        let config = encode_config(&self.items.labelled(&self.root));
+        w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), &mapped, &config);
         write_aside(&self.path, &header, &w.out)
     }
 }
@@ -518,11 +638,12 @@ fn write_aside(path: &Path, head: &[u8], body: &[u8]) -> io::Result<()> {
     })
 }
 
-/// A cache file's parts: command runs and mappings, which outlive its key,
-/// then lint's key and results.
+/// A cache file's parts: command runs, mappings and what the key counts
+/// ([`encode_config`]), which outlive its key, then lint's key and results.
 struct Sections<'a> {
     runs: &'a [u8],
     mapped: &'a [u8],
+    config: &'a [u8],
     rest: &'a [u8],
 }
 
@@ -533,7 +654,9 @@ fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
     let runs = r.take(len)?;
     let len = usize::try_from(r.u64()?).ok()?;
     let mapped = r.take(len)?;
-    Some(Sections { runs, mapped, rest: &bytes[r.at..] })
+    let len = usize::try_from(r.u64()?).ok()?;
+    let config = r.take(len)?;
+    Some(Sections { runs, mapped, config, rest: &bytes[r.at..] })
 }
 
 /// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped,
@@ -614,13 +737,13 @@ impl MappedCache {
         entries.extend(self.fresh);
         entries.retain(|rel, _| super::reads::is_file_unrecorded(&self.root.join(rel)));
         let mapped = encode_mapped(self.key, &entries);
-        let (runs, rest) = match &parts {
-            Some(parts) => (parts.runs.to_vec(), parts.rest),
+        let (runs, config, rest) = match &parts {
+            Some(parts) => (parts.runs.to_vec(), parts.config, parts.rest),
             // No lint results: a key no run has.
-            None => (encode_runs(&[]), &[0u8; 8][..]),
+            None => (encode_runs(&[]), &[][..], &[0u8; 8][..]),
         };
         let mut head = Vec::new();
-        Writer::sections(&mut head, &runs, &mapped);
+        Writer::sections(&mut head, &runs, &mapped, config);
         write_aside(&self.path, &head, rest)
     }
 }
@@ -685,12 +808,50 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>>
 
 /// The rule state the cache belongs to.
 fn key(fingerprint: u64) -> u64 {
+    hash_bytes(&[MAGIC.as_slice(), &fingerprint.to_le_bytes(), &exe_hash().to_le_bytes()].concat())
+}
+
+/// This dxlint executable's hash.
+fn exe_hash() -> u64 {
     static EXE: OnceLock<u64> = OnceLock::new();
     // A dxlint that cannot read itself never reuses anything.
-    let exe = *EXE.get_or_init(|| {
+    *EXE.get_or_init(|| {
         std::env::current_exe().and_then(std::fs::read).map_or_else(|_| std::process::id().into(), |bytes| hash_bytes(&bytes))
-    });
-    hash_bytes(&[MAGIC.as_slice(), &fingerprint.to_le_bytes(), &exe.to_le_bytes()].concat())
+    })
+}
+
+/// Why a cache file holds nothing for `key`.
+fn why_cold(bytes: &[u8], key: u64, items: &ConfigItems, root: &Path) -> Cold {
+    let Some(parts) = sections(bytes) else { return Cold::Format };
+    if parts.config.is_empty() { return Cold::Missing }
+    let saved_key = parts.rest.get(..8).and_then(|head| head.try_into().ok()).map(u64::from_le_bytes);
+    let Some((exe, then)) = decode_config(parts.config).filter(|_| saved_key != Some(key)) else { return Cold::Format };
+    if exe != exe_hash() { return Cold::Dxlint }
+    config_changes(&then, &items.labelled(root))
+}
+
+/// The section naming what the key counts: the executable's hash and each
+/// config item's label and hash.
+fn encode_config(items: &[(String, u64)]) -> Vec<u8> {
+    let mut out = exe_hash().to_le_bytes().to_vec();
+    write_var(&mut out, items.len() as u64);
+    for (label, hash) in items {
+        write_var(&mut out, label.len() as u64);
+        out.extend_from_slice(label.as_bytes());
+        out.extend_from_slice(&hash.to_le_bytes());
+    }
+    out
+}
+
+fn decode_config(bytes: &[u8]) -> Option<(u64, Vec<(String, u64)>)> {
+    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
+    let exe = r.u64()?;
+    let items = (0..r.var()?).map(|_| {
+        let len = usize::try_from(r.var()?).ok()?;
+        let label = String::from_utf8(r.take(len)?.to_vec()).ok()?;
+        Some((label, r.u64()?))
+    }).collect::<Option<Vec<_>>>()?;
+    Some((exe, items))
 }
 
 /// The tables being written: deps, groups and scans interned, groups and
@@ -890,8 +1051,8 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
 impl Writer {
     /// What goes in front of the body: the sections that outlive the key,
     /// then the key and strings.
-    fn header(&self, header: &mut Vec<u8>, key: u64, runs: &[u8], mapped: &[u8]) {
-        Writer::sections(header, runs, mapped);
+    fn header(&self, header: &mut Vec<u8>, key: u64, runs: &[u8], mapped: &[u8], config: &[u8]) {
+        Writer::sections(header, runs, mapped, config);
         header.extend_from_slice(&key.to_le_bytes());
         write_var(header, self.strings.len() as u64);
         for s in &self.strings {
@@ -900,9 +1061,9 @@ impl Writer {
         }
     }
 
-    fn sections(header: &mut Vec<u8>, runs: &[u8], mapped: &[u8]) {
+    fn sections(header: &mut Vec<u8>, runs: &[u8], mapped: &[u8], config: &[u8]) {
         header.extend_from_slice(MAGIC);
-        for section in [runs, mapped] {
+        for section in [runs, mapped, config] {
             header.extend_from_slice(&(section.len() as u64).to_le_bytes());
             header.extend_from_slice(section);
         }
@@ -1499,6 +1660,33 @@ mod tests {
 
     fn store(cache: &Cache, rel: &str) {
         cache.store(rel, rel, &[], Arc::default());
+    }
+
+    #[test]
+    fn a_cache_made_for_other_shared_items_names_them() {
+        let root = project("cold");
+        let config = |word: &str, rule: &str, extra: &str| format!("in .t match word /{word}/\n{extra}\nin word rule spot warn \"{rule}\"");
+        let open = |text: &str| {
+            let linter = crate::engine::tests::linter_at(&root, text);
+            let cache = Cache::open(&linter);
+            (linter, cache)
+        };
+        let (_, first) = open(&config("[a-z]+", "spot", "in .t match digits /[0-9]+/"));
+        assert_eq!(first.cold(), Some(&Cold::Missing));
+        store(&first, "a");
+        first.save(false).expect("save");
+        // A rule's own line keeps the rest: no cold start.
+        let (_, rule_edit) = open(&config("[a-z]+", "spotted", "in .t match digits /[0-9]+/"));
+        assert_eq!(rule_edit.cold(), None);
+        let (_, edited) = open(&config("[a-y]+", "spot", "in .t match digits /[0-9]+/"));
+        let Some(Cold::Config { changed, removed }) = edited.cold() else { panic!("{:?}", edited.cold()) };
+        assert!(matches!(&changed[..], [one] if one.starts_with("test.dx:") && one.contains("match")) && removed.is_empty(), "{changed:?} {removed:?}");
+        let (_, gone) = open(&config("[a-z]+", "spot", ""));
+        let Some(Cold::Config { changed, removed }) = gone.cold() else { panic!("{:?}", gone.cold()) };
+        assert!(changed.is_empty() && matches!(&removed[..], [one] if one.contains("match")), "{changed:?} {removed:?}");
+        // Moving an item changes the key, not what any item says.
+        let (_, moved) = open(&format!("in .t match digits /[0-9]+/\n{}", config("[a-z]+", "spot", "")));
+        assert_eq!(moved.cold(), Some(&Cold::Config { changed: vec![], removed: vec![] }));
     }
 
     #[test]

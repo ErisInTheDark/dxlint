@@ -1390,10 +1390,12 @@ or an ambient module reads every program file, but depends only on whether
 each file could declare it: an edit to a file that neither names the global
 nor declares an ambient module (`namespace N {}` does not) keeps those
 results. Results with problems are kept too, so a warm run only lints what
-changed. Any change to the rules
-(comments and blank lines aside) or to the dxlint binary starts afresh, except
-for `command` outputs: those stay while the command's line and its reported
-inputs are the same.
+changed. Editing a rule's lines, or a `fn` or `let` only rules use, reruns
+just the rules it touches. Any other config change (comments and blank lines
+aside) or a new dxlint binary starts afresh, and the run notes why: `dxlint
+changed`, or the first shared item that changed, as `file:line` and its first
+words (`DXLINT_RELINT_WHY=1` lists them all). `command` outputs stay while the
+command's line and its reported inputs are the same.
 
 `--no-cache` lints everything without reading or writing the cache, and
 `--profile` implies it. `--stats` shows how many files came from the cache.

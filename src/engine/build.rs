@@ -542,6 +542,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     let commands = commands(&config, root.clone());
     let rule_states = rules.iter().map(|rule| rule_state(&rule.name, &config)).collect();
     let mut compiled = Compiled {
+        shared_items: std::mem::take(&mut config.shared_items).into(),
         rule_states,
         scopes,
         unit_overlays,

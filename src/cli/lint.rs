@@ -775,6 +775,12 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     }
     let cached = cache.as_ref().map_or(0, Cache::hits);
     let (partly, rules_rerun) = cache.as_ref().map_or((0, 0), Cache::partly);
+    // A slow run should say when it started afresh, and why.
+    let cold = cache.as_ref().and_then(Cache::cold);
+    if let Some(cold) = cold.filter(|cold| **cold != cache::Cold::Missing) {
+        render::note(output, &format!("linted without cached results: {cold}"));
+    }
+    let cold = cold.map(ToString::to_string);
     if let Some(prefetch) = prefetch { prefetch.wait() }
     if let Some(cache) = cache {
         if let Err(e) = cache.save(whole && sources.is_none()) {
@@ -790,6 +796,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             secs * 1000.0,
             bytes as f64 / 1048576.0 / secs.max(1e-9)
         ));
+        if let Some(cold) = cold { output.err(format_args!("  cache unused: {cold}")) }
         output.err(format_args!(
             "  config {:.1} ms (reading {:.1}, building {:.1})",
             (*load_time + *build_time).as_secs_f64() * 1000.0,

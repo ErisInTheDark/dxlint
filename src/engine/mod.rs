@@ -294,6 +294,8 @@ pub struct Compiled {
     /// expanded). Not where the project lies: cached results keep paths
     /// relative to the root, so a cache moves with its checkout.
     pub fingerprint: u64,
+    /// The items the fingerprint counts, each with its share of it.
+    pub(crate) shared_items: std::sync::Arc<[crate::config::ast::SharedItem]>,
     /// Per rule of `rules`: a hash of the config items that touch it, which
     /// the fingerprint leaves out.
     pub(crate) rule_states: Vec<u64>,

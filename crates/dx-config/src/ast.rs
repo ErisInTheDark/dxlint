@@ -85,6 +85,9 @@ pub struct Config {
     /// Top-level `fn`s and direct `in x let`s no other item needs: editing
     /// one affects only the rules reaching it.
     pub helpers: Vec<RuleHelper>,
+    /// Every other item, each with its share of the fingerprint, so a cache
+    /// made for another fingerprint can tell which items changed.
+    pub shared_items: Vec<SharedItem>,
     /// Global `ignore "glob"` items: files never linted.
     pub ignores: Vec<(String, Span)>,
     /// `command name "program args"`: programs rules may run
@@ -761,6 +764,16 @@ pub struct RuleHelper {
     pub hash: u64,
     /// Shared: every configuration replaying a library import copies it.
     pub words: std::sync::Arc<dx_core::fx_hash::FxHashSet<u64>>,
+    /// Its first token, should something outside rules reach it.
+    pub at: Span,
+}
+
+/// A top-level item the config's fingerprint counts, with its share of it.
+#[derive(Clone, Debug)]
+pub struct SharedItem {
+    /// Its first token.
+    pub at: Span,
+    pub hash: u64,
 }
 
 /// `rule name [severity [message]] [{ set option value; clauses }]`

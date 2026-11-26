@@ -426,12 +426,14 @@ impl<'a> Parser<'a> {
     /// One item. One that only defines or configures rules keeps its token
     /// hash apart ([`Config::rule_items`]).
     fn item(&mut self, ctx: Option<&Context>) {
-        if ctx.is_some() || self.scope.is_some() { return self.any_item(ctx) }
+        if ctx.is_some() { return self.any_item(ctx) }
+        if self.scope.is_some() { return self.shared_item(ctx) }
         if let Some(name) = self.at_helper() {
+            let at = self.item_start();
             let outer = self.ts.apart();
             self.any_item(ctx);
             let (hash, words) = self.ts.rejoin(outer, false);
-            self.config.helpers.push(RuleHelper { name: super::stream::word_hash(&name), hash, words: words.into() });
+            self.config.helpers.push(RuleHelper { name: super::stream::word_hash(&name), hash, words: words.into(), at });
             return;
         }
         // A macro counts where it expands, in the tokens it gives each use.
@@ -441,7 +443,8 @@ impl<'a> Parser<'a> {
             self.ts.rejoin(outer, false);
             return;
         }
-        if !self.at_rule_item() { return self.any_item(ctx) }
+        if !self.at_rule_item() { return self.shared_item(ctx) }
+        let at = self.item_start();
         let outer = self.ts.apart();
         let (rules, configs, extensions) = (self.config.rules.len(), self.config.configs.len(), self.config.extensions.len());
         self.any_item(ctx);
@@ -452,7 +455,27 @@ impl<'a> Parser<'a> {
             .chain(self.config.extensions.get(extensions..).unwrap_or_default().iter().map(|(name, _)| name.text.clone()))
             .collect();
         let (hash, words) = self.ts.rejoin(outer, names.is_empty());
-        if !names.is_empty() { self.config.rule_items.push(RuleItem { names, hash, words: words.into() }) }
+        if names.is_empty() {
+            self.config.shared_items.push(SharedItem { at, hash });
+        } else {
+            self.config.rule_items.push(RuleItem { names, hash, words: words.into() });
+        }
+    }
+
+    /// An item the fingerprint counts. One holding items (`define`, `files`,
+    /// an import) is told apart by those.
+    fn shared_item(&mut self, ctx: Option<&Context>) {
+        let at = self.item_start();
+        let held = self.config.shared_items.len();
+        self.ts.mark();
+        self.any_item(ctx);
+        let hash = self.ts.unmark();
+        if self.config.shared_items.len() == held { self.config.shared_items.push(SharedItem { at, hash }) }
+    }
+
+    /// The next item's first token.
+    fn item_start(&mut self) -> Span {
+        self.peek().map_or(Span { file: super::source::FileId(0), start: 0, end: 0 }, |token| token.span)
     }
 
     /// The name of the top-level `fn` or `in <selectors> let` coming next.
@@ -484,7 +507,10 @@ impl<'a> Parser<'a> {
             let mut hashes: Vec<u64> = shared.iter().map(|helper| helper.hash).collect();
             hashes.sort_unstable();
             for item in hashes { hash.write_u64(item) }
-            for helper in shared { reached.extend(helper.words.iter().copied()) }
+            for helper in shared {
+                reached.extend(helper.words.iter().copied());
+                self.config.shared_items.push(SharedItem { at: helper.at, hash: helper.hash });
+            }
         }
         self.config.helpers = helpers;
         hash.finish()
