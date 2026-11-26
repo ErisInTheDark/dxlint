@@ -6,19 +6,39 @@
 # renamed text is an alias; segments split where another piece's span
 # starts or ends, as TypeScript wants original spans equal or disjoint.
 # Made-up text maps too, as an atom with no language features over the
-# source just before it: TypeScript then reports an error in it there, with
-# its own message, instead of on the file as "no corresponding location".
+# source line just before it: TypeScript then reports an error in it there,
+# with its own message, instead of on the file as "no corresponding location".
 
 protocol typescript {
   method initialize (params) = { protocolVersion: 1, positionEncoding: "utf-8", diagnosticSource: "dxlint" }
   method openProject (params) = { configIdentity: config_identity(params.configFileName), watchedFiles: config_files(params.configFileName) }
   method closeProject (params) = null
-  method transform (params) = ts_content_mapping(map_file(params.fileName, params.content))
+  method transform (params) = ts_content_mapping(map_file(params.fileName, params.content), params.content)
 }
 
 define {
 
-fn ts_mapper_cuts(pieces) = { value pieces; flat_map (p) [p.source.offset, p.source.end_offset]; unique; sort }
+fn ts_mapper_cuts(pieces, lines) = { value { value pieces; flat_map (p) [p.source.offset, p.source.end_offset] } lines; unique; sort }
+
+# Line edges beside made-up text, cut so its atom spans one line: the start
+# of the last line with text in the piece before it, or the end of the first
+# line with text in the first piece when the output starts made up.
+fn ts_mapper_last_line(text, p) = {
+  value before: byte_len(re_replace(byte_slice(text, p.source.offset, p.source.end_offset), /[^\n]*\n?$/, ""))
+  value if before > 0 then [p.source.offset + before] else []
+}
+fn ts_mapper_first_line(text, p) = {
+  value body: byte_slice(text, p.source.offset, p.source.end_offset)
+  value rest: re_replace(body, /^\n+/, "")
+  value end: byte_len(body) - byte_len(rest) + byte_len(first(split(rest, "\n")))
+  value if end < byte_len(body) then [p.source.offset + end] else []
+}
+fn ts_mapper_lines(text, pieces, pairs, length) = {
+  value gaps: { value pairs; filter (pair) first(pair) != null && last(pair).output.offset > first(pair).output.end_offset; flat_map (pair) ts_mapper_last_line(text, first(pair)) }
+  value end: if count(pieces) > 0 && length > last(pieces).output.end_offset then ts_mapper_last_line(text, last(pieces)) else []
+  value start: if count(pieces) > 0 && first(pieces).output.offset > 0 then ts_mapper_first_line(text, first(pieces)) else []
+  value gaps end start
+}
 
 # A same-text piece as segments split at every cut inside its span:
 # `[virtual start, length, original start, length]`.
@@ -62,16 +82,16 @@ fn ts_mapper_end(last_piece, cuts, length) = when {
 }
 
 # Pieces come in output order; so do the segments.
-fn ts_mapper_mappings(pieces, length) = {
-  value cuts: ts_mapper_cuts(pieces)
+fn ts_mapper_mappings(text, pieces, length) = {
   value pairs: zip([null] pieces, pieces)
+  value cuts: ts_mapper_cuts(pieces, ts_mapper_lines(text, pieces, pairs, length))
   value { value pairs; flat_map (pair) ts_mapper_gap(first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts) } ts_mapper_end(last(pieces), cuts, length)
 }
 
-fn ts_content_mapping(mapped) = {
+fn ts_content_mapping(mapped, content) = {
   text: mapped.text,
   extension: ".ts",
-  mappings: ts_mapper_mappings(mapped.pieces, byte_len(mapped.text)),
+  mappings: ts_mapper_mappings(content, mapped.pieces, byte_len(mapped.text)),
   diagnostics: map(mapped.problems, p => { messageText: p.message, start: p.offset, length: p.end_offset - p.offset }),
 }
 

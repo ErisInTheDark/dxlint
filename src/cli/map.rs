@@ -579,6 +579,33 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Made-up text maps onto one source line next to it, never back across
+    /// earlier lines: text before the first piece onto its first line, text
+    /// after a piece onto that piece's last line.
+    #[test]
+    fn made_up_text_maps_onto_one_line() {
+        let config = concat!(
+            "import .ts\n",
+            "lang js \"*.ts\" \"*.wts\"\n",
+            "in ts_program transform head { rewrite at { start: 0, end: 0 } as \"/*h*/\" }\n",
+            "in ts_class_property transform mark { rewrite at { start: offset, end: offset } as \"/*m*/\" }\n",
+        );
+        let text = "class A {\n\n\ty = 1;\n}\n";
+        let dir = dir("one-line", config, text);
+        let args = MapArgs { paths: Vec::new(), protocol: Some(".ts/content-mapper".into()) };
+        let replies = serve(&args, &[
+            request(1, "initialize", json!({})),
+            request(2, "openProject", json!({ "configFileName": dir.join("tsconfig.json") })),
+            request(3, "transform", json!({ "fileName": dir.join("a.wts"), "content": text })),
+        ], &dir);
+        let result = &replies[2]["result"];
+        let segments: Vec<Vec<u64>> = serde_json::from_value(result["mappings"].clone()).unwrap();
+        let atoms: Vec<&str> = segments.iter().filter(|segment| segment[4] == 1)
+            .map(|segment| &text[segment[2] as usize..(segment[2] + segment[3]) as usize]).collect();
+        assert_eq!(atoms, ["class A {", "\t"], "{result}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// `--config` maps every file with that config, not their nearest one.
     #[test]
     fn an_explicit_config_maps_every_file() {
