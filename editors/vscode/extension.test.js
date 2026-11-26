@@ -23,7 +23,7 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
     },
     window: {
       visibleTextEditors: [],
-      onDidChangeActiveTextEditor: noop, onDidChangeVisibleTextEditors: noop, registerFileDecorationProvider: noop,
+      onDidChangeActiveTextEditor: noop, onDidChangeVisibleTextEditors: noop,
       tabGroups: { onDidChangeTabs: noop }, showErrorMessage: text => { errors.push(text); return Promise.resolve(); },
     },
     commands: { registerCommand: noop },

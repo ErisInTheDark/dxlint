@@ -294,7 +294,6 @@ impl Server {
                     "textDocument/formatting" => self.out.respond(id, self.format(params)),
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
                     "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
-                    "dxlint/decoration" => self.out.respond(id, self.decoration(params)),
                     "dxlint/servers" => self.out.respond(id, self.servers()),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
@@ -713,8 +712,8 @@ impl Server {
         if changed {
             self.dirty.extend(self.docs.keys().cloned());
             self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
-            // Its `decorate` items may differ: editors ask again.
-            self.out.notify("dxlint/decorationsChanged", Value::Null);
+            // What it colours and which servers it declares may differ: editors ask again.
+            self.out.notify("dxlint/configChanged", Value::Null);
         }
         rescan || reach_changed
     }
@@ -1070,16 +1069,6 @@ impl Server {
         Value::Array(servers)
     }
 
-    /// `dxlint/decoration`: how editors mark the file (`decorate` items), as
-    /// `{ badge, color?, tooltip? }`, or null.
-    fn decoration(&self, params: &Value) -> Value {
-        let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
-        let Some(linter) = self.projects.linter_for(&path) else { return Value::Null };
-        match linter.decoration(&path) {
-            Some(d) => json!({ "badge": d.badge, "color": d.color, "tooltip": d.tooltip }),
-            None => Value::Null,
-        }
-    }
 
     /// In `.dx` files: what the name is. In source files, when enabled:
     /// the layers and facts at the cursor.

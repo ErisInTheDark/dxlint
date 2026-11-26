@@ -241,14 +241,11 @@ async function start(settle = starting()) {
     await client.start();
     runningBuild = server.build && server.build.key;
     settle(client);
-    // A config reload may change what files wear, how they're coloured and
-    // which servers run.
-    client.onNotification("dxlint/decorationsChanged", () => {
-      decorationsChanged.fire(undefined);
+    // A config reload may change how files are coloured and which servers run.
+    client.onNotification("dxlint/configChanged", () => {
       recolour();
       hostServers(client);
     });
-    decorationsChanged.fire(undefined);
     // A new server may name other token types.
     legend = client.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes ?? [];
     recolour();
@@ -272,25 +269,6 @@ async function start(settle = starting()) {
       });
   }
 }
-
-// `.dx` `decorate` items: a badge (and theme colour) beside the names of the
-// files they match. VS Code asks for visible files only; a config reload or a
-// new server asks again for all.
-const decorationsChanged = new vscode.EventEmitter();
-const decorations = {
-  onDidChangeFileDecorations: decorationsChanged.event,
-  async provideFileDecoration(uri) {
-    if (uri.scheme !== "file" || !client || !client.isRunning()) {
-      return undefined;
-    }
-    try {
-      const found = await client.sendRequest("dxlint/decoration", { textDocument: { uri: client.code2ProtocolConverter.asUri(uri) } });
-      return found ? new vscode.FileDecoration(found.badge, found.tooltip ?? undefined, found.color ? new vscode.ThemeColor(found.color) : undefined) : undefined;
-    } catch {
-      return undefined;
-    }
-  },
-};
 
 // The token types the running server's highlights name.
 let legend = [];
@@ -490,8 +468,6 @@ async function activate(context) {
     }),
     vscode.workspace.onDidCloseTextDocument((document) => forget(document.uri.toString())),
     vscode.window.tabGroups.onDidChangeTabs(sendFocus),
-    decorationsChanged,
-    vscode.window.registerFileDecorationProvider(decorations),
     { dispose: uncolour },
   );
   await start();

@@ -87,8 +87,6 @@ pub struct Config {
     pub helpers: Vec<RuleHelper>,
     /// Global `ignore "glob"` items: files never linted.
     pub ignores: Vec<(String, Span)>,
-    /// `decorate "glob" badge "B"`: how editors mark files, in order.
-    pub decorations: Vec<Decoration>,
     /// `command name "program args"`: programs rules may run
     /// (`command_output`), declared only in the root config.
     pub commands: Vec<CommandDef>,
@@ -188,16 +186,6 @@ impl Mentions {
     pub fn get_or_init(&self, find: impl FnOnce() -> Vec<Box<str>>) -> &[Box<str>] {
         self.0.get_or_init(|| find().into_boxed_slice())
     }
-}
-
-/// `decorate "glob"... badge "B" [color "id"] [tooltip "text"]`: editors mark
-/// the matching files with the badge, tinted by the theme colour.
-#[derive(Clone, Debug)]
-pub struct Decoration {
-    pub globs: Vec<(String, Span)>,
-    pub badge: String,
-    pub color: Option<String>,
-    pub tooltip: Option<String>,
 }
 
 #[derive(Clone, Debug)]

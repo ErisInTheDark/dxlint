@@ -981,7 +981,7 @@ in rs_function.name rule fn-snake-case warn "function names are snake_case" fix 
 | `extend parser name { ... }` | change an imported parser, see [Extending a parser](#extending-a-parser) |
 | `in A transform name ... { rewrite ... }` | what files map to for other tools, see [Transforms](#transforms-syntax-of-your-own) |
 | `in A highlight name <token type>` | how editors colour `A`'s nodes, see [Highlighting](#highlighting) |
-| `decorate "glob" badge "B"` | a badge beside matching file names in editors, see [File badges](#file-badges) |
+| `server name { ... }` | a language server the VS Code extension runs, see [Editor servers](#editor-servers) |
 | `protocol name { method m (params) = expr }` | an adapter `dxlint map --protocol` serves, see [Adapters](#adapters-speaking-a-tools-own-protocol) |
 | `override <definition>`, `drop ...` | replace or remove what an import defined, see [Changing imported definitions](#changing-imported-definitions-override-drop) |
 | `ignore "glob" "!glob"` | never lint matching files (`!` takes some back; the last matching glob decides) |
@@ -1630,20 +1630,6 @@ TypeScript hosted by a `server` block instead (see
 [Editor servers](#editor-servers)), whose `files` name patterns rather than
 languages, associate it (`"*.wts": "typescript"`) for TypeScript's file icon,
 grammar and editing behaviour.
-
-### File badges
-
-`decorate` marks files in the editor's explorer and tabs: a badge of one or
-two characters beside the name, optionally tinted by a theme colour (its id,
-such as `charts.purple`), with a tooltip:
-
-```dx
-decorate "*.wts" badge "W" color "charts.purple" tooltip "Wayward TypeScript"
-decorate "*.quilt" badge "Q"
-```
-
-Globs work as `ignore`'s; where several items match a file, the last one
-wins, so a config can restyle what it imports.
 
 ## Editor and tooling
 

@@ -81,20 +81,6 @@ fn highlights_colour_only_when_asked_and_inner_ones_win() {
 }
 
 #[test]
-fn the_last_matching_decoration_marks_a_file() {
-    let l = linter(r#"
-        decorate "*.t" badge "T" color "charts.blue"
-        decorate "special/*.t" badge "S" tooltip "special"
-    "#);
-    let badge = |path: &str| l.decoration(Path::new(path)).map(|d| (d.badge.clone(), d.color.clone(), d.tooltip.clone()));
-    assert_eq!(badge("/root/a.t"), Some(("T".into(), Some("charts.blue".into()), None)));
-    assert_eq!(badge("/root/special/b.t"), Some(("S".into(), None, Some("special".into()))));
-    assert_eq!(badge("/root/c.txt"), None);
-    assert!(errors(r#"decorate "*.t" badge "TOO""#).iter().any(|e| e.contains("one or two characters")));
-    assert!(errors(r#"decorate "*.t" color "red""#).iter().any(|e| e.contains("needs a `badge")));
-}
-
-#[test]
 fn context_blocks_preserve_message_severity() {
     let l = linter(r#"
         in .t {

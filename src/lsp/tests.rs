@@ -439,20 +439,6 @@ fn servers_run_programs_named_by_path_from_their_config_folder() {
 }
 
 #[test]
-fn decorations_mark_matching_files() {
-    let dir = project("lsp-decorate");
-    std::fs::write(dir.join(".dx"), format!("{CONFIG}\ndecorate \"*.t\" badge \"T\" color \"charts.purple\"\n")).expect("config");
-    let mut c = Client::start(&dir);
-    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&dir.join("a.t")), "languageId": "t", "version": 1, "text": "BAD\n" } }));
-    c.diagnostics_for(&dir.join("a.t"));
-    let marked = c.request("dxlint/decoration", json!({ "textDocument": { "uri": uri(&dir.join("a.t")) } }));
-    assert_eq!(marked, json!({ "badge": "T", "color": "charts.purple", "tooltip": null }));
-    let plain = c.request("dxlint/decoration", json!({ "textDocument": { "uri": uri(&dir.join("a.txt")) } }));
-    assert!(plain.is_null());
-    c.shutdown();
-}
-
-#[test]
 fn rescans_leave_open_buffers_diagnostics_alone() {
     let dir = project("lsp-rescan-open");
     let config = dir.join(".dx");
