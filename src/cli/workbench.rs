@@ -63,8 +63,7 @@ fn read(dir: &Path) -> Result<View, String> {
     let held = run(wb(dir).args(["git", "arc", "held", "--contents"]));
     match held {
         Ok(json) => view(&json, dir),
-        // A repository Workbench does not manage has no view: the disk is it.
-        Err(error) if rejection(&error).as_deref() == Some(UNMANAGED) => Ok(View::default()),
+        Err(error) if no_view(&error) => Ok(View::default()),
         Err(error) => Err(error),
     }
 }
@@ -168,6 +167,17 @@ impl State {
 
 /// wb's rejection reason for a repository it does not manage for the agent.
 const UNMANAGED: &str = "unmanagedRepository";
+
+/// wb's answer in a project the agent's thread does not belong to. It comes
+/// with no rejection reason, so its text is all there is to match.
+const FOREIGN_PROJECT: &str = "does not belong to the requested project";
+
+/// Whether wb's failure means it keeps no view there (a repository it does
+/// not manage, another project): the disk is the view. Writes there still
+/// refuse ([`claim`], [`check`]): no arc guards them.
+fn no_view(error: &str) -> bool {
+    rejection(error).as_deref() == Some(UNMANAGED) || error.contains(FOREIGN_PROJECT)
+}
 
 /// The claims file [`claim`] hands wb, at the project root beside the cache.
 pub const CLAIMS_FILE: &str = ".dxcache-claims.json";
@@ -288,5 +298,8 @@ mod tests {
         let failure = "`wb` failed: arc failure arcHeld rejection\nrejection {\"reason\":\"unmanagedRepository\"}\ndiagnostic The managed thread has no Git arc identity";
         assert_eq!(rejection(failure).as_deref(), Some("unmanagedRepository"));
         assert_eq!(rejection("`wb` failed: cannot connect"), None);
+        assert!(no_view(failure), "an unmanaged repository has no view");
+        assert!(no_view("`wb` failed: Workbench thread does not belong to the requested project."), "nor has another project");
+        assert!(!no_view("`wb` failed: cannot connect"), "a broken wb is no answer");
     }
 }
