@@ -44,7 +44,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 /// Other words items and clauses start with.
 const ITEM_WORDS: &[&str] = &[
     "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
-    "skip", "keys", "product", "apparent", "module_resolution", "command", "server", "severity", "default", "suggest", "requires",
+    "skip", "keys", "product", "apparent", "module_resolution", "command", "server", "severity", "default", "suggest", "requires", "defer",
     "by", "from", "not", "highlight", "transform", "edit",
 ];
 
@@ -2936,12 +2936,31 @@ impl<'a> Parser<'a> {
                         other => self.errors.push(ConfigError::new(other.map(|t| t.span), "expected a regex the file must match: `requires /\\bpure\\b/`")),
                     }
                 }
+                (Tk::Ident, "defer") => {
+                    self.bump();
+                    if !matches!(def.kind, RuleKind::Check) {
+                        self.errors.push(ConfigError::new(t.span, "only a rule defers: a transform's rewrite and a highlight's colour always apply"));
+                    }
+                    if !self.word("to") {
+                        self.error_here("expected `to` and rule names: `defer to wts-do-*, other-rule`");
+                    } else {
+                        loop {
+                            let Some(name) = self.glued_name("a rule name or glob", true) else { break };
+                            def.defers.push(name);
+                            self.skip(false, true);
+                            if !self.ts.peek_raw(0).is_some_and(|t| t.kind == Tk::Comma) {
+                                break;
+                            }
+                            self.ts.next_raw();
+                        }
+                    }
+                }
                 // A macro of clauses: its lines are read as clauses.
                 (Tk::Ident, _) if self.ts.expand(&mut self.errors) => continue,
                 _ => {
                     self.errors.push(
                         ConfigError::new(t.span, format!("expected a rule clause, found {}", t.describe()))
-                            .note("rule clauses: a severity and message (`warn \"...\"`), when, let, each, fix, suggest, indent, option (or set, when configuring), files, ignore, requires, report"),
+                            .note("rule clauses: a severity and message (`warn \"...\"`), when, let, each, fix, suggest, indent, option (or set, when configuring), files, ignore, requires, defer, report"),
                     );
                     self.bump();
                 }

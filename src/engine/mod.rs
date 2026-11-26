@@ -97,6 +97,8 @@ pub struct Rule {
     ignore: PathGlobs,
     /// `requires`: what the file's text must all match for the rule to run.
     requires: Vec<std::sync::Arc<dx_ir::re::Regex>>,
+    /// `defer to`: rule names or globs ([`Linter::defer`]).
+    defers: Vec<String>,
     /// With `each`: the `when`s not reading the item, checked once per node
     /// before the list is built.
     node_when: Vec<CExpr>,
@@ -1286,8 +1288,30 @@ impl Linter {
         if !suppressions.is_empty() {
             out.retain(|d| suppressions.allows(d, &lines));
         }
+        self.defer(&mut out);
         Diagnostic::dedup(&mut out);
         out
+    }
+
+    /// `defer to`: a deferring rule's problem goes wherever its region (where
+    /// it is reported, and what its fix and suggestions rewrite) overlaps a
+    /// problem of a rule it names that is itself kept.
+    fn defer(&self, found: &mut Vec<Diagnostic>) {
+        let deferring: Vec<(&str, &[String])> = self.rules.iter().filter(|rule| !rule.defers.is_empty())
+            .map(|rule| (rule.name.as_str(), rule.defers.as_slice())).collect();
+        if deferring.is_empty() || !found.iter().any(|d| deferring.iter().any(|(name, _)| *name == d.rule)) {
+            return;
+        }
+        let deferral = Deferral {
+            regions: found.iter().map(|d| std::iter::once(d.start..d.end)
+                .chain(d.fix.iter().chain(d.suggestions.iter().map(|s| &s.fix)).map(|fix| fix.range.clone())).collect()).collect(),
+            names: found.iter().map(|d| deferring.iter().find(|(name, _)| *name == d.rule).map(|(_, names)| *names)).collect(),
+            found: &found[..],
+        };
+        let mut states = vec![DeferState::Open; found.len()];
+        let kept: Vec<bool> = (0..found.len()).map(|i| deferral.kept(i, &mut states)).collect();
+        let mut index = 0;
+        found.retain(|_| { index += 1; kept[index - 1] });
     }
 
     /// On a tree read through recovery, fixes of rules that need the tree
@@ -1799,6 +1823,50 @@ impl Meeting {
 /// hashed.
 pub(crate) fn pulls_hash(specifiers: &[String], joins: Option<bool>) -> u64 {
     reads::hash_bytes(format!("{joins:?}\n{}", specifiers.join("\n")).as_bytes())
+}
+
+/// One file's problems as `defer to` weighs them ([`Linter::defer`]).
+struct Deferral<'a> {
+    found: &'a [Diagnostic],
+    /// Per problem: where it is reported, and the ranges its fixes rewrite.
+    regions: Vec<Vec<std::ops::Range<usize>>>,
+    /// Per problem: the rules its rule defers to, when it defers.
+    names: Vec<Option<&'a [String]>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum DeferState { Open, Weighing, Kept, Dropped }
+
+impl Deferral<'_> {
+    /// Whether problem `i` stays: no kept problem of a rule it defers to
+    /// overlaps it. A named problem that defers in turn is weighed first; one
+    /// already being weighed (a cycle) counts as kept.
+    fn kept(&self, i: usize, states: &mut [DeferState]) -> bool {
+        match states[i] {
+            DeferState::Kept | DeferState::Weighing => return true,
+            DeferState::Dropped => return false,
+            DeferState::Open => {}
+        }
+        let Some(names) = self.names[i] else {
+            states[i] = DeferState::Kept;
+            return true;
+        };
+        states[i] = DeferState::Weighing;
+        let rule = &self.found[i].rule;
+        let hidden = (0..self.found.len()).any(|j| {
+            let other = &self.found[j].rule;
+            j != i && other != rule && names.iter().any(|name| crate::path_globs::wildcard(name, other))
+                && self.regions[i].iter().any(|a| self.regions[j].iter().any(|b| overlaps(a, b)))
+                && self.kept(j, states)
+        });
+        states[i] = if hidden { DeferState::Dropped } else { DeferState::Kept };
+        !hidden
+    }
+}
+
+/// Byte ranges share text; an empty range overlaps what holds its offset.
+fn overlaps(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
+    if a.is_empty() || b.is_empty() { a.start <= b.end && b.start <= a.end } else { a.start < b.end && b.start < a.end }
 }
 
 /// What a recovering parse says about a region it could not read.

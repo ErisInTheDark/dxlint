@@ -342,6 +342,12 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     let language_options = super::language_options::LanguageOptions::compile(&config, &grammar, &names, &schemas, crate::semantic::queries::specs(), &mut errors);
     phase("unit demand");
 
+    for name in config.rules.iter().flat_map(|def| &def.defers) {
+        if !config.rules.iter().any(|rule| wildcard(&name.text, &rule.name.text)) {
+            errors.push(ConfigError::new(name.span, format!("no rule `{}`", name.text))
+                .suggest(&name.text, config.rules.iter().map(|rule| rule.name.text.as_str())));
+        }
+    }
     let mut rules: Vec<Rule> = Vec::new();
     let mut inert = Vec::new();
     let as_inert = |def: &RuleDef| {
@@ -1390,6 +1396,7 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
         files,
         ignore,
         requires,
+        defers: def.defers.iter().map(|name| name.text.clone()).collect(),
         node_when,
         when,
         node_when_vm: Vec::new(),

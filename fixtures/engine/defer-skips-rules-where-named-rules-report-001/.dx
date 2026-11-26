@@ -1,0 +1,20 @@
+lang t "*.t"
+match block /\{/ until /\}/
+in .t, block {
+  match block
+  match word /[a-z]+/
+}
+
+# `inner` reports `bad`; `outer` stands aside wherever it does; `last`
+# stands aside for a kept `outer`, so it shows where `outer` stood aside.
+in word rule inner warn "inner" {
+  when text == "bad"
+  fix as "good"
+}
+in block rule outer warn "outer" {
+  defer to inn*
+  suggest "empty" as "{{}}"
+}
+in block rule last warn "last" {
+  defer to outer
+}
