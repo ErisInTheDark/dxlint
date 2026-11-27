@@ -23,42 +23,34 @@ files "docs/rules/**" {
 
 # ---- rust ---------------------------------------------------------------
 
-in rs_code {
-  match rs_dbg /\bdbg!/ {
-    rule no-dbg error "remove `dbg!` before committing"
-  }
-  match rs_unfinished /\b(?:todo|unimplemented)!/ {
-    rule no-unfinished error "`{text}` panics at runtime; finish this code"
-  }
-}
+in rs_macro_call rule no-dbg error "remove `dbg!` before committing" { when path.text == "dbg" }
+in rs_macro_call rule no-unfinished error "`{path}!` panics at runtime; finish this code" { when path.text == "todo" || path.text == "unimplemented" }
 
-# Test modules are a layer, so rules can ask whether they are inside one.
-in .rust, braces match rs_test_module /#\[cfg\(test\)\]\s*mod\s+\w+\s*/ body:braces
-in rs_code match rs_unwrap /\.unwrap\(\)/ {
-  rule no-unwrap {
-    when rs_test_module == null
-    warn "`.unwrap()` outside tests; use `?` or `.expect(\"why\")`"
-    ignore "tests.rs" "*_tests.rs" "tests/**"
-  }
+# `#[cfg(test)] mod tests { ... }`: rules ask whether they are inside one.
+in rs_mod let rs_test_module = any(attribute, a => a == "#[cfg(test)]")
+@macro outside_tests (containing(rs_mod) == null || !containing(rs_mod).rs_test_module)
+in rs_method_call rule no-unwrap {
+  when method.text == "unwrap" && argument == null && @outside_tests
+  report at { start: method.offset, end: end_offset }
+  warn "`.unwrap()` outside tests; use `?` or `.expect(\"why\")`"
+  ignore "tests.rs" "*_tests.rs" "tests/**"
 }
 
 # `.dxcache` reuses a result while everything its lint read is unchanged,
 # so native code must read the filesystem through the one door that records it.
-in rs_code match rs_filesystem /\bstd::fs\b|\bfs::\w+|\.(?:is_file|is_dir|exists|metadata)\(\)|\bread_dir\b|\bWalkBuilder\b/ {
-  rule native-reads-through-door error "native code reads the filesystem through `engine/reads.rs`, which records the read for the cache" {
-    # Lint-time code; the CLI, server, config loading and the cache itself
-    # read around a lint, not inside one.
-    files "src/engine/**" "crates/**"
-    when rs_test_module == null
-    ignore "crates/dx-core/src/reads.rs" "crates/dx-core/src/sampler.rs" "crates/dx-config/**" "src/engine/cache.rs" "tests.rs" "tests/**"
-  }
+in rs_path let rs_reads_filesystem = re_test(text, /\bstd::fs\b|\bfs::\w+|\bread_dir\b|\bWalkBuilder\b/)
+in rs_method_call let rs_reads_filesystem = contains(["is_file", "is_dir", "exists", "metadata", "read_dir"], method.text) && argument == null
+in rs_path, rs_method_call rule native-reads-through-door error "native code reads the filesystem through `engine/reads.rs`, which records the read for the cache" {
+  # Lint-time code; the CLI, server, config loading and the cache itself
+  # read around a lint, not inside one.
+  files "src/engine/**" "crates/**"
+  when rs_reads_filesystem && @outside_tests
+  ignore "crates/dx-core/src/reads.rs" "crates/dx-core/src/sampler.rs" "crates/dx-config/**" "src/engine/cache.rs" "tests.rs" "tests/**"
 }
 
 # Foreign functions keep the name their library exports.
-in .rust, braces match rs_extern_block /\bextern[ \t]+"[^"]*"\s*/ body:braces
-in rs_code match rs_function /\bfn[ \t]+/ name:identifier
-in rs_function.name rule fn-snake-case warn "function names are snake_case" fix as snake_case(text) {
-  when rs_extern_block == null
+in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as snake_case(text) {
+  when containing(rs_extern_block) == null
 }
 
 in rs_line_comment, rs_block_comment match todo_note /\b(?:TODO|FIXME|XXX)\b/ {

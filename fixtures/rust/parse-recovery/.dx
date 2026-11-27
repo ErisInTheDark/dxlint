@@ -1,0 +1,5 @@
+import .rs
+
+# A broken item skips only itself: the items around it still parse.
+in rs_error rule parse-error error "could not parse"
+in rs_fn rule function hint "fn {name}"

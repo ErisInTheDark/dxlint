@@ -1,0 +1,22 @@
+import .rs
+
+# Which node each tricky spelling becomes.
+in rs_error rule parse-error error "could not parse"
+in rs_binary rule binary hint "binary {operator}"
+in rs_struct_expression rule struct-literal hint "struct literal {path}"
+in rs_range rule range hint "range {operator}"
+in rs_closure rule closure hint "closure"
+in rs_field_access rule field hint "field {field}"
+in rs_cast rule cast hint "cast to {type}"
+in rs_generic_args rule generic-args hint "generic args {text}"
+in rs_lifetime rule lifetime hint "lifetime {text}"
+in rs_char rule char hint "char {text}"
+in rs_string rule string hint "string"
+in rs_number rule number hint "number {text}"
+in rs_macro_arguments rule macro-arguments hint "macro arguments"
+in rs_token_tree rule token-tree hint "token tree"
+in rs_let_condition rule let-condition hint "let condition"
+in rs_attributed_expression rule attributed hint "attributed {expression}"
+in rs_assignment rule assignment hint "assignment {operator}"
+in rs_or_pattern rule or-pattern hint "or pattern"
+in rs_block rule block hint "block"

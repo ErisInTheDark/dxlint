@@ -1,0 +1,470 @@
+# Declared Rust syntax (edition 2024): items, statements, expressions,
+# patterns and types as `rs_*` layers. Macro calls and attributes keep their
+# arguments as token trees (`rs_token_tree`); what a macro means is a
+# transform's business. Fields bind inside the node's own production or a
+# macro: a helper production hands up only the nodes it reads.
+@macro rs_parser_attributes attribute:rs_attribute*
+@macro rs_parser_head attribute:rs_attribute* (visibility:rs_visibility)?
+@macro rs_parser_generics (generic:goal(types, rs_generic_params))?
+@macro rs_parser_where (where:goal(types, rs_where))?
+@macro rs_parser_bounds (":" (bound:goal(types, type_bound) ("+" bound:goal(types, type_bound))* "+"?)?)?
+@macro rs_parser_block_body ("{" cut (inner:rs_inner_attribute)* body:recover(statement, before("}"), rs_error) "}")
+@macro rs_parser_open_block clear(no_struct, clear(condition, @rs_parser_block_body))
+@macro rs_parser_items items:emit(rs_item_list, "{" (inner:rs_inner_attribute)* item:recover(item, before("}"), rs_error) "}")
+@macro rs_parser_assoc_items items:emit(rs_item_list, "{" (inner:rs_inner_attribute)* item:recover(assoc_item, before("}"), rs_error) "}")
+@macro rs_parser_fn_qualifiers (qualifier:text("default") peek(/fn|const|async|unsafe|extern|safe/))? (qualifier:"const" peek(/fn|async|unsafe|extern|safe/))? (qualifier:"async" peek(/fn|unsafe|extern|safe/))? (qualifier:/unsafe|safe/ peek(/fn|extern/))? (qualifier:"extern" (abi:rs_string)?)?
+@macro rs_parser_attribute_content ("unsafe" "(" path:goal(types, simple_path) (argument:delimited_tree | "=" value:expression)? ")" | path:goal(types, simple_path) (argument:delimited_tree | "=" value:expression)?)
+@macro rs_parser_condition condition:set(no_struct, set(condition, expression))
+@macro rs_parser_for_header pattern:pattern "in" iterable:set(no_struct, clear(condition, expression))
+@macro rs_parser_struct_shape (@rs_parser_where (fields:rs_field_list | ";") | fields:rs_tuple_field_list @rs_parser_where ";")
+@macro rs_parser_field_patterns (field:rs_field_pattern ("," field:rs_field_pattern)* ("," rest:"..")? ","? | rest:".." ","?)
+parser rust in rust {
+  trivia /[ \t\r\n\x0b\x0c\u{0085}\u{200e}\u{200f}\u{2028}\u{2029}]+/
+  trivia /\/\/[^\n]*/
+  # Block comments nest; three levels deep is plenty in practice.
+  trivia /\/\*(?:[^*\/]|\*+[^*\/]|\/+[^*\/]|\/+\*(?:[^*\/]|\*+[^*\/]|\/+[^*\/]|\/+\*(?:[^*\/]|\*+[^*\/]|\/+[^*\/])*\*+\/)*\*+\/)*\*+\//
+  trivia /\A#![^\[\n][^\n]*/
+  line_break /\n/
+
+  # Reserved words of every edition; `gen` and `try` stay words (older crates use them as names).
+  token keyword /(?:as|async|await|break|const|continue|crate|dyn|else|enum|extern|false|fn|for|if|impl|in|let|loop|match|mod|move|mut|pub|ref|return|self|Self|static|struct|super|trait|true|type|unsafe|use|where|while|abstract|become|box|do|final|macro|override|priv|typeof|unsized|virtual|yield)/ as rs_keyword
+  token word /(?:r#)?(?:[A-Za-z_]|[^\x00-\x7f])(?:[A-Za-z0-9_]|[^\x00-\x7f])*/
+  token lifetime /'(?:r#)?(?:[A-Za-z_]|[^\x00-\x7f])(?:[A-Za-z0-9_]|[^\x00-\x7f])*/
+  token char /b?'(?:[^'\\\n\r\t]|\\(?:[nrt\\0'"]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]{1,6}\}))'/
+  token number /(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]*[0-9][0-9_]*)?)(?:[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128))?/
+  token string /(?:b|c)?"(?:\\[\s\S]|[^"\\])*"/
+  # A raw string with n `#`s ends at the first `"` followed by n `#`s: its
+  # content has quotes followed by fewer (tokens take no lookarounds).
+  token raw_string /(?:b|c)?r(?:"[^"]*"|#"(?:[^"]|"+[^"#])*"+#|##"(?:[^"]|"+(?:#"+)*#?[^"#])*(?:"+(?:#"+)*#?)?"##|###"(?:[^"]|"+(?:#{1,2}"+)*#{0,2}[^"#])*(?:"+(?:#{1,2}"+)*#{0,2})?"###|####"(?:[^"]|"+(?:#{1,3}"+)*#{0,3}[^"#])*(?:"+(?:#{1,3}"+)*#{0,3})?"####|#####"(?:[^"]|"+(?:#{1,4}"+)*#{0,4}[^"#])*(?:"+(?:#{1,4}"+)*#{0,4})?"#####)/
+
+  token comma "," as rs_comma
+  token semicolon ";" as rs_semicolon
+  token colon ":" as rs_colon
+  token path_separator "::" as rs_path_separator
+  token dot "." as rs_dot
+  token open_paren "(" as rs_open_paren
+  token close_paren ")" as rs_close_paren
+  token open_bracket "[" as rs_open_bracket
+  token close_bracket "]" as rs_close_bracket
+  token open_brace "{" as rs_open_brace
+  token close_brace "}" as rs_close_brace
+  token open_angle "<" as rs_open_angle
+  token close_angle ">" as rs_close_angle
+  token punctuator /(?:->|=>|==|!=|<=|>=|&&|\|\||\+=|-=|\*=|\/=|%=|\^=|&=|\|=|<<=|>>=|<<|>>|\.\.=|\.\.\.|\.\.|[#$?@~!+\-*\/%\^&|=])/ as rs_punctuator
+  # Types close generic lists one `>` at a time: `Vec<Vec<u8>>`.
+  # Nor does `<<` open two: `Result<<T as Trait>::Out, E>`.
+  token type_punctuator /(?:->|=>|==|!=|&&|\|\||\+=|-=|\*=|\/=|%=|\^=|&=|\|=|\.\.=|\.\.\.|\.\.|[#$?@~!+\-*\/%\^&|=])/ as rs_punctuator
+  pair "(" ")"
+  pair "[" "]"
+  pair "{" "}"
+
+  # A `{` ends the expression (`if x == y {`): no struct literal or bare block there.
+  flag no_struct
+  # `let` may appear as an operand (`if let Some(x) = y && z {`).
+  flag condition
+
+  goal code {
+    keyword word lifetime char number string raw_string comma semicolon colon path_separator dot
+    open_paren close_paren open_bracket close_bracket open_brace close_brace open_angle close_angle punctuator
+  }
+  goal types {
+    keyword word lifetime char number string raw_string comma semicolon colon path_separator dot
+    open_paren close_paren open_bracket close_bracket open_brace close_brace open_angle close_angle type_punctuator
+  }
+
+  node rs_file { inner?: rs_inner_attribute*, item?: item | rs_error* }
+  node rs_error {}
+  node rs_attribute { path: rs_path, argument?: rs_token_tree, value?: expression }
+  node rs_inner_attribute { path: rs_path, argument?: rs_token_tree, value?: expression }
+  node rs_token_tree { delimiter?: text, token?: rs_token_tree | rs_string | rs_char | text* }
+  node rs_visibility { scope?: rs_path }
+  node rs_name {}
+  node rs_lifetime {}
+
+  node rs_use { attribute?: rs_attribute*, visibility?: rs_visibility, tree: rs_use_tree }
+  node rs_use_tree { path?: rs_path, glob?: text, list?: rs_use_tree*, alias?: rs_name | text }
+  node rs_extern_crate { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, alias?: rs_name | text }
+  node rs_mod { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, name: rs_name, items?: rs_item_list }
+  # Bracketed lists that start after their owner does get nodes of their own,
+  # spanning their brackets.
+  node rs_item_list { inner?: rs_inner_attribute*, item?: item | assoc_item | rs_error* }
+  node rs_fn { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text*, abi?: rs_string, name: rs_name, generic?: rs_generic_params, parameters: rs_parameters, return_type?: type_expression, where?: rs_where, body?: rs_block }
+  node rs_parameters { parameter?: rs_self_parameter | rs_parameter | rs_variadic* }
+  node rs_parameter { attribute?: rs_attribute*, pattern?: pattern, type: type_expression }
+  node rs_self_parameter { attribute?: rs_attribute*, reference?: text, lifetime?: rs_lifetime, mutable?: text, type?: type_expression }
+  node rs_variadic { attribute?: rs_attribute*, pattern?: pattern }
+  node rs_struct { attribute?: rs_attribute*, visibility?: rs_visibility, kind: text, name: rs_name, generic?: rs_generic_params, where?: rs_where, fields?: rs_field_list | rs_tuple_field_list }
+  node rs_field_list { field?: rs_field* }
+  node rs_tuple_field_list { field?: rs_tuple_field* }
+  node rs_field { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, name: rs_name, type: type_expression, default?: expression }
+  node rs_tuple_field { attribute?: rs_attribute*, visibility?: rs_visibility, type: type_expression }
+  node rs_enum { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, generic?: rs_generic_params, where?: rs_where, variants: rs_variant_list }
+  node rs_variant_list { variant?: rs_variant* }
+  node rs_variant { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, fields?: rs_field_list | rs_tuple_field_list, discriminant?: expression }
+  node rs_trait { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text*, name: rs_name, generic?: rs_generic_params, bound?: type_bound*, alias?: type_bound*, where?: rs_where, items?: rs_item_list }
+  node rs_impl { attribute?: rs_attribute*, qualifier?: text*, generic?: rs_generic_params, negative?: text, trait?: type_expression, self_type: type_expression, where?: rs_where, items: rs_item_list }
+  node rs_type_alias { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, name: rs_name, generic?: rs_generic_params, bound?: type_bound*, where?: rs_where, type?: type_expression }
+  node rs_const { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, name: rs_name | text, generic?: rs_generic_params, type?: type_expression, value?: expression, where?: rs_where }
+  node rs_static { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, mutable?: text, name: rs_name, type: type_expression, value?: expression }
+  node rs_extern_block { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, abi?: rs_string, items: rs_item_list }
+  node rs_macro_rules { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_token_tree }
+  node rs_macro_definition { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_token_tree+ }
+  node rs_macro_call { attribute?: rs_attribute*, visibility?: rs_visibility, path: rs_path, body: rs_macro_arguments | rs_token_tree }
+  node rs_macro_arguments { argument?: expression*, length?: expression }
+
+  node rs_generic_params { parameter?: rs_lifetime_parameter | rs_type_parameter | rs_const_parameter* }
+  node rs_lifetime_parameter { attribute?: rs_attribute*, name: rs_lifetime, bound?: rs_lifetime* }
+  node rs_type_parameter { attribute?: rs_attribute*, name: rs_name, bound?: type_bound*, default?: type_expression }
+  node rs_const_parameter { attribute?: rs_attribute*, name: rs_name, type: type_expression, default?: expression }
+  node rs_where { predicate?: rs_where_predicate* }
+  node rs_where_predicate { for?: rs_generic_params, type?: type_expression, lifetime?: rs_lifetime, bound?: type_bound | rs_lifetime* }
+  node rs_trait_bound { modifier?: text*, for?: rs_generic_params, type: type_expression }
+  node rs_use_bound { argument?: rs_lifetime | rs_name | text* }
+
+  node rs_path { qualified?: rs_qualified_self, global?: text, segment: rs_path_segment+ }
+  node rs_qualified_self { type: type_expression, trait?: type_expression }
+  node rs_path_segment { name: rs_name | text, argument?: rs_generic_args, parameter?: type_expression*, return_type?: type_expression }
+  node rs_generic_args { argument?: type_expression | rs_lifetime | rs_assoc_binding | expression* }
+  node rs_assoc_binding { name: rs_name, argument?: rs_generic_args, type?: type_expression | expression, bound?: type_bound* }
+
+  node rs_path_type { path: rs_path }
+  node rs_reference_type { operator: text, lifetime?: rs_lifetime, mutable?: text, type: type_expression }
+  node rs_pointer_type { kind: text, type: type_expression }
+  node rs_slice_type { type: type_expression }
+  node rs_array_type { type: type_expression, length: expression }
+  node rs_tuple_type { type?: type_expression* }
+  node rs_parenthesized_type { type: type_expression }
+  node rs_fn_type { for?: rs_generic_params, qualifier?: text*, abi?: rs_string, parameter?: rs_fn_type_parameter*, return_type?: type_expression }
+  node rs_fn_type_parameter { attribute?: rs_attribute*, name?: rs_name | text, type: type_expression }
+  node rs_impl_type { bound: type_bound+ }
+  node rs_dyn_type { bound: type_bound+ }
+  node rs_never_type {}
+  node rs_infer_type {}
+
+  node rs_block { label?: rs_lifetime, qualifier?: text*, inner?: rs_inner_attribute*, body?: statement | rs_error* }
+  node rs_let { attribute?: rs_attribute*, pattern: pattern, type?: type_expression, value?: expression, else?: rs_block }
+  node rs_expression_statement { attribute?: rs_attribute*, expression: expression, semicolon?: text }
+  node rs_empty_statement {}
+
+  node rs_path_expression { path: rs_path }
+  node rs_bool {}
+  node rs_number {}
+  node rs_string literal {}
+  node rs_char literal {}
+  node rs_tuple { element?: expression* }
+  node rs_array { element?: expression*, length?: expression }
+  node rs_parenthesized { expression: expression }
+  node rs_attributed_expression { attribute: rs_attribute+, expression: expression }
+  node rs_struct_expression { path: rs_path, field?: rs_field_init*, rest?: expression }
+  node rs_field_init { attribute?: rs_attribute*, name: rs_name | rs_number, value?: expression }
+  node rs_call { function: expression, argument?: expression* }
+  node rs_method_call { receiver: expression, method: rs_name, turbofish?: rs_generic_args, argument?: expression* }
+  node rs_field_access { object: expression, field: rs_name | rs_number }
+  node rs_index { object: expression, index: expression }
+  node rs_try { expression: expression }
+  node rs_await { expression: expression }
+  node rs_unary { operator: text, argument: expression }
+  node rs_reference { operator: text, mutable?: text, argument: expression }
+  node rs_cast { expression: expression, type: type_expression }
+  node rs_binary { left: expression, operator: text, right: expression }
+  node rs_range { start?: expression, operator: text, end?: expression }
+  node rs_assignment { left: expression, operator: text, right: expression }
+  node rs_closure { qualifier?: text*, for?: rs_generic_params, parameter?: rs_closure_parameter*, return_type?: type_expression, body: expression }
+  node rs_closure_parameter { attribute?: rs_attribute*, pattern: pattern, type?: type_expression }
+  node rs_if { condition: expression, consequent: rs_block, alternate?: rs_block | rs_if }
+  node rs_let_condition { pattern: pattern, value: expression }
+  node rs_match { scrutinee: expression, inner?: rs_inner_attribute*, arm?: rs_match_arm* }
+  node rs_match_arm { attribute?: rs_attribute*, pattern: pattern, guard?: expression, body: expression }
+  node rs_loop { label?: rs_lifetime, body: rs_block }
+  node rs_while { label?: rs_lifetime, condition: expression, body: rs_block }
+  node rs_for { label?: rs_lifetime, pattern: pattern, iterable: expression, body: rs_block }
+  node rs_break { label?: rs_lifetime, value?: expression }
+  node rs_continue { label?: rs_lifetime }
+  node rs_return { value?: expression }
+  node rs_yield { value?: expression }
+  node rs_become { value: expression }
+  node rs_underscore {}
+
+  node rs_identifier_pattern { reference?: text, mutable?: text, name: rs_name, sub?: pattern }
+  node rs_wildcard_pattern {}
+  node rs_rest_pattern {}
+  node rs_literal_pattern { value: expression }
+  node rs_range_pattern { start?: pattern_bound, operator: text, end?: pattern_bound }
+  node rs_reference_pattern { operator: text, mutable?: text, pattern: pattern }
+  node rs_tuple_pattern { element?: pattern* }
+  node rs_slice_pattern { element?: pattern* }
+  node rs_struct_pattern { path: rs_path, field?: rs_field_pattern*, rest?: text }
+  node rs_field_pattern { attribute?: rs_attribute*, reference?: text, mutable?: text, name: rs_name | rs_number, pattern?: pattern }
+  node rs_tuple_struct_pattern { path: rs_path, element?: pattern* }
+  node rs_path_pattern { path: rs_path }
+  node rs_or_pattern { pattern: pattern+ }
+  node rs_parenthesized_pattern { pattern: pattern }
+  node rs_const_pattern { body: rs_block }
+
+  node rs_comma {}
+  node rs_semicolon {}
+  node rs_colon {}
+  node rs_path_separator {}
+  node rs_dot {}
+  node rs_open_paren {}
+  node rs_close_paren {}
+  node rs_open_bracket {}
+  node rs_close_bracket {}
+  node rs_open_brace {}
+  node rs_close_brace {}
+  node rs_open_angle {}
+  node rs_close_angle {}
+  node rs_keyword {}
+  node rs_punctuator {}
+
+  root rs_file = (inner:rs_inner_attribute)* item:recover(item, rs_error) end
+
+  # ---- names, attributes, token trees ---------------------------------------------
+  production rs_name = not("_") word
+  production rs_lifetime = lifetime
+  production path_name = rs_name | /self|Self|super|crate/
+  production rs_attribute = "#" "[" cut @rs_parser_attribute_content "]"
+  production rs_inner_attribute = "#" "!" "[" cut @rs_parser_attribute_content "]"
+  production delimited_tree = emit(rs_token_tree, (delimiter:"(" token:token_tree* ")" | delimiter:"[" token:token_tree* "]" | delimiter:"{" token:token_tree* "}"))
+  production token_tree = delimited_tree | rs_string | rs_char | not("(" | ")" | "[" | "]" | "{" | "}") /[\s\S]+/
+  # A macro call's `(...)` or `[...]` that reads as expressions (most do:
+  # `vec![a, b]`, `format!("{x}", y)`) keeps them; anything else stays tokens.
+  production macro_body = try(rs_macro_arguments) | delimited_tree
+  production rs_macro_arguments = "(" (argument:list_expression ("," argument:list_expression)* ","?)? ")" | "[" (try(argument:expression ";" length:expression) | (argument:list_expression ("," argument:list_expression)* ","?)?) "]"
+  production rs_visibility = "pub" (try("(" (scope:emit(rs_path, segment:emit(rs_path_segment, name:/crate|self|super/)) | "in" scope:simple_path) ")"))?
+
+  # ---- items ------------------------------------------------------------------------
+  production item = try(item_kind) | emit(rs_macro_call, @rs_parser_head path:goal(types, simple_path) "!" body:macro_body ";"?)
+  production item_kind = (
+    emit(rs_use, @rs_parser_head "use" cut tree:rs_use_tree ";") |
+    emit(rs_extern_crate, @rs_parser_head "extern" "crate" cut name:(rs_name | emit(rs_name, "self")) ("as" alias:(rs_name | text("_")))? ";") |
+    try(emit(rs_extern_block, @rs_parser_head (qualifier:"unsafe")? "extern" (abi:rs_string)? @rs_parser_items)) |
+    try(emit(rs_mod, @rs_parser_head (qualifier:"unsafe")? "mod" cut name:rs_name (";" | @rs_parser_items))) |
+    try(rs_fn_body) |
+    try(emit(rs_struct, @rs_parser_head kind:"struct" cut name:rs_name @rs_parser_generics @rs_parser_struct_shape)) |
+    try(emit(rs_struct, @rs_parser_head kind:text("union") peek(word) cut name:rs_name @rs_parser_generics @rs_parser_where fields:rs_field_list)) |
+    try(emit(rs_enum, @rs_parser_head "enum" cut name:rs_name @rs_parser_generics @rs_parser_where variants:rs_variant_list)) |
+    try(rs_trait_body) |
+    try(rs_impl_body) |
+    try(rs_type_alias_body) |
+    try(rs_const_body) |
+    try(rs_static_body) |
+    emit(rs_macro_rules, @rs_parser_head text("macro_rules") "!" cut name:rs_name body:delimited_tree ";"?) |
+    emit(rs_macro_definition, @rs_parser_head "macro" cut name:rs_name body:delimited_tree body:delimited_tree?)
+  )
+  production rs_use_tree = "::"? ("{" (list:use_list)? "}" | glob:"*") | path:goal(types, use_path) ("::" (glob:"*" | "{" (list:use_list)? "}") | "as" alias:(rs_name | text("_")))?
+  production use_list = rs_use_tree ("," rs_use_tree)* ","?
+  production use_path = emit(rs_path, (global:"::")? segment:emit(rs_path_segment, name:path_name) ("::" not("*" | "{") segment:emit(rs_path_segment, name:path_name))*)
+  production simple_path = emit(rs_path, (global:"::")? segment:emit(rs_path_segment, name:path_name) ("::" segment:emit(rs_path_segment, name:path_name))*)
+
+  production rs_fn_body = emit(rs_fn, @rs_parser_head @rs_parser_fn_qualifiers "fn" cut name:rs_name @rs_parser_generics parameters:rs_parameters ("->" return_type:goal(types, type_expression))? @rs_parser_where (body:rs_block | ";"))
+  production rs_parameters = "(" (parameter:(rs_self_parameter | rs_variadic | rs_parameter) ("," parameter:(rs_self_parameter | rs_variadic | rs_parameter))* ","?)? ")"
+  production rs_self_parameter = @rs_parser_attributes (
+    reference:"&" (lifetime:rs_lifetime)? (mutable:"mut")? "self" |
+    (mutable:"mut")? "self" (":" type:goal(types, type_expression))?
+  ) peek("," | ")")
+  production rs_variadic = @rs_parser_attributes (pattern:pattern_no_alt ":")? "..."
+  production rs_parameter = @rs_parser_attributes (try(pattern:pattern_no_alt ":") type:goal(types, type_expression) | type:goal(types, type_expression))
+  production rs_field_list = "{" (field:rs_field ("," field:rs_field)* ","?)? "}"
+  production rs_field = @rs_parser_head (qualifier:text("unsafe") peek(word))? name:rs_name ":" type:goal(types, type_expression) ("=" default:expression)?
+  production rs_tuple_field_list = "(" (field:rs_tuple_field ("," field:rs_tuple_field)* ","?)? ")"
+  production rs_tuple_field = @rs_parser_head type:goal(types, type_expression)
+  production rs_variant_list = "{" (variant:rs_variant ("," variant:rs_variant)* ","?)? "}"
+  production rs_variant = @rs_parser_head name:rs_name (fields:(rs_field_list | rs_tuple_field_list))? ("=" discriminant:expression)?
+  production rs_trait_body = emit(rs_trait, @rs_parser_head (qualifier:"const")? (qualifier:"unsafe")? (qualifier:text("auto"))? "trait" cut name:rs_name @rs_parser_generics (
+    "=" (alias:goal(types, type_bound) ("+" alias:goal(types, type_bound))*)? @rs_parser_where ";" |
+    @rs_parser_bounds @rs_parser_where @rs_parser_assoc_items
+  ))
+  production rs_impl_body = emit(rs_impl, @rs_parser_attributes (qualifier:"const" peek("impl" | "unsafe"))? (qualifier:"unsafe")? "impl" cut (try(generic:goal(types, rs_generic_params)))? (qualifier:"const")? (
+    try((negative:"!")? trait:goal(types, type_no_bounds) "for" self_type:goal(types, type_expression)) |
+    self_type:goal(types, type_expression)
+  ) @rs_parser_where @rs_parser_assoc_items)
+  production assoc_item = try(rs_fn_body) | try(rs_type_alias_body) | try(rs_const_body) | emit(rs_macro_call, @rs_parser_head path:goal(types, simple_path) "!" body:macro_body ";"?)
+  production rs_type_alias_body = emit(rs_type_alias, @rs_parser_head (qualifier:text("default") peek("type"))? "type" cut name:rs_name @rs_parser_generics @rs_parser_bounds @rs_parser_where ("=" type:goal(types, type_expression) @rs_parser_where)? ";")
+  production rs_const_body = emit(rs_const, @rs_parser_head (qualifier:text("default") peek("const"))? "const" not("fn" | "unsafe" | "async" | "extern" | "{") name:(rs_name | text("_")) @rs_parser_generics (":" type:goal(types, type_expression))? ("=" value:expression)? @rs_parser_where ";")
+  production rs_static_body = emit(rs_static, @rs_parser_head (qualifier:/unsafe|safe/ peek("static"))? "static" not("|" | "||" | "move" | "async") cut (mutable:"mut")? name:rs_name ":" type:goal(types, type_expression) ("=" value:expression)? ";")
+
+  # ---- generics --------------------------------------------------------------------------
+  production rs_generic_params = "<" (parameter:generic_parameter ("," parameter:generic_parameter)* ","?)? ">"
+  production generic_parameter = rs_lifetime_parameter | rs_const_parameter | rs_type_parameter
+  production rs_lifetime_parameter = @rs_parser_attributes name:rs_lifetime (":" (bound:rs_lifetime ("+" bound:rs_lifetime)* "+"?)?)?
+  production rs_type_parameter = @rs_parser_attributes name:rs_name @rs_parser_bounds ("=" default:type_expression)?
+  production rs_const_parameter = @rs_parser_attributes "const" cut name:rs_name ":" type:type_expression ("=" default:const_argument)?
+  production rs_where = "where" (predicate:rs_where_predicate ("," predicate:rs_where_predicate)* ","?)?
+  production rs_where_predicate = ("for" for:rs_generic_params)? (lifetime:rs_lifetime ":" (bound:rs_lifetime ("+" bound:rs_lifetime)* "+"?)? | type:type_expression ":" (bound:type_bound ("+" bound:type_bound)* "+"?)?)
+  production type_bound = rs_lifetime | rs_use_bound | "(" rs_trait_bound ")" | rs_trait_bound
+  production rs_use_bound = "use" "<" (argument:(rs_lifetime | path_name) ("," argument:(rs_lifetime | path_name))* ","?)? ">"
+  production rs_trait_bound = (modifier:"?" | modifier:text("~" "const") | modifier:text("[" "const" "]") | modifier:"const" | modifier:"async")* ("for" for:rs_generic_params)? (modifier:"?")? type:emit(rs_path_type, path:type_path)
+
+  # ---- paths --------------------------------------------------------------------------------
+  # In types `<` starts generic arguments; in expressions only `::<` does.
+  production type_path = emit(rs_path, (qualified:rs_qualified_self "::" | global:"::")? segment:type_segment ("::" segment:type_segment)*)
+  production type_segment = emit(rs_path_segment, name:path_name ("::"? peek("<") argument:rs_generic_args | try("::"? "(" (parameter:type_expression ("," parameter:type_expression)* ","?)? ")" ("->" return_type:type_no_bounds)?))?)
+  production expression_path = emit(rs_path, (qualified:goal(types, rs_qualified_self) "::" | global:"::")? segment:expression_segment ("::" segment:expression_segment)*)
+  production expression_segment = emit(rs_path_segment, name:path_name ("::" argument:goal(types, rs_generic_args))?)
+  production rs_qualified_self = "<" type:type_expression ("as" trait:type_expression)? ">"
+  production rs_generic_args = "<" (argument:generic_argument ("," argument:generic_argument)* ","?)? ">"
+  production generic_argument = rs_lifetime | try(rs_assoc_binding) | type_expression | const_argument
+  production rs_assoc_binding = name:rs_name (argument:rs_generic_args)? ("=" type:(type_expression | const_argument) | ":" (bound:type_bound ("+" bound:type_bound)* "+"?)?)
+  production const_argument = goal(code, (rs_block | literal_expression | emit(rs_unary, operator:"-" argument:literal_expression)))
+
+  # ---- types ----------------------------------------------------------------------------------
+  production type_expression = emit(rs_impl_type, "impl" cut bound:type_bound ("+" bound:type_bound)*) | emit(rs_dyn_type, "dyn" cut bound:type_bound ("+" bound:type_bound)*) | try(bare_bounds) | type_no_bounds
+  # `Trait + Send` without `dyn` (2015 trait objects).
+  production bare_bounds = emit(rs_dyn_type, bound:type_bound "+" bound:type_bound ("+" bound:type_bound)*)
+  production type_no_bounds = (
+    emit(rs_parenthesized_type, "(" type:type_expression ")") |
+    emit(rs_tuple_type, "(" (type:type_expression "," (type:type_expression ("," type:type_expression)* ","?)?)? ")") |
+    emit(rs_never_type, "!") |
+    emit(rs_infer_type, "_") |
+    emit(rs_reference_type, operator:/&&?/ (lifetime:rs_lifetime)? (mutable:"mut")? type:type_no_bounds) |
+    emit(rs_pointer_type, "*" kind:/const|mut/ type:type_no_bounds) |
+    try(emit(rs_array_type, "[" type:type_expression ";" length:goal(code, expression) "]")) |
+    emit(rs_slice_type, "[" type:type_expression "]") |
+    rs_fn_type |
+    emit(rs_impl_type, "impl" cut bound:type_bound) |
+    emit(rs_dyn_type, "dyn" cut bound:type_bound) |
+    try(emit(rs_macro_call, path:simple_path "!" body:macro_body)) |
+    emit(rs_path_type, path:type_path)
+  )
+  production rs_fn_type = ("for" for:rs_generic_params)? (qualifier:"unsafe")? (qualifier:"extern" (abi:rs_string)?)? "fn" cut "(" (parameter:rs_fn_type_parameter ("," parameter:rs_fn_type_parameter)* ","?)? ")" ("->" return_type:type_no_bounds)?
+  production rs_fn_type_parameter = @rs_parser_attributes (try(name:(rs_name | text("_")) ":"))? type:(emit(rs_never_type, "...") | type_expression)
+
+  # ---- statements and blocks -----------------------------------------------------------------
+  production rs_block = @rs_parser_block_body
+  # A statement starting with a block-like expression ends at its `}` unless a
+  # `.` or `?` continues it into a whole expression; any other expression
+  # needs `;`, except the block's last.
+  production statement = (
+    emit(rs_empty_statement, ";") |
+    try(item_kind) |
+    rs_let |
+    try(emit(rs_expression_statement, @rs_parser_attributes expression:block_like not("." | "?") (semicolon:";")?)) |
+    emit(rs_expression_statement, @rs_parser_attributes expression:expression (semicolon:";" | peek("}")))
+  )
+  production rs_let = @rs_parser_attributes "let" cut pattern:pattern (":" type:goal(types, type_expression))? ("=" value:expression ("else" else:rs_block)?)? ";"
+  production block_like = rs_if | rs_match | rs_loop_like | try(labeled_block) | rs_unsafe_block | rs_block_expression | try(emit(rs_macro_call, path:expression_path "!" peek("{") body:delimited_tree))
+
+  # ---- expressions ---------------------------------------------------------------------------
+  production expression = assignment
+  production assignment precedence range_expression {
+    right 1 operator:/=|\+=|-=|\*=|\/=|%=|\^=|&=|\|=|<<=|>>=/ => rs_assignment(left, operator, right)
+  }
+  # `for i in 0.. {`: the `{` is the loop's, never the range's end.
+  production range_expression precedence or_expression {
+    suffix 1 (operator:/\.\.=|\.\.\.|\.\./ (if(no_struct, not("{"), ()) end:or_expression)?) => rs_range(start)
+  }
+  production or_expression precedence compare_expression {
+    left 1 operator:"||" => rs_binary(left, operator, right)
+    left 2 operator:"&&" => rs_binary(left, operator, right)
+  }
+  production compare_expression precedence cast_expression {
+    left 1 operator:/==|!=|<=|>=|<|>/ => rs_binary(left, operator, right)
+    left 2 operator:"|" => rs_binary(left, operator, right)
+    left 3 operator:"^" => rs_binary(left, operator, right)
+    left 4 operator:"&" => rs_binary(left, operator, right)
+    left 5 operator:/<<|>>/ => rs_binary(left, operator, right)
+    left 6 operator:/\+|-/ => rs_binary(left, operator, right)
+    left 7 operator:/\*|\/|%/ => rs_binary(left, operator, right)
+  }
+  production cast_expression precedence unary_expression {
+    suffix 1 ("as" type:goal(types, type_no_bounds)) => rs_cast(expression)
+  }
+  production unary_expression = (
+    emit(rs_unary, operator:/-|!|\*/ argument:unary_expression) |
+    emit(rs_reference, operator:/&&?/ (try(discard(text("raw")) mutable:/const|mut/) | mutable:"mut")? argument:unary_expression) |
+    postfix_expression
+  )
+  production postfix_expression precedence primary_expression {
+    suffix 1 (try("." method:method_name) (turbofish:goal(types, method_turbofish))? "(" (argument:call_arguments)? ")") => rs_method_call(receiver)
+    suffix 1 ("." "await") => rs_await(expression)
+    suffix 1 ("." field:field_name) => rs_field_access(object)
+    suffix 1 ("(" (argument:call_arguments)? ")") => rs_call(function)
+    suffix 1 ("[" index:clear(no_struct, clear(condition, expression)) "]") => rs_index(object)
+    suffix 1 "?" => rs_try(expression)
+  }
+  production method_name = rs_name peek("(" | "::")
+  production method_turbofish = "::" rs_generic_args
+  # `t.0.1` lexes `0.1` as one number: it stands for both indexes.
+  production field_name = rs_name | emit(rs_number, /[0-9]+(?:\.[0-9]+)?/)
+  production call_arguments = clear(no_struct, clear(condition, (list_expression ("," list_expression)* ","?)))
+  # A list element may carry attributes: `#[cfg(x)] item,`.
+  production list_expression = emit(rs_attributed_expression, attribute:rs_attribute+ expression:expression) | expression
+
+  production primary_expression = (
+    emit(rs_attributed_expression, attribute:rs_attribute+ expression:unary_expression) |
+    literal_expression |
+    rs_closure |
+    try(labeled_block) | rs_loop_like |
+    rs_if | rs_match | rs_unsafe_block | rs_block_expression |
+    emit(rs_range, operator:/\.\.=|\.\./ (if(no_struct, not("{"), ()) end:or_expression)?) |
+    emit(rs_parenthesized, "(" expression:clear(no_struct, clear(condition, expression)) ")") |
+    emit(rs_tuple, "(" clear(no_struct, clear(condition, (element:list_expression "," (element:list_expression ("," element:list_expression)* ","?)?)?)) ")") |
+    rs_array_expression |
+    emit(rs_break, "break" (label:rs_lifetime)? (value:expression_after_keyword)?) |
+    emit(rs_continue, "continue" (label:rs_lifetime)?) |
+    emit(rs_return, "return" (value:expression_after_keyword)?) |
+    emit(rs_yield, "yield" (value:expression_after_keyword)?) |
+    emit(rs_become, "become" value:expression) |
+    if(condition, emit(rs_let_condition, "let" cut pattern:pattern "=" value:clear(condition, compare_expression)), fail) |
+    emit(rs_underscore, "_") |
+    try(emit(rs_macro_call, path:expression_path "!" body:macro_body)) |
+    if(no_struct, fail, try(rs_struct_expression)) |
+    emit(rs_path_expression, path:expression_path)
+  )
+  production expression_after_keyword = not(";" | "}" | ")" | "]" | "," | "=>") expression
+  production literal_expression = emit(rs_bool, /true|false/) | rs_number | rs_string | rs_char
+  # `0.` is a float: a `.` no name, number or `.` follows.
+  production rs_number = text(number "." not(word | number | "." | keyword)) | number
+  production rs_string = string | raw_string
+  production rs_char = char
+  production rs_array_expression = emit(rs_array, "[" clear(no_struct, clear(condition, (try(element:expression ";" length:expression) | (element:list_expression ("," element:list_expression)* ","?)?))) "]")
+  production rs_struct_expression = path:expression_path "{" clear(no_struct, clear(condition, (
+    (field:rs_field_init ("," field:rs_field_init)*)? (","? ".." (rest:expression)?)? ","?
+  ))) "}"
+  production rs_field_init = @rs_parser_attributes name:(rs_name | emit(rs_number, /[0-9]+/)) (":" value:expression)?
+  production rs_closure = (qualifier:"static")? (qualifier:"async")? (qualifier:"move")? ("for" for:goal(types, rs_generic_params))? (
+    "||" | "|" (parameter:rs_closure_parameter ("," parameter:rs_closure_parameter)* ","?)? "|"
+  ) cut ("->" return_type:goal(types, type_no_bounds) body:rs_block | body:clear(no_struct, clear(condition, expression)))
+  production rs_closure_parameter = @rs_parser_attributes pattern:pattern_no_alt (":" type:goal(types, type_expression))?
+  production rs_block_expression = emit(rs_block, (qualifier:"async" (qualifier:"move")? | qualifier:"const" | qualifier:text("gen") (qualifier:"move")? | qualifier:text("try"))? peek("{") @rs_parser_open_block)
+  production rs_unsafe_block = emit(rs_block, qualifier:"unsafe" peek("{") @rs_parser_open_block)
+  production labeled_block = (
+    emit(rs_block, label:rs_lifetime ":" peek("{") @rs_parser_open_block) |
+    emit(rs_loop, label:rs_lifetime ":" "loop" body:rs_block) |
+    emit(rs_while, label:rs_lifetime ":" "while" @rs_parser_condition body:rs_block) |
+    emit(rs_for, label:rs_lifetime ":" "for" @rs_parser_for_header body:rs_block)
+  )
+  production rs_loop_like = emit(rs_loop, "loop" cut body:rs_block) | emit(rs_while, "while" cut @rs_parser_condition body:rs_block) | emit(rs_for, "for" not("<") cut @rs_parser_for_header body:rs_block)
+  production rs_if = "if" cut @rs_parser_condition consequent:rs_block ("else" alternate:(rs_if | rs_block))?
+  production rs_match = "match" cut scrutinee:set(no_struct, clear(condition, expression)) "{" (inner:rs_inner_attribute)* clear(no_struct, clear(condition, arm:rs_match_arm*)) "}"
+  production rs_match_arm = @rs_parser_attributes pattern:pattern ("if" guard:set(condition, clear(no_struct, expression)))? "=>" cut (
+    try(body:block_like not("." | "?")) ","? |
+    body:expression ("," | peek("}"))
+  )
+
+  # ---- patterns -------------------------------------------------------------------------------
+  production pattern = "|"? (try(emit(rs_or_pattern, pattern:pattern_no_alt ("|" pattern:pattern_no_alt)+)) | pattern_no_alt)
+  production pattern_no_alt = (
+    try(rs_range_pattern) |
+    emit(rs_wildcard_pattern, "_") |
+    emit(rs_rest_pattern, ".." peek("," | ")" | "]" | "}" | "|")) |
+    emit(rs_reference_pattern, operator:/&&?/ (mutable:"mut")? pattern:pattern_no_alt) |
+    emit(rs_literal_pattern, value:(literal_expression | emit(rs_unary, operator:"-" argument:literal_expression))) |
+    emit(rs_tuple_pattern, "(" ")") |
+    try(emit(rs_parenthesized_pattern, "(" pattern:pattern ")")) |
+    emit(rs_tuple_pattern, "(" element:pattern_list ")") |
+    emit(rs_slice_pattern, "[" (element:pattern_list)? "]") |
+    emit(rs_const_pattern, "const" body:rs_block) |
+    try(emit(rs_macro_call, path:expression_path "!" body:macro_body)) |
+    try(rs_identifier_pattern) |
+    try(emit(rs_struct_pattern, path:expression_path "{" @rs_parser_field_patterns? "}")) |
+    try(emit(rs_tuple_struct_pattern, path:expression_path "(" (element:pattern_list)? ")")) |
+    emit(rs_path_pattern, path:expression_path)
+  )
+  production pattern_list = pattern ("," pattern)* ","?
+  production rs_identifier_pattern = (reference:"ref")? (mutable:"mut")? name:rs_name not("::" | "(" | "{" | "!") ("@" sub:pattern_no_alt)?
+  production rs_field_pattern = @rs_parser_attributes (try(name:(rs_name | emit(rs_number, /[0-9]+/)) ":" pattern:pattern) | (reference:"ref")? (mutable:"mut")? name:rs_name)
+  production rs_range_pattern = start:pattern_bound operator:/\.\.=|\.\.\.|\.\./ (end:pattern_bound)? | operator:/\.\.=|\.\./ end:pattern_bound
+  production pattern_bound = literal_expression | emit(rs_unary, operator:"-" argument:literal_expression) | emit(rs_path_expression, path:expression_path)
+}

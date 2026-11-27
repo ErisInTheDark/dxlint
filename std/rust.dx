@@ -1,34 +1,30 @@
-# .rs: Rust's structure. Strings, chars and comments are layers, so
-# brackets, quotes and comments inside them never confuse anything else.
+# .rs: Rust. The `rust` parser (`.rs/grammar`) owns the syntax: every node
+# kind is an `rs_*` layer (`rs_fn.name`, `rs_call.function`, `rs_match.arm`);
+# `dxlint tree file.rs` shows them. Comments are pattern layers in the same tree.
 # Brings the Rust layout rule definitions (`.rs/format`), all off.
 
 import .core
 
-lang rust "*.rs" {
-  match parentheses
-  match brackets
-  match braces
-}
+lang rust "*.rs"
 
-group rs_code .rust, parentheses, brackets, braces
+import .rs/grammar
+native rust
 
-in rs_code {
+# A node's own brackets: `opener.x` / `closer.x` read its first opener and
+# last closer.
+group opener rs_open_paren, rs_open_bracket, rs_open_brace
+group closer rs_close_paren, rs_close_bracket, rs_close_brace
+
+define {
+in rust_code {
   match rs_line_comment /\/\// until /$/
   match rs_block_comment /\/\*/ until /\*\// {
     match rs_block_comment
   }
-
-  match rs_string /(?:\bb)?"/ until /"/ {
-    match rs_escape /\\(?:.|\n)/
-  }
-
-  # Raw strings cannot escape anything, so they have no children.
-  match rs_raw_string /\bb?r"/ until /"/
-  match rs_raw_string_hash /\bb?r#"/ until /"#/
-  match rs_raw_string_double_hash /\bb?r##"/ until /"##/
-
-  # 'a' and '\n' are chars; 'a on its own is a lifetime and stays code.
-  match rs_char /(?:\bb)?'(?:\\(?:u\{[0-9a-fA-F]{1,6}\}|x[0-9a-fA-F]{2}|.)|[^\\'\n])'/
 }
+in rs_string match rs_escape /\\(?:.|\n)/
+}
+
+group rs_comment rs_line_comment, rs_block_comment
 
 import .rs/format

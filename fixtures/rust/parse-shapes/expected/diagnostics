@@ -1,0 +1,43 @@
+input.rs:10:13-10:14 number#0 number 1
+input.rs:10:13-10:36 binary#0 binary +
+input.rs:10:19-10:20 number#0 number 2
+input.rs:10:24-10:29 field#0 field 1.0
+input.rs:10:24-10:36 cast#0 cast to u32
+input.rs:10:26-10:29 number#0 number 1.0
+input.rs:11:13-11:15 number#0 number 0.
+input.rs:12:13-12:22 closure#0 closure
+input.rs:12:17-12:22 binary#0 binary |
+input.rs:12:21-12:22 number#0 number 1
+input.rs:13:48-13:50 block#0 block
+input.rs:13:8-13:31 let-condition#0 let condition
+input.rs:13:8-13:47 binary#0 binary &&
+input.rs:14:11-14:35 let-condition#0 let condition
+input.rs:14:25-14:35 block#0 block
+input.rs:14:36-14:38 block#0 block
+input.rs:15:31-15:32 number#0 number 1
+input.rs:15:5-15:24 block#0 block
+input.rs:15:5-15:28 field#0 field len
+input.rs:15:5-15:32 assignment#0 assignment =
+input.rs:16:10-16:21 attributed#0 attributed 1
+input.rs:16:15-16:18 token-tree#0 token tree
+input.rs:16:20-16:21 number#0 number 1
+input.rs:16:23-16:24 number#0 number 2
+input.rs:17:21-17:40 macro-arguments#0 macro arguments
+input.rs:17:25-17:39 binary#0 binary |
+input.rs:18:12-18:18 token-tree#0 token tree
+input.rs:1:42-1:51 generic-args#0 generic args <Vec<u8>>
+input.rs:1:46-1:50 generic-args#0 generic args <u8>
+input.rs:1:62-1:78 generic-args#0 generic args <<T as A>::B, E>
+input.rs:1:79-19:2 block#0 block
+input.rs:2:15-2:17 block#0 block
+input.rs:2:8-2:14 binary#0 binary ==
+input.rs:3:26-3:28 block#0 block
+input.rs:4:14-4:15 number#0 number 0
+input.rs:4:14-4:17 range#0 range ..
+input.rs:4:18-4:20 block#0 block
+input.rs:5:13-5:23 struct-literal#0 struct literal S
+input.rs:5:20-5:21 number#0 number 1
+input.rs:6:13-6:16 char#0 char 'a'
+input.rs:7:13-7:15 lifetime#0 lifetime 'a
+input.rs:7:22-7:30 string#0 string
+input.rs:8:14-8:25 string#0 string

@@ -7,6 +7,7 @@
         import .md
         import .toml
         import .rs
-        in rs_code match dbg /\bdbg!/ {
-          rule no-dbg warn "no dbg"
+        in rs_macro_call rule no-dbg warn "no dbg" {
+          when path.text == "dbg"
+          report at { start: offset, end: path.end_offset + 1 }
         }

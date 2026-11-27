@@ -5,48 +5,46 @@
 # `assert_eq!(...)`); `name! { ... }` bodies and attribute arguments are
 # leaves: nothing inside them is checked. `pub(crate)` stays tight. Rule
 # names start with `rs-`, apart from the language-neutral ones in
-# `.whitespace`.
+# `.whitespace`. Spacing is text (each matcher an overlay on the file); what
+# the text is (string, attribute, macro body, call) comes from the parser.
 
 define {
 
 # ---- leaves ------------------------------------------------------------------
 
-match rs_attribute like brackets /(?<=#!?[ \t]*)\[/ until /\]/
-match rs_macro_brace like braces /(?<=\w![ \t]*(?:\w+[ \t]*)?)\{/ until /\}/
-in rs_code match rs_attribute
-in rs_code match rs_macro_brace
-@macro in_leaf (rs_attribute != null || rs_macro_brace != null)
-
-# Things that end an operand: an identifier, literal, closing bracket or `?`.
-@macro operand_end /[\w)\]}'"?]/
+group rs_strings_and_comments rs_line_comment, rs_block_comment, rs_string, rs_char
+fn rs_braced_macro_body(body) = body != null && starts_with(body.text, "{{")
+@macro in_text (containing(rs_strings_and_comments) != null)
+@macro in_leaf (@in_text || containing(rs_attribute) != null || containing(rs_inner_attribute) != null || containing(rs_macro_rules.body) != null || containing(rs_macro_definition.body) != null || rs_braced_macro_body(containing(rs_macro_call.body)))
 
 # ---- whitespace ----------------------------------------------------------------
 
 # Topiary keeps whitespace-only lines as they are; `:blank` cleans them too.
-in rs_code match rs_trailing_space /(?<=\S)[ \t]+(?=\r?\n|\z)/
+in .rust layer rs_trailing_space match rs_trailing_space /(?<=\S)[ \t]+(?=\r?\n|\z)/
 in rs_trailing_space rule rs-no-trailing-spaces warn "Trailing whitespace." {
   when !@in_leaf
   fix as ""
 }
-in rs_code match rs_blank_line_space /^[ \t]+(?=\r?\n)/
+in .rust layer rs_blank_line_space match rs_blank_line_space /^[ \t]+(?=\r?\n)/
 in rs_blank_line_space rule rs-no-trailing-spaces:blank warn "Whitespace on a blank line." {
   when !@in_leaf
   fix as ""
 }
 
-in rs_code match rs_multi_space /(?<=\S)[ \t]{2,}(?=\S)/
+in .rust layer rs_multi_space match rs_multi_space /(?<=\S)[ \t]{2,}(?=\S)/
 in rs_multi_space rule rs-no-multi-spaces warn "Multiple spaces." {
   when !@in_leaf
   fix as " "
 }
 
-in rs_code match rs_blank_run /^(?:[ \t]*\r?\n){2,}/
+in .rust layer rs_blank_run match rs_blank_run /^(?:[ \t]*\r?\n){2,}/
 in rs_blank_run rule rs-no-multiple-empty-lines warn "More than one blank line." {
   report change
+  when !@in_text
   fix as re_find(text, /^[ \t]*\r?\n/)
 }
 # No blank lines before a closing brace or at the end of the file.
-in rs_code match rs_blank_before_close /(?<=\S[ \t]*\r?\n)(?:[ \t]*\r?\n)+(?=[ \t]*[}\]])/
+in .rust layer rs_blank_before_close match rs_blank_before_close /(?<=\S[ \t]*\r?\n)(?:[ \t]*\r?\n)+(?=[ \t]*[}\]])/
 in rs_blank_before_close rule rs-no-blank-before-close warn "Blank line before a closing bracket." {
   when !@in_leaf
   fix as ""
@@ -59,121 +57,124 @@ in rs_end rule rs-eol-last warn "The file must end in exactly one line break." {
 # ---- paths, fields, calls ---------------------------------------------------------
 
 # `a :: b`, `a . b`, `x ?`
-in rs_code match rs_path_space /[ \t]+::[ \t]*|(?<=\S)::[ \t]+/
+in .rust layer rs_path_space match rs_path_space /[ \t]+::[ \t]*|(?<=\S)::[ \t]+/
 in rs_path_space rule rs-path-spacing warn "No spaces around `::`." {
   when !@in_leaf
   fix as "::"
 }
-in rs_code match rs_dot_space /(?<=[\w)\]}?])[ \t]+\.(?=[\w])|(?<=[\w)\]}?]\.)[ \t]+(?=\w)/
+in .rust layer rs_dot_space match rs_dot_space /(?<=[\w)\]}?])[ \t]+\.(?=[\w])|(?<=[\w)\]}?]\.)[ \t]+(?=\w)/
 in rs_dot_space rule rs-dot-spacing warn "No spaces around `.`." {
   when !@in_leaf
   fix as "."
 }
-in rs_code match rs_try_space /(?<=[\w)\]}])[ \t]+\?/
+in .rust layer rs_try_space match rs_try_space /(?<=[\w)\]}])[ \t]+\?/
 in rs_try_space rule rs-try-spacing warn "No space before `?`." {
   when !@in_leaf
   fix as "?"
 }
 
-# Keywords that may be followed by `(` or `[` with a space.
-@macro rs_keyword_lead /\b(?:if|match|while|for|in|return|let|as|else|move|mut|ref|where|impl|dyn|fn|pub|unsafe|async|await|break|const|static|type|use|mod|struct|enum|trait|extern|crate|loop|yield)[ \t]+$/
-# `f (x)` -> `f(x)`, `a [i]` -> `a[i]`; `fn name (` keeps its space.
-in rs_code match rs_call_space /(?<=[\w)\]>])[ \t]+(?=[(\[])/
-in rs_call_space rule rs-call-spacing warn "No space before a call's `(` or an index's `[`." {
-  when !@in_leaf && !re_test(before text, @rs_keyword_lead) && !re_test(before, /\bfn[ \t]+\w+(?:<[^(){};]*>)?$|\b(?:Fn|FnMut|FnOnce)$|'\w+$|[=-]>$/)
-  fix as ""
+# `f (x)` -> `f(x)`, `a.b (x)` -> `a.b(x)`, `a [i]` -> `a[i]`: the text
+# between what is called (indexed) and its bracket.
+in rs_call let rs_call_gap = { start: function.end_offset, end: opener.offset }
+in rs_method_call let rs_call_gap = { start: (turbofish ?? method).end_offset, end: opener.offset }
+in rs_index let rs_call_gap = { start: object.end_offset, end: opener.offset }
+in rs_call, rs_method_call, rs_index rule rs-call-spacing warn "No space before a call's `(` or an index's `[`." {
+  when !@in_leaf && rs_call_gap.end > rs_call_gap.start && re_test(byte_slice(source, rs_call_gap.start, rs_call_gap.end), /^[ \t]+$/)
+  report at rs_call_gap
+  fix { at rs_call_gap as "" }
 }
-# `fn name(` -> `fn name (`, and `Fn(T)` sugar -> `Fn (T)`.
-in rs_code match rs_function_name /(?<=\bfn[ \t]+)\w+(?:<[^(){};]*>)?(?=\()|\b(?:Fn|FnMut|FnOnce)(?=\()/
-in rs_function_name rule rs-fn-parenthesis-spacing warn "One space between a function's name and its parameters." {
-  report change
-  when !@in_leaf
-  fix as text " "
+# `fn name(` -> `fn name (`, and `Fn(T)` sugar -> `Fn (T)`: where the name
+# (and its generics) ends, when its `(` follows at once.
+in rs_fn let rs_tight_parameters = if parameters.offset == (generic ?? name).end_offset then parameters.offset else null
+in rs_path_segment let rs_tight_parameters = if contains(["Fn", "FnMut", "FnOnce"], name.text) && opener.rs_open_paren.offset == name.end_offset then name.end_offset else null
+in rs_fn, rs_path_segment rule rs-fn-parenthesis-spacing warn "One space between a function's name and its parameters." {
+  when !@in_leaf && rs_tight_parameters != null
+  report at rs_tight_parameters
+  fix { at { start: rs_tight_parameters, end: rs_tight_parameters } as " " }
 }
 
 # ---- brackets ------------------------------------------------------------------
 
-in rs_code match rs_parenthesis_inner_space /(?<=\()[ \t]+(?=[^\s)])|(?<=[^\s(])[ \t]+(?=\))/
+in .rust layer rs_parenthesis_inner_space match rs_parenthesis_inner_space /(?<=\()[ \t]+(?=[^\s)])|(?<=[^\s(])[ \t]+(?=\))/
 in rs_parenthesis_inner_space rule rs-parenthesis-spacing warn "No spaces just inside parentheses." {
   when !@in_leaf
   fix as ""
 }
 
 # Array literals get a space inside; index and array types do not.
-# Also `&[1, 2]` and nested `[[0; 2]; 2]`; `x: &[u8]` is a type.
-match rs_array like brackets /(?<=(?:[=(,\[]|=>|\breturn|\bin)[ \t]*(?:&[ \t]*(?:mut[ \t]+)?)?)\[/ until /\]/
-in rs_code match rs_array
 in rs_array rule rs-array-spacing warn "Single-line arrays have a space inside the brackets." {
   report change
   when !@in_leaf && !contains(text, "\n") && text != "[]"
   fix as "[ " { value text; slice 1 -1; trim } " ]"
 }
 # Index brackets: `a[i]`, never `a[ i ]`.
-match rs_index like brackets /(?<=[\w)\]?])\[/ until /\]/
-in rs_code match rs_index
-in rs_code match rs_bracket_inner_space /(?<=\[)[ \t]+(?=[^\s\]])|(?<=[^\s\[])[ \t]+(?=\])/
+in .rust layer rs_bracket_inner_space match rs_bracket_inner_space /(?<=\[)[ \t]+(?=[^\s\]])|(?<=[^\s\[])[ \t]+(?=\])/
 in rs_bracket_inner_space rule rs-bracket-spacing warn "No spaces just inside index brackets." {
-  when !@in_leaf && parent is rs_index
+  let index = containing(rs_index)
+  when !@in_leaf && index != null && (end_offset == index.index.offset || offset == index.index.end_offset)
   fix as ""
 }
 
-# `x{` -> `x {`; single-line `{x}` -> `{ x }`; `{}` -> `{ }`.
-in braces rule rs-brace-spacing:before warn "One space before `\{`." {
+# Braces: `x{` -> `x {`; single-line `{x}` -> `{ x }`; `{}` -> `{ }`. A pair
+# runs from its owner's first `{` to its end.
+group rs_braced rs_block, rs_item_list, rs_field_list, rs_variant_list, rs_match, rs_struct_expression, rs_struct_pattern, rs_use_tree, rs_token_tree
+# A macro's own `{ ... }` body is a leaf (`quote!{}`).
+in rs_braced let rs_brace_span = { value open: opener.rs_open_brace.offset; value if open == null || is rs_token_tree && parent is (rs_macro_call, rs_macro_rules, rs_macro_definition) then null else { start: open, end: end_offset } }
+in rs_braced rule rs-brace-spacing:before warn "One space before `\{`." {
   report change
-  when !@in_leaf && not rs_macro_brace && re_test(before, /[\w)>\]']$/)
-  fix as " " text
+  when !@in_leaf && rs_brace_span != null && rs_brace_span.start > 0 && re_test(byte_slice(source, rs_brace_span.start - 1, rs_brace_span.start), /[\w)>\]']/)
+  fix { at { start: rs_brace_span.start, end: rs_brace_span.start } as " " }
 }
-in braces rule rs-brace-spacing:inside warn "Single-line braces have one space inside." {
+in rs_braced rule rs-brace-spacing:inside warn "Single-line braces have one space inside." {
+  let inner = if rs_brace_span == null then null else { value byte_slice(source, rs_brace_span.start + 1, rs_brace_span.end - 1); trim }
+  let spaced = if inner == "" then "{{ }}" else "{{ " inner " }}"
   report change
-  when !@in_leaf && not rs_macro_brace && !contains(text, "\n")
-  fix as if { value text; slice 1 -1; trim } == "" then "{{ }}" else "{{ " { value text; slice 1 -1; trim } " }}"
+  when !@in_leaf && rs_brace_span != null && !contains(byte_slice(source, rs_brace_span.start, rs_brace_span.end), "\n")
+  when byte_slice(source, rs_brace_span.start, rs_brace_span.end) != spaced
+  fix { at rs_brace_span as spaced }
 }
 
 # `use a::{ b::c, d }`: a list holding paths, globs or nested lists has one
-# item per line.
-match rs_use_list like braces /(?<=\buse\b[^;]*::[ \t]*)\{/ until /\}/
-in rs_code match rs_use_list
-in rs_use_list match rs_use_list
-# Reported at each comma followed by another item on its line (commas of
-# nested lists belong to those lists). An overlay, so comma-spacing still
-# sees the comma.
-in rs_use_list layer text match rs_use_comma /,(?=[ \t]*[^\s}\/])/
-in rs_use_comma rule rs-use-list-breaks warn "Use lists with paths have one item per line." {
-  when {
-    value containing(rs_use_list).text
-    slice 1 -1
-    re_replace /\{[^{}]*\}/ "{{}}"
-    re_replace /\{[^{}]*\}/ "{{}}"
-    re_test /::|\*|\{/
-  }
+# item per line. Reported at each comma followed by another item on its line
+# (commas of nested lists belong to those lists).
+fn rs_use_list_nested(tree) = {
+  value tree.text
+  re_replace /^[^{]*\{/ ""
+  slice 0 -1
+  re_replace /\{[^{}]*\}/ "{{}}"
+  re_replace /\{[^{}]*\}/ "{{}}"
+  re_test /::|\*|\{/
+}
+in rs_comma rule rs-use-list-breaks warn "Use lists with paths have one item per line." {
+  when parent is rs_use_tree && re_test(after, /^[ \t]*[^\s}\/]/) && rs_use_list_nested(parent)
 }
 
 # ---- punctuation ------------------------------------------------------------
 
-in rs_code match rs_comma_space_before /[ \t]+(?=,)/
+in .rust layer rs_comma_space_before match rs_comma_space_before /[ \t]+(?=,)/
 in rs_comma_space_before rule rs-comma-spacing:before warn "No space before `,`." {
   when !@in_leaf
   fix as ""
 }
-in rs_code match rs_comma_tight /,(?=[^\s)\]}>,])/
+in .rust layer rs_comma_tight match rs_comma_tight /,(?=[^\s)\]}>,])/
 in rs_comma_tight rule rs-comma-spacing:after warn "One space after `,`." {
   when !@in_leaf
   fix as ", "
 }
-in rs_code match rs_semicolon_space_before /(?<=\S)[ \t]+;/
+in .rust layer rs_semicolon_space_before match rs_semicolon_space_before /(?<=\S)[ \t]+;/
 in rs_semicolon_space_before rule rs-semi-spacing warn "No space before `;`." {
   when !@in_leaf
   fix as ";"
 }
 
 # `a : T` -> `a: T`, `a:T` -> `a: T` (not `::`).
-in rs_code match rs_colon_space_before /(?<=[\w)\]>'])[ \t]+:(?!:)/
+in .rust layer rs_colon_space_before match rs_colon_space_before /(?<=[\w)\]>'])[ \t]+:(?!:)/
 in rs_colon_space_before rule rs-colon-spacing:before warn "No space before `:`." {
   when !@in_leaf
   fix as ":"
 }
 # Not `Token![:]`.
-in rs_code match rs_colon_tight /(?<![:\s\[]):(?![:\s\]])/
+in .rust layer rs_colon_tight match rs_colon_tight /(?<![:\s\[]):(?![:\s\]])/
 in rs_colon_tight rule rs-colon-spacing:after warn "One space after `:`." {
   when !@in_leaf
   fix as ": "
@@ -183,7 +184,7 @@ in rs_colon_tight rule rs-colon-spacing:after warn "One space after `:`." {
 
 # `& x` -> `&x`, `& mut` -> `&mut`, `* const` -> `*const`; unary `!`, `-`, `*`.
 # A line-leading operator continues the previous line: not unary.
-in rs_code match rs_unary_space /(?<![\w)\]}'"?\r\n&*!-][ \t]*)(?:&&?|\*|!|-)[ \t]+(?=[\w&(\[*'"!|-])/
+in .rust layer rs_unary_space match rs_unary_space /(?<![\w)\]}'"?\r\n&*!-][ \t]*)(?:&&?|\*|!|-)[ \t]+(?=[\w&(\[*'"!|-])/
 in rs_unary_space rule rs-unary-spacing warn "No space after a unary operator or `&`." {
   when !@in_leaf
   fix as trim(text)
@@ -191,17 +192,20 @@ in rs_unary_space rule rs-unary-spacing warn "No space after a unary operator or
 
 # Binary operators and arrows: one space on each side. `<` and `>` are left
 # alone (generics), and so are `&` and `|` (references and closures).
-@macro rs_infix_operators /(?:<<=|>>=|==|!=|<=|>=|&&|\|\||->|=>|[+\-*\/%^|&]=|=|\+|[*\/%^]|(?<=[\w)\]] ?)-)/
-in rs_code match rs_infix_tight /(?<=[\w)\]}'"?])(?:<<=|>>=|==|!=|<=|>=|&&|\|\||->|=>|[+\-*\/%^|&]=|=(?![=>])|\+(?<![0-9][eE]\+)|[*\/%^](?!=)|-(?<![0-9][eE]-)(?![>=]))[ \t]*(?=[\w(\[{"'&!*|.-])|(?<=[ \t])(?:<<=|>>=|==|!=|<=|>=|&&|\|\||->|=>|[+\-*\/%^|&]=|(?<![=!<>+\-*\/%^|&])=(?![=>])|\+(?!=)|[\/%^](?!=))(?=[\w(\["'&!|.-])/
+in .rust layer rs_infix_tight match rs_infix_tight /(?<=[\w)\]}'"?])(?:<<=|>>=|==|!=|<=|>=|&&|\|\||->|=>|[+\-*\/%^|&]=|=(?![=>])|\+(?<![0-9][eE]\+)|[*\/%^](?!=)|-(?<![0-9][eE]-)(?![>=]))[ \t]*(?=[\w(\[{"'&!*|.-])|(?<=[ \t])(?:<<=|>>=|==|!=|<=|>=|&&|\|\||->|=>|[+\-*\/%^|&]=|(?<![=!<>+\-*\/%^|&])=(?![=>])|\+(?!=)|[\/%^](?!=))(?=[\w(\["'&!|.-])/
 in rs_infix_tight rule rs-operator-spacing warn "Operator `{trim(text)}` needs a space on each side." {
+  # A reference (`&&T`, `&&x`) starting at the operator is no binary operator.
+  let operator_at = offset + len(text) - len(trim_start(text))
+  let reference_type = containing(rs_reference_type)
+  let reference = containing(rs_reference)
   report change
   when !@in_leaf
+  when (reference_type == null || reference_type.offset != operator_at) && (reference == null || reference.offset != operator_at)
   when text != trim(text) " " || !re_test(before, /[ \t]$/)
   fix as (if re_test(before, /[ \t]$/) then "" else " ") trim(text) " "
 }
-# `)->T` style tight arrows after a parenthesis are covered above; `T>` before
-# `->` too. Generic brackets stay tight: `Vec< T >` -> `Vec<T>`.
-in rs_code match rs_generic_open_space /(?<=\w<)[ \t]+(?=[\w&'(\[])/
+# Generic brackets stay tight: `Vec< T >` -> `Vec<T>`.
+in .rust layer rs_generic_open_space match rs_generic_open_space /(?<=\w<)[ \t]+(?=[\w&'(\[])/
 in rs_generic_open_space rule rs-generic-spacing:open warn "No space after a generic's `<`." {
   when !@in_leaf
   fix as ""
@@ -209,13 +213,13 @@ in rs_generic_open_space rule rs-generic-spacing:open warn "No space after a gen
 
 # ---- closures ------------------------------------------------------------------
 
-in rs_code match rs_closure_params /(?<=(?:[=(,{:]|=>|\bmove|\breturn)[ \t]*)\|[^|\r\n]*\|/
+in .rust layer rs_closure_params match rs_closure_params /(?<=(?:[=(,{:]|=>|\bmove|\breturn)[ \t]*)\|[^|\r\n]*\|/
 in rs_closure_params rule rs-closure-spacing warn "Closure parameters sit tight inside their pipes." {
   when !@in_leaf
   fix as "|" { value text; slice 1 -1; trim } "|"
 }
 # `|x|x + 1` -> `|x| x + 1`: the body's first character.
-in rs_code match rs_closure_tight /(?<=(?:[=(,{:]|=>|\bmove|\breturn)[ \t]*\|[^|\r\n]*\|)[^\s,)]/
+in .rust layer rs_closure_tight match rs_closure_tight /(?<=(?:[=(,{:]|=>|\bmove|\breturn)[ \t]*\|[^|\r\n]*\|)[^\s,)]/
 in rs_closure_tight rule rs-closure-spacing:after warn "One space after closure parameters." {
   report change
   when !@in_leaf
@@ -226,12 +230,12 @@ in rs_closure_tight rule rs-closure-spacing:after warn "One space after closure 
 
 # `if(x)`, `return(a, b)`, `move|x|`; `{` is brace-spacing's, and `impl<T>`
 # stays tight.
-in rs_code match rs_keyword_tight /(?<![\w.:#'$])(?:if|match|while|for|in|return|let|as|else|move|where|impl|dyn|unsafe|async|static|const|use|mod|struct|enum|trait|extern|fn|loop|ref)(?=[(\[|&*!"'-])/
+in .rust layer rs_keyword_tight match rs_keyword_tight /(?<![\w.:#'$])(?:if|match|while|for|in|return|let|as|else|move|where|impl|dyn|unsafe|async|static|const|use|mod|struct|enum|trait|extern|fn|loop|ref)(?=[(\[|&*!"'-])/
 in rs_keyword_tight rule rs-keyword-spacing:after warn "One space after `{text}`." {
   when !@in_leaf
   fix as text " "
 }
-in rs_code match rs_keyword_before /(?<=[)\]}])(?:else|as|in|where)\b/
+in .rust layer rs_keyword_before match rs_keyword_before /(?<=[)\]}])(?:else|as|in|where)\b/
 in rs_keyword_before rule rs-keyword-spacing:before warn "One space before `{text}`." {
   when !@in_leaf
   fix as " " text
@@ -245,8 +249,13 @@ in rs_keyword_before rule rs-keyword-spacing:before warn "One space before `{tex
 
 # Each code line: its indentation and first character. Its own layer, so the
 # character still belongs to whatever node starts there.
-in rs_code layer lines match rs_line /^[ \t]*\S/
-group rs_strings_and_comments rs_line_comment, rs_block_comment, rs_string, rs_raw_string, rs_raw_string_hash, rs_raw_string_double_hash, rs_char
+in .rust layer lines match rs_line /^[ \t]*\S/
+# Every bracket pair as a node from its opener to its closer, or as the
+# opener of a node ending at its closer (a call's `(`, a match's `{`).
+group rs_bracketed rs_block, rs_item_list, rs_parameters, rs_field_list, rs_tuple_field_list, rs_variant_list,
+  rs_token_tree, rs_macro_arguments, rs_attribute, rs_inner_attribute, rs_call, rs_method_call, rs_index, rs_tuple, rs_parenthesized, rs_array,
+  rs_match, rs_struct_expression, rs_struct_pattern, rs_tuple_struct_pattern, rs_tuple_pattern, rs_slice_pattern,
+  rs_parenthesized_pattern, rs_use_tree, rs_tuple_type, rs_parenthesized_type, rs_slice_type, rs_array_type
 
 @macro line_indent slice(text, 0, -1)
 @macro line_code text ({ value text_after; re_find /^[^\r\n]*/; nonempty } ?? "")
@@ -285,13 +294,16 @@ group rs_strings_and_comments rs_line_comment, rs_block_comment, rs_string, rs_r
 # `== b` line in between does not count.
 @macro previous_starts_operator ({ value previous_line.nonempty ?? ""; trim_start; re_find @operator_line } == { value @line_code_trimmed; re_find @operator_line })
 @macro starts_dot ({ value @line_code_trimmed; re_test /^\.[^.]/ })
+# The bracket the line is measured from has code after it on its own line
+# (`Ok(chunks⏎`); a bracket ending its line does not.
+@macro hangs (indented && !{ value indent_anchor_line; re_test /[(\[{][ \t]*(?:\/\/[^\n]*)?\r?\n?$/ })
 @macro previous_starts_dot ({ value previous_line.nonempty ?? ""; trim_start; re_test /^\.[^.]/ })
 @macro is_comment ({ value @line_code_trimmed; starts_with "//" })
 @macro next_indent ({ value next_line.nonempty ?? ""; re_find /^[ \t]*/; nonempty } ?? "")
 # Every indentation this line may have; the first is the preferred one.
 @macro acceptable (
   if @starts_operator && @previous_starts_operator || @starts_dot && @previous_starts_dot then [@previous_indent]
-  else if @starts_operator || @starts_dot && indent_hangs then [@block_level @indent_unit, @block_level, @statement_level @indent_unit, @statement_level]
+  else if @starts_operator || @starts_dot && @hangs then [@block_level @indent_unit, @block_level, @statement_level @indent_unit, @statement_level]
   else [@block_level @continuation, @statement_level @continuation]
 )
 # Comment lines may also follow the code line above or below them.
@@ -306,7 +318,7 @@ fn describe_indent(whitespace) = when {
 }
 in rs_line rule rs-indent warn "Expected indentation of { { value expected_indent: @expected_indent; value describe_indent(expected_indent) } }, found { { value line_indent: @line_indent; value describe_indent(line_indent) } }." {
   option unit "auto" | string = "auto" "one level of indentation, or \"auto\" (tabs if the code around uses them, else 4 spaces)"
-  indent in parentheses, brackets, braces
+  indent in rs_bracketed from opener.offset
   report change
   # Lines inside multi-line strings and block comments are their own business.
   when containing(rs_strings_and_comments) == null
@@ -315,7 +327,7 @@ in rs_line rule rs-indent warn "Expected indentation of { { value expected_inden
 }
 
 # `# [x]` -> `#[x]`, `#[x ]` -> `#[x]`
-in rs_code match rs_attribute_space /(?<=#!?)[ \t]+(?=\[)/
+in .rust layer rs_attribute_space match rs_attribute_space /(?<=#!?)[ \t]+(?=\[)/
 in rs_attribute_space rule rs-attribute-spacing warn "No space between `#` and `[`." fix as ""
 
 }

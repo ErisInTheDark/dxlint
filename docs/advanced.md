@@ -866,7 +866,8 @@ spans are comments, strings, template text or regexes on a line.
 
 | language | contents |
 |---|---|
-| `.rs`, `.py`, `.c`, `.toml`, `.dx` | brackets, strings, escapes, comments (`rs_code` etc. name all code layers) |
+| `.rs` | the `rust` parser (`std/rust/grammar.dx`): every node an `rs_*` layer (`dxlint tree file.rs`); comments are pattern layers |
+| `.py`, `.c`, `.toml`, `.dx` | brackets, strings, escapes, comments (`py_code` etc. name all code layers) |
 | `.css` | pattern-owned textual delimiters, strings/escapes and block comments; not full CSS validation |
 | `.json` | pattern-owned JSON/JSONC objects/arrays, strings/escapes and comments; not full JSON validation |
 | `.core/lines` | shared line structure/hygiene with syntax-owner comment/raw adapters |
@@ -913,14 +914,14 @@ happens while the config loads starts with `@`: defining a macro, calling
 one, `@each`.
 
 ```dx
-@macro rs_code_layers .rust, parentheses, brackets, braces  # one line
+@macro py_code_layers .python, parentheses, brackets, braces  # one line
 
 @macro forbid(name, pattern, why) {                         # lines, with arguments
-  in rs_code match name pattern {
+  in py_code match name pattern {
     rule name error why
   }
 }
-@forbid(no_dbg, /\bdbg!/, "remove dbg! before committing")
+@forbid(no_breakpoint, /\bbreakpoint\(\)/, "remove breakpoint() before committing")
 ```
 
 Arguments are glued to the name (`@forbid(`); `@macro nl (...)`, with a
@@ -963,13 +964,12 @@ The `dx-*` rules point these out in every project ([imports](#imports-and-macros
 A project's config is a file named `.dx`; dxlint uses the nearest one above the files it lints. Pattern-defined layers use fast regex-style matching to build a tree, and rules run on the nodes they check. A built-in language lets you start with an existing tree:
 
 ```dx
-import .rs                       # Rust's layers, and its built-in rules (all off)
+import .rs                       # Rust's syntax tree, and its built-in rules (all off)
 
 rule rs-indent                   # turn a built-in rule on
 
-# ...or write your own:
-in rs_code match rs_function /\bfn[ \t]+/ name:identifier
-in rs_function.name rule fn-snake-case warn "function names are snake_case" fix as snake_case(text)
+# ...or write your own, on the tree (`dxlint tree file.rs` shows it):
+in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as snake_case(text)
 ```
 
 ### Items
@@ -1130,8 +1130,8 @@ addition would not reach earlier uses.
 
 **Language gating.** A matcher attached to a `.lang` only runs inside files
 of the languages it is attached to (or attached through `.*`). That lets
-shared layers like `parentheses` carry Rust strings in Rust files and
-JavaScript strings in JavaScript files.
+shared layers like `parentheses` carry Python strings in Python files and
+C strings in C files.
 
 **Named layers.** A file's nodes form trees over its text: the default
 layer, where every plain `match` goes (and a native front end's nodes), and
