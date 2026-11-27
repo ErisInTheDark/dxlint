@@ -61,6 +61,21 @@ function configured(sent, item) {
   return undefined;
 }
 
+// `hints` without repeats of one label at one place. TypeScript 7 answers a
+// mapped file once per stretch of it that maps back, so a call a transform
+// split into several stretches gets its parameter hints once per stretch.
+function uniqueHints(hints) {
+  if (!Array.isArray(hints)) {
+    return hints;
+  }
+  const seen = new Set();
+  return hints.filter((hint) => {
+    const label = typeof hint.label === "string" ? hint.label : hint.label.map((part) => part.value).join("");
+    const key = `${hint.position.line}:${hint.position.character}:${hint.kind}:${label}`;
+    return !seen.has(key) && seen.add(key);
+  });
+}
+
 // The hosted clients. `isColoured(document)`: whether dxlint colours it.
 class HostedServers {
   constructor({ vscode, LanguageClient, isColoured, output }) {
@@ -110,6 +125,7 @@ class HostedServers {
         provideDocumentSemanticTokens: (document, token, next) => (coloured(document) ? null : next(document, token)),
         provideDocumentSemanticTokensEdits: (document, previous, token, next) => (coloured(document) ? null : next(document, previous, token)),
         provideDocumentRangeSemanticTokens: (document, range, token, next) => (coloured(document) ? null : next(document, range, token)),
+        provideInlayHints: async (document, range, token, next) => uniqueHints(await next(document, range, token)),
         workspace: {
           configuration: async (params, token, next) => {
             const answers = await next(params, token);
@@ -261,4 +277,4 @@ function showLocations(vscode, uri, position, locations) {
   return vscode.commands.executeCommand("editor.action.showReferences", vscode.Uri.parse(uri), at, found);
 }
 
-module.exports = { changes, settings, configured, HostedServers, runCommand, showLocations };
+module.exports = { changes, settings, configured, uniqueHints, HostedServers, runCommand, showLocations };
