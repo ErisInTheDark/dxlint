@@ -15,6 +15,7 @@ mod inspect;
 pub(crate) use dx_runtime::language_options;
 pub mod transform;
 pub mod highlight;
+mod hover;
 mod message;
 mod module_graph;
 pub(crate) mod profile;
@@ -148,7 +149,8 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// A rule proper: linting runs it (transforms and highlights it never does).
+    /// A rule proper: linting runs it (transforms, highlights and hovers it
+    /// never does).
     pub fn checks(&self) -> bool {
         matches!(self.kind, crate::config::ast::RuleKind::Check)
     }

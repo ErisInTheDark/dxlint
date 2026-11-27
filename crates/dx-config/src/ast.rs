@@ -552,6 +552,9 @@ pub enum RuleKind {
     Transform,
     /// `in <layer> highlight name <token type>`: how editors colour its nodes.
     Highlight(Name),
+    /// `in <layer> hover name as <markdown>`: what editors show for its nodes
+    /// (its message), hovering them or a use of them.
+    Hover,
 }
 
 impl RuleKind {
@@ -561,6 +564,7 @@ impl RuleKind {
             RuleKind::Check => "rule",
             RuleKind::Transform => "transform",
             RuleKind::Highlight(_) => "highlight",
+            RuleKind::Hover => "hover",
         }
     }
 }

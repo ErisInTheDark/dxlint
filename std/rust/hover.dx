@@ -1,0 +1,60 @@
+# What editors show for a Rust declaration, hovering it or a use of it: the
+# declaration as written (attributes and bodies left out, long ones cut),
+# under the `impl`, trait or type it belongs to, then its `///` docs. Each
+# answers at the declaration's name, so a use inside a body asks about what
+# it names, not the fn around it. On with `rule rs-hover-*`.
+
+import .rs
+
+define {
+
+# The markdown for a declaration: its Rust, then the docs above it.
+fn rs_hover(code, before) = {
+  value docs: rs_hover_docs(before)
+  value "```rust\n" code "\n```" (if docs == null then "" else "\n\n---\n\n" docs)
+}
+# The `///` lines ending `before` (the text before the declaration), their
+# markers removed; null when there are none.
+fn rs_hover_docs(before) = {
+  value lines: re_find(before, /(?:[ \t]*\/\/\/[^\n]*\n)+[ \t]*$/)
+  value if lines == null then null else {
+    value lines
+    re_replace /\r/ ""
+    re_replace /(?m)^[ \t]*\/\/\/ ?/ ""
+    trim
+    nonempty
+  }
+}
+# `text` of a declaration from `start` to `end` (byte offsets in the file,
+# the declaration starting at `offset`), trimmed, its lines without the
+# declaration's own `indent`, cut to 16 lines.
+fn rs_hover_code(text, offset, start, end, indent) = {
+  value code: re_replace(trim(slice(text, start - offset, end - offset)), "(?m)^" re_escape(indent), "")
+  value lines: split(code, "\n")
+  value if count(lines) <= 16 then code else join(take(lines, 15), "\n") "\n    ..."
+}
+# Where a declaration's own text starts: after its attributes.
+fn rs_hover_start(attributes, offset) = if (attributes ?? []) == [] then offset else last(attributes).end_offset
+# The header of an `impl` or trait a declaration sits in: up to its `{`.
+fn rs_hover_owner(owner) = if owner == null then "" else trim(slice(owner.text, rs_hover_start(owner.attribute.nodes, owner.offset) - owner.offset, owner.items.offset - owner.offset)) "\n"
+
+in rs_fn hover rs-hover-fn as rs_hover(rs_hover_owner(containing(rs_impl) ?? containing(rs_trait)) rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), body?.offset ?? end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+in rs_struct, rs_enum, rs_trait hover rs-hover-type as rs_hover(rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+in rs_field hover rs-hover-field as rs_hover("{containing(rs_struct)?.name ?? containing(rs_variant)?.name ?? ''}\n" rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+in rs_variant hover rs-hover-variant as rs_hover("{containing(rs_enum)?.name}\n" rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+in rs_const, rs_static, rs_type_alias hover rs-hover-item as rs_hover(rs_hover_owner(containing(rs_impl) ?? containing(rs_trait)) rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+in rs_mod hover rs-hover-mod as rs_hover(rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), items?.offset ?? end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+
+}

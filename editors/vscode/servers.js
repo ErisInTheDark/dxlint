@@ -89,13 +89,28 @@ function uniqueHints(hints) {
   });
 }
 
+// Where a definition answer (a location, location links, or a list of
+// either) first points, as `{ uri, position }` in protocol terms; null for none.
+function firstLocation(definition) {
+  const first = Array.isArray(definition) ? definition[0] : definition;
+  if (!first) {
+    return null;
+  }
+  return first.targetUri
+    ? { uri: first.targetUri, position: (first.targetSelectionRange ?? first.targetRange).start }
+    : { uri: first.uri, position: first.range.start };
+}
+
 // The hosted clients. `isColoured(document)`: whether dxlint colours it.
+// `describe(uri, position)`: what dxlint's `hover`s show for the declaration
+// there (markdown), or null.
 class HostedServers {
-  constructor({ vscode, LanguageClient, isColoured, output }) {
+  constructor({ vscode, LanguageClient, isColoured, output, describe }) {
     this.vscode = vscode;
     this.LanguageClient = LanguageClient;
     this.isColoured = isColoured;
     this.output = output;
+    this.describe = describe;
     // Identity -> { spec, client, disposables }.
     this.running = new Map();
     // Updates run one after another, each seeing what the last one left.
@@ -139,6 +154,16 @@ class HostedServers {
         provideDocumentSemanticTokensEdits: (document, previous, token, next) => (coloured(document) ? null : next(document, previous, token)),
         provideDocumentRangeSemanticTokens: (document, range, token, next) => (coloured(document) ? null : next(document, range, token)),
         provideInlayHints: async (document, range, token, next) => uniqueHints(await next(document, range, token)),
+        // The server finds the declaration; a `.dx` `hover` for it, when there
+        // is one, says what it is instead of the server.
+        provideHover: async (document, position, token, next) => {
+          const theirs = await next(document, position, token);
+          const params = client.code2ProtocolConverter.asTextDocumentPositionParams(document, position);
+          const definition = await client.sendRequest("textDocument/definition", params, token).catch(() => null);
+          const at = firstLocation(definition);
+          const ours = at && this.describe ? await this.describe(at.uri, at.position).catch(() => null) : null;
+          return ours ? new vscode.Hover(new vscode.MarkdownString(ours), theirs?.range) : theirs;
+        },
         workspace: {
           configuration: async (params, token, next) => {
             const answers = await next(params, token);
@@ -294,4 +319,4 @@ function showLocations(vscode, uri, position, locations) {
   return vscode.commands.executeCommand("editor.action.showReferences", vscode.Uri.parse(uri), at, found);
 }
 
-module.exports = { changes, settings, configured, uniqueHints, documentsToOpen, HostedServers, runCommand, showLocations };
+module.exports = { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation, HostedServers, runCommand, showLocations };

@@ -994,6 +994,7 @@ in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as sna
 | `extend parser name { ... }` | change an imported parser, see [Extending a parser](#extending-a-parser) |
 | `in A transform name ... { rewrite ... }` | what files map to for other tools, see [Transforms](#transforms-syntax-of-your-own) |
 | `in A highlight name <token type>` | how editors colour `A`'s nodes, see [Highlighting](#highlighting) |
+| `in A hover name as <markdown>` | what editors show for `A`'s nodes, see [Hovers](#hovers) |
 | `server name { ... }` | a language server the VS Code extension runs, see [Editor servers](#editor-servers) |
 | `protocol name { method m (params) = expr }` | an adapter `dxlint map --protocol` serves, see [Adapters](#adapters-speaking-a-tools-own-protocol) |
 | `override <definition>`, `drop ...` | replace or remove what an import defined, see [Changing imported definitions](#changing-imported-definitions-override-drop) |
@@ -1567,7 +1568,9 @@ server rust {
 }
 ```
 
-The [server](#editor-servers) gets std's project config as an unsaved
+Hovering a declaration of the project, or a use of one, shows it in Rust
+with its `///` docs ([Hovers](#hovers)). The [server](#editor-servers) gets
+std's project config as an unsaved
 `tsconfig.json`: every `.rs` file outside `target`, and std's prelude as
 every global there is (`noLib`: Rust's std types with their methods, so
 completion offers no JavaScript). A crate other crates name (`dts::x`)
@@ -1682,6 +1685,24 @@ TypeScript hosted by a `server` block instead (see
 [Editor servers](#editor-servers)), whose `files` name patterns rather than
 languages, associate it (`"*.wts": "typescript"`) for TypeScript's file icon,
 grammar and editing behaviour.
+
+### Hovers
+
+`in A hover name as <markdown>` says what editors show for `A`'s nodes,
+like a rule whose message is the hover (it never reports; `when`, `let` and
+`report at` work as in rules, and `rule name off` turns it off):
+
+```dx
+in rs_fn hover fn-signatures as "```rust\n{slice(text, 0, body.offset - offset)}\n```" {
+  report at { start: name.offset, end: name.end_offset }
+}
+```
+
+A [hosted server](#editor-servers)'s hover asks the server where the thing
+under the cursor is declared, and shows the innermost `hover` there (the
+narrowest `report at` span holding that spot) instead of the server's own
+answer; without one, the server's answer stays. std's Rust declarations come
+with `import .rs/typescript`.
 
 ## Editor and tooling
 

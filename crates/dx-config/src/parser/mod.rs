@@ -34,7 +34,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// Words defining something written like a rule on a context's layers.
-const RULE_WORDS: [&str; 3] = ["rule", "transform", "highlight"];
+const RULE_WORDS: [&str; 4] = ["rule", "transform", "highlight", "hover"];
 
 /// Items about names and effects; words only
 /// in item position on a layer.
@@ -567,7 +567,7 @@ impl<'a> Parser<'a> {
             loop {
                 let Some(token) = self.ts.peek_raw(ahead) else { return false };
                 if token.is_ident("match") { break }
-                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && ["let", "rule", "transform", "highlight", "indent", "forward", "when"].contains(&&*token.text) { return false }
+                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && ["let", "rule", "transform", "highlight", "hover", "indent", "forward", "when"].contains(&&*token.text) { return false }
                 ahead += 1;
             }
         }
@@ -601,7 +601,7 @@ impl<'a> Parser<'a> {
             let Some(token) = self.ts.peek_raw(ahead) else { return false };
             if token.is_ident("forward") { return true }
             if token.kind == Tk::LBrace { break }
-            if token.kind == Tk::Newline || token.kind == Tk::Ident && ["match", "let", "indent", "when", "rule", "transform", "highlight"].contains(&&*token.text) { return false }
+            if token.kind == Tk::Newline || token.kind == Tk::Ident && ["match", "let", "indent", "when", "rule", "transform", "highlight", "hover"].contains(&&*token.text) { return false }
             ahead += 1;
         }
         // Every line of the block a `let`, continuation lines included.
@@ -780,7 +780,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "in") => self.context_item(),
             (Tk::Ident, "match") => self.matcher(ctx),
             (Tk::Ident, "rule") => self.rule(ctx),
-            (Tk::Ident, "transform" | "highlight") if ctx.is_some() => self.rule(ctx),
+            (Tk::Ident, "transform" | "highlight" | "hover") if ctx.is_some() => self.rule(ctx),
             (Tk::Ident, "indent") => self.indent(ctx),
             (Tk::Ident, "let") => self.attr(ctx),
             (Tk::Ident, "forward") => self.forward(ctx),
@@ -2458,12 +2458,28 @@ impl<'a> Parser<'a> {
             // Its diagnostics carry the token type.
             def.message = Some(Expr { kind: ExprKind::Str(token_type.text.clone()), span: token_type.span });
             def.kind = RuleKind::Highlight(token_type);
+        } else if kw.is_ident("hover") {
+            self.skip(false, true);
+            let Some(word) = self.ident("`as`, then the markdown it shows") else { return };
+            if &*word.text != "as" {
+                self.errors.push(ConfigError::new(word.span, "a hover is `in <layer> hover name as <markdown>`"));
+                return;
+            }
+            self.skip(false, true);
+            // Its diagnostics carry the markdown.
+            let Some(text) = self.expr() else { return };
+            def.message = Some(text);
+            def.kind = RuleKind::Hover;
         }
         def.defined_only = self.defining > 0;
         self.rule_tail(&mut def, None);
         if let (RuleKind::Highlight(token_type), Some(_)) = (&def.kind, def.severity) {
             self.errors.push(ConfigError::new(token_type.span, "a highlight only colours its nodes: no severity or message")
                 .note("`in <layer> highlight name <token type>`; `rule name off` turns it off"));
+        }
+        if let (RuleKind::Hover, Some(_)) = (&def.kind, def.severity) {
+            self.errors.push(ConfigError::new(def.name.span, "a hover only describes its nodes: no severity")
+                .note("`in <layer> hover name as <markdown>`; `rule name off` turns it off"));
         }
         let existing = self.config.rules.iter().position(|r| r.name.text == def.name.text);
         match (existing, overriding) {
@@ -2654,6 +2670,7 @@ impl<'a> Parser<'a> {
                 .note("`rewrite { at <span> as \"text\" }`; `fix` belongs to rules, which repair code")),
             (RuleKind::Check, "rewrite") => self.errors.push(ConfigError::new(word.span, "`rewrite` belongs to transforms; a rule repairs code with `fix`")),
             (RuleKind::Highlight(_), _) => self.errors.push(ConfigError::new(word.span, format!("a highlight only colours its nodes: no `{}`", word.text))),
+            (RuleKind::Hover, _) => self.errors.push(ConfigError::new(word.span, format!("a hover only describes its nodes: no `{}`", word.text))),
             _ => return true,
         }
         false

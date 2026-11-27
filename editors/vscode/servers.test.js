@@ -1,7 +1,16 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const path = require("node:path");
-const { changes, settings, configured, uniqueHints, documentsToOpen } = require("./servers");
+const { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation } = require("./servers");
+
+test("a definition answer's first place, from a location, location links or a list", () => {
+  const range = { start: { line: 1, character: 2 }, end: { line: 1, character: 5 } };
+  const at = { uri: "file:///a.rs", position: range.start };
+  assert.deepEqual(firstLocation({ uri: "file:///a.rs", range }), at);
+  assert.deepEqual(firstLocation([{ targetUri: "file:///a.rs", targetRange: range, targetSelectionRange: range }, { uri: "file:///b.rs", range }]), at);
+  assert.equal(firstLocation([]), null);
+  assert.equal(firstLocation(null), null);
+});
 
 const spec = (name, argv = ["ls"]) => ({ cwd: "/p", name, argv, files: ["*"], options: null, settings: [], mergedSettings: false, commands: [] });
 

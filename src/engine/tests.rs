@@ -81,6 +81,23 @@ fn highlights_colour_only_when_asked_and_inner_ones_win() {
 }
 
 #[test]
+fn hovers_describe_only_when_asked_and_the_innermost_wins() {
+    let l = linter(r#"
+        in .t match word /\b[a-z]+\b/
+        in word hover words as "word `{text}`" { when text != "skip" }
+        in str hover strings as "a string"
+    "#);
+    let text = r#"abc "a\nb" skip"#;
+    assert!(lint(&l, text).is_empty(), "linting never runs hovers");
+    let at = |offset| l.hover(Path::new("/root/file.t"), text, offset);
+    assert_eq!(at(1).as_deref(), Some("word `abc`"));
+    assert_eq!(at(5).as_deref(), Some("a string"));
+    assert_eq!(at(3), Some("word `abc`".to_string()), "an end offset still touches it");
+    assert_eq!(at(12), None, "`skip` has no hover");
+    assert!(errors("in str hover strings warn \"x\"").iter().any(|e| e.contains("a hover is")));
+}
+
+#[test]
 fn context_blocks_preserve_message_severity() {
     let l = linter(r#"
         in .t {

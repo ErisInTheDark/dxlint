@@ -312,6 +312,10 @@ const hosted = new servers.HostedServers({
   LanguageClient,
   isColoured: (document) => coloured.get(document.uri.toString())?.legendKey !== undefined,
   output: (name) => outputs.get(name) ?? outputs.set(name, vscode.window.createOutputChannel(`dxlint: ${name}`)).get(name),
+  describe: async (uri, position) => {
+    const running = await ready;
+    return running ? running.sendRequest("dxlint/hover", { textDocument: { uri }, position }) : null;
+  },
 });
 
 async function hostServers(running) {

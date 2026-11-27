@@ -441,6 +441,18 @@ fn servers_run_programs_named_by_path_from_their_config_folder() {
 }
 
 #[test]
+fn declaration_hovers_answer_for_files_not_open() {
+    let dir = project("lsp-declaration-hover");
+    std::fs::write(dir.join(".dx"), format!("{CONFIG}\nin bad hover bad-word as \"`{{text}}` is bad\"\n")).expect("config");
+    std::fs::write(dir.join("b.t"), "ok BAD\n").expect("file");
+    let mut c = Client::start(&dir);
+    let at = |c: &mut Client, character: u32| c.request("dxlint/hover", json!({ "textDocument": { "uri": uri(&dir.join("b.t")) }, "position": { "line": 0, "character": character } }));
+    assert_eq!(at(&mut c, 4), json!("`BAD` is bad"));
+    assert_eq!(at(&mut c, 0), Value::Null);
+    c.shutdown();
+}
+
+#[test]
 fn rescans_leave_open_buffers_diagnostics_alone() {
     let dir = project("lsp-rescan-open");
     let config = dir.join(".dx");

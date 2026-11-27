@@ -294,6 +294,7 @@ impl Server {
                     "textDocument/formatting" => self.out.respond(id, self.format(params)),
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
                     "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
+                    "dxlint/hover" => self.out.respond(id, self.declaration_hover(params)),
                     "dxlint/servers" => self.out.respond(id, self.servers()),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
@@ -1098,6 +1099,18 @@ impl Server {
             Some(md) => json!({ "contents": { "kind": "markdown", "value": format!("**dxlint**\n\n{md}") } }),
             None => Value::Null,
         }
+    }
+
+    /// `dxlint/hover`: what the file's `hover` rules show at a position (an
+    /// editor asks at a declaration another server found), as markdown, or
+    /// null.
+    fn declaration_hover(&self, params: &Value) -> Value {
+        let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
+        let Some(linter) = self.projects.linter_for(&path) else { return Value::Null };
+        let Some(text) = self.text_of(&path) else { return Value::Null };
+        let pos = &params["position"];
+        let offset = LineIndex::new(&text).from_utf16(&text, pos["line"].as_u64().unwrap_or(0) as u32, pos["character"].as_u64().unwrap_or(0) as u32);
+        linter.hover(&path, &text, offset).map_or(Value::Null, Value::String)
     }
 
     fn format(&self, params: &Value) -> Value {
