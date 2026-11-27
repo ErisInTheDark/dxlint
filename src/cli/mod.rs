@@ -283,6 +283,9 @@ enum Command {
     Host {
         /// The server's name
         server: String,
+        /// The library (`std/`, `rules/`) to read, when not beside the executable
+        #[arg(long)]
+        library: Option<PathBuf>,
     },
 }
 
@@ -385,7 +388,10 @@ where
         }
         return crate::lsp::run(input, stdout, &mut stderr);
     }
-    if let Some(Command::Host { server }) = &cli.command {
+    if let Some(Command::Host { server, library }) = &cli.command {
+        if let Some(library) = library {
+            crate::config::std_lib::use_root(library.clone());
+        }
         return host::run(cwd, server, input, stdout, &mut stderr);
     }
     if let Some(Command::Map(args)) = &cli.command {

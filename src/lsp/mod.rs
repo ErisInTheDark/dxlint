@@ -1058,7 +1058,12 @@ impl Server {
         let exe = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_else(|_| "dxlint".to_owned());
         let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().map(|server| {
             use crate::config::ast::ServerAction;
-            let argv = vec![exe.clone(), "host".to_owned(), server.name.text.clone()];
+            let mut argv = vec![exe.clone(), "host".to_owned(), server.name.text.clone()];
+            // The host reads the library this server reads, wherever its
+            // executable lies.
+            if let Some(library) = crate::config::std_lib::root() {
+                argv.extend(["--library".to_owned(), library.to_string_lossy().into_owned()]);
+            }
             let commands: Vec<Value> = server.commands.iter().map(|command| match &command.action {
                 ServerAction::SourceAction(kind) => json!({ "title": command.title, "sourceAction": kind }),
                 ServerAction::Locations(method) => json!({ "title": command.title, "locations": method }),

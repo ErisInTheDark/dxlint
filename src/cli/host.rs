@@ -179,6 +179,10 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
     let protocols = loaded.config.protocols.clone();
     let built = crate::engine::build_for_lint(loaded, root.clone());
+    // What breaks the config breaks what the server's protocol can do.
+    for error in &built.errors {
+        let _ = writeln!(err, "dxlint host: config error: {}", error.message);
+    }
     let Some(linter) = built.linter else {
         let _ = writeln!(err, "dxlint host: the config does not build");
         return 2;

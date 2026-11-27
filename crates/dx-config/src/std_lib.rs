@@ -27,12 +27,20 @@ pub fn short_name(name: &str) -> &str {
     ALIASES.iter().find(|(_, long)| *long == name).map_or(name, |(short, _)| short)
 }
 
+static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Makes `dir` the library for this process, for a dxlint whose caller
+/// names it (a copy of the executable has no library beside it). False when
+/// the library was already in use.
+pub fn use_root(dir: PathBuf) -> bool {
+    ROOT.set(Some(dir)).is_ok()
+}
+
 /// The library directory: `DXLINT_LIBRARY=<dir>`, else the nearest directory
 /// holding both `std/` and `rules/`, from the executable's own directory up
 /// (a checkout, or an installed package). `None` when there is none. Root,
 /// inventory and successfully read texts are cached for the process.
 pub fn root() -> Option<&'static Path> {
-    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
         if let Some(dir) = std::env::var_os("DXLINT_LIBRARY") {
             return Some(PathBuf::from(dir));

@@ -434,7 +434,9 @@ fn servers_run_through_dxlint_host_with_what_it_reads() {
     c.diagnostics_for(&dir.join("a.t"));
     let servers = c.request("dxlint/servers", json!({}));
     // The editor runs each through `dxlint host`, which runs its program.
-    assert_eq!(servers[0]["argv"].as_array().map(|argv| argv[1..].to_vec()), Some(vec![json!("host"), json!("ls")]), "{servers:#?}");
+    let library = crate::config::std_lib::root().expect("library").to_string_lossy().into_owned();
+    assert_eq!(servers[0]["argv"].as_array().map(|argv| argv[1..].to_vec()), Some(vec![json!("host"), json!("ls"), json!("--library"), json!(library)]),
+        "the host reads this server's library: {servers:#?}");
     assert_eq!(servers[0]["program"], json!(["bin/ls", "--lsp"]));
     assert_eq!(servers[0]["options"], json!({ "a": 1 }));
     assert_eq!(servers[0]["documents"], json!([{ "path": "tsconfig.json", "text": "{}" }]));
