@@ -322,6 +322,7 @@ fn rs_ts_macro(b, e) = {
   value name: last(e.path.segment.nodes).name
   value arguments: if e.body is rs_macro_arguments then e.body.argument.nodes ?? [] else []
   value when {
+    e.body is rs_block then (if rs_ts_plain("{name}") in @rs_ts_std_macros || rs_ts_plain("{name}") in @rs_ts_std_other_macros || count(e.path.segment.nodes) > 1 then "$macro" else rs_ts_macro_name(name)) "(() => {{ " rs_ts_block_inner(rs_tb(b.t, false), e.body, true) " }})"
     "{name}" == "vec" && e.body is rs_macro_arguments && e.body.length != null then "$repeat(" rs_ts_arguments(b, arguments) ", " rs_ts_expr(b, e.body.length) ")"
     rs_ts_plain("{name}") in @rs_ts_std_macros then "$" copy(name) "(" join(map(arguments, x => rs_ts_macro_argument(b, x)), ", ") join(map(arguments, x => rs_ts_captures(x)), "") ")"
     count(e.path.segment.nodes) == 1 && !(rs_ts_plain("{name}") in @rs_ts_std_other_macros) then rs_ts_macro_name(name) "(" rs_ts_arguments(b, arguments) ")"

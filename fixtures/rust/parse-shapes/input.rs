@@ -16,4 +16,5 @@ fn shapes(x: S, t: (u8, (u8, u8)), v: Vec<Vec<u8>>) -> Result<<T as A>::B, E> {
     call(#[cfg(a)] 1, 2);
     let e = matches!(x, Some(_) | None);
     quote! { #x };
+    sub! { let q = 1; q };
 }

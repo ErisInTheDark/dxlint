@@ -1,6 +1,7 @@
 # Declared Rust syntax (edition 2024): items, statements, expressions,
 # patterns and types as `rs_*` layers. Macro calls and attributes keep their
-# arguments as token trees (`rs_token_tree`); what a macro means is a
+# arguments as token trees (`rs_token_tree`) unless they read as expressions
+# (`(...)`, `[...]`) or statements (`{...}`); what a macro means is a
 # transform's business. Fields bind inside the node's own production or a
 # macro: a helper production hands up only the nodes it reads.
 @macro rs_parser_attributes attribute:rs_attribute*
@@ -109,7 +110,7 @@ parser rust in rust {
   node rs_extern_block { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, abi?: rs_string, items: rs_item_list }
   node rs_macro_rules { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_token_tree }
   node rs_macro_definition { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_token_tree+ }
-  node rs_macro_call { attribute?: rs_attribute*, visibility?: rs_visibility, path: rs_path, body: rs_macro_arguments | rs_token_tree }
+  node rs_macro_call { attribute?: rs_attribute*, visibility?: rs_visibility, path: rs_path, body: rs_macro_arguments | rs_block | rs_token_tree }
   node rs_macro_arguments { argument?: expression*, length?: expression }
 
   node rs_generic_params { parameter?: rs_lifetime_parameter | rs_type_parameter | rs_const_parameter* }
@@ -229,7 +230,9 @@ parser rust in rust {
   production token_tree = delimited_tree | rs_string | rs_char | not("(" | ")" | "[" | "]" | "{" | "}") /[\s\S]+/
   # A macro call's `(...)` or `[...]` that reads as expressions (most do:
   # `vec![a, b]`, `format!("{x}", y)`) keeps them; anything else stays tokens.
-  production macro_body = try(rs_macro_arguments) | delimited_tree
+  production macro_body = try(rs_macro_arguments) | macro_brace_body
+  # A `{ ... }` body reading as statements is a block (`sub! { a?; b }`).
+  production macro_brace_body = try(emit(rs_block, "{" (inner:rs_inner_attribute)* body:statement* "}")) | delimited_tree
   production rs_macro_arguments = "(" (argument:list_expression ("," argument:list_expression)* ","?)? ")" | "[" (try(argument:expression ";" length:expression) | (argument:list_expression ("," argument:list_expression)* ","?)?) "]"
   production rs_visibility = "pub" (try("(" (scope:emit(rs_path, segment:emit(rs_path_segment, name:/crate|self|super/)) | "in" scope:simple_path) ")"))?
 
@@ -343,7 +346,7 @@ parser rust in rust {
     emit(rs_expression_statement, @rs_parser_attributes expression:expression (semicolon:";" | peek("}")))
   )
   production rs_let = @rs_parser_attributes "let" cut pattern:pattern (":" type:goal(types, type_expression))? ("=" value:expression ("else" else:rs_block)?)? ";"
-  production block_like = rs_if | rs_match | rs_loop_like | try(labeled_block) | rs_unsafe_block | rs_block_expression | try(emit(rs_macro_call, path:expression_path "!" peek("{") body:delimited_tree))
+  production block_like = rs_if | rs_match | rs_loop_like | try(labeled_block) | rs_unsafe_block | rs_block_expression | try(emit(rs_macro_call, path:expression_path "!" peek("{") body:macro_brace_body))
 
   # ---- expressions ---------------------------------------------------------------------------
   production expression = assignment
