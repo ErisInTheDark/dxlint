@@ -1,26 +1,30 @@
-# Example: Rust rules showing fields, lists and nested layers.
+# Example: Rust rules reading the parser's nodes, their fields and lists.
 # Try it: cd examples/rust && dxlint
 
 import .rs
 
-# Flat `use a::{c, b}` lists stay sorted. Repeated fields are lists.
-in .rust, braces match rs_flat_use_list /\buse\s+/ path:/(?:\w+::)+/ /\{\s*/ item:/[\w:]+/ (/,\s*/ item:/[\w:]+/)* /,?\s*\}/ {
-  rule sorted-use-lists {
-    let sorted = { value item; sort; join ", " }
-    warn "keep `use` lists sorted"
-    fix as "use {path}{{{sorted}}}"
-  }
+# Flat `use a::{c, b}` lists stay sorted. A field the parser repeats is a
+# list (`list.nodes`), and a string that looks like a `use` is no `use`.
+in rs_use_tree rule sorted-use-lists warn "keep `use` lists sorted" {
+  let items = map(list.nodes ?? [], t => t.text)
+  when items != [] && !any(list.nodes, t => t.list.nodes != []) && items != sort(items)
+  report at { start: first(list.nodes).offset, end: last(list.nodes).end_offset }
+  fix { at { start: first(list.nodes).offset, end: last(list.nodes).end_offset } as join(sort(items), ", ") }
 }
 
-# `.expect("...")` messages start lowercase. `msg` is a whole string layer,
-# escapes and all.
-in rs_code match rs_expect /\.expect\(\s*/ msg:rs_string /\s*\)/
-in rs_expect.msg rule expect-lowercase warn "`expect` messages start lowercase" {
-  when slice(text, 1, 2) ~ /[A-Z]/
-  fix as slice(text, 0, 1) { value text; slice 1 2; lower } slice(text, 2)
+# `.expect("...")` messages start lowercase. The parser gives a method call
+# its method and arguments as fields; text inside a string never matches.
+in rs_method_call rule expect-lowercase warn "`expect` messages start lowercase" {
+  let message = first(argument.nodes ?? [])
+  when method.text == "expect" && message is rs_string && slice(message.text, 1, 2) ~ /[A-Z]/
+  report at { start: message.offset + 1, end: message.offset + 2 }
+  fix { at { start: message.offset + 1, end: message.offset + 2 } as { value message.text; slice 1 2; lower } }
 }
 
-# Type annotations are written `name: Type`. Only the separator is a
-# target, so the fix touches nothing else.
-in rs_code match rs_annotation name:identifier sep:/[ \t]*:[ \t]*/ ty:/[A-Z]\w*/
-in rs_annotation.sep rule annotation-colon warn "write `{rs_annotation.name}: {rs_annotation.ty}`" fix as ": "
+# Struct fields are written `name: Type`. Only the text between the two
+# is the target, so the fix touches nothing else.
+in rs_field rule annotation-colon warn "write `{name}: {type}`" {
+  when slice(text, name.end_offset - offset, type.offset - offset) != ": "
+  report at { start: name.end_offset, end: type.offset }
+  fix { at { start: name.end_offset, end: type.offset } as ": " }
+}

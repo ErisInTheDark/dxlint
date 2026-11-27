@@ -932,7 +932,7 @@ fn all_std_rules_and_rulesets_compile_without_inert_targets() {
         import .md
         import .toml
         import .rs
-        in rs_code match dbg /\bdbg!/ {
+        in rs_block match dbg /\bdbg!/ {
           rule no-dbg warn "no dbg"
         }
     "#;
