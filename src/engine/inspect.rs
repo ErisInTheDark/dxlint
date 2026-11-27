@@ -62,6 +62,17 @@ impl Linter {
         (!out.is_empty()).then_some(out)
     }
 
+    /// `text`'s parse by `path`'s front end as a layer tree, recovering as
+    /// lint reads it; `None` where no front end reads the file.
+    pub fn native_tree(&self, path: &Path, text: &str) -> Option<Tree> {
+        let rel = self.relative(path);
+        let lang = self.grammar.lang_for(&rel)?;
+        let front = &self.grammar.natives[self.grammar.native_for(lang)?];
+        let options: Vec<_> = self.language_options.values(lang, &rel).collect();
+        let parsed = front.frontend.parse(text, &rel, &options, true).ok()?;
+        Some(Tree::from_native(front.remap(parsed.nodes), parsed.root))
+    }
+
     /// Lists the layer nodes of `tree` covering `offset`, innermost first;
     /// returns their ids.
     fn layers_at(&self, tree: &Tree, text: &str, offset: usize, out: &mut String) -> Vec<u32> {

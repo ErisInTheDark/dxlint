@@ -314,8 +314,19 @@ pub fn tree(output: &mut Output<'_>, linter: &Linter, file: &Path, all: bool) ->
         Err(code) => return code,
     };
     let g = &linter.grammar;
-    let tree = g.parse_tree(lang, &text);
     let lines = crate::line_index::LineIndex::new(&text);
+    print_tree(output, g, &g.parse_tree(lang, &text), lang, &text, &lines, all);
+    if let Some(native) = linter.native_tree(file, &text) {
+        output.out(format_args!("{DIM}parser nodes:{DIM:#}"));
+        print_tree(output, g, &native, lang, &text, &lines, all);
+    }
+    if !all {
+        output.out(format_args!("{DIM}(nested brackets/escapes hidden; pass --all to see every node){DIM:#}"));
+    }
+    0
+}
+
+fn print_tree(output: &mut Output<'_>, g: &crate::grammar::Grammar, tree: &Tree, lang: usize, text: &str, lines: &crate::line_index::LineIndex, all: bool) {
     for &id in &tree.order {
         let mut depth = 0;
         let mut p = tree.parent(id);
@@ -324,13 +335,13 @@ pub fn tree(output: &mut Output<'_>, linter: &Linter, file: &Path, all: bool) ->
             p = tree.parent(pp);
         }
         let node = tree.node(id);
-        let name = node_name(g, &tree, lang, id);
+        let name = node_name(g, tree, lang, id);
         let label = tree.label(id).map(|l| format!("{}: ", g.labels.name(l))).unwrap_or_default();
         if !all && label.is_empty() && depth > 1 && is_noise(&name) {
             continue;
         }
-        let (line, col) = lines.line_col(&text, node.start as usize);
-        let snippet = snippet(&text, node.start as usize, node.end as usize);
+        let (line, col) = lines.line_col(text, node.start as usize);
+        let snippet = snippet(text, node.start as usize, node.end as usize);
         output.out(format_args!(
             "{}{CYAN}{label}{CYAN:#}{BOLD}{name}{BOLD:#} {DIM}{}:{}{DIM:#} {snippet}",
             "  ".repeat(depth),
@@ -338,10 +349,6 @@ pub fn tree(output: &mut Output<'_>, linter: &Linter, file: &Path, all: bool) ->
             col + 1
         ));
     }
-    if !all {
-        output.out(format_args!("{DIM}(nested brackets/escapes hidden; pass --all to see every node){DIM:#}"));
-    }
-    0
 }
 
 fn is_noise(name: &str) -> bool {
