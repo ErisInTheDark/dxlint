@@ -783,8 +783,9 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     let cold = cold.map(ToString::to_string);
     if let Some(prefetch) = prefetch { prefetch.wait() }
     if let Some(cache) = cache {
+        let file = cache.file_name();
         if let Err(e) = cache.save(whole && sources.is_none()) {
-            render::error(output, &format!("cannot write {}: {e}", cache::FILE_NAME));
+            render::error(output, &format!("cannot write {file}: {e}"));
         }
     }
     if args.stats {

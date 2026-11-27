@@ -1380,7 +1380,9 @@ no `kind`.
 
 CLI linting skips compilation of off-rule bodies, unreachable functions and library attributes, and does not build tooling symbols. Layers only off rules need are not parsed.
 
-**`.dxcache`.** dxlint keeps each file's results beside the config and
+**`.dxcache`.** dxlint keeps each file's results beside the config, in a
+`.dxcache-<build>` file of each dxlint build (an editor's server still
+running an older build keeps its own; a save keeps the newest two others), and
 reuses them while the file's text is unchanged and so is everything its lint
 read from other files: the text of every file its type questions read,
 through any number of imports (any edit to such a file, even inside a
@@ -1395,13 +1397,13 @@ just the rules it touches. Any other config change (comments and blank lines
 aside) or a new dxlint binary starts afresh, and the run notes why: `dxlint
 changed`, or the first shared item that changed, as `file:line` and its first
 words (`DXLINT_RELINT_WHY=1` lists them all). `command` outputs stay while the
-command's line and its reported inputs are the same.
+command's line and its reported inputs are the same, across new dxlint builds too.
 
 `--no-cache` lints everything without reading or writing the cache, and
 `--profile` implies it. `--stats` shows how many files came from the cache.
 A run over the whole project forgets files that no longer exist. The editor
 uses the same cache for its workspace scan, and re-lints the files an edit
-affects as you type, open or not. Add `.dxcache` to `.gitignore`.
+affects as you type, open or not. Add `.dxcache*` to `.gitignore`.
 
 ## Transforms: syntax of your own
 

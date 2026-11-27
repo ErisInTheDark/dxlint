@@ -286,7 +286,7 @@ fn fix_preview_is_one_readonly_pass_for_disk_and_packed_sources() {
                 assert!(records[index + 1..].iter().all(|record| record["file"] != file), "preview precedes diagnostics");
             }
             assert_eq!(std::fs::read_to_string(dir.join("a.t")).unwrap(), "ab");
-            assert!(!dir.join(".dxcache").exists());
+            assert!(!crate::engine::cache::path(&dir).exists());
             assert_eq!(std::fs::read_dir(&packed_dir).unwrap().count(), 1);
             assert!(!crate::engine::reads::is_file(&packed_dir.join("a.t")), "invocation leaked buffers");
         }
@@ -299,7 +299,7 @@ fn fix_preview_is_one_readonly_pass_for_disk_and_packed_sources() {
         assert_eq!(out.code, 2);
         assert!(out.stdout.is_empty());
         assert_eq!(std::fs::read_to_string(dir.join("a.t")).unwrap(), "ab");
-        assert!(!dir.join(".dxcache").exists());
+        assert!(!crate::engine::cache::path(&dir).exists());
     }
     std::fs::remove_dir_all(dir).expect("project cleanup");
     std::fs::remove_dir_all(packed_dir).expect("packed project cleanup");
@@ -647,7 +647,7 @@ fn cache_moves_with_its_checkout() {
     assert!(String::from_utf8_lossy(&cold.stderr).contains("(0 from cache)"), "{}", String::from_utf8_lossy(&cold.stderr));
     // CI restores the cache into a checkout somewhere else.
     let second = project("cli-cache-checkout-b", &files);
-    std::fs::copy(first.join(".dxcache"), second.join(".dxcache")).expect("copy cache");
+    std::fs::copy(crate::engine::cache::path(&first), crate::engine::cache::path(&second)).expect("copy cache");
     let warm = dxlint(&second, &["--stats"]);
     // The `.dx` file is the project's too.
     assert!(String::from_utf8_lossy(&warm.stderr).contains("(2 from cache)"), "{}", String::from_utf8_lossy(&warm.stderr));
@@ -857,7 +857,7 @@ fn language_only_changes_invalidate_cached_diagnostics() {
     let cold = run();
     assert_eq!(cold.len(), 1);
     assert_eq!(run(), cold);
-    assert!(dir.join(".dxcache").is_file());
+    assert!(crate::engine::cache::path(&dir).is_file());
     std::fs::write(dir.join(".dx"), rules("writable")).expect("write config");
     let out = dxlint(&dir, &["--jobs", "1", "--format", "jsonl", "a.js"]);
     assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));

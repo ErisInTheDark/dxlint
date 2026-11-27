@@ -1,11 +1,14 @@
-//! `.dxcache`: lint results kept between runs, beside the config. A
+//! `.dxcache-<build>`: lint results kept between runs, beside the config. A
 //! file's result is reused when its text and everything its lint read
 //! (other files' texts, module resolution probes, tsconfigs: see
 //! `engine::reads`) still match. Results are kept for clean files and
 //! for files with problems alike, so a warm run only lints what changed.
 //!
-//! The whole cache belongs to one rule state: the config's tokens (imports
-//! and macros expanded) and the dxlint executable. Any change there starts
+//! Each dxlint executable keeps its own file ([`path`]): builds alive at once
+//! (an editor's server, a watcher's mapper, the CLI) never overwrite what
+//! another saved. A build's first run takes the newest command outputs
+//! another build kept. Within a file, results belong to one rule state, the
+//! config's tokens (imports and macros expanded): a change there starts
 //! afresh. Paths below the project root are saved relative to it, so a cache
 //! restored into another checkout (CI) is reused there.
 //!
@@ -29,7 +32,61 @@ use super::transform::{Mapped, Piece, PieceKind, Problem};
 use crate::config::ast::Severity;
 use super::reads::{hash_bytes, Dep, Reads, Scan, ScanTest};
 
+/// What every cache file's name starts with, and the file fixture scenarios
+/// hold to replay through the cache.
 pub const FILE_NAME: &str = ".dxcache";
+
+/// Other builds' files kept beside the config: enough for an editor's server
+/// and a watcher started before the latest build.
+const OTHER_BUILDS: usize = 2;
+
+/// This dxlint executable's cache file beside the config at `root`.
+pub fn path(root: &Path) -> PathBuf {
+    root.join(format!("{FILE_NAME}-{:016x}", exe_hash()))
+}
+
+/// Whether `name` is some build's cache file.
+fn build_file(name: &str) -> bool {
+    name.strip_prefix(FILE_NAME).and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|build| build.len() == 16 && build.bytes().all(|byte| byte.is_ascii_hexdigit()))
+}
+
+/// Other builds' cache files beside `root`, newest first, with the single
+/// `.dxcache` older builds share.
+fn other_builds(root: &Path) -> Vec<PathBuf> {
+    let own = path(root);
+    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = entries.flatten()
+        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name == FILE_NAME || build_file(name)))
+        .map(|entry| entry.path())
+        .filter(|path| *path != own)
+        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
+        .collect();
+    found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    found.into_iter().map(|(_, path)| path).collect()
+}
+
+/// The newest command outputs another build kept beside `root`, and whether
+/// any build's cache was there.
+fn earlier_build(root: &Path) -> (Option<Vec<super::commands::KeptRun>>, bool) {
+    let mut any = false;
+    for other in other_builds(root) {
+        let Some(runs) = std::fs::read(&other).ok().as_deref().and_then(decode_runs) else { continue };
+        any = true;
+        if !runs.is_empty() { return (Some(runs), true) }
+    }
+    (None, any)
+}
+
+/// Removes other builds' files beyond the newest [`OTHER_BUILDS`]. The shared
+/// `.dxcache` stays: a running older build owns it.
+fn prune_other_builds(root: &Path) {
+    let stale = other_builds(root).into_iter()
+        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(build_file))
+        .skip(OTHER_BUILDS);
+    // Best effort: a build still running recreates its file on its next save.
+    for path in stale { let _ = std::fs::remove_file(path); }
+}
 
 /// What kind of read `dep` is, for explainers.
 pub fn dep_kind(dep: &Dep) -> &'static str {
@@ -148,7 +205,7 @@ pub enum Cold {
     Missing,
     /// Written in another format, or unreadable.
     Format,
-    /// Written by another dxlint executable.
+    /// None from this dxlint executable yet, but another build's is there.
     Dxlint,
     /// Items every result depends on changed: the edited or added ones as
     /// they read now, and the removed ones as they read then. Both empty:
@@ -239,15 +296,20 @@ impl Cache {
     /// The cache for `linter`'s rules: what was saved, if it was saved for
     /// exactly these rules and this dxlint, else an empty one.
     pub fn open(linter: &Linter) -> Cache {
-        let path = linter.root.join(FILE_NAME);
+        let path = path(&linter.root);
         let key = key(linter.fingerprint);
         let bytes = std::fs::read(&path).ok();
         let opened = bytes.as_deref().map(hash_bytes);
-        if let Some(runs) = bytes.as_deref().and_then(decode_runs) { linter.commands.restore(runs) }
+        let (runs, earlier) = match &bytes {
+            Some(bytes) => (decode_runs(bytes), false),
+            None => earlier_build(&linter.root),
+        };
+        if let Some(runs) = runs { linter.commands.restore(runs) }
         let items = ConfigItems::of(linter);
         let saved = bytes.as_deref().and_then(|bytes| decode(bytes, key, &linter.root));
         let cold = match (&bytes, &saved) {
             (_, Some(_)) => None,
+            (None, None) if earlier => Some(Cold::Dxlint),
             (None, None) => Some(Cold::Missing),
             (Some(bytes), None) => Some(why_cold(bytes, key, &items, &linter.root)),
         };
@@ -288,6 +350,11 @@ impl Cache {
             items,
             cold,
         }
+    }
+
+    /// The file this cache reads and writes, by name.
+    pub fn file_name(&self) -> String {
+        self.path.file_name().map_or_else(|| FILE_NAME.into(), |name| name.to_string_lossy().into_owned())
     }
 
     /// Why no saved result could be used, if none could.
@@ -624,7 +691,9 @@ impl Cache {
         let mut header = Vec::new();
         let config = encode_config(&self.items.labelled(&self.root));
         w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), &mapped, &config);
-        write_aside(&self.path, &header, &w.out)
+        write_aside(&self.path, &header, &w.out)?;
+        prune_other_builds(&self.root);
+        Ok(())
     }
 }
 
@@ -685,7 +754,7 @@ impl MappedCache {
     /// The mappings saved beside the config at `root`, read as `fingerprint`
     /// (the config's) with `transforms` (its transforms' states) and this dxlint.
     pub fn open(root: &Path, fingerprint: u64, transforms: HashMap<String, TransformState>) -> MappedCache {
-        let path = root.join(FILE_NAME);
+        let path = path(root);
         let key = key(fingerprint);
         let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key)).unwrap_or_default();
         let mut transforms: Vec<_> = transforms.into_iter().collect();
@@ -825,15 +894,13 @@ fn why_cold(bytes: &[u8], key: u64, items: &ConfigItems, root: &Path) -> Cold {
     let Some(parts) = sections(bytes) else { return Cold::Format };
     if parts.config.is_empty() { return Cold::Missing }
     let saved_key = parts.rest.get(..8).and_then(|head| head.try_into().ok()).map(u64::from_le_bytes);
-    let Some((exe, then)) = decode_config(parts.config).filter(|_| saved_key != Some(key)) else { return Cold::Format };
-    if exe != exe_hash() { return Cold::Dxlint }
+    let Some(then) = decode_config(parts.config).filter(|_| saved_key != Some(key)) else { return Cold::Format };
     config_changes(&then, &items.labelled(root))
 }
 
-/// The section naming what the key counts: the executable's hash and each
-/// config item's label and hash.
+/// The section naming what the key counts: each config item's label and hash.
 fn encode_config(items: &[(String, u64)]) -> Vec<u8> {
-    let mut out = exe_hash().to_le_bytes().to_vec();
+    let mut out = Vec::new();
     write_var(&mut out, items.len() as u64);
     for (label, hash) in items {
         write_var(&mut out, label.len() as u64);
@@ -843,15 +910,13 @@ fn encode_config(items: &[(String, u64)]) -> Vec<u8> {
     out
 }
 
-fn decode_config(bytes: &[u8]) -> Option<(u64, Vec<(String, u64)>)> {
+fn decode_config(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
     let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
-    let exe = r.u64()?;
-    let items = (0..r.var()?).map(|_| {
+    (0..r.var()?).map(|_| {
         let len = usize::try_from(r.var()?).ok()?;
         let label = String::from_utf8(r.take(len)?.to_vec()).ok()?;
         Some((label, r.u64()?))
-    }).collect::<Option<Vec<_>>>()?;
-    Some((exe, items))
+    }).collect()
 }
 
 /// The tables being written: deps, groups and scans interned, groups and
@@ -1753,6 +1818,66 @@ mod tests {
         let _opened = Cache::open(&changed);
         answer(&changed);
         assert_eq!(runs(), 2);
+    }
+
+    #[test]
+    fn other_builds_caches_survive_this_ones_saves() {
+        let root = project("other-builds");
+        let older = root.join(FILE_NAME);
+        let other = root.join(format!("{FILE_NAME}-00000000000000ab"));
+        std::fs::write(&older, b"ZLCG an older build's cache").expect("older");
+        std::fs::write(&other, b"ZLCH another build's cache").expect("other");
+        let linter = crate::engine::tests::linter_at(&root, "");
+        let lint = Cache::open(&linter);
+        store(&lint, "a");
+        lint.save(false).expect("save");
+        let mut mapped = MappedCache::open(&root, linter.fingerprint, HashMap::new());
+        mapped.store("a", "a", &Mapped { text: "b".into(), pieces: Vec::new(), problems: Vec::new() }, &[]);
+        mapped.save().expect("save");
+        assert_eq!(std::fs::read(&older).expect("older"), b"ZLCG an older build's cache");
+        assert_eq!(std::fs::read(&other).expect("other"), b"ZLCH another build's cache");
+        assert!(Cache::open(&linter).lookup(&linter, "a", "a").is_some());
+    }
+
+    #[test]
+    fn a_new_build_keeps_command_outputs_and_says_why_it_starts_cold() {
+        let root = project("new-build");
+        std::fs::write(root.join("input.txt"), "one").expect("input");
+        let command = r#"command counted "node -e \"const fs=require('fs');fs.appendFileSync('runs','x');console.log('dxlint-input input.txt');console.log('payload')\"""#;
+        let runs = || std::fs::read_to_string(root.join("runs")).map_or(0, |text| text.len());
+        let linter = crate::engine::tests::linter_at(&root, command);
+        let first = Cache::open(&linter);
+        assert_eq!(linter.commands.answer("counted", &[]), super::super::commands::Answer::Ready("payload\n".into()));
+        store(&first, "a");
+        first.save(false).expect("save");
+        // What this build saved, as an earlier build would have left it.
+        std::fs::rename(path(&root), root.join(format!("{FILE_NAME}-00000000000000ab"))).expect("rename");
+        let next = crate::engine::tests::linter_at(&root, command);
+        let opened = Cache::open(&next);
+        assert_eq!(opened.cold(), Some(&Cold::Dxlint));
+        assert!(opened.lookup(&next, "a", "a").is_none());
+        assert_eq!(next.commands.answer("counted", &[]), super::super::commands::Answer::Ready("payload\n".into()));
+        assert_eq!(runs(), 1);
+    }
+
+    #[test]
+    fn a_save_keeps_the_newest_other_builds_files() {
+        let root = project("prune-builds");
+        let names: Vec<PathBuf> = (1..=4).map(|n| root.join(format!("{FILE_NAME}-{n:016x}"))).collect();
+        let claims = root.join(format!("{FILE_NAME}-claims.json"));
+        std::fs::write(&claims, "{}").expect("claims");
+        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
+        for (age, name) in names.iter().enumerate() {
+            let file = std::fs::File::create(name).expect("build file");
+            file.set_modified(start + std::time::Duration::from_secs(age as u64 * 10)).expect("mtime");
+        }
+        let linter = crate::engine::tests::linter_at(&root, "");
+        let cache = Cache::open(&linter);
+        store(&cache, "a");
+        cache.save(false).expect("save");
+        let kept: Vec<bool> = names.iter().map(|name| name.exists()).collect();
+        assert_eq!(kept, [false, false, true, true]);
+        assert!(claims.exists() && path(&root).exists());
     }
 
     #[test]

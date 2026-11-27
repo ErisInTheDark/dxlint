@@ -133,7 +133,7 @@ These rules need no extra configuration. Where dxlint cannot tell a type for cer
 | `dxlint suggest a.ts b.ts --rule r --apply 2 [--name x]` | apply one in each file; `--name` fills the names it leaves to choose |
 | `dxlint --format jsonl` | one JSON object per diagnostic, streamed |
 | `dxlint --jobs 1` | lint on one thread (default: every core) |
-| `dxlint --no-cache` | ignore and do not write `.dxcache` |
+| `dxlint --no-cache` | ignore and do not write the cache |
 | `dxlint --stats` | timing, and how many files came from the cache |
 | `dxlint --progress 15` | every 15 s, how many files are done (stderr), for long runs whose output comes at the end |
 | `dxlint -c other.dx` | use another config |
@@ -143,7 +143,7 @@ Exit codes: `0` no errors, `1` errors found, `2` broken config or input.
 
 ## The cache
 
-Results are kept in `.dxcache` beside the config; add `.dxcache*` to `.gitignore`. A file is linted again only when its text changed, the config changed, or something its result read changed: a file its type questions read (through any number of imports), module resolution, a `tsconfig.json` or `package.json`. Editing one file re-checks the files that depend on it, so a cached run is safe before a release; `--no-cache` is never needed for correctness. Editing a `rule` line, an `in x rule y` definition, or a top-level `fn` or `in x let` re-runs only the rules that reach it; any other config change re-lints everything.
+Results are kept beside the config, one `.dxcache-<build>` file per dxlint build, so an editor still running an older dxlint never throws away the CLI's results; add `.dxcache*` to `.gitignore`. A file is linted again only when its text changed, the config changed, or something its result read changed: a file its type questions read (through any number of imports), module resolution, a `tsconfig.json` or `package.json`. Editing one file re-checks the files that depend on it, so a cached run is safe before a release; `--no-cache` is never needed for correctness. Editing a `rule` line, an `in x rule y` definition, or a top-level `fn` or `in x let` re-runs only the rules that reach it; any other config change re-lints everything.
 
 ## Suppressing a finding
 

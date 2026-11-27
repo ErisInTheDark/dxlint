@@ -47,7 +47,7 @@ fn inputs(path: &Path, found: &mut Vec<PathBuf>) -> Result<(), String> {
         let kind = entry.file_type().map_err(|e| e.to_string())?;
         if kind.is_dir() {
             if !matches!(name.to_str(), Some("actual" | "expected" | "edits" | ".git")) { inputs(&entry.path(), found)? }
-        } else if kind.is_file() && name != FILE_NAME && name != ".dx" {
+        } else if kind.is_file() && !name.to_string_lossy().starts_with(FILE_NAME) && name != ".dx" {
             found.push(entry.path());
         }
     }
@@ -299,13 +299,11 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
     let config: BTreeSet<PathBuf> = project.linter.sources.files().filter_map(|(_, file)| file.path.clone()).collect();
     files.retain(|file| !config.contains(&crate::config::source::normalize_path(file)));
     files.sort();
-    let marker = root.join(FILE_NAME);
-    if fs::symlink_metadata(&marker).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return Err("refusing symlink cache marker".into());
-    }
-    let original_cache = marker.is_file().then(|| fs::read(&marker)).transpose().map_err(|e| e.to_string())?;
+    // A `.dxcache` file asks for the cold/warm replay; the cache itself is
+    // this build's own file, removed after.
+    let replays = root.join(FILE_NAME).is_file();
     let result = (|| {
-        let cache = original_cache.as_ref().map(|_| Cache::open(&project.linter));
+        let cache = replays.then(|| Cache::open(&project.linter));
         let actual = collect(&project.linter, &files, cache.as_ref(), false)?;
         let replay: Result<(), String> = (|| {
             if let Some(cache) = cache {
@@ -332,7 +330,10 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
         }
         differences
     })();
-    if let Some(bytes) = original_cache { fs::write(marker, bytes).map_err(|e| format!("restore cache marker: {e}"))?; }
+    match fs::remove_file(crate::engine::cache::path(root)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("remove scenario cache: {e}")),
+        _ => {}
+    }
     result
 }
 

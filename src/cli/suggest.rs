@@ -6,7 +6,7 @@ use anstyle::Style;
 
 use super::writes::{self, Change};
 use super::{info, render, Output};
-use crate::engine::cache::{self, Cache};
+use crate::engine::cache::Cache;
 use crate::engine::{Diagnostic, Linter, LintRun};
 use crate::line_index::LineIndex;
 
@@ -58,8 +58,9 @@ pub fn run(output: &mut Output<'_>, linter: &Linter, request: &Request<'_>) -> u
         output.err(format_args!("{} files ({cached} from cache) in {:.1} ms", request.files.len(), started.elapsed().as_secs_f64() * 1000.0));
     }
     if let Some(cache) = cache {
+        let file = cache.file_name();
         if let Err(e) = cache.save(false) {
-            render::error(output, &format!("cannot write {}: {e}", cache::FILE_NAME));
+            render::error(output, &format!("cannot write {file}: {e}"));
         }
     }
     code
