@@ -435,11 +435,14 @@ async function renamePlaceholder(uri, position) {
   await vscode.commands.executeCommand("editor.action.rename");
 }
 
+// Hosted servers restart too: they may run dxlint themselves (TypeScript 7
+// maps `.wts` through `dxlint map`), and start brings back the ones declared.
 async function restart() {
   const settle = starting();
   if (client && client.needsStop()) {
     await client.stop();
   }
+  await hosted.update([]);
   await start(settle);
 }
 

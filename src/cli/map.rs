@@ -644,6 +644,28 @@ mod tests {
         assert_eq!(verbatim[0], (0, 1, Some(1_044_479)), "`f` starts the argument: {result}");
         assert!(verbatim[1..].iter().all(|&(_, _, features)| features.is_none()), "{result}");
         std::fs::remove_dir_all(dir).ok();
+
+        // `a / b` as `d(a, b)`: the second argument keeps its space; the
+        // hint goes on `b`, where TypeScript places it.
+        let config = concat!(
+            "import .ts\n",
+            "lang js \"*.ts\" \"*.wts\"\n",
+            "in ts_binary transform divide {\n  rewrite {\n    at { start: offset, end: offset } as \"d(\"\n    at { start: left.end_offset, end: left.end_offset + 2 } as \",\"\n    at { start: end_offset, end: end_offset } as \")\"\n  }\n}\n",
+        );
+        let text = "a / b;\n";
+        let spaced = self::dir("hintless-spaced", config, text);
+        let replies = serve(&args, &[
+            request(1, "initialize", json!({})),
+            request(2, "openProject", json!({ "configFileName": spaced.join("tsconfig.json") })),
+            request(3, "transform", json!({ "fileName": spaced.join("a.wts"), "content": text })),
+        ], &spaced);
+        let result = &replies[2]["result"];
+        assert_eq!(result["text"], "d(a, b);\n", "{result}");
+        let segments: Vec<Vec<u64>> = serde_json::from_value(result["mappings"].clone()).unwrap();
+        let hintless: Vec<&str> = segments.iter().filter(|segment| segment[4] == 0 && segment.get(5) == Some(&1_044_479))
+            .map(|segment| &text[segment[2] as usize..(segment[2] + segment[3]) as usize]).collect();
+        assert_eq!(hintless, ["a", "b"], "{result}");
+        std::fs::remove_dir_all(spaced).ok();
     }
 
     /// `--config` maps every file with that config, not their nearest one.
