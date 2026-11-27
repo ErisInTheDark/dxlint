@@ -45,7 +45,6 @@ pub fn root() -> Option<&'static Path> {
 }
 
 fn from_disk(dir: &str, name: &str) -> Option<&'static str> {
-    static TEXTS: OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> = OnceLock::new();
     let root = root()?;
     // A config reads most of the library one file at a time: read it all
     // ahead, so cold files are waited for together.
@@ -57,14 +56,26 @@ fn from_disk(dir: &str, name: &str) -> Option<&'static str> {
         }
         warmer.detach();
     });
-    let key = format!("{dir}/{name}");
+    cached(format!("{dir}/{name}.dx"))
+}
+
+/// A library file by its path under the library root, read once.
+fn cached(relative: String) -> Option<&'static str> {
+    static TEXTS: OnceLock<std::sync::Mutex<HashMap<String, &'static str>>> = OnceLock::new();
+    let root = root()?;
     let mut texts = TEXTS.get_or_init(Default::default).lock().expect("library lock");
-    if let Some(&text) = texts.get(&key) {
+    if let Some(&text) = texts.get(&relative) {
         return Some(text);
     }
-    let text: &'static str = std::fs::read_to_string(root.join(format!("{key}.dx"))).ok()?.leak();
-    texts.insert(key, text);
+    let text: &'static str = std::fs::read_to_string(root.join(&relative)).ok()?.leak();
+    texts.insert(relative, text);
     Some(text)
+}
+
+/// A file `std` ships besides its `.dx` ones, by its path under `std/`
+/// (`rust/tsconfig.json`).
+pub fn file(path: &str) -> Option<&'static str> {
+    cached(format!("std/{path}"))
 }
 
 fn disk_names(dir: &str) -> Vec<&'static str> {

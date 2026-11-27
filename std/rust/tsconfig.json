@@ -1,0 +1,21 @@
+{
+	"contentMappers": [{ "package": "@inthedark/dxlint", "extensions": [".rs"] }],
+	"compilerOptions": {
+		"strict": true,
+		"noImplicitAny": false,
+		"noCheck": true,
+		"noLib": true,
+		"noEmit": true,
+		"target": "esnext",
+		"module": "esnext",
+		"moduleResolution": "bundler",
+		"types": [],
+		"paths": {
+			"@rs-root/*": ["./*/main.rs", "./*/lib.rs"],
+			"@rs/*": ["./*.rs", "./*/mod.rs"]
+		}
+	},
+	"files": ["node_modules/@inthedark/dxlint/std/rust/prelude.d.ts"],
+	"include": ["**/*.rs"],
+	"exclude": ["target", "node_modules"]
+}

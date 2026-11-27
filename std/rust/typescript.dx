@@ -2,11 +2,10 @@
 # `contentMappers` (an editor's hover, go to definition and completion on
 # Rust). Names, types and literals are copies, so tools land on the Rust text.
 #
-# Modules are tsconfig `paths` keys, so no file reads another: a file's own
-# module is `@rs/crate:<crate dir>/<module path>` (`_` for a crate at the
-# root), tried as `<module>.rs` then `<module>/mod.rs`. Every item is
-# exported, and `rs_ts_scope_exports` lets descendants see private names;
-# `pub mod x;` re-exports the child as a namespace. Bodies: `typescript/bodies`.
+# Modules are tsconfig `paths` keys (see `rs_ts_spec` and the `tsconfig.json`
+# beside this file), so no file reads another. Every item is exported, and
+# `rs_ts_scope_exports` lets descendants see private names; `pub mod x;`
+# re-exports the child as a namespace. Bodies: `typescript/bodies`.
 
 import .rs
 import .rs/typescript/bodies
@@ -72,7 +71,14 @@ fn rs_ts_module_path(file) = {
   split "/"
   filter (part) part != ""
 }
-fn rs_ts_spec(crate, module) = "@rs/crate:" crate (if count(module) == 0 then "" else "/" join(module, "/"))
+# A crate's root module is `@rs-root/<crate dir>src` (its `main.rs` or
+# `lib.rs`), any other module `@rs/<crate dir>src/<path>`: two `paths`
+# wildcards resolve every crate, so one fixed tsconfig serves any Cargo
+# layout. A crate named in a path (`dts::x`) is the folder of that name.
+fn rs_ts_spec(crate, module) = if count(module) == 0 then "@rs-root/" rs_ts_crate_source(crate) else "@rs/" rs_ts_crate_source(crate) "/" join(module, "/")
+fn rs_ts_crate_source(crate) = if crate == "_" then "src" else crate "/src"
+# Whether a specifier names a module of this file's own crate.
+fn rs_ts_own_crate(ctx, spec) = spec == rs_ts_spec(ctx.crate, []) || starts_with(spec, "@rs/" rs_ts_crate_source(ctx.crate) "/")
 
 # A `use`/type path's module part as a specifier, or null when it names
 # nothing outside this file (lexical names, `Self`). `std`, `core` and
@@ -84,7 +90,7 @@ fn rs_ts_module_spec(ctx, segments) = when {
   first(segments) == "super" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, rs_ts_up(ctx.module, segments) rs_ts_after_supers(segments))
   first(segments) ~ /std|core|alloc/ then "@rust/" join(segments, "/")
   first(segments) in ctx.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module segments)
-  else then "@rs/" join(segments, "/")
+  else then rs_ts_spec(first(segments), drop(segments, 1))
 }
 fn rs_ts_supers(segments) = fold(segments, { n: 0, done: false }, (state, s) => if state.done || s != "super" then { n: state.n, done: true } else { n: state.n + 1, done: false }).n
 fn rs_ts_up(module, segments) = take(module, count(module) - rs_ts_supers(segments))
@@ -131,7 +137,7 @@ fn rs_ts_use_import(ctx, leaf) = {
 }
 # A specifier naming this module or one above it, which reaches a name
 # visible there (`$in<module>_X`, see `rs_ts_scope_exports`).
-fn rs_ts_ancestral(ctx, spec) = ctx.inline == 0 && starts_with(rs_ts_spec(ctx.crate, ctx.module) "/", spec "/")
+fn rs_ts_ancestral(ctx, spec) = ctx.inline == 0 && (spec == rs_ts_spec(ctx.crate, []) || starts_with(rs_ts_spec(ctx.crate, ctx.module) "/", spec "/"))
 fn rs_ts_scoped(spec, name) = "$in{fnv_hash(spec)}_{name}"
 fn rs_ts_use(ctx, use) = join(map(rs_ts_use_leaves(use.tree, [], []), leaf => if leaf.glob then rs_ts_use_glob(ctx, leaf, use.visibility != null) else rs_ts_use_here(ctx, rs_ts_use_import(ctx, leaf), use.visibility != null)), "")
 # `pub use m::*` re-exports m; a private glob's names come in through
@@ -206,7 +212,7 @@ fn rs_ts_free_names(file) = {
 }
 fn rs_ts_glob_source(ctx) = {
   value globs: { value filter(rs_ts_all_leaves(ctx.items), l => l.glob); map (l) rs_ts_module_spec(ctx, l.segments); filter (spec) spec != null }
-  value find(globs, g => starts_with(g, "@rs/crate:")) ?? first(globs)
+  value find(globs, g => rs_ts_own_crate(ctx, g)) ?? first(globs)
 }
 fn rs_ts_glob_names(ctx, file) = if rs_ts_glob_source(ctx) == null then [] else {
   value declared: rs_ts_declared(ctx.items)
@@ -515,7 +521,7 @@ fn rs_ts_impl_target(ctx, texts) = {
     imported != null then { spec: imported.spec, name: imported.export }
     else then { spec: rs_ts_glob_source(ctx), name: name }
   }
-  value if found.spec != null && starts_with(found.spec, "@rs/crate:") then found else null
+  value if found.spec != null && rs_ts_own_crate(ctx, found.spec) then found else null
 }
 
 }

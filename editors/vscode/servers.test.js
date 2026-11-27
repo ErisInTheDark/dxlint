@@ -1,6 +1,7 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { changes, settings, configured, uniqueHints } = require("./servers");
+const path = require("node:path");
+const { changes, settings, configured, uniqueHints, documentsToOpen } = require("./servers");
 
 const spec = (name, argv = ["ls"]) => ({ cwd: "/p", name, argv, files: ["*"], options: null, settings: [], mergedSettings: false, commands: [] });
 
@@ -11,6 +12,16 @@ test("a config reload keeps unchanged servers, restarts changed ones and stops r
   assert.deepEqual(next.start.map(({ spec }) => spec.argv), [["ls", "--new"]]);
   assert.equal(next.stop.length, 1);
   assert.notEqual(next.stop[0], first.start[0].key, "a keeps running");
+});
+
+test("a server's documents open under its folder, except where a real file is, and a changed one restarts it", () => {
+  const documents = [{ path: "tsconfig.json", text: "{}" }, { path: "sub/own.json", text: "x" }];
+  const withDocuments = { ...spec("a"), documents };
+  const real = path.join("/p", "sub/own.json");
+  assert.deepEqual(documentsToOpen(withDocuments, (file) => file === real), [{ file: path.join("/p", "tsconfig.json"), text: "{}", languageId: "jsonc" }]);
+  const running = new Set(changes(new Set(), [withDocuments]).start.map(({ key }) => key));
+  const edited = { ...withDocuments, documents: [{ path: "tsconfig.json", text: "{ \"x\": 1 }" }] };
+  assert.equal(changes(running, [edited]).start.length, 1);
 });
 
 test("merged settings: anything set beats any default, earlier sections beat later ones, nested keys merge", () => {

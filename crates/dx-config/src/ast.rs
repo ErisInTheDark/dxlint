@@ -46,7 +46,18 @@ pub struct ServerDef {
     pub settings: Vec<String>,
     pub merged_settings: bool,
     pub commands: Vec<ServerCommand>,
+    /// `document "path" from "file"`: documents editors open unsaved for it.
+    pub documents: Vec<ServerDocument>,
     pub span: Span,
+}
+
+/// `document "path" from "file"` in a `server` block: `text` (the file's),
+/// opened unsaved at `path` under the root config's folder unless a real file
+/// is there (a project config a server finds by walking up, say).
+#[derive(Clone, Debug)]
+pub struct ServerDocument {
+    pub path: String,
+    pub text: String,
 }
 
 /// `command "Title" ...` in a `server` block: an editor command.

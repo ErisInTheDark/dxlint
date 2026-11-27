@@ -1552,35 +1552,28 @@ then `tsc --runExternalCode` (spell `.wts` in imports, with
 to segments no language feature uses, and renamed text to aliases.
 
 **Rust** maps to TypeScript too, so TypeScript 7 gives `.rs` files hover
-and go to definition: `import .rs/typescript` in the
-project's `.dx`, and in its `tsconfig.json`
+and go to definition, with no TypeScript config in the project: install
+`typescript` (7) and `@inthedark/dxlint` as dev dependencies, and in the
+root `.dx`
 
-```json
-{
-  "contentMappers": [{ "package": "@inthedark/dxlint", "extensions": [".rs"] }],
-  "compilerOptions": {
-    "strict": true, "noImplicitAny": false, "noLib": true, "noEmit": true,
-    "target": "esnext", "module": "esnext", "moduleResolution": "bundler",
-    "paths": {
-      "@rs/crate:_": ["./src/main.rs"],
-      "@rs/crate:_/*": ["./src/*.rs", "./src/*/mod.rs"],
-      "@rs/crate:tools": ["./tools/src/lib.rs"],
-      "@rs/crate:tools/*": ["./tools/src/*.rs", "./tools/src/*/mod.rs"],
-      "@rs/tools": ["./tools/src/lib.rs"],
-      "@rs/tools/*": ["./tools/src/*.rs", "./tools/src/*/mod.rs"]
-    }
-  },
-  "files": ["node_modules/@inthedark/dxlint/std/rust/prelude.d.ts"],
-  "include": ["src/**/*.rs", "tools/src/**/*.rs"]
+```dx
+import .rs/typescript
+
+server rust {
+  run "node node_modules/typescript/bin/tsc --lsp --stdio"
+  files "**/*.rs"
+  options "{ \"runExternalCode\": true }"
+  document "tsconfig.json" from ".rs/tsconfig.json"
 }
 ```
 
-A file's module is `@rs/crate:<crate folder>/<module path>` (`_` for the
-crate at the root); a workspace crate others use by name (`tools` here) is
-also `@rs/<name>`. The prelude is every global there is (`noLib`): Rust's
-std types with their methods, so completion offers no JavaScript. Other std
-modules, crates not listed in `paths` and macros other than std's read as
-`any`, and TypeScript's own errors on Rust are TypeScript-shaped hints.
+The [server](#editor-servers) gets std's project config as an unsaved
+`tsconfig.json`: every `.rs` file outside `target`, and std's prelude as
+every global there is (`noLib`: Rust's std types with their methods, so
+completion offers no JavaScript). A crate other crates name (`dts::x`)
+resolves when its folder has its name. Other std modules, dependencies and
+macros other than std's read as `any`; TypeScript checks nothing (`noCheck`),
+so its errors, shaped for TypeScript, stay out of Rust files.
 
 **esbuild** gets the same output with a source map:
 
@@ -1741,6 +1734,10 @@ server typescript {
   it serves: `source_action "kind"` applies its first code action of that
   kind, `locations "method"` asks that request at the cursor and goes to the
   locations it answers
+- `document "path" from "file"`: opened for it, unsaved, at `path` under
+  the root config's folder (a real file there wins), holding `file`: a
+  library file (`.rs/tsconfig.json`) or a path from the declaring `.dx`. A
+  project config the server looks for, say, without one in the repository
 - `dxlint.showLocations` shows the locations a code lens passes it, for
   servers that take a command name for that
 - servers announcing Visual Studio's auto insert (`_vs_onAutoInsert`, such as

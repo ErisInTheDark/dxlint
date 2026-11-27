@@ -618,3 +618,4 @@ declare module "@rust/std/error" {
 // Everything else in std, and every crate not mapped yet, reads as `any`.
 declare module "@rust/*";
 declare module "@rs/*";
+declare module "@rs-root/*";

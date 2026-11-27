@@ -4,9 +4,22 @@
 // dxlint colours, a hosted server answers the editor's semantic token asks
 // with nothing at once, and dxlint asks it for its tokens itself.
 
+const nodePath = require("node:path");
+const fs = require("node:fs");
+
 // Everything about a declared server that a running client depends on.
 function identity(spec) {
-  return JSON.stringify([spec.cwd, spec.name, spec.argv, spec.files, spec.options, spec.settings, spec.mergedSettings, spec.commands]);
+  return JSON.stringify([spec.cwd, spec.name, spec.argv, spec.files, spec.options, spec.settings, spec.mergedSettings, spec.commands, spec.documents]);
+}
+
+// The unsaved documents a server is opened with (`document` lines): each at
+// its path under the server's folder, skipped where a real file is (the
+// project's own config wins). `exists(path)`: whether a file is there.
+function documentsToOpen(spec, exists) {
+  const languages = { ".json": "jsonc", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".js": "javascript" };
+  return (spec.documents ?? [])
+    .map(({ path, text }) => ({ file: nodePath.join(spec.cwd, path), text, languageId: languages[nodePath.extname(path)] ?? "plaintext" }))
+    .filter(({ file }) => !exists(file));
 }
 
 // Which running servers (`running`: identities) stop, and which wanted
@@ -150,6 +163,10 @@ class HostedServers {
       return;
     }
     send();
+    for (const { file, text, languageId } of documentsToOpen(spec, fs.existsSync)) {
+      const textDocument = { uri: client.code2ProtocolConverter.asUri(vscode.Uri.file(file)), languageId, version: 1, text };
+      client.sendNotification("textDocument/didOpen", { textDocument }).catch(() => {});
+    }
     hosted.disposables.push(
       vscode.workspace.onDidChangeConfiguration((e) => spec.settings.some((section) => e.affectsConfiguration(section)) && send()),
       autoInsert(vscode, client, (document) => this.serves(client, document)),
@@ -277,4 +294,4 @@ function showLocations(vscode, uri, position, locations) {
   return vscode.commands.executeCommand("editor.action.showReferences", vscode.Uri.parse(uri), at, found);
 }
 
-module.exports = { changes, settings, configured, uniqueHints, HostedServers, runCommand, showLocations };
+module.exports = { changes, settings, configured, uniqueHints, documentsToOpen, HostedServers, runCommand, showLocations };

@@ -1072,6 +1072,7 @@ impl Server {
                 "settings": server.settings,
                 "mergedSettings": server.merged_settings,
                 "commands": commands,
+                "documents": server.documents.iter().map(|document| json!({ "path": document.path, "text": document.text })).collect::<Vec<_>>(),
             })
         })).collect::<Vec<_>>();
         Value::Array(servers)

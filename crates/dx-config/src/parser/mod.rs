@@ -3298,7 +3298,7 @@ impl<'a> Parser<'a> {
         if self.expect(Tk::LBrace, "`{` after the server name").is_none() { return }
         let mut server = ServerDef {
             name, argv: Vec::new(), files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
-            commands: Vec::new(), span: kw.span,
+            commands: Vec::new(), documents: Vec::new(), span: kw.span,
         };
         loop {
             let Some(token) = self.peek() else {
@@ -3388,12 +3388,49 @@ impl<'a> Parser<'a> {
                     server.commands.push(ServerCommand { title, action });
                 }
             }
+            "document" => {
+                let Some((path, _)) = self.string("where it opens, relative to the root config's folder") else { return };
+                self.skip(false, true);
+                let Some(from) = self.ident("`from`") else { return };
+                if &*from.text != "from" {
+                    self.errors.push(ConfigError::new(from.span, "a server document is `document \"path\" from \"file\"`"));
+                    return;
+                }
+                let Some((file, span)) = self.string("the file it holds: a library file (`.rs/tsconfig.json`) or a path") else { return };
+                if let Some(text) = self.document_text(&file, span) {
+                    server.documents.push(ServerDocument { path, text });
+                }
+            }
             word => self.errors.push(ConfigError::new(token.span, format!("`{word}` is not a server line")).note(SERVER_LINES)),
+        }
+    }
+
+    /// A `document` line's text: `.rs/x` is the library's `std/rust/x`, any
+    /// other path is relative to the file declaring it.
+    fn document_text(&mut self, file: &str, span: Span) -> Option<String> {
+        if let Some(name) = file.strip_prefix('.').filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic())) {
+            let text = name.split_once('/').and_then(|(language, rest)| std_lib::file(&format!("{}/{rest}", std_lib::long_name(language))));
+            if text.is_none() {
+                self.errors.push(ConfigError::new(span, format!("no library file `{file}`")));
+            }
+            return text.map(str::to_owned);
+        }
+        let Some(base) = self.sources.get(span.file).path.as_ref().and_then(|p| p.parent().map(Path::to_path_buf)) else {
+            self.errors.push(ConfigError::new(span, "a document path needs the declaring file to live on disk"));
+            return None;
+        };
+        let full = normalize_path(&base.join(file));
+        match self.provider.read(&full) {
+            Ok(text) => Some(text),
+            Err(e) => {
+                self.errors.push(ConfigError::new(span, format!("cannot read `{}`: {e}", full.display())));
+                None
+            }
         }
     }
 }
 
-const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings` or `command`";
+const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command` or `document`";
 
 /// Words of a command line: whitespace separates them, double quotes keep
 /// one together (no other expansion happens).
@@ -3462,6 +3499,29 @@ mod tests {
         assert_eq!(config.servers.len(), 1, "{:#?}", config.servers);
         for expected in ["only the root config", "needs `run", "not JSON"] {
             assert!(errors.iter().any(|e| e.message.contains(expected)), "{expected}: {errors:#?}");
+        }
+    }
+
+    #[test]
+    fn server_documents_hold_their_file_text() {
+        struct Files(Vec<(PathBuf, String)>);
+        impl SourceProvider for Files {
+            fn read(&self, path: &Path) -> std::io::Result<String> {
+                let path = normalize_path(path);
+                self.0.iter().find(|(name, _)| *name == path).map(|(_, text)| text.clone())
+                    .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
+            }
+        }
+        let config = "server s {\n  run \"x\"\n  files \"*\"\n  document \"tsconfig.json\" from \"editor/project.json\"\n  document \"b.json\" from \"missing.json\"\n  document \"c.json\" from \".nope/x.json\"\n}\n";
+        let provider = Files([(".dx", config), ("editor/project.json", "{ \"a\": 1 }")]
+            .into_iter().map(|(name, text)| (normalize_path(&Path::new("/p").join(name)), text.to_string())).collect());
+        let mut sources = SourceMap::default();
+        let mut parser = Parser::new(&mut sources, &provider);
+        parser.parse_entry(Path::new("/p/.dx"));
+        let [server] = &parser.config.servers[..] else { panic!("{:#?}", parser.errors) };
+        assert!(matches!(&server.documents[..], [ServerDocument { path, text }] if path == "tsconfig.json" && text == "{ \"a\": 1 }"), "{:#?}", server.documents);
+        for expected in ["cannot read", "no library file"] {
+            assert!(parser.errors.iter().any(|e| e.message.contains(expected)), "{expected}: {:#?}", parser.errors);
         }
     }
 
