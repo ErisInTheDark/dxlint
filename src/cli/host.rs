@@ -22,6 +22,7 @@ use serde_json::{json, Value as Json};
 use crate::config::ast::{DocumentSource, ServerDocument};
 use crate::config::source::{normalize_path, Disk};
 use crate::config::{self};
+use crate::engine::cache::MappedCache;
 use crate::engine::commands::Answer;
 use crate::engine::Linter;
 use crate::expr::json::{from_json, to_json};
@@ -39,10 +40,68 @@ enum Event {
 }
 
 /// What working out the computed documents gave: each one's path and text
-/// (or why it failed), and the files the commands they ran read.
+/// (or why it failed), where the stretches of assembled ones came from, and
+/// the files the commands they ran read.
 struct Computed {
     texts: Vec<(String, Result<String, String>)>,
+    sources: Vec<(String, Vec<Source>)>,
     inputs: Vec<PathBuf>,
+    took: std::time::Duration,
+}
+
+/// A stretch of an assembled document mapped from `file`, starting at
+/// `source` there.
+#[derive(Clone)]
+struct Source {
+    output: std::ops::Range<usize>,
+    file: Arc<Path>,
+    source: std::ops::Range<usize>,
+    /// Copied text: offsets inside it match one for one.
+    aligned: bool,
+}
+
+/// The documents assembled from mapped files, by uri: their text, and where
+/// each stretch came from.
+type Sources = Rc<RefCell<HashMap<String, (String, Vec<Source>)>>>;
+
+/// A document `documents as` lists: `parts` joined, a `{ file }` part being
+/// that file as its transforms map it.
+fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, document: &Value<'_>) -> Result<(String, String, Vec<Source>), String> {
+    fn field<'v>(value: &'v Value<'_>, name: &str) -> Option<&'v Value<'v>> {
+        match value {
+            Value::Record(entries) => entries.iter().find(|(key, _)| key.to_string() == name).map(|(_, value)| value),
+            _ => None,
+        }
+    }
+    let path = field(document, "path").map(|path| path.text().into_owned()).ok_or("a listed document needs a `path`")?;
+    let mut text = String::new();
+    let mut sources = Vec::new();
+    for part in field(document, "parts").map(|parts| parts.item_slice().to_vec()).unwrap_or_default() {
+        let Some(file) = field(&part, "file") else {
+            text.push_str(&part.text());
+            continue;
+        };
+        let file: Arc<Path> = Arc::from(PathBuf::from(file.text().into_owned()));
+        let Some(source) = crate::engine::reads::read_unrecorded(&file).0 else { continue };
+        let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
+        let mapped = match cache.as_ref().and_then(|cache| cache.get(&rel, &source)) {
+            Some(hit) => hit,
+            None => {
+                let (mapped, met, _) = linter.mapped_meeting(&file, &source);
+                if let Some(cache) = cache { cache.store(&rel, &source, &mapped, &met) }
+                mapped
+            }
+        };
+        let at = text.len();
+        text.push_str(&mapped.text);
+        sources.extend(mapped.pieces.iter().map(|piece| Source {
+            output: piece.output.start + at..piece.output.end + at,
+            file: file.clone(),
+            source: piece.source.clone(),
+            aligned: matches!(piece.kind, crate::engine::transform::PieceKind::Copy | crate::engine::transform::PieceKind::Kept),
+        }));
+    }
+    Ok((path, text, sources))
 }
 
 /// Both sides of the line, as methods reach them while they run.
@@ -88,6 +147,7 @@ struct Hosted {
     linter: Arc<Linter>,
     /// The request the running method answers.
     method: Rc<RefCell<String>>,
+    sources: Sources,
 }
 
 impl crate::expr::protocol::Host for Hosted {
@@ -120,6 +180,21 @@ impl crate::expr::protocol::Host for Hosted {
         let character = position["character"].as_u64().unwrap_or(0) as u32;
         let offset = LineIndex::new(&text).from_utf16(&text, line, character);
         Ok(self.linter.hover(&path, &text, offset).map_or(Value::Null, Value::from))
+    }
+
+    fn document_source(&mut self, at: &str, position: Value<'static>) -> Result<Value<'static>, String> {
+        let position = to_json(&position);
+        let sources = self.sources.borrow();
+        let Some((text, from)) = sources.get(at) else { return Ok(Value::Null) };
+        let line = position["line"].as_u64().unwrap_or(0) as u32;
+        let character = position["character"].as_u64().unwrap_or(0) as u32;
+        let offset = LineIndex::new(text).from_utf16(text, line, character);
+        // Made-up text belongs to the stretch before it.
+        let Some(piece) = from.iter().filter(|piece| piece.output.start <= offset).max_by_key(|piece| piece.output.start) else { return Ok(Value::Null) };
+        let Some(source) = crate::engine::reads::read_unrecorded(&piece.file).0 else { return Ok(Value::Null) };
+        let at_source = if piece.aligned { (piece.source.start + (offset - piece.output.start)).min(piece.source.end) } else { piece.source.start };
+        let (line, character) = LineIndex::new(&source).to_utf16(&source, at_source);
+        Ok(from_json(&json!({ "uri": uri::from_path(&piece.file), "position": { "line": line, "character": character } })))
     }
 }
 
@@ -158,25 +233,77 @@ impl crate::expr::protocol::Host for Computing {
         eprintln!("dxlint host: command `{name}` failed: {why}");
         Ok(Value::Null)
     }
+
+    fn list_files(&mut self, dir: &str, extension: &str) -> Result<Value<'static>, String> {
+        fn walk(dir: &Path, suffix: &str, found: &mut Vec<String>) {
+            for name in crate::engine::reads::list(dir) {
+                let path = dir.join(&name);
+                if crate::engine::reads::is_dir(&path) {
+                    walk(&path, suffix, found);
+                } else if name.ends_with(suffix) {
+                    found.push(path.to_string_lossy().replace('\\', "/"));
+                }
+            }
+        }
+        let mut found = Vec::new();
+        walk(Path::new(dir), &format!(".{extension}"), &mut found);
+        found.sort();
+        Ok(Value::list(found.into_iter().map(Value::from).collect()))
+    }
 }
 
-/// Works out `documents` (the computed ones) and posts the outcome.
-fn compute(linter: Arc<Linter>, documents: Vec<(String, String)>, wake: Sender<Event>) {
+/// What opens the config's kept mappings ([`MappedCache`]), so assembled
+/// documents map only files that changed.
+struct Mappings {
+    root: PathBuf,
+    fingerprint: u64,
+    transforms: HashMap<String, crate::engine::TransformState>,
+    scoped: Vec<crate::config::ast::ScopedItem>,
+}
+
+impl Mappings {
+    fn open(&self) -> MappedCache {
+        MappedCache::open(&self.root, self.fingerprint, self.transforms.clone(), crate::engine::fronts::Fronts::new(self.scoped.clone()))
+    }
+}
+
+/// Works out `documents` (the computed ones, by path and `fn`) and `sets`
+/// (the `fn`s listing more), and posts the outcome.
+fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, documents: Vec<(String, String)>, sets: Vec<String>, wake: Sender<Event>) {
     std::thread::spawn(move || {
+        let started = std::time::Instant::now();
         // A failed run reports no inputs to wait on: each attempt runs it again.
         linter.commands.forget_failures();
         let ran = Rc::new(RefCell::new(Vec::new()));
-        let texts = {
+        let mut texts = Vec::new();
+        let mut sources = Vec::new();
+        {
             let _host = crate::expr::protocol::install(Box::new(Computing { linter: linter.clone(), ran: ran.clone() }));
-            documents.into_iter().map(|(path, function)| {
+            for (path, function) in documents {
                 let text = crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned());
-                (path, text)
-            }).collect()
-        };
+                texts.push((path, text));
+            }
+            let mut cache = (!sets.is_empty()).then(|| mappings.open());
+            for function in sets {
+                match crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()) {
+                    Ok(listed) => for document in listed.item_slice() {
+                        match assemble(&linter, &mut cache, &mappings.root, document) {
+                            Ok((path, text, from)) => {
+                                sources.push((path.clone(), from));
+                                texts.push((path, Ok(text)));
+                            }
+                            Err(why) => texts.push((String::from("(listed)"), Err(why))),
+                        }
+                    },
+                    Err(why) => texts.push((String::from("(listed)"), Err(why))),
+                }
+            }
+            if let Some(Err(why)) = cache.map(MappedCache::save) { eprintln!("dxlint host: cannot keep mappings: {why}") }
+        }
         let mut inputs: Vec<PathBuf> = ran.borrow().iter().flat_map(|(name, args)| linter.commands.inputs(name, args)).collect();
         inputs.sort();
         inputs.dedup();
-        let _ = wake.send(Event::Documents(Computed { texts, inputs }));
+        let _ = wake.send(Event::Documents(Computed { texts, sources, inputs, took: started.elapsed() }));
     });
 }
 
@@ -185,6 +312,9 @@ fn compute(linter: Arc<Linter>, documents: Vec<(String, String)>, wake: Sender<E
 /// out (`again`: once more after that).
 struct Documents<'d> {
     documents: &'d [ServerDocument],
+    sets: &'d [(String, String)],
+    sources: Sources,
+    mappings: Arc<Mappings>,
     root: &'d Path,
     opened: HashMap<String, (String, u64, String)>,
     watched: Vec<PathBuf>,
@@ -196,8 +326,8 @@ struct Documents<'d> {
 }
 
 impl<'d> Documents<'d> {
-    fn new(documents: &'d [ServerDocument], root: &'d Path) -> Self {
-        Documents { documents, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, ours: HashSet::new() }
+    fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, root: &'d Path) -> Self {
+        Documents { documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, ours: HashSet::new() }
     }
 
     /// Where `path` opens, unless a real file is there.
@@ -245,15 +375,16 @@ impl<'d> Documents<'d> {
             DocumentSource::Computed { function, .. } => Some((document.path.clone(), function.clone())),
             DocumentSource::Text(_) => None,
         }).collect();
-        if computed.is_empty() { return }
+        if computed.is_empty() && self.sets.is_empty() { return }
         if self.computing {
             self.again = true;
             return;
         }
         self.computing = true;
-        let paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
+        let mut paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
+        if !self.sets.is_empty() { paths.push("declarations") }
         self.progress(line, json!({ "kind": "begin", "title": "dxlint", "message": format!("preparing {}", paths.join(", ")) }));
-        compute(linter.clone(), computed, line.wake.clone());
+        compute(linter.clone(), self.mappings.clone(), computed, self.sets.iter().map(|(function, _)| function.clone()).collect(), line.wake.clone());
     }
 
     /// Reports work on the documents in the editor's status bar.
@@ -275,7 +406,13 @@ impl<'d> Documents<'d> {
                 Err(why) => failed.push(format!("{path}: {why}")),
             }
         }
+        for (path, from) in computed.sources {
+            if let Some((uri, _, text)) = self.opened.get(&path) {
+                self.sources.borrow_mut().insert(uri.clone(), (text.clone(), from));
+            }
+        }
         for why in &failed { eprintln!("dxlint host: document {why}") }
+        eprintln!("dxlint host: documents worked out in {:.1} s", computed.took.as_secs_f64());
         let message = if failed.is_empty() { "ready".to_owned() } else { "failed (see this server's output)".to_owned() };
         self.progress(line, json!({ "kind": "end", "message": message }));
         if computed.inputs != self.watched && !computed.inputs.is_empty() {
@@ -302,12 +439,13 @@ const PROGRESS: &str = "dxlint-host-documents";
 
 /// The relay itself: answers the editor's messages until a side ends.
 /// `methods`: the protocol's (request method, `fn` answering it).
-fn relay(linter: Linter, methods: &[(String, String)], documents: &[ServerDocument], root: &Path, line: Line) {
+fn relay(linter: Linter, mappings: Mappings, methods: &[(String, String)], documents: &[ServerDocument], sets: &[(String, String)], root: &Path, line: Line) {
     let linter = Arc::new(linter);
     let line = Rc::new(RefCell::new(line));
     let running = Rc::new(RefCell::new(String::new()));
-    let mut documents = Documents::new(documents, root);
-    let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone() }));
+    let sources: Sources = Rc::default();
+    let mut documents = Documents::new(documents, sets, sources.clone(), Arc::new(mappings), root);
+    let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone(), sources }));
     loop {
         let queued = line.borrow_mut().queued.pop_front();
         let event = match queued {
@@ -371,6 +509,10 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     let root = path.parent().map(Path::to_path_buf).unwrap_or_else(|| cwd.to_path_buf());
     let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
     let protocols = loaded.config.protocols.clone();
+    let mappings = Mappings {
+        root: root.clone(), fingerprint: loaded.layout_fingerprint(), transforms: crate::engine::transform_states(&loaded.config),
+        scoped: loaded.config.scoped_items.clone(),
+    };
     let built = crate::engine::build_for_lint(loaded, root.clone());
     // What breaks the config breaks what the server's protocol can do.
     for error in &built.errors {
@@ -434,7 +576,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     };
     let to_server = write(Box::new(child.stdin.take().expect("piped")));
     let to_editor = write(Box::new(output));
-    relay(linter, &methods, &server.documents, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
+    relay(linter, mappings, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
     let _ = child.kill();
     0
 }
@@ -447,13 +589,23 @@ mod tests {
     /// editor sends `editor`, then, after the documents are worked out, a
     /// change to `changed` (if any). Returns what each side was sent.
     fn relayed(root: &Path, config: &str, editor: Vec<Json>, changed: Option<(&Path, &str)>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
+        relayed_then(root, config, editor, changed, None, answer)
+    }
+
+    /// [`relayed`], the editor sending `then` once the documents are open.
+    fn relayed_then(root: &Path, config: &str, editor: Vec<Json>, changed: Option<(&Path, &str)>, then: Option<Json>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
         let loaded = config::load_text("test.dx", config, &Disk);
         let protocols = loaded.config.protocols.clone();
+        let mappings = Mappings {
+            root: root.to_path_buf(), fingerprint: loaded.layout_fingerprint(), transforms: crate::engine::transform_states(&loaded.config),
+            scoped: loaded.config.scoped_items.clone(),
+        };
         let built = crate::engine::build_for_lint(loaded, root.to_path_buf());
         assert!(built.errors.is_empty(), "{:?}", built.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>());
         let linter = built.linter.expect("builds");
         let methods: Vec<(String, String)> = protocols.iter().flat_map(|p| p.methods.iter().map(|(m, f)| (m.text.clone(), f.clone()))).collect();
         let documents = linter.servers.first().map(|server| server.documents.clone()).unwrap_or_default();
+        let sets = linter.servers.first().map(|server| server.document_sets.clone()).unwrap_or_default();
         let (events_tx, events) = mpsc::channel();
         let (to_server, server_rx) = mpsc::channel::<Json>();
         let (to_editor, editor_rx) = mpsc::channel::<Json>();
@@ -462,8 +614,10 @@ mod tests {
         let changed = changed.map(|(path, text)| (path.to_path_buf(), text.to_owned()));
         // It answers each request; once the documents are all open (and
         // changed, when a change was asked for), the line closes.
-        let opens = documents.len();
+        // Each set lists one document here.
+        let opens = documents.len() + sets.len();
         let server = std::thread::spawn(move || {
+            let mut then = then;
             let mut seen = Vec::new();
             let (mut opened, mut changes, mut announced) = (0, 0, false);
             for message in server_rx {
@@ -482,7 +636,10 @@ mod tests {
                             "params": { "changes": [{ "uri": uri::from_path(path), "type": 2 }] } })));
                     }
                     Some(_) if changes == 0 => {}
-                    _ => { let _ = server_events.send(Event::ServerClosed); }
+                    _ => {
+                        if let Some(then) = then.take() { let _ = editor_events.send(Event::Editor(then)); }
+                        let _ = server_events.send(Event::ServerClosed);
+                    }
                 }
             }
             seen
@@ -490,7 +647,7 @@ mod tests {
         for message in editor {
             events_tx.send(Event::Editor(message)).expect("send");
         }
-        relay(linter, &methods, &documents, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
+        relay(linter, mappings, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 
@@ -530,6 +687,31 @@ mod tests {
         let methods: Vec<&str> = server.iter().filter_map(|m| m["method"].as_str()).collect();
         assert_eq!(methods, ["a/twice", "b/other", "c/plain", "initialized", "textDocument/didOpen"], "the document opens after `initialized`");
         assert_eq!(server[4]["params"]["textDocument"]["text"], "[]");
+    }
+
+    #[test]
+    fn listed_documents_join_mapped_files_and_trace_back_to_them() {
+        let root = scratch("listed");
+        std::fs::write(root.join("a.t"), "first\nsecond line\n").expect("source");
+        let file = root.join("a.t").to_string_lossy().replace('\\', "/");
+        let config = format!(r#"
+            protocol editor {{
+              method "x/source" (params) = document_source(params.uri, params.position)
+            }}
+            server s {{
+              run "x"
+              files "*"
+              documents as [{{ path: "bundle.txt", parts: ["// head\n", {{ file: "{file}" }}] }}]
+            }}
+        "#);
+        let bundle = uri::from_path(&root.join("bundle.txt"));
+        let ask = json!({ "jsonrpc": "2.0", "id": 7, "method": "x/source", "params": { "uri": bundle, "position": { "line": 2, "character": 3 } } });
+        let (editor, server) = relayed_then(&root, &config, vec![initialized()], None, Some(ask), |_| Json::Null);
+        let opened = server.iter().find(|m| m["method"] == "textDocument/didOpen").expect("opened");
+        assert_eq!(opened["params"]["textDocument"]["text"], "// head\nfirst\nsecond line\n");
+        let answer = editor.iter().find(|m| m["id"] == 7).map(|m| m["result"].clone());
+        assert_eq!(answer, Some(json!({ "uri": uri::from_path(&root.join("a.t")), "position": { "line": 1, "character": 3 } })), "{editor:#?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

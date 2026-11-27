@@ -327,6 +327,22 @@ pub static FUNCTIONS: &[Function] = &[
         call: |a| super::protocol::with("command_text", |host| host.command_text(&a[0].text(), a[1].item_slice().iter().map(|arg| arg.text().into_owned()).collect())),
     },
     Function {
+        name: "list_files",
+        signature: "list_files(dir, extension)",
+        doc: "in a `server`'s `document(s) ... as` expression: every file under `dir` whose name ends with `.extension`, sorted",
+        min: 2,
+        max: 2,
+        call: |a| super::protocol::with("list_files", |host| host.list_files(&a[0].text(), &a[1].text())),
+    },
+    Function {
+        name: "document_source",
+        signature: "document_source(uri, position)",
+        doc: "in a `server`'s `protocol` method: where a position (`{ line, character }`) in a document `documents as` assembled came from, as `{ uri, position }`, or null",
+        min: 2,
+        max: 2,
+        call: |a| super::protocol::with("document_source", |host| host.document_source(&a[0].text(), a[1].clone().into_owned())),
+    },
+    Function {
         name: "json_parse",
         signature: "json_parse(text)",
         doc: "the value JSON `text` spells (objects as records, arrays as lists); an error when it isn't JSON",

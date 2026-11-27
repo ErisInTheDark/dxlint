@@ -1580,6 +1580,7 @@ server rust {
   files "**/*.rs"
   options "{ \"runExternalCode\": true }"
   document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []))
+  documents as rs_bundles(command_text("cargo_metadata", []))
   protocol rust_editor
 }
 ```
@@ -1592,11 +1593,12 @@ std's project config as an unsaved
 `tsconfig.json`: every `.rs` file outside `target`, and std's prelude as
 every global there is (`noLib`: Rust's std types with their methods, so
 completion offers no JavaScript). A crate other crates name (`dts::x`)
-resolves when its folder has its name. Dependencies resolve to their
-sources where Cargo keeps them (`cargo metadata`, which downloads what is
-missing on its first run, then again whenever `Cargo.lock` changes); they
-are read for their signatures only, and what they declare inside macros is
-missing. A call of the project's own `macro_rules!` macro (by its bare name)
+resolves when its folder has its name. Each dependency is one unsaved
+declarations file (`.dxlint/rust/<crate>.d.ts`) made from its sources
+where Cargo keeps them (`cargo metadata`, which downloads what is missing on
+its first run, then again whenever `Cargo.lock` changes), signatures only;
+going to a definition there lands on the Rust source. What dependencies
+declare inside macros is missing. A call of the project's own `macro_rules!` macro (by its bare name)
 goes to its definition and hovers it, its arguments typed as expressions,
 but what it expands to reads as `any`, as do other std modules;
 TypeScript checks nothing (`noCheck`), so its errors, shaped for
@@ -1789,6 +1791,14 @@ server typescript {
   it fails, the server's output saying why): it is worked
   out after the server starts (the editor shows progress meanwhile), and
   again whenever a file those commands read changes
+- `documents as <expression>`: as many more as the expression lists, each
+  `{ path, parts }`, a part being text or `{ file: "path" }`: that file as its
+  `transform`s map it (kept in `.dxcache`, so a later start maps only what
+  changed). `list_files(dir, extension)` lists a folder's files there. A
+  [protocol](#adapters-speaking-a-tools-own-protocol) method's
+  `document_source(uri, position)` gives where a position in one came from
+  (`{ uri, position }` in that file), so answers pointing into it can point
+  at the source instead
 - `protocol name`: a `protocol` whose methods answer the editor's requests
   of their names in its place ([Adapters](#adapters-speaking-a-tools-own-protocol));
   the rest reach the server untouched

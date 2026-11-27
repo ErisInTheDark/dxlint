@@ -52,6 +52,10 @@ pub struct ServerDef {
     pub commands: Vec<ServerCommand>,
     /// `document "path" from "file"`: documents opened unsaved for it.
     pub documents: Vec<ServerDocument>,
+    /// `documents as <expr>`: more of them, as many as the expression lists
+    /// (`{ path, parts }`, a part being text or `{ file }`): the `fn`
+    /// computing them and the expression's source.
+    pub document_sets: Vec<(String, String)>,
     /// `protocol name`: the `protocol` whose methods answer the editor's
     /// requests (`forward` asks the server); the rest pass to the server.
     pub protocol: Option<Name>,

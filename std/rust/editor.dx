@@ -7,6 +7,7 @@
 protocol rust_editor {
   method "textDocument/hover" (params) = rs_editor_hover(params, forward(params))
   method "textDocument/inlayHint" (params) = editor_unique_hints(forward(params))
+  method "textDocument/definition" (params) = editor_sources(forward(params))
 }
 
 define {
@@ -14,7 +15,7 @@ define {
 # TypeScript finds where the hovered thing is declared; a `hover` there
 # describes it.
 fn rs_editor_hover(params, theirs) = {
-  value place: editor_first_location(ask("textDocument/definition", params))
+  value place: editor_first_location(editor_sources(ask("textDocument/definition", params)))
   value ours: if place == null then null else hover_at(place.uri, place.position)
   value if ours != null
     then { contents: { kind: "markdown", value: ours }, range: get(theirs, "range") }
@@ -30,6 +31,19 @@ fn editor_first_location(answer) = {
     get(place, "targetUri") != null then { uri: get(place, "targetUri"), position: get(get(place, "targetSelectionRange") ?? get(place, "targetRange"), "start") }
     else then { uri: get(place, "uri"), position: get(get(place, "range"), "start") }
   }
+}
+
+# A definition answer with places inside declaration bundles moved to the
+# Rust they came from.
+fn editor_sources(answer) = when {
+  type_of(answer) == "list" then map(answer, place => editor_source(place))
+  else then editor_source(answer)
+}
+fn editor_source(place) = {
+  value uri: if type_of(place) != "record" then null else get(place, "targetUri") ?? get(place, "uri")
+  value range: if type_of(place) != "record" then null else get(place, "targetSelectionRange") ?? get(place, "range")
+  value from: if uri == null || range == null then null else document_source(uri, get(range, "start"))
+  value if from == null then place else { uri: from.uri, range: { start: from.position, end: from.position } }
 }
 
 # A hover whose code blocks read in `language`: the server speaks its own,

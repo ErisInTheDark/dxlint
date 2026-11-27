@@ -1082,7 +1082,7 @@ impl Server {
                 "documents": server.documents.iter().map(|document| match &document.source {
                     DocumentSource::Text(text) => json!({ "path": document.path, "text": text }),
                     DocumentSource::Computed { expression, .. } => json!({ "path": document.path, "expression": expression }),
-                }).collect::<Vec<_>>(),
+                }).chain(server.document_sets.iter().map(|(_, expression)| json!({ "expression": expression }))).collect::<Vec<_>>(),
             })
         })).collect::<Vec<_>>();
         Value::Array(servers)

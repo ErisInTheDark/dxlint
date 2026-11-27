@@ -3327,7 +3327,7 @@ impl<'a> Parser<'a> {
         if self.expect(Tk::LBrace, "`{` after the server name").is_none() { return }
         let mut server = ServerDef {
             name, argv: Vec::new(), files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
-            commands: Vec::new(), documents: Vec::new(), protocol: None, span: kw.span,
+            commands: Vec::new(), documents: Vec::new(), document_sets: Vec::new(), protocol: None, span: kw.span,
         };
         loop {
             let Some(token) = self.peek() else {
@@ -3430,22 +3430,23 @@ impl<'a> Parser<'a> {
                         }
                     }
                     "as" => {
-                        let start = self.peek().map(|t| t.span);
-                        let Some(body) = self.expr() else { return };
-                        let end = self.ts.peek_raw(0).map(|t| t.span);
-                        let expression = match (start, end) {
-                            (Some(start), Some(end)) if start.file == end.file => {
-                                let text = &self.sources.get(start.file).text;
-                                text.get(start.start as usize..end.start as usize).unwrap_or_default().trim().to_owned()
-                            }
-                            _ => format!("{body:?}"),
-                        };
                         let function = ServerDocument::function_name(&server.name.text, &path);
-                        self.config.functions.push(FnDef { name: Name { text: function.clone(), span: how.span }, params: Vec::new(), body: body.into(), mentions: Default::default() }.into());
+                        let Some(expression) = self.computed(function.clone(), how.span) else { return };
                         server.documents.push(ServerDocument { path, source: DocumentSource::Computed { function, expression } });
                     }
                     _ => self.errors.push(ConfigError::new(how.span, "a server document is `document \"path\" from \"file\"` or `document \"path\" as <expression>`")),
                 }
+            }
+            "documents" => {
+                self.skip(false, true);
+                let Some(how) = self.ident("`as`") else { return };
+                if &*how.text != "as" {
+                    self.errors.push(ConfigError::new(how.span, "server documents an expression lists are `documents as <expression>`"));
+                    return;
+                }
+                let function = ServerDocument::function_name(&server.name.text, &format!("*{}", server.document_sets.len()));
+                let Some(expression) = self.computed(function.clone(), how.span) else { return };
+                server.document_sets.push((function, expression));
             }
             word => self.errors.push(ConfigError::new(token.span, format!("`{word}` is not a server line")).note(SERVER_LINES)),
         }
@@ -3453,6 +3454,23 @@ impl<'a> Parser<'a> {
 
     /// A `document` line's text: `.rs/x` is the library's `std/rust/x`, any
     /// other path is relative to the file declaring it.
+    /// An expression `dxlint host` works out: kept as the `fn` `function`
+    /// (no parameters); its source text, so an edit to it changes the server.
+    fn computed(&mut self, function: String, span: Span) -> Option<String> {
+        let start = self.peek().map(|t| t.span);
+        let body = self.expr()?;
+        let end = self.ts.peek_raw(0).map(|t| t.span);
+        let expression = match (start, end) {
+            (Some(start), Some(end)) if start.file == end.file => {
+                let text = &self.sources.get(start.file).text;
+                text.get(start.start as usize..end.start as usize).unwrap_or_default().trim().to_owned()
+            }
+            _ => format!("{body:?}"),
+        };
+        self.config.functions.push(FnDef { name: Name { text: function, span }, params: Vec::new(), body: body.into(), mentions: Default::default() }.into());
+        Some(expression)
+    }
+
     fn document_text(&mut self, file: &str, span: Span) -> Option<String> {
         if let Some(name) = file.strip_prefix('.').filter(|name| name.starts_with(|c: char| c.is_ascii_alphabetic())) {
             let text = name.split_once('/').and_then(|(language, rest)| std_lib::file(&format!("{}/{rest}", std_lib::long_name(language))));
@@ -3476,7 +3494,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command`, `document` or `protocol`";
+const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command`, `document`, `documents` or `protocol`";
 
 /// Words of a command line: whitespace separates them, double quotes keep
 /// one together (no other expansion happens).
@@ -3565,7 +3583,7 @@ mod tests {
         let config = concat!(
             "command meta \"cargo metadata\" reads \"Cargo.lock\" \"Cargo.toml\"\n",
             "server s {\n  run \"x\"\n  files \"*\"\n  document \"tsconfig.json\" from \"editor/project.json\"\n",
-            "  document \"d.json\" as \"[\" \"]\"\n",
+            "  document \"d.json\" as \"[\" \"]\"\n  documents as []\n",
             "  document \"b.json\" from \"missing.json\"\n  document \"c.json\" from \".nope/x.json\"\n}\n",
         );
         let provider = Files([(".dx", config), ("editor/project.json", "{ \"a\": 1 }")]
@@ -3580,6 +3598,8 @@ mod tests {
         ] if path == "tsconfig.json" && text == "{ \"a\": 1 }" && computed == "d.json" && expression == "\"[\" \"]\""
             && parser.config.functions.iter().any(|f| f.name.text == *function && f.params.is_empty())), "{:#?}", server.documents);
         assert_eq!(parser.config.commands[0].reads, ["Cargo.lock", "Cargo.toml"]);
+        assert!(matches!(&server.document_sets[..], [(function, expression)] if expression == "[]"
+            && parser.config.functions.iter().any(|f| f.name.text == *function)), "{:#?}", server.document_sets);
         for expected in ["cannot read", "no library file"] {
             assert!(parser.errors.iter().any(|e| e.message.contains(expected)), "{expected}: {:#?}", parser.errors);
         }
