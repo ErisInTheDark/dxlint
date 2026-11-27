@@ -715,6 +715,60 @@ fn cache_replays_results_and_relints_exactly_what_changed() {
 }
 
 #[test]
+fn config_edits_rerun_only_the_rules_they_reach() {
+    let base = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule a warn \"a {text}\"\nin word rule b warn \"b {text}\"\nfn label(t) = \"A {t}\"\noverride in word rule a warn label(text)\nfiles \"one.t\" {\n  rule b info\n}\nfiles \"two.t\" {\n  rule a warn\n}\n";
+    let dir = project("cli-cache-config-edits", &[(".dx", base), ("extra.dx", "in word rule c warn \"c {text}\"\n"), ("one.t", "x"), ("two.t", "y")]);
+    // The `.t` reports as `file rule severity message`, and the stderr.
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--stats"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let mut reports: Vec<String> = stdout(&out).lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+            .filter(|d| d["file"].as_str().is_some_and(|file| file.ends_with(".t")))
+            .map(|d| format!("{} {} {} {}", d["file"].as_str().unwrap_or_default(), d["rule"].as_str().unwrap_or_default(), d["severity"].as_str().unwrap_or_default(), d["message"].as_str().unwrap_or_default()))
+            .collect();
+        reports.sort();
+        (reports, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let mut config = base.to_string();
+    let mut edit = |from: &str, to: &str| {
+        assert!(config.contains(from), "{config}");
+        config = config.replacen(from, to, 1);
+        std::fs::write(dir.join(".dx"), &config).expect("write config");
+    };
+    let warm = |what: &str, stats: &str| assert!(stats.contains("partly") && !stats.contains("without cached results"), "{what}: {stats}");
+    run();
+    let stats = run().1;
+    assert!(!stats.contains("(0 from cache") && !stats.contains("partly"), "{stats}");
+
+    edit("\"A {t}\"", "\"Big {t}\"");
+    let (reports, stats) = run();
+    warm("a fn only an override reaches", &stats);
+    assert!(reports.contains(&"one.t a warn Big x".to_string()), "{reports:?}");
+
+    edit("override in word rule a warn", "override in word rule a info");
+    warm("an override", &run().1);
+
+    edit("  rule b info\n", "  rule b hint\n");
+    warm("a files block line", &run().1);
+
+    // The same line in another block: b runs again for both files.
+    edit("  rule b hint\n}\nfiles \"two.t\" {\n", "}\nfiles \"two.t\" {\n  rule b hint\n");
+    let (reports, stats) = run();
+    warm("a moved files block line", &stats);
+    assert!(reports.contains(&"one.t b warn b x".to_string()) && reports.contains(&"two.t b hint b y".to_string()), "{reports:?}");
+
+    edit("lang t \"*.t\"\n", "lang t \"*.t\"\nimport extra\n");
+    let (reports, stats) = run();
+    warm("an import of rules", &stats);
+    assert!(reports.contains(&"one.t c warn c x".to_string()), "{reports:?}");
+
+    edit("import extra", "import with commands extra");
+    assert!(run().1.contains("linted without cached results"));
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn cache_relints_exactly_the_files_whose_reads_changed() {
     // a's question about `x` reads b, c and d; b only forwards and asks
     // nothing; e reads nothing of the others.

@@ -107,6 +107,8 @@ pub struct Parser<'a> {
     no_in: bool,
     /// Set by `override`: the next definition replaces an existing one.
     overriding: Option<Span>,
+    /// Rules `override` replaced: the rule item that did it counts toward them.
+    replaced: Vec<String>,
     /// Inside a rule's `each ... { }` block: `let`s and `when`s are per item.
     item_block: bool,
     /// Macros the current rule block defined, removed when it closes.
@@ -179,6 +181,7 @@ impl<'a> Parser<'a> {
             in_arms: false,
             no_in: false,
             overriding: None,
+            replaced: Vec::new(),
             item_block: false,
             local_macros: Vec::new(),
             defining: 0,
@@ -427,7 +430,12 @@ impl<'a> Parser<'a> {
     /// hash apart ([`Config::rule_items`]).
     fn item(&mut self, ctx: Option<&Context>) {
         if ctx.is_some() { return self.any_item(ctx) }
-        if self.scope.is_some() { return self.shared_item(ctx) }
+        // What an import reads counts item by item; its own words change nothing.
+        if self.at_plain_import() { return self.any_item(ctx) }
+        if self.scope.is_some() {
+            if self.at_rule_item() { return self.rule_item(ctx) }
+            return self.shared_item(ctx);
+        }
         if let Some(name) = self.at_helper() {
             let at = self.item_start();
             let outer = self.ts.apart();
@@ -444,22 +452,47 @@ impl<'a> Parser<'a> {
             return;
         }
         if !self.at_rule_item() { return self.shared_item(ctx) }
+        self.rule_item(ctx)
+    }
+
+    /// A `rule` line or definition: its token hash counts toward the rules it
+    /// defines, configures, extends or replaces ([`Config::rule_items`]).
+    fn rule_item(&mut self, ctx: Option<&Context>) {
+        use std::hash::Hasher;
         let at = self.item_start();
         let outer = self.ts.apart();
-        let (rules, configs, extensions) = (self.config.rules.len(), self.config.configs.len(), self.config.extensions.len());
+        let (rules, configs, extensions, replaced) = (self.config.rules.len(), self.config.configs.len(), self.config.extensions.len(), self.replaced.len());
         self.any_item(ctx);
-        // An override replaces a rule rather than adding one: no name here, so
-        // it counts as a shared change.
         let names: Vec<String> = self.config.rules.get(rules..).unwrap_or_default().iter().map(|rule| rule.name.text.clone())
             .chain(self.config.configs.get(configs..).unwrap_or_default().iter().map(|config| config.patch.name.text.clone()))
             .chain(self.config.extensions.get(extensions..).unwrap_or_default().iter().map(|(name, _)| name.text.clone()))
+            .chain(self.replaced.drain(replaced..))
             .collect();
-        let (hash, words) = self.ts.rejoin(outer, names.is_empty());
+        let (mut hash, words) = self.ts.rejoin(outer, names.is_empty());
         if names.is_empty() {
             self.config.shared_items.push(SharedItem { at, hash });
-        } else {
-            self.config.rule_items.push(RuleItem { names, hash, words: words.into() });
+            return;
         }
+        // A line in a `files` block holds there only: moved to another block,
+        // its rules run again.
+        if let Some(scope) = self.scope.and_then(|scope| self.config.scopes.get(scope)) {
+            let mut scoped = dx_core::fx_hash::FxHasher::default();
+            scoped.write_u64(hash);
+            for (glob, _) in &scope.globs { scoped.write(glob.as_bytes()); scoped.write_u8(0xff) }
+            hash = scoped.finish();
+        }
+        self.config.rule_items.push(RuleItem { names, hash, words: words.into() });
+    }
+
+    /// Whether a plain `import` (not `with commands`) comes next.
+    fn at_plain_import(&mut self) -> bool {
+        self.peek().is_some_and(|token| token.is_ident("import")) && !self.ts.peek_raw(1).is_some_and(|token| token.is_ident("with"))
+    }
+
+    /// How many tokens the next item's own head starts after: one past an
+    /// `override`, which an item is read through.
+    fn override_lead(&mut self) -> usize {
+        usize::from(self.peek().is_some_and(|token| token.is_ident("override")))
     }
 
     /// An item the fingerprint counts. One holding items (`define`, `files`,
@@ -480,11 +513,12 @@ impl<'a> Parser<'a> {
 
     /// The name of the top-level `fn` or `in <selectors> let` coming next.
     fn at_helper(&mut self) -> Option<String> {
-        let first = self.peek()?;
+        let lead = self.override_lead();
+        let first = self.ts.peek_raw(lead)?.clone();
         let name_at = |parser: &mut Self, at: usize| parser.ts.peek_raw(at).filter(|token| token.kind == Tk::Ident).map(|token| token.text.to_string());
-        if first.is_ident("fn") { return name_at(self, 1) }
+        if first.is_ident("fn") { return name_at(self, lead + 1) }
         if !first.is_ident("in") { return None }
-        for ahead in 1.. {
+        for ahead in lead + 1.. {
             let token = self.ts.peek_raw(ahead)?;
             if token.is_ident("let") { return name_at(self, ahead + 1) }
             if token.kind == Tk::Newline || token.is_ident("rule") || token.is_ident("match") || &*token.text == "{" { return None }
@@ -519,10 +553,11 @@ impl<'a> Parser<'a> {
     /// Whether a `rule` line or `in <selectors> rule name` comes next. An
     /// `in` block holds more than rules: its `let`s are every rule's.
     fn at_rule_item(&mut self) -> bool {
-        let Some(first) = self.peek() else { return false };
+        let lead = self.override_lead();
+        let Some(first) = self.ts.peek_raw(lead).cloned() else { return false };
         if first.is_ident("rule") { return true }
         if !first.is_ident("in") { return false }
-        for ahead in 1.. {
+        for ahead in lead + 1.. {
             let Some(token) = self.ts.peek_raw(ahead) else { return false };
             if RULE_WORDS.iter().any(|word| token.is_ident(word)) { return true }
             if token.kind == Tk::Newline || token.is_ident("let") || token.is_ident("match") || &*token.text == "{" { return false }
@@ -1627,27 +1662,11 @@ impl<'a> Parser<'a> {
     /// one; quotes optional). `import with commands some/path` also lets the
     /// file declare commands and servers.
     fn import(&mut self) {
-        let kw = self.bump().expect("peeked");
-        self.skip(false, true);
-        let with_commands = self.ts.peek_raw(0).is_some_and(|t| t.is_ident("with"));
-        if with_commands {
-            // The lexer splits off `with` only when `commands` follows.
-            for _ in ["with", "commands"] {
-                self.ts.next_raw();
-                self.skip(false, true);
-            }
-        }
-        let (path, span) = match self.ts.peek_raw(0).cloned() {
-            Some(t) if t.kind == Tk::Path => {
-                self.ts.next_raw();
-                (t.text.to_string(), t.span)
-            }
-            _ => match self.string("what to import: `.ts`, `rules:recommended` or a relative path") {
-                Some(p) => p,
-                None => return,
-            },
-        };
-        self.end_of_item();
+        // The head counts only for `with commands`, which changes what loads.
+        let outer = self.ts.apart();
+        let head = self.import_head();
+        self.ts.rejoin(outer, head.as_ref().is_some_and(|(_, with_commands, _, _)| *with_commands));
+        let Some((kw, with_commands, path, span)) = head else { return };
 
         if let Some(name) = path.strip_prefix("std/") {
             self.errors.push(
@@ -1744,6 +1763,30 @@ impl<'a> Parser<'a> {
             }
             Err(e) => self.errors.push(ConfigError::new(span, format!("cannot import `{}`: {e}", full.display()))),
         }
+    }
+
+    /// `import [with commands] path` up to its line end: the keyword, whether
+    /// it grants commands, and the path as written.
+    fn import_head(&mut self) -> Option<(Token, bool, String, Span)> {
+        let kw = self.bump().expect("peeked");
+        self.skip(false, true);
+        let with_commands = self.ts.peek_raw(0).is_some_and(|t| t.is_ident("with"));
+        if with_commands {
+            // The lexer splits off `with` only when `commands` follows.
+            for _ in ["with", "commands"] {
+                self.ts.next_raw();
+                self.skip(false, true);
+            }
+        }
+        let (path, span) = match self.ts.peek_raw(0).cloned() {
+            Some(t) if t.kind == Tk::Path => {
+                self.ts.next_raw();
+                (t.text.to_string(), t.span)
+            }
+            _ => self.string("what to import: `.ts`, `rules:recommended` or a relative path")?,
+        };
+        self.end_of_item();
+        Some((kw, with_commands, path, span))
     }
 
     /// A built-in import that is the configuration's first item (nothing
@@ -2255,6 +2298,7 @@ impl<'a> Parser<'a> {
             (Some(i), Some(_)) => {
                 // Configuration above went to the old rule.
                 self.forget_configs(&def.name.text);
+                self.replaced.push(def.name.text.clone());
                 self.config.rules[i] = def.into();
             }
             (Some(i), None) => {
@@ -2459,7 +2503,8 @@ impl<'a> Parser<'a> {
     fn override_item(&mut self, ctx: Option<&Context>) {
         let kw = self.bump().expect("peeked");
         self.overriding = Some(kw.span);
-        self.item(ctx);
+        // [`Parser::item`] already counted it as what it overrides.
+        self.any_item(ctx);
         if self.overriding.take().is_some() {
             self.errors.push(ConfigError::new(kw.span, "`override` goes before a definition: `rule`, `match`, `let`, `macro`, `group` or `schema`"));
         }
