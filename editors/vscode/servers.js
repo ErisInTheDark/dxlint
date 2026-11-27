@@ -117,7 +117,7 @@ class HostedServers {
     const [command, ...args] = spec.argv;
     let sent = {};
     const coloured = (document) => this.isColoured(document);
-    const client = new this.LanguageClient(`dxlint.${spec.name}`, `dxlint: ${spec.name}`, { command, args, options: { cwd: spec.cwd } }, {
+    const client = new this.LanguageClient(`dxlint.${spec.name}`, `dxlint: ${spec.name}`, { command, args, options: { cwd: spec.cwd, windowsHide: true } }, {
       documentSelector: spec.files.map((pattern) => ({ scheme: "file", pattern: new vscode.RelativePattern(spec.cwd, pattern) })),
       initializationOptions: spec.options ?? undefined,
       outputChannel: this.output(spec.name),

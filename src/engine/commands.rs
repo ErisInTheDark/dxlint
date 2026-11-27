@@ -458,6 +458,9 @@ fn read_output(stdout: impl std::io::Read, mut progress: impl FnMut()) -> std::i
     }
 }
 
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
@@ -468,10 +471,14 @@ fn execute(root: &Path, argv: &[String], args: &[String]) -> Result<String, Stri
     use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
     let (program, fixed) = argv.split_first().ok_or_else(|| "empty command".to_owned())?;
-    let mut child = std::process::Command::new(program)
-        .args(fixed).args(args).current_dir(root)
-        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
-        .spawn().map_err(|e| format!("cannot run `{program}`: {e}"))?;
+    let mut command = std::process::Command::new(program);
+    command.args(fixed).args(args).current_dir(root)
+        .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    // An editor runs dxlint without a console: a console program it starts
+    // would open a window of its own.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
+    let mut child = command.spawn().map_err(|e| format!("cannot run `{program}`: {e}"))?;
     let stdout = child.stdout.take().expect("piped");
     let mut stderr = child.stderr.take().expect("piped");
     let started = Instant::now();
