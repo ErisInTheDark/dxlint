@@ -88,9 +88,9 @@ pub struct Config {
     /// Every other item, each with its share of the fingerprint, so a cache
     /// made for another fingerprint can tell which items changed.
     pub shared_items: Vec<SharedItem>,
-    /// `extend parser x { files ... }` blocks that change parses only in the
-    /// files their globs match, which the fingerprint leaves out.
-    pub front_items: Vec<FrontItem>,
+    /// Items that touch only the files their globs match, which the
+    /// fingerprint leaves out ([`ScopedItem`]).
+    pub scoped_items: Vec<ScopedItem>,
     /// Global `ignore "glob"` items: files never linted.
     pub ignores: Vec<(String, Span)>,
     /// `command name "program args"`: programs rules may run
@@ -762,8 +762,9 @@ pub struct RuleItem {
 
 #[derive(Clone, Debug)]
 pub struct RuleHelper {
-    /// [`crate::stream::word_hash`] of its name.
-    pub name: u64,
+    /// [`crate::stream::word_hash`] of each name it defines: reaching any one
+    /// reaches it.
+    pub names: Box<[u64]>,
     pub hash: u64,
     /// Shared: every configuration replaying a library import copies it.
     pub words: std::sync::Arc<dx_core::fx_hash::FxHashSet<u64>>,
@@ -779,12 +780,21 @@ pub struct SharedItem {
     pub hash: u64,
 }
 
-/// An `extend parser` block whose every edit holds only in the files its
-/// `files` globs (config-relative) match: elsewhere files parse as without it.
+/// An item that touches only the files its globs (config-relative) match.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct FrontItem {
+pub struct ScopedItem {
+    pub kind: ScopedKind,
     pub globs: Vec<String>,
     pub hash: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScopedKind {
+    /// An `extend parser` block whose every edit holds only in the files its
+    /// `files` match: elsewhere files parse as without it.
+    Parse,
+    /// An `ignore` line: the files it matches are not linted.
+    Ignore,
 }
 
 /// `rule name [severity [message]] [{ set option value; clauses }]`

@@ -166,7 +166,7 @@ impl Server {
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
         let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint, crate::engine::transform_states(&loaded.config),
-            crate::engine::fronts::Fronts::new(loaded.config.front_items.clone())));
+            crate::engine::fronts::Fronts::new(loaded.config.scoped_items.clone())));
         let mut read = Config { root, sources, cache, state: State::Read(loaded), profile: self.profile };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {

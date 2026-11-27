@@ -49,7 +49,7 @@ pub struct Loaded {
 
 impl Loaded {
     /// A hash of everything parsed, what the fingerprint leaves out included
-    /// (rule items, helpers, front items): equal identities mean equal
+    /// (rule items, helpers, scoped items): equal identities mean equal
     /// outputs, mappings included.
     pub fn identity(&self) -> u64 {
         use std::hash::Hasher;
@@ -57,7 +57,7 @@ impl Loaded {
         hash.write_u64(self.fingerprint);
         for item in &self.config.rule_items { hash.write_u64(item.hash) }
         for helper in &self.config.helpers { hash.write_u64(helper.hash) }
-        for item in &self.config.front_items { hash.write_u64(item.hash) }
+        for item in &self.config.scoped_items { hash.write_u64(item.hash) }
         hash.finish()
     }
 }

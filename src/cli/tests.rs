@@ -769,6 +769,34 @@ fn config_edits_rerun_only_the_rules_they_reach() {
 }
 
 #[test]
+fn attribute_blocks_and_files_globs_rerun_only_the_rules_they_reach() {
+    let base = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word {\n  let size = 1\n}\nin word rule a warn \"a {size}\"\nin word rule b warn \"b {text}\"\nfiles \"one.t\" {\n  rule b info\n}\n";
+    let dir = project("cli-cache-blocks", &[(".dx", base), ("one.t", "x"), ("two.t", "y")]);
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--stats"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let mut reports: Vec<String> = stdout(&out).lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json"))
+            .filter(|d| d["file"].as_str().is_some_and(|file| file.ends_with(".t")))
+            .map(|d| format!("{} {} {}", d["file"].as_str().unwrap_or_default(), d["severity"].as_str().unwrap_or_default(), d["message"].as_str().unwrap_or_default()))
+            .collect();
+        reports.sort();
+        (reports, String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let warm = |what: &str, stats: &str| assert!(stats.contains("partly") && !stats.contains("without cached results"), "{what}: {stats}");
+    run();
+    std::fs::write(dir.join(".dx"), base.replace("let size = 1", "let size = 2")).expect("write");
+    let (reports, stats) = run();
+    warm("a let in a block", &stats);
+    assert!(reports.contains(&"one.t warn a 2".to_string()), "{reports:?}");
+    std::fs::write(dir.join(".dx"), base.replace("let size = 1", "let size = 2").replace("files \"one.t\"", "files \"two.t\"")).expect("write");
+    let (reports, stats) = run();
+    warm("a files glob", &stats);
+    assert!(reports.contains(&"one.t warn b x".to_string()) && reports.contains(&"two.t info b y".to_string()), "{reports:?}");
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn cache_relints_exactly_the_files_whose_reads_changed() {
     // a's question about `x` reads b, c and d; b only forwards and asks
     // nothing; e reads nothing of the others.

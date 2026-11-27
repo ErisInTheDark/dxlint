@@ -110,7 +110,7 @@ pub struct Parser<'a> {
     /// Rules `override` replaced: the rule item that did it counts toward them.
     replaced: Vec<String>,
     /// The globs of the `extend parser` block just read, when they gate all
-    /// of it ([`Config::front_items`]).
+    /// of it ([`Config::scoped_items`]).
     front_globs: Option<Vec<String>>,
     /// Inside a rule's `each ... { }` block: `let`s and `when`s are per item.
     item_block: bool,
@@ -445,9 +445,10 @@ impl<'a> Parser<'a> {
             let outer = self.ts.apart();
             self.any_item(ctx);
             let (hash, words) = self.ts.rejoin(outer, false);
-            self.config.helpers.push(RuleHelper { name: super::stream::word_hash(&name), hash, words: words.into(), at });
+            self.config.helpers.push(RuleHelper { names: [super::stream::word_hash(&name)].into(), hash, words: words.into(), at });
             return;
         }
+        if self.at_attributes() { return self.attributes_item(ctx) }
         // A macro counts where it expands, in the tokens it gives each use.
         if self.peek().is_some_and(|t| t.is_ident("@macro")) {
             let outer = self.ts.apart();
@@ -455,15 +456,18 @@ impl<'a> Parser<'a> {
             self.ts.rejoin(outer, false);
             return;
         }
-        if self.peek().is_some_and(|token| token.is_ident("extend")) && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("parser")) {
+        let first = self.peek();
+        if first.as_ref().is_some_and(|token| token.is_ident("extend")) && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("parser")) {
             return self.extension_item(ctx);
         }
+        if first.as_ref().is_some_and(|token| token.is_ident("files")) && self.defining == 0 { return self.files_item(ctx) }
+        if first.as_ref().is_some_and(|token| token.is_ident("ignore")) { return self.ignore_item(ctx) }
         if !self.at_rule_item() { return self.shared_item(ctx) }
         self.rule_item(ctx)
     }
 
     /// `extend parser`: everyone's, unless its `files` gate all of it; then
-    /// a [`FrontItem`] that only the files it matches depend on.
+    /// a [`ScopedItem`] that only the files it matches depend on.
     fn extension_item(&mut self, ctx: Option<&Context>) {
         let at = self.item_start();
         let outer = self.ts.apart();
@@ -471,8 +475,86 @@ impl<'a> Parser<'a> {
         let globs = self.front_globs.take();
         let (hash, _) = self.ts.rejoin(outer, globs.is_none());
         match globs {
-            Some(globs) => self.config.front_items.push(FrontItem { globs, hash }),
+            Some(globs) => self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Parse, globs, hash }),
             None => self.config.shared_items.push(SharedItem { at, hash }),
+        }
+    }
+
+    /// `ignore "glob" ...`: only the files it matches depend on it.
+    fn ignore_item(&mut self, ctx: Option<&Context>) {
+        let at = self.item_start();
+        let held = self.config.ignores.len();
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        let globs: Vec<String> = self.config.ignores.get(held..).unwrap_or_default().iter().map(|(glob, _)| glob.clone()).collect();
+        let (hash, _) = self.ts.rejoin(outer, globs.is_empty());
+        if globs.is_empty() {
+            self.config.shared_items.push(SharedItem { at, hash });
+        } else {
+            self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Ignore, globs, hash });
+        }
+    }
+
+    /// `files "glob" { ... }`: its rule lines carry its globs, so a block of
+    /// only those counts for nothing itself.
+    fn files_item(&mut self, ctx: Option<&Context>) {
+        let held = self.config.shared_items.len();
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        let shared_inside = self.config.shared_items.len() > held;
+        self.ts.rejoin(outer, shared_inside);
+    }
+
+    /// `in <selectors> { let ... }` holding only `let` lines, or
+    /// `in <selectors> forward ...`: counts toward the rules reaching the
+    /// attributes it defines, as an `in <selectors> let` line does.
+    fn attributes_item(&mut self, ctx: Option<&Context>) {
+        let at = self.item_start();
+        let (attrs, forwards) = (self.config.attrs.len(), self.config.forwards.len());
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        let names: Box<[u64]> = self.config.attrs.get(attrs..).unwrap_or_default().iter().map(|attr| super::stream::word_hash(&attr.name.text))
+            .chain(self.config.forwards.get(forwards..).unwrap_or_default().iter().flat_map(|forward| forward.attrs.iter().map(|attr| super::stream::word_hash(&attr.text))))
+            .collect();
+        let (hash, words) = self.ts.rejoin(outer, names.is_empty());
+        if names.is_empty() {
+            self.config.shared_items.push(SharedItem { at, hash });
+        } else {
+            self.config.helpers.push(RuleHelper { names, hash, words: words.into(), at });
+        }
+    }
+
+    /// Whether [`Parser::attributes_item`]'s shape comes next.
+    fn at_attributes(&mut self) -> bool {
+        if !self.peek().is_some_and(|token| token.is_ident("in")) { return false }
+        let mut ahead = 1;
+        loop {
+            let Some(token) = self.ts.peek_raw(ahead) else { return false };
+            if token.is_ident("forward") { return true }
+            if token.kind == Tk::LBrace { break }
+            if token.kind == Tk::Newline || token.kind == Tk::Ident && ["match", "let", "indent", "when", "rule", "transform", "highlight"].contains(&&*token.text) { return false }
+            ahead += 1;
+        }
+        // Every line of the block a `let`, continuation lines included.
+        let (mut depth, mut line_start, mut lets) = (0usize, true, false);
+        loop {
+            let Some(token) = self.ts.peek_raw(ahead) else { return false };
+            ahead += 1;
+            match token.kind {
+                Tk::Newline => line_start = true,
+                Tk::RBrace | Tk::RParen | Tk::RBrack => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 { return lets }
+                }
+                kind => {
+                    if depth == 1 && line_start {
+                        if !token.is_ident("let") { return false }
+                        lets = true;
+                    }
+                    line_start = false;
+                    if matches!(kind, Tk::LBrace | Tk::LParen | Tk::LBrack) { depth += 1 }
+                }
+            }
         }
     }
 
@@ -556,7 +638,7 @@ impl<'a> Parser<'a> {
         hash.write_u64(self.ts.fingerprint());
         let mut helpers = std::mem::take(&mut self.config.helpers);
         loop {
-            let (shared, rest): (Vec<_>, Vec<_>) = helpers.into_iter().partition(|helper| reached.contains(&helper.name));
+            let (shared, rest): (Vec<_>, Vec<_>) = helpers.into_iter().partition(|helper| helper.names.iter().any(|name| reached.contains(name)));
             helpers = rest;
             if shared.is_empty() { break }
             let mut hashes: Vec<u64> = shared.iter().map(|helper| helper.hash).collect();

@@ -544,7 +544,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     let rule_states = rules.iter().map(|rule| rule_state(&rule.name, &config)).collect();
     let mut compiled = Compiled {
         identity,
-        fronts: super::fronts::Fronts::new(std::mem::take(&mut config.front_items)),
+        fronts: super::fronts::Fronts::new(std::mem::take(&mut config.scoped_items)),
         shared_items: std::mem::take(&mut config.shared_items).into(),
         rule_states,
         scopes,
@@ -812,7 +812,7 @@ fn rule_state(name: &str, config: &crate::config::ast::Config) -> u64 {
     let mut helpers: Vec<&crate::config::ast::RuleHelper> = config.helpers.iter().collect();
     let mut found = Vec::new();
     loop {
-        let (now, rest): (Vec<_>, Vec<_>) = helpers.into_iter().partition(|helper| reached.contains(&helper.name));
+        let (now, rest): (Vec<_>, Vec<_>) = helpers.into_iter().partition(|helper| helper.names.iter().any(|name| reached.contains(name)));
         helpers = rest;
         if now.is_empty() { break }
         for helper in now {
