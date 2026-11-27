@@ -609,6 +609,9 @@ impl Values<'_> {
             let mut entries: Vec<_> = match wanted {
                 Some(Key::Text(key)) => vec![(&**key, index.declared(scope, key))],
                 Some(_) => Vec::new(),
+                // Named declarations are always known members: listing them
+                // tells coverage nothing, and would read every one of them.
+                None if matches!(request, MemberRequest::Coverage) => Vec::new(),
                 None => index.names(scope).collect(),
             };
             entries.sort_unstable_by_key(|&(key, _)| key);
