@@ -321,6 +321,14 @@ pub static FUNCTIONS: &[Function] = &[
         }),
     },
     Function {
+        name: "unmarked",
+        signature: "unmarked(text)",
+        doc: "text as it prints, without what its `copy`, `mirror` and `renamed` pieces map back to: made-up text (to give a `renamed` piece text that was built from copies)",
+        min: 1,
+        max: 1,
+        call: |a| Ok(Value::from(crate::expr::mapped::copy_mark::strip(&a[0].text()))),
+    },
+    Function {
         name: "code_of",
         signature: "code_of(text)",
         doc: "the Unicode code point of the text's first character; null for empty text",

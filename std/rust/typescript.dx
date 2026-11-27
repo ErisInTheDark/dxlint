@@ -1,0 +1,521 @@
+# .rs/typescript: each Rust file as a TypeScript module, for TypeScript 7's
+# `contentMappers` (an editor's hover, go to definition and completion on
+# Rust). Names, types and literals are copies, so tools land on the Rust text.
+#
+# Modules are tsconfig `paths` keys, so no file reads another: a file's own
+# module is `@rs/crate:<crate dir>/<module path>` (`_` for a crate at the
+# root), tried as `<module>.rs` then `<module>/mod.rs`. Every item is
+# exported, and `rs_ts_scope_exports` lets descendants see private names;
+# `pub mod x;` re-exports the child as a namespace. Bodies: `typescript/bodies`.
+
+import .rs
+import .rs/typescript/bodies
+
+in rs_file transform rs-typescript {
+  rewrite as rs_ts_file(node, file)
+}
+
+define {
+
+# ---- names ---------------------------------------------------------------
+
+# Words TypeScript reserves as binding names (properties may use them).
+@macro rs_ts_reserved /break|case|catch|class|const|continue|debugger|default|delete|do|else|enum|export|extends|false|finally|for|function|if|import|in|instanceof|new|null|return|super|switch|this|throw|true|try|typeof|var|void|while|with|implements|interface|let|package|private|protected|public|static|yield|await|arguments|eval/
+fn rs_ts_plain(text) = re_replace(text, /^r#/, "")
+# A binding name's text: `$` before a word TypeScript reserves.
+fn rs_ts_name_text(name) = {
+  value plain: rs_ts_plain("{name}")
+  value if plain ~ @rs_ts_reserved then "$" plain else plain
+}
+# A binding name: a copy, or renamed when TypeScript reserves the word.
+fn rs_ts_name(name) = {
+  value text: rs_ts_name_text(name)
+  value if text != "{name}" then renamed(name, text) else copy(name)
+}
+# A property name: any word goes, raw names lose `r#`; `new` is quoted (bare,
+# an interface reads it as a construct signature).
+fn rs_ts_key(name) = when {
+  starts_with("{name}", "r#") then renamed(name, rs_ts_plain("{name}"))
+  "{name}" == "new" then "\"" copy(name) "\""
+  else then copy(name)
+}
+# `<any, any>` for a declaration's type parameters, to name it unapplied.
+fn rs_ts_any_arguments(generic) = {
+  value types: filter(generic?.parameter.nodes ?? [], p => p is rs_type_parameter)
+  value if types == [] then "" else "<" join(map(types, p => "any"), ", ") ">"
+}
+fn rs_ts_parameter_names(generic) = map(filter(generic?.parameter.nodes ?? [], p => p is rs_type_parameter), p => rs_ts_plain("{p.name}"))
+fn rs_ts_name_list(names) = if names == [] then "" else "<" join(names, ", ") ">"
+
+# ---- context ---------------------------------------------------------------
+
+# `items`: the items of the scope being lowered (a file's, an inline mod's);
+# `mods`: the modules they declare, so `use child::x` reads `child` as one;
+# `inline`: inline mod depth; `self_type`: what `Self` lowers to;
+# `extends`: lowering a heritage clause, which takes no `import(...)` type.
+# `self_value`: what `Self` lowers to in a value (set for bodies).
+fn rs_ts_ctx(crate, module, inline, self_type, items, extends) = { crate: crate, module: module, inline: inline, self_type: self_type, items: items, extends: extends, mods: map(filter(items, i => i is rs_mod), m => rs_ts_plain("{m.name}")), self_value: null }
+fn rs_ts_context(file, items) = rs_ts_ctx(rs_ts_crate(file), rs_ts_module_path(file), 0, null, items, false)
+fn rs_ts_with(ctx, self_type) = rs_ts_ctx(ctx.crate, ctx.module, ctx.inline, self_type, ctx.items, false)
+fn rs_ts_inside(ctx, items) = rs_ts_ctx(ctx.crate, ctx.module, ctx.inline + 1, null, items, false)
+fn rs_ts_extending(ctx) = rs_ts_ctx(ctx.crate, ctx.module, ctx.inline, ctx.self_type, ctx.items, true)
+fn rs_ts_plain_ctx(ctx) = if ctx.extends then rs_ts_with(ctx, ctx.self_type) else ctx
+
+# ---- module paths ----------------------------------------------------------
+
+# `dts/src/a/b.rs`: crate `dts`, module [a, b]; `src/main.rs`: crate `_`, [].
+fn rs_ts_crate(file) = { value re_find(file, /^(?:.*\/)?src\//) ?? ""; re_replace /\/?src\/$/ ""; nonempty } ?? "_"
+fn rs_ts_module_path(file) = {
+  value re_replace(file, /^(?:.*\/)?src\//, "")
+  re_replace /\.rs$/ ""
+  re_replace /(?:^|\/)(?:mod|lib|main)$/ ""
+  split "/"
+  filter (part) part != ""
+}
+fn rs_ts_spec(crate, module) = "@rs/crate:" crate (if count(module) == 0 then "" else "/" join(module, "/"))
+
+# A `use`/type path's module part as a specifier, or null when it names
+# nothing outside this file (lexical names, `Self`). `std`, `core` and
+# `alloc` are the prelude's ambient modules; other first segments are crates.
+fn rs_ts_module_spec(ctx, segments) = when {
+  count(segments) == 0 then rs_ts_spec(ctx.crate, ctx.module)
+  first(segments) == "crate" then rs_ts_spec(ctx.crate, drop(segments, 1))
+  first(segments) == "self" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module drop(segments, 1))
+  first(segments) == "super" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, rs_ts_up(ctx.module, segments) rs_ts_after_supers(segments))
+  first(segments) ~ /std|core|alloc/ then "@rust/" join(segments, "/")
+  first(segments) in ctx.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module segments)
+  else then "@rs/" join(segments, "/")
+}
+fn rs_ts_supers(segments) = fold(segments, { n: 0, done: false }, (state, s) => if state.done || s != "super" then { n: state.n, done: true } else { n: state.n + 1, done: false }).n
+fn rs_ts_up(module, segments) = take(module, count(module) - rs_ts_supers(segments))
+fn rs_ts_after_supers(segments) = drop(segments, rs_ts_supers(segments))
+# A path splits where a type starts (`Enum::Variant`, `f32::consts`): the
+# module before it.
+fn rs_ts_module_part(segments) = fold(segments, { items: [], done: false }, (state, s) => if state.done || s ~ /[A-Z].*|[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128)|bool|char|str/ then { items: state.items, done: true } else { items: state.items [s], done: false }).items
+
+# ---- use ------------------------------------------------------------------
+
+# Every leaf of a use tree: { segments (texts), names (their nodes), alias, glob, node }.
+fn rs_ts_use_leaves(tree, prefix, names) = {
+  value segments: tree.path?.segment.nodes ?? []
+  value own: prefix map(segments, s => "{s.name}")
+  value own_names: names map(segments, s => s.name)
+  value when {
+    tree.list.nodes != [] then { value tree.list.nodes; flat_map (t) rs_ts_use_leaves(t, own, own_names) }
+    tree.glob != null then [{ segments: own, names: own_names, glob: true, node: tree }]
+    else then [{ segments: own, names: own_names, glob: false, node: tree, alias: tree.alias }]
+  }
+}
+fn rs_ts_all_leaves(items) = { value filter(items, i => i is rs_use); flat_map (u) rs_ts_use_leaves(u.tree, [], []) }
+# What a non-glob leaf imports, or null when it names nothing outside this
+# scope: the module's export, the path inside it (`Enum::Variant`), the local
+# name (a node) and the leaf's offset (unique names for hoisted imports).
+fn rs_ts_use_import(ctx, leaf) = {
+  value name: last(leaf.segments)
+  value before: take(leaf.segments, count(leaf.segments) - 1)
+  value modules: rs_ts_module_part(before)
+  value rest: drop(before, count(modules))
+  value spec: if leaf.glob || name == "_" || leaf.alias == "_" || (name == "self" && modules == []) then null else rs_ts_module_spec(ctx, if name == "self" then take(modules, count(modules) - 1) else modules)
+  value if spec == null then null else {
+    spec: spec,
+    export: when {
+      name == "self" then rs_ts_plain(last(modules))
+      rest != [] then rs_ts_plain(first(rest))
+      else then rs_ts_plain(name)
+    },
+    path: if name == "self" || rest == [] then [] else map(drop(rest, 1) [name], r => rs_ts_plain(r)),
+    local: leaf.alias ?? (if name == "self" then last(take(leaf.names, count(leaf.names) - 1)) else last(leaf.names)),
+    at: leaf.node.offset,
+    ancestral: rs_ts_ancestral(ctx, spec)
+  }
+}
+# A specifier naming this module or one above it, which reaches a name
+# visible there (`$in<module>_X`, see `rs_ts_scope_exports`).
+fn rs_ts_ancestral(ctx, spec) = ctx.inline == 0 && starts_with(rs_ts_spec(ctx.crate, ctx.module) "/", spec "/")
+fn rs_ts_scoped(spec, name) = "$in{fnv_hash(spec)}_{name}"
+fn rs_ts_use(ctx, use) = join(map(rs_ts_use_leaves(use.tree, [], []), leaf => if leaf.glob then rs_ts_use_glob(ctx, leaf, use.visibility != null) else rs_ts_use_here(ctx, rs_ts_use_import(ctx, leaf), use.visibility != null)), "")
+# `pub use m::*` re-exports m; a private glob's names come in through
+# `rs_ts_glob_imports`.
+fn rs_ts_use_glob(ctx, leaf, public) = {
+  value spec: if public && ctx.inline == 0 then rs_ts_module_spec(ctx, leaf.segments) else null
+  value if spec == null then "" else "export * from {json_string(spec)}; "
+}
+# At top level an import, exported (a module's children may import its
+# imports) unless it comes from an ancestor, which may `pub use` this module
+# back; inside an inline mod (which takes no import declarations) an alias of
+# the import hoisted to the top.
+fn rs_ts_use_here(ctx, i, public) = when {
+  i == null then ""
+  ctx.inline > 0 && i.path == [] then "export import {rs_ts_name(i.local)} = $use{i.at}; "
+  ctx.inline > 0 then "export const {rs_ts_name(i.local)} = $use{i.at}.{join(i.path, '.')}; "
+  i.path == [] then "import {{ {rs_ts_imported(i)} as {rs_ts_name(i.local)} }} from {json_string(i.spec)}; " (if i.ancestral && !public then "" else "export {{ {rs_ts_name_text(i.local)} }}; ")
+  else then "import {{ {rs_ts_imported(i)} as $use{i.at} }} from {json_string(i.spec)}; " (if i.ancestral && !public then "" else "export ") "const {rs_ts_name(i.local)} = $use{i.at}.{join(i.path, '.')}; "
+}
+fn rs_ts_imported(i) = if i.ancestral then rs_ts_scoped(i.spec, i.export) else i.export
+
+# Rust lets a module's descendants see every name it sees, `pub` or not, but
+# `pub use child::*` re-exports only `pub` items; TypeScript's `export *`
+# can't tell them apart. So a module also exports each name it sees as
+# `$in<its id>_X`, and its `pub` items as `$in<parent's id>_X` (what the
+# parent's `export *` of it should carry up); a `use` reaching an ancestor
+# imports that ancestor's `$in<id>_X`. Ids are the modules' specifier
+# hashes, so siblings never export the same name and `export *` never
+# resolves one back into the module re-exporting it.
+fn rs_ts_scope_exports(ctx, file) = {
+  value here: rs_ts_scoped(rs_ts_spec(ctx.crate, ctx.module), "")
+  value up: if ctx.module == [] then null else rs_ts_scoped(rs_ts_spec(ctx.crate, take(ctx.module, count(ctx.module) - 1)), "")
+  value items: filter(ctx.items, i => i not (rs_use, rs_impl, rs_macro_call, rs_macro_rules, rs_extern_block, rs_mod) && "{i.name}" != "_")
+  value mods: filter(ctx.items, i => i is rs_mod)
+  value leaves: filter(map(filter(rs_ts_all_leaves(ctx.items), l => !l.glob), l => rs_ts_use_import(ctx, l)), u => u != null)
+  value globbed: rs_ts_glob_names(ctx, file)
+  value seen: map(items, i => rs_ts_name_text(i.name)) map(mods, m => "$mod_" rs_ts_plain("{m.name}") " as " here rs_ts_plain("{m.name}")) map(leaves, u => rs_ts_name_text(u.local)) globbed
+  value own: map(filter(items, i => i.visibility != null), i => rs_ts_name_text(i.name))
+  value public_uses: { value filter(ctx.items, u => u is rs_use && u.visibility != null); flat_map (u) filter(map(filter(rs_ts_use_leaves(u.tree, [], []), l => !l.glob), l => rs_ts_use_import(ctx, l)), x => x != null); map (u) rs_ts_name_text(u.local) }
+  value scoped: map(unique(filter(seen, s => !contains(s, " as "))), s => s " as " here s) filter(seen, s => contains(s, " as "))
+  value upward: if up == null then [] else map(unique(own public_uses), s => s " as " up s)
+  value if scoped upward == [] then "" else "\nexport {{ " join(scoped upward, ", ") " }};"
+}
+fn rs_ts_hoisted_uses(ctx, file) = join({
+  value file.descendants(rs_mod)
+  filter (m) m.items != null
+  flat_map (m) {
+    value items: m.items.item.nodes ?? []
+    value inner: rs_ts_ctx(ctx.crate, ctx.module, 1, null, items, false)
+    value map(filter(map(rs_ts_all_leaves(items), l => rs_ts_use_import(inner, l)), i => i != null), i => "import {{ {i.export} as $use{i.at} }} from {json_string(i.spec)};\n")
+  }
+}, "")
+
+# `use m::*` brings m's names into scope, which TypeScript has no form for:
+# the names this file uses and does not declare or import are imported from
+# the first glob (a crate's own module first). An import of a name m lacks
+# only costs an error, and a local of the same name still shadows it. Not
+# exported: Rust never re-exports a private glob's names, and a parent's
+# `pub use child::*` would loop them back.
+@macro rs_ts_prelude_names ["Self", "self", "super", "crate", "Option", "Some", "None", "Result", "Ok", "Err", "Vec", "String", "Box", "Rc", "Arc", "HashMap", "HashSet", "Default", "Clone", "Copy", "Debug", "Display", "Send", "Sync", "Sized", "Iterator", "IntoIterator", "From", "Into", "ToString", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Drop", "Fn", "FnMut", "FnOnce", "AsRef", "AsMut", "Extend", "FromIterator"]
+fn rs_ts_declared(items) = {
+  value named: map(filter(items, i => i not (rs_use, rs_impl, rs_macro_call, rs_extern_block)), i => rs_ts_plain("{i.name}"))
+  value imported: map(filter(rs_ts_all_leaves(items), l => !l.glob), l => rs_ts_plain("{l.alias ?? last(l.segments)}"))
+  value named imported
+}
+fn rs_ts_free_names(file) = {
+  # Types, constants and variants (capitalised), and functions called by
+  # name; lower-case path heads are crates and modules.
+  value heads: map(file.descendants(rs_path), p => rs_ts_plain("{first(p.segment.nodes).name}"))
+  value calls: { value file.descendants(rs_call); filter (c) c.function is rs_path_expression && count(c.function.path.segment.nodes) == 1; map (c) rs_ts_plain("{first(c.function.path.segment.nodes).name}") }
+  value unique(filter(heads, h => h ~ /[A-Z].*/) calls)
+}
+fn rs_ts_glob_source(ctx) = {
+  value globs: { value filter(rs_ts_all_leaves(ctx.items), l => l.glob); map (l) rs_ts_module_spec(ctx, l.segments); filter (spec) spec != null }
+  value find(globs, g => starts_with(g, "@rs/crate:")) ?? first(globs)
+}
+fn rs_ts_glob_names(ctx, file) = if rs_ts_glob_source(ctx) == null then [] else {
+  value declared: rs_ts_declared(ctx.items)
+  value parameters: map(file.descendants(rs_type_parameter), p => rs_ts_plain("{p.name}"))
+  value filter(rs_ts_free_names(file), n => !(n in declared) && !(n in parameters) && !(n in @rs_ts_prelude_names) && n != "")
+}
+fn rs_ts_glob_imports(ctx, file) = {
+  value source: rs_ts_glob_source(ctx)
+  value names: rs_ts_glob_names(ctx, file)
+  value imported: if source != null && rs_ts_ancestral(ctx, source) then map(names, n => rs_ts_scoped(source, n) " as " n) else names
+  value if source == null || names == [] then "" else "import {{ " join(imported, ", ") " }} from {json_string(source)};\n"
+}
+
+# ---- types -------------------------------------------------------------------
+
+fn rs_ts_type(ctx, t) = when t is {
+  rs_path_type then rs_ts_type_path(ctx, t.path)
+  (rs_reference_type, rs_parenthesized_type) then rs_ts_type(ctx, t.type)
+  rs_pointer_type then "$Ptr<{rs_ts_type(ctx, t.type)}>"
+  (rs_slice_type, rs_array_type) then "Array<{rs_ts_type(ctx, t.type)}>"
+  rs_tuple_type then if t.type.nodes == [] then "void" else "[" join(map(t.type.nodes, x => rs_ts_type(ctx, x)), ", ") "]"
+  rs_never_type then "never"
+  rs_fn_type then "((" join(map(t.parameter.nodes, (p, i) => "a{i}: {rs_ts_type(ctx, p.type)}"), ", ") ") => {if t.return_type == null then 'void' else rs_ts_type(ctx, t.return_type)})"
+  (rs_impl_type, rs_dyn_type) then rs_ts_bounds(ctx, t.bound.nodes) ?? "unknown"
+  else then "any"
+}
+fn rs_ts_types(ctx, list) = join(map(list, t => rs_ts_type(ctx, t)), ", ")
+# Bounds as one type: traits intersected, lifetimes and `?Sized` dropped.
+fn rs_ts_bounds(ctx, bounds) = {
+  value traits: filter(bounds, b => b is rs_trait_bound && !contains(b.modifier ?? [], "?"))
+  value if traits == [] then null else join(map(traits, b => rs_ts_type(ctx, b.type)), " & ")
+}
+fn rs_ts_generic_arguments(ctx, args) = {
+  value types: filter(args?.argument.nodes ?? [], a => a not (rs_lifetime, rs_assoc_binding))
+  value if types == [] then "" else "<" join(map(types, a => if a is (rs_path_type, rs_reference_type, rs_tuple_type, rs_slice_type, rs_array_type, rs_fn_type, rs_impl_type, rs_dyn_type, rs_never_type, rs_infer_type, rs_pointer_type, rs_parenthesized_type) then rs_ts_type(ctx, a) else "any"), ", ") ">"
+}
+# `Iterator<Item = T>`: the trait with its associated type fixed, a member.
+fn rs_ts_bindings(ctx, args) = join(map(filter(args?.argument.nodes ?? [], a => a is rs_assoc_binding && a.type != null), b => " & {{ readonly " rs_ts_key(b.name) ": " rs_ts_type(ctx, b.type) " }}"), "")
+# `Fn(A) -> B` and friends are arrows; `Self` is the impl's type; a path with
+# modules reads through an import type (in a heritage clause, which takes
+# none, through the module's namespace import).
+fn rs_ts_type_path(ctx, path) = {
+  value segments: path.segment.nodes
+  value head: "{first(segments).name}"
+  value last_segment: last(segments)
+  value inner_ctx: rs_ts_plain_ctx(ctx)
+  value when {
+    path.qualified != null then "any"
+    count(segments) == 1 && head ~ /Fn|FnMut|FnOnce/ && last_segment.argument == null && contains("{last_segment}", "(") then "((" join(map(last_segment.parameter.nodes ?? [], (p, i) => "a{i}: {rs_ts_type(inner_ctx, p)}"), ", ") ") => {if last_segment.return_type == null then 'void' else rs_ts_type(inner_ctx, last_segment.return_type)})"
+    count(segments) == 1 && head == "Self" then renamed(first(segments).name, unmarked(ctx.self_type ?? "any"))
+    count(segments) == 1 && !ctx.extends && rs_ts_bindings(inner_ctx, last_segment.argument) != "" then "(" rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument) rs_ts_bindings(inner_ctx, last_segment.argument) ")"
+    count(segments) == 1 then rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
+    head == "Self" then "any"
+    else then {
+      value texts: map(segments, s => "{s.name}")
+      value modules: rs_ts_module_part(take(texts, count(texts) - 1))
+      value spec: rs_ts_module_spec(ctx, modules)
+      value inner: drop(take(texts, count(texts) - 1), count(modules))
+      value prefix: when {
+        spec == null then join(map(modules, m => rs_ts_plain(m) "."), "")
+        ctx.extends then rs_ts_namespace(spec) "."
+        else then "import({json_string(spec)})."
+      }
+      value prefix join(map(inner, m => rs_ts_plain(m) "."), "") rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
+    }
+  }
+}
+# A module a value or heritage clause names by path (`crate::a::f()`,
+# `impl a::Trait for S`), read through one namespace import per module.
+fn rs_ts_namespace(spec) = "$p{fnv_hash(spec)}"
+fn rs_ts_namespace_imports(ctx, file) = {
+  value values: { value file.descendants(rs_path_expression); map (p) p.path } { value file.descendants(rs_struct_expression); map (p) p.path } { value file.descendants(rs_path_pattern); map (p) p.path } { value file.descendants(rs_tuple_struct_pattern); map (p) p.path }
+  value traits: { value file.descendants(rs_impl); map (i) i.trait; filter (t) t is rs_path_type; map (t) t.path }
+  value supers: { value file.descendants(rs_trait); flat_map (t) filter(t.bound.nodes ?? [], b => b is rs_trait_bound && b.type is rs_path_type); map (b) b.type.path }
+  value specs: {
+    value values traits supers
+    filter (p) p.qualified == null && count(p.segment.nodes) > 1
+    map (p) {
+      value texts: map(p.segment.nodes, s => "{s.name}")
+      value modules: rs_ts_module_part(take(texts, count(texts) - 1))
+      value if modules == [] || first(texts) == "Self" then null else rs_ts_module_spec(ctx, modules)
+    }
+    filter (spec) spec != null
+  }
+  value join(map(unique(specs), spec => "import * as " rs_ts_namespace(spec) " from {json_string(spec)};\n"), "")
+}
+
+# ---- generics and signatures ------------------------------------------------------
+
+fn rs_ts_generics(ctx, params) = rs_ts_generic_list(ctx, params?.parameter.nodes ?? [])
+fn rs_ts_generic_list(ctx, params) = {
+  value types: filter(params, p => p is rs_type_parameter)
+  value if types == [] then "" else "<" join(map(types, p => rs_ts_type_parameter(ctx, p)), ", ") ">"
+}
+fn rs_ts_type_parameter(ctx, p) = {
+  value bound: rs_ts_bounds(ctx, p.bound.nodes ?? [])
+  value copy(p.name) (if bound == null then "" else " extends " bound) (if p.default == null then "" else " = " rs_ts_type(ctx, p.default))
+}
+fn rs_ts_parameter(ctx, p, i) = when p is {
+  rs_parameter then rs_ts_binding(p.pattern, i) ": " rs_ts_type(ctx, p.type)
+  rs_variadic then "...a{i}: any[]"
+  else then null
+}
+fn rs_ts_parameters(ctx, params) = join(filter(map(params.parameter.nodes ?? [], (p, i) => rs_ts_parameter(ctx, p, i)), p => p != null), ", ")
+fn rs_ts_binding(pattern, i) = when pattern is {
+  rs_identifier_pattern then rs_ts_name(pattern.name)
+  rs_tuple_pattern then "[" join(map(pattern.element.nodes, (e, j) => rs_ts_binding(e, i * 10 + j)), ", ") "]"
+  else then "_{i}"
+}
+fn rs_ts_return(ctx, f) = {
+  value base: if f.return_type == null then "void" else rs_ts_type(ctx, f.return_type)
+  value if "async" in (f.qualifier ?? []) then "Promise<{base}>" else base
+}
+fn rs_ts_signature(ctx, f) = rs_ts_signature_in(ctx, [], f)
+# `outer`: the impl's own type parameters, which a static member must declare
+# itself (one list: TypeScript takes no second).
+fn rs_ts_signature_in(ctx, outer, f) = rs_ts_generic_list(ctx, outer (f.generic?.parameter.nodes ?? [])) "(" rs_ts_parameters(ctx, f.parameters) "): " rs_ts_return(ctx, f)
+fn rs_ts_self_parameter(f) = find(f.parameters.parameter.nodes ?? [], p => p is rs_self_parameter)
+
+# ---- items ------------------------------------------------------------------
+
+fn rs_ts_file(file, path) = {
+  value items: file.item.nodes ?? []
+  value ctx: rs_ts_context(path, items)
+  value "export {{}};\n" rs_ts_hoisted_uses(ctx, file) rs_ts_namespace_imports(ctx, file) rs_ts_glob_imports(ctx, file) rs_ts_items(ctx, items) rs_ts_scope_exports(ctx, file)
+}
+
+fn rs_ts_items(ctx, items) = join(map(items, i => rs_ts_item(ctx, i)), "\n")
+fn rs_ts_item(ctx, item) = when item is {
+  rs_use then rs_ts_use(ctx, item)
+  rs_mod then rs_ts_mod(ctx, item)
+  rs_fn then "export " (if item.body == null then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
+  rs_struct then rs_ts_struct(ctx, item)
+  rs_enum then rs_ts_enum(ctx, item)
+  rs_trait then rs_ts_trait(ctx, item)
+  rs_impl then rs_ts_impl(ctx, item)
+  rs_type_alias then if item.type == null then "" else "export type " rs_ts_name(item.name) rs_ts_generics(ctx, item.generic) " = " rs_ts_type(ctx, item.type) ";"
+  (rs_const, rs_static) then when {
+    "{item.name}" == "_" then ""
+    item.value == null then "export declare const " rs_ts_name(item.name) ": " (if item.type == null then "any" else rs_ts_type(ctx, item.type)) ";"
+    else then "export const " rs_ts_name(item.name) (if item.type == null then "" else ": " rs_ts_type(ctx, item.type)) " = " rs_ts_expr(rs_tb(ctx, false), item.value) ";"
+  }
+  rs_extern_block then rs_ts_items(ctx, item.items.item.nodes ?? [])
+  else then ""
+}
+# Only `pub` modules export: Rust reaches a private child by its path, which
+# lowers to the child's own module.
+fn rs_ts_mod(ctx, item) = {
+  value public: item.visibility != null
+  value name: rs_ts_plain("{item.name}")
+  value items: item.items?.item.nodes ?? []
+  value if item.items == null
+    then "import * as $mod_{name} from {json_string(rs_ts_spec(ctx.crate, ctx.module [name]))};" (if public then " export {{ $mod_{name} as {rs_ts_key(item.name)} }};" else "")
+    else (if public then "export " else "") "namespace " rs_ts_name(item.name) " {{\n" rs_ts_items(rs_ts_inside(ctx, items), items) "\n}}"
+}
+
+# A struct or enum `X` is the type `X.$Data & X.$Methods` and a value of type
+# `X.$Static`: data is declared once, methods and statics merge in from every
+# impl block (an intersection lets a field and a method share a name, as Rust
+# allows). `$Methods` takes its type parameters unbounded, so every impl's
+# declaration of it is identical.
+fn rs_ts_struct(ctx, s) = {
+  value name: rs_ts_plain("{s.name}")
+  value names: rs_ts_name_list(rs_ts_parameter_names(s.generic))
+  value fields: when s.fields is {
+    rs_field_list then map(s.fields.field.nodes, f => rs_ts_key(f.name) ": " rs_ts_type(ctx, f.type) "; ")
+    rs_tuple_field_list then map(s.fields.field.nodes, (f, i) => "{i}: " rs_ts_type(ctx, f.type) "; ")
+    else then []
+  }
+  value call: if s.fields is rs_tuple_field_list then " & (" rs_ts_generics(ctx, s.generic) "(" join(map(s.fields.field.nodes, (f, i) => "a{i}: {rs_ts_type(ctx, f.type)}"), ", ") ") => {name}{names})" else ""
+  value derived: rs_ts_derived(s, name rs_ts_any_arguments(s.generic))
+  value (
+    "export declare namespace {name} {{ interface $Data" rs_ts_generics(ctx, s.generic) " {{ " join(fields, "") "}} interface $Methods{names}{derived.methods} {{ }} interface $Static{derived.statics} {{ $new" rs_ts_generics(ctx, s.generic) "(fields: $Data{names}): {name}{names}; }} }}\n"
+    "export type " rs_ts_key(s.name) rs_ts_generics(ctx, s.generic) " = {name}.$Data{names} & {name}.$Methods{names} & {{ readonly $type: {json_string(name)}; }};\n"
+    "export declare const " mirror(s.name) ": {name}.$Static" call (if s.fields == null then " & {name}" rs_ts_any_arguments(s.generic) else "") ";"
+  )
+}
+
+# An enum's data is a union of variants tagged by name; its value holds the
+# constructors.
+fn rs_ts_enum(ctx, e) = {
+  value name: rs_ts_plain("{e.name}")
+  value names: rs_ts_name_list(rs_ts_parameter_names(e.generic))
+  value variants: e.variants.variant.nodes ?? []
+  value shapes: map(variants, v => "{{ readonly $variant: {json_string(rs_ts_plain('{v.name}'))}; " rs_ts_variant_fields(ctx, v) "}}")
+  value full: name rs_ts_any_arguments(e.generic)
+  value makers: map(variants, v => rs_ts_key(v.name) ": " rs_ts_variant_maker(ctx, full, v) "; ")
+  value derived: rs_ts_derived(e, full)
+  value (
+    "export declare namespace {name} {{ interface $Methods{names}{derived.methods} {{ }} interface $Static{derived.statics} {{ " join(makers, "") "}} }}\n"
+    "export type " rs_ts_key(e.name) rs_ts_generics(ctx, e.generic) " = {name}.$Methods{names} & {{ readonly $type: {json_string(name)}; }} & (" (if shapes == [] then "never" else join(shapes, " | ")) ");\n"
+    "export declare const " mirror(e.name) ": {name}.$Static;"
+  )
+}
+fn rs_ts_variant_fields(ctx, v) = when v.fields is {
+  rs_field_list then join(map(v.fields.field.nodes, f => rs_ts_key(f.name) ": " rs_ts_type(ctx, f.type) "; "), "")
+  rs_tuple_field_list then join(map(v.fields.field.nodes, (f, i) => "{i}: " rs_ts_type(ctx, f.type) "; "), "")
+  else then ""
+}
+fn rs_ts_variant_maker(ctx, full, v) = when v.fields is {
+  rs_field_list then "(fields: {{ " join(map(v.fields.field.nodes, f => rs_ts_plain('{f.name}') ": " rs_ts_type(ctx, f.type) "; "), "") "}}) => {full}"
+  rs_tuple_field_list then "(" join(map(v.fields.field.nodes, (f, i) => "a{i}: {rs_ts_type(ctx, f.type)}"), ", ") ") => {full}"
+  else then full
+}
+
+# A trait is an interface: its methods with `self`, its associated types as
+# members `Self::Item` reads. Its fns without `self` (`fn default() -> Self`)
+# are `Trait.$Static<Self, ...trait parameters>`, which an implementing
+# type's `$Static` extends.
+fn rs_ts_trait(ctx, t) = {
+  value inner: rs_ts_with(ctx, "this")
+  value supers: map(filter(t.bound.nodes ?? [], b => b is rs_trait_bound && !contains(b.modifier ?? [], "?")), b => rs_ts_type(rs_ts_extending(inner), b.type))
+  value items: t.items?.item.nodes ?? []
+  value members: map(items, i => rs_ts_trait_member(inner, i))
+  value static_ctx: rs_ts_with(ctx, "Self")
+  value statics: map(filter(items, f => f is rs_fn && rs_ts_self_parameter(f) == null), f => rs_ts_key(f.name) rs_ts_signature(static_ctx, f) "; ")
+  value name: rs_ts_plain("{t.name}")
+  value parameters: rs_ts_name_list(["Self"] rs_ts_parameter_names(t.generic))
+  value (
+    "export interface " rs_ts_key(t.name) rs_ts_generics(ctx, t.generic) (if supers == [] then "" else " extends " join(supers, ", ")) " {{ " join(members, "") "}}\n"
+    "export declare namespace {name} {{ interface $Static{parameters} {{ " join(statics, "") "}} }}"
+  )
+}
+# `Trait.$Static<Self, ...>` for a trait an impl or derive names.
+fn rs_ts_static_heritage(ctx, t, self_text) = {
+  value segments: t.path.segment.nodes
+  value texts: map(segments, s => rs_ts_plain("{s.name}"))
+  value modules: rs_ts_module_part(take(texts, count(texts) - 1))
+  value spec: if modules == [] then null else rs_ts_module_spec(ctx, modules)
+  value prefix: when {
+    modules == [] then ""
+    spec == null then join(modules, ".") "."
+    else then rs_ts_namespace(spec) "."
+  }
+  value arguments: filter(last(segments).argument?.argument.nodes ?? [], a => a not (rs_lifetime, rs_assoc_binding))
+  value prefix join(map(drop(take(texts, count(texts) - 1), count(modules)), m => m "."), "") last(texts) ".$Static<" self_text join(map(arguments, a => ", " rs_ts_type(rs_ts_plain_ctx(ctx), a)), "") ">"
+}
+# `#[derive(A, B)]` is `impl A for T` and `impl B for T`: the names it lists.
+fn rs_ts_derives(item) = {
+  value item.attribute.nodes ?? []
+  filter (a) "{a.path}" == "derive" && a.argument != null
+  flat_map (a) split(re_replace("{a.argument}", /^\(|\)$/, ""), ",")
+  map (name) trim(name)
+  filter (name) name ~ /[A-Za-z_][A-Za-z0-9_]*/
+}
+# The heritage a type's derives give its `$Methods` and `$Static`.
+fn rs_ts_derived(item, full) = {
+  value names: rs_ts_derives(item)
+  value {
+    methods: if names == [] then "" else " extends " join(names, ", "),
+    statics: if names == [] then "" else " extends " join(map(names, n => n ".$Static<" full ">"), ", ")
+  }
+}
+fn rs_ts_trait_member(ctx, item) = when item is {
+  rs_fn then if rs_ts_self_parameter(item) == null then "" else rs_ts_key(item.name) rs_ts_signature(ctx, item) "; "
+  rs_type_alias then "readonly " rs_ts_key(item.name) ": " (rs_ts_bounds(ctx, item.bound.nodes ?? []) ?? "unknown") "; "
+  else then ""
+}
+
+# An impl block merges into its type's namespace: methods with `self` into
+# `$Methods` (`impl Trait for X` makes it extend the trait), the rest into
+# `$Static`. A type this scope declares merges here; one it imports from the
+# crate merges by augmenting the module it comes from; others are skipped.
+fn rs_ts_impl(ctx, i) = {
+  value segments: if i.self_type is rs_path_type && i.self_type.path.qualified == null then i.self_type.path.segment.nodes else []
+  value texts: map(segments, s => rs_ts_plain("{s.name}"))
+  value local: if count(segments) != 1 then null else find(ctx.items, it => it is (rs_struct, rs_enum) && rs_ts_plain("{it.name}") == first(texts))
+  value target: if segments == [] || local != null then null else rs_ts_impl_target(ctx, texts)
+  value impl_names: rs_ts_parameter_names(i.generic)
+  value arguments: filter(last(segments)?.argument?.argument.nodes ?? [], a => a not (rs_lifetime, rs_assoc_binding))
+  value names: if local != null then rs_ts_parameter_names(local.generic) else map(arguments, (a, n) => if a is rs_path_type && count(a.path.segment.nodes) == 1 && rs_ts_plain("{a}") in impl_names then rs_ts_plain("{a}") else "$" n)
+  value inner: rs_ts_with(ctx, rs_ts_type(ctx, i.self_type))
+  value items: i.items.item.nodes ?? []
+  value methods: map(filter(items, f => f is rs_fn && rs_ts_self_parameter(f) != null), f => rs_ts_key(f.name) rs_ts_signature(inner, f) "; ")
+  value assoc: map(filter(items, t => t is rs_type_alias && t.type != null), t => "readonly " rs_ts_key(t.name) ": " rs_ts_type(inner, t.type) "; ")
+  value statics: map(filter(items, f => f is rs_fn && rs_ts_self_parameter(f) == null), f => rs_ts_key(f.name) rs_ts_signature_in(inner, i.generic?.parameter.nodes ?? [], f) "; ")
+  value consts: map(filter(items, c => c is rs_const), c => rs_ts_key(c.name) ": " (if c.type == null then "any" else rs_ts_type(inner, c.type)) "; ")
+  value named_trait: i.trait != null && i.trait is rs_path_type && i.trait.path.qualified == null
+  value heritage: if named_trait then " extends " rs_ts_type(rs_ts_extending(inner), i.trait) else ""
+  # `$Static` takes no type parameters, so a generic impl's statics stay off it.
+  value static_heritage: if named_trait && impl_names == [] then " extends " rs_ts_static_heritage(inner, i.trait, rs_ts_type(ctx, i.self_type)) else ""
+  value operator: if named_trait && segments != [] then rs_ts_operator_entry(inner, i, last(texts), impl_names == []) else ""
+  value body: "namespace {if local != null then first(texts) else target?.name} {{ interface $Methods" rs_ts_name_list(names) heritage " {{ " join(methods assoc, "") "}} interface $Static" static_heritage " {{ " join(statics consts, "") "}} }}"
+  value bodies: rs_ts_impl_bodies(inner, i, if count(segments) == 1 then first(texts) else null)
+  value when {
+    local != null then "export declare " body operator bodies
+    target != null then "declare module {json_string(target.spec)} {{ " body " }}" operator bodies
+    else then operator bodies
+  }
+}
+# `impl Add for X { type Output = Y; }`: `$Add`, the global table `a + b`
+# reads its result in by the left operand's type name, gains `X: Y`.
+@macro rs_ts_operators ["Add", "Sub", "Mul", "Div", "Rem", "Neg"]
+fn rs_ts_operator_entry(ctx, i, self_name, concrete) = {
+  value trait: rs_ts_plain("{last(i.trait.path.segment.nodes).name}")
+  value output: find(i.items.item.nodes ?? [], t => t is rs_type_alias && "{t.name}" == "Output" && t.type != null)
+  value if !(trait in @rs_ts_operators) then "" else "\ndeclare global {{ interface ${trait} {{ {json_string(self_name)}: " (if output == null || !concrete then "any" else rs_ts_type(ctx, output.type)) "; }} }}"
+}
+# Where an impl's type from another module lives: { spec, name } for a crate
+# module, through the path, this scope's imports or its glob, else null.
+fn rs_ts_impl_target(ctx, texts) = {
+  value name: last(texts)
+  value imported: find(filter(map(filter(rs_ts_all_leaves(ctx.items), l => !l.glob), l => rs_ts_use_import(ctx, l)), u => u != null), u => rs_ts_plain("{u.local}") == name && u.path == [])
+  value found: when {
+    count(texts) > 1 then { spec: rs_ts_module_spec(ctx, rs_ts_module_part(take(texts, count(texts) - 1))), name: name }
+    imported != null then { spec: imported.spec, name: imported.export }
+    else then { spec: rs_ts_glob_source(ctx), name: name }
+  }
+  value if found.spec != null && starts_with(found.spec, "@rs/crate:") then found else null
+}
+
+}

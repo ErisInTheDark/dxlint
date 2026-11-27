@@ -1481,6 +1481,8 @@ navigation, debugging) by them:
 `copy`, `mirror` and `renamed` work in any expression, so a transform can
 build its output in `fn`s and still keep where each piece came from:
 `fn getter(k) = " get " copy(k) "() {{ return this.$_{k}; }}"`.
+`unmarked(text)` is text as it prints, made up: give a `renamed` piece text
+built from copies with `renamed(node, unmarked(built))`.
 
 Keep what users wrote in place and rewrite around it, and copy nodes rather
 than rebuilding their text: errors then land where they were written. Write
@@ -1548,6 +1550,37 @@ config afresh) and `config_files(path)`. Write the translation as ordinary
 then `tsc --runExternalCode` (spell `.wts` in imports, with
 `allowImportingTsExtensions`). It maps copies to verbatim segments, mirrors
 to segments no language feature uses, and renamed text to aliases.
+
+**Rust** maps to TypeScript too, so TypeScript 7 gives `.rs` files hover
+and go to definition: `import .rs/typescript` in the
+project's `.dx`, and in its `tsconfig.json`
+
+```json
+{
+  "contentMappers": [{ "package": "@inthedark/dxlint", "extensions": [".rs"] }],
+  "compilerOptions": {
+    "strict": true, "noImplicitAny": false, "noLib": true, "noEmit": true,
+    "target": "esnext", "module": "esnext", "moduleResolution": "bundler",
+    "paths": {
+      "@rs/crate:_": ["./src/main.rs"],
+      "@rs/crate:_/*": ["./src/*.rs", "./src/*/mod.rs"],
+      "@rs/crate:tools": ["./tools/src/lib.rs"],
+      "@rs/crate:tools/*": ["./tools/src/*.rs", "./tools/src/*/mod.rs"],
+      "@rs/tools": ["./tools/src/lib.rs"],
+      "@rs/tools/*": ["./tools/src/*.rs", "./tools/src/*/mod.rs"]
+    }
+  },
+  "files": ["node_modules/@inthedark/dxlint/std/rust/prelude.d.ts"],
+  "include": ["src/**/*.rs", "tools/src/**/*.rs"]
+}
+```
+
+A file's module is `@rs/crate:<crate folder>/<module path>` (`_` for the
+crate at the root); a workspace crate others use by name (`tools` here) is
+also `@rs/<name>`. The prelude is every global there is (`noLib`): Rust's
+std types with their methods, so completion offers no JavaScript. Other std
+modules, crates not listed in `paths` and macros other than std's read as
+`any`, and TypeScript's own errors on Rust are TypeScript-shaped hints.
 
 **esbuild** gets the same output with a source map:
 

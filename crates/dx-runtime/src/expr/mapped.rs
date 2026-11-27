@@ -56,6 +56,20 @@ pub mod copy_mark {
             _ => PieceKind::Copy,
         }
     }
+
+    /// `text` as it prints: every marked piece reduced to its text.
+    pub fn strip(text: &str) -> String {
+        let mut out = String::with_capacity(text.len());
+        let mut rest = text;
+        while let Some(open) = rest.find(OPEN) {
+            out.push_str(&rest[..open]);
+            let marked = &rest[open + OPEN.len_utf8()..];
+            rest = marked.find(SEP).map_or(marked, |sep| &marked[sep + SEP.len_utf8()..]);
+        }
+        out.push_str(rest);
+        out.retain(|c| c != CLOSE);
+        out
+    }
 }
 
 /// The internal function rewrite templates call around each interpolation.
@@ -92,4 +106,16 @@ pub fn piece_call(e: &Expr) -> Option<Expr> {
     let (_, kind, arity) = piece(&f.text)?;
     if args.len() != arity { return None }
     Some(marked(kind, &args[0], (arity > 1).then(|| args[arity - 1].clone()), e.span))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{copy_mark, PieceKind};
+
+    #[test]
+    fn strip_leaves_only_printed_text() {
+        let inner = copy_mark::mark(PieceKind::Copy, 4, 5, "T");
+        let text = format!("A<{}> & {}", inner, copy_mark::mark(PieceKind::Renamed, 0, 4, &format!("B<{inner}>")));
+        assert_eq!(copy_mark::strip(&text), "A<T> & B<T>");
+    }
 }
