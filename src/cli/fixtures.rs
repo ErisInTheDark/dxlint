@@ -299,9 +299,10 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
     let config: BTreeSet<PathBuf> = project.linter.sources.files().filter_map(|(_, file)| file.path.clone()).collect();
     files.retain(|file| !config.contains(&crate::config::source::normalize_path(file)));
     files.sort();
-    // A `.dxcache` file asks for the cold/warm replay; the cache itself is
-    // this build's own file, removed after.
-    let replays = root.join(FILE_NAME).is_file();
+    // A `.dxcache` file asks for the cold/warm replay: the run's cache takes
+    // its place, and it is put back after.
+    let marker = fs::read(root.join(FILE_NAME)).ok();
+    let replays = marker.is_some();
     let result = (|| {
         let cache = replays.then(|| Cache::open(&project.linter));
         let actual = collect(&project.linter, &files, cache.as_ref(), false)?;
@@ -330,9 +331,8 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
         }
         differences
     })();
-    match fs::remove_file(crate::engine::cache::path(root)) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("remove scenario cache: {e}")),
-        _ => {}
+    if let Some(marker) = marker {
+        fs::write(crate::engine::cache::path(root), marker).map_err(|e| format!("restore scenario cache marker: {e}"))?;
     }
     result
 }

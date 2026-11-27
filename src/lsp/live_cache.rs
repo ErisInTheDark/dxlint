@@ -7,7 +7,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::engine::cache::Cache;
+use std::sync::Arc;
+
+use super::scan::Shared;
+use super::transport::Outbox;
+use crate::engine::cache::{Cache, Save};
 use crate::engine::Linter;
 
 /// How much new work closing the editor can lose.
@@ -16,6 +20,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(30);
 #[derive(Default)]
 pub struct LiveCaches {
     open: HashMap<PathBuf, Live>,
+    /// Where a cache a newer dxlint owns is reported.
+    report: Option<(Arc<Shared>, Outbox)>,
 }
 
 struct Live {
@@ -25,6 +31,18 @@ struct Live {
 }
 
 impl LiveCaches {
+    /// Caches whose saves report to the editor when a newer dxlint owns
+    /// their file ([`Shared::outdated`]).
+    pub fn reporting(shared: Arc<Shared>, out: Outbox) -> LiveCaches {
+        LiveCaches { open: HashMap::new(), report: Some((shared, out)) }
+    }
+
+    fn save_one(&self, root: PathBuf, live: Live) {
+        if let (Ok(Save::Outranked(newer)), Some((shared, out))) = (live.cache.save(false), &self.report) {
+            shared.outdated(out, &root, newer);
+        }
+    }
+
     /// `linter`'s cache, true of the files as they are now.
     pub fn of(&mut self, linter: &Linter) -> &Cache {
         self.of_at(linter, Instant::now())
@@ -36,15 +54,15 @@ impl LiveCaches {
             live.revision != revision || live.cache.has_new() && now.duration_since(live.saved_at) >= SAVE_EVERY
         });
         if stale {
-            if let Some(live) = self.open.remove(&linter.root) { let _ = live.cache.save(false); }
+            if let Some(live) = self.open.remove(&linter.root) { self.save_one(linter.root.clone(), live) }
         }
         &self.open.entry(linter.root.clone()).or_insert_with(|| Live { cache: Cache::open(linter), revision, saved_at: now }).cache
     }
 
     /// Keeps what the batch found, however far it got.
     pub fn save(&mut self) {
-        for (_, live) in self.open.drain() {
-            let _ = live.cache.save(false);
+        for (root, live) in std::mem::take(&mut self.open) {
+            self.save_one(root, live);
         }
     }
 }

@@ -40,6 +40,8 @@ pub struct Shared {
     /// Config errors and notices by URI: a `.dx` file is linted too, and
     /// shows both.
     pub config: Mutex<HashMap<String, Vec<serde_json::Value>>>,
+    /// By root config URI: the error saying a newer dxlint owns its cache.
+    outdated: Mutex<HashMap<String, serde_json::Value>>,
     pub generation: AtomicU64,
     /// Files the current scan lints next, ahead of the walk order.
     priority: Mutex<Priority>,
@@ -137,8 +139,9 @@ impl Shared {
     /// Publishes, with the uri's config diagnostics, skipping the message
     /// when a clean file was already clean.
     pub fn publish(&self, out: &Outbox, uri: &str, version: Option<i64>, mut diagnostics: serde_json::Value) {
-        if let (Some(list), Some(config)) = (diagnostics.as_array_mut(), self.config.lock().expect("lock").get(uri)) {
-            list.extend(config.iter().cloned());
+        if let Some(list) = diagnostics.as_array_mut() {
+            list.extend(self.config.lock().expect("lock").get(uri).into_iter().flatten().cloned());
+            list.extend(self.outdated.lock().expect("lock").get(uri).cloned());
         }
         let empty = diagnostics.as_array().is_some_and(Vec::is_empty);
         {
@@ -155,6 +158,23 @@ impl Shared {
             params["version"] = json!(v);
         }
         out.notify("textDocument/publishDiagnostics", params);
+    }
+
+    /// A newer dxlint owns the `.dxcache` beside `root`, so this server saves
+    /// nothing there: an error on that config, and `dxlint/outdated` once,
+    /// for an editor that can start the newer dxlint instead.
+    pub fn outdated(&self, out: &Outbox, root: &Path, newer: crate::engine::cache::Newer) {
+        let uri = uri::from_path(&root.join(crate::config::CONFIG_NAME));
+        let error = json!({
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            "severity": convert::ERROR,
+            "source": "dxlint",
+            "message": newer.to_string(),
+        });
+        if self.outdated.lock().expect("lock").insert(uri.clone(), error).is_none() {
+            out.notify("dxlint/outdated", json!({}));
+        }
+        self.publish(out, &uri, None, json!([]));
     }
 
     /// The editor has been idle: its last runs' answers (kept so the next
@@ -265,7 +285,7 @@ pub fn relint(linters: Linters, files: Vec<PathBuf>, shared: Arc<Shared>, out: O
         // A config change that matters rescans, which ends this batch.
         let linters = shared.relint.lock().expect("lock").linters.clone();
         let runs = Runs::background(linters.all().map(|l| &**l));
-        let mut caches = LiveCaches::default();
+        let mut caches = LiveCaches::reporting(shared.clone(), out.clone());
         loop {
             let path = {
                 let mut relint = shared.relint.lock().expect("lock");
@@ -564,8 +584,6 @@ impl Scan {
     fn new(linters: Linters, shared: Arc<Shared>, out: Outbox, progress: bool, generation: u64) -> Scan {
         Scan {
             linters,
-            shared,
-            out,
             progress,
             generation,
             token: format!("dxlint-scan-{generation}"),
@@ -574,7 +592,9 @@ impl Scan {
             files: AtomicUsize::new(0),
             problems: AtomicUsize::new(0),
             total: AtomicUsize::new(0),
-            caches: Mutex::default(),
+            caches: Mutex::new(LiveCaches::reporting(shared.clone(), out.clone())),
+            shared,
+            out,
         }
     }
 

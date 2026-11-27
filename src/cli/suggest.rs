@@ -59,8 +59,10 @@ pub fn run(output: &mut Output<'_>, linter: &Linter, request: &Request<'_>) -> u
     }
     if let Some(cache) = cache {
         let file = cache.file_name();
-        if let Err(e) = cache.save(false) {
-            render::error(output, &format!("cannot write {file}: {e}"));
+        match cache.save(false) {
+            Ok(crate::engine::cache::Save::Done) => {}
+            Ok(crate::engine::cache::Save::Outranked(newer)) => render::note(output, &newer.to_string()),
+            Err(e) => render::error(output, &format!("cannot write {file}: {e}")),
         }
     }
     code

@@ -1381,10 +1381,9 @@ no `kind`.
 
 CLI linting skips compilation of off-rule bodies, unreachable functions and library attributes, and does not build tooling symbols. Layers only off rules need are not parsed.
 
-**`.dxcache`.** dxlint keeps each file's results beside the config, in a
-`.dxcache-<build>` file of each dxlint build (an editor's server still
-running an older build keeps its own; a save keeps the newest two others), and
-reuses them while the file's text is unchanged and so is everything its lint
+**`.dxcache`.** dxlint keeps each file's results beside the config, in
+`.dxcache` (the newest dxlint build owns it: an editor's server still
+running an older build never saves over it), and reuses them while the file's text is unchanged and so is everything its lint
 read from other files: the text of every file its type questions read,
 through any number of imports (any edit to such a file, even inside a
 function body, lints its readers again), module resolution (a new `a.ts`

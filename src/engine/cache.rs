@@ -1,14 +1,14 @@
-//! `.dxcache-<build>`: lint results kept between runs, beside the config. A
+//! `.dxcache`: lint results kept between runs, beside the config. A
 //! file's result is reused when its text and everything its lint read
 //! (other files' texts, module resolution probes, tsconfigs: see
 //! `engine::reads`) still match. Results are kept for clean files and
 //! for files with problems alike, so a warm run only lints what changed.
 //!
-//! Each dxlint executable keeps its own file ([`path`]): builds alive at once
-//! (an editor's server, a watcher's mapper, the CLI) never overwrite what
-//! another saved. A build's first run takes the newest command outputs
-//! another build kept. Within a file, results belong to one rule state, the
-//! config's tokens (imports and macros expanded): a change there starts
+//! The file names the dxlint build that wrote it ([`Build`]), and the newest
+//! build owns it: a process of an older build still alive (an editor's
+//! server or a mapper started before an update) never saves over it. Command
+//! outputs outlive builds. Results belong to one build and one rule state,
+//! the config's tokens (imports and macros expanded): a change there starts
 //! afresh. Paths below the project root are saved relative to it, so a cache
 //! restored into another checkout (CI) is reused there.
 //!
@@ -37,56 +37,82 @@ use super::reads::{hash_bytes, Dep, Reads, Scan, ScanTest};
 /// hold to replay through the cache.
 pub const FILE_NAME: &str = ".dxcache";
 
-/// Other builds' files kept beside the config: enough for an editor's server
-/// and a watcher started before the latest build.
-const OTHER_BUILDS: usize = 2;
-
-/// This dxlint executable's cache file beside the config at `root`.
+/// The cache file beside the config at `root`.
 pub fn path(root: &Path) -> PathBuf {
-    root.join(format!("{FILE_NAME}-{:016x}", exe_hash()))
+    root.join(FILE_NAME)
 }
 
-/// Whether `name` is some build's cache file.
-fn build_file(name: &str) -> bool {
-    name.strip_prefix(FILE_NAME).and_then(|rest| rest.strip_prefix('-'))
-        .is_some_and(|build| build.len() == 16 && build.bytes().all(|byte| byte.is_ascii_hexdigit()))
+/// The dxlint build that wrote a cache file: its executable's hash, and when
+/// that executable was made (its modified time, in seconds).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Build {
+    hash: u64,
+    made: u64,
 }
 
-/// Other builds' cache files beside `root`, newest first, with the single
-/// `.dxcache` older builds share.
-fn other_builds(root: &Path) -> Vec<PathBuf> {
-    let own = path(root);
-    let Ok(entries) = std::fs::read_dir(root) else { return Vec::new() };
-    let mut found: Vec<(std::time::SystemTime, PathBuf)> = entries.flatten()
-        .filter(|entry| entry.file_name().to_str().is_some_and(|name| name == FILE_NAME || build_file(name)))
-        .map(|entry| entry.path())
-        .filter(|path| *path != own)
-        .filter_map(|path| Some((std::fs::metadata(&path).ok()?.modified().ok()?, path)))
-        .collect();
-    found.sort_unstable_by(|a, b| b.0.cmp(&a.0));
-    found.into_iter().map(|(_, path)| path).collect()
-}
-
-/// The newest command outputs another build kept beside `root`, and whether
-/// any build's cache was there.
-fn earlier_build(root: &Path) -> (Option<Vec<super::commands::KeptRun>>, bool) {
-    let mut any = false;
-    for other in other_builds(root) {
-        let Some(runs) = std::fs::read(&other).ok().as_deref().and_then(decode_runs) else { continue };
-        any = true;
-        if !runs.is_empty() { return (Some(runs), true) }
+impl Build {
+    fn this() -> Build {
+        static THIS: OnceLock<Build> = OnceLock::new();
+        *THIS.get_or_init(|| {
+            let exe = std::env::current_exe().ok();
+            // A dxlint that cannot read itself never reuses anything, and
+            // never outranks another build.
+            let hash = exe.as_ref().and_then(|exe| std::fs::read(exe).ok())
+                .map_or_else(|| std::process::id().into(), |bytes| hash_bytes(&bytes));
+            let made = exe.and_then(|exe| std::fs::metadata(exe).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
+                .map_or(0, |since| since.as_secs());
+            Build { hash, made }
+        })
     }
-    (None, any)
+
+    /// The newer dxlint a file `writer` wrote belongs to, if it does: this
+    /// one must not save over it.
+    fn newer(writer: Option<Build>) -> Option<Newer> {
+        let this = Build::this();
+        writer.filter(|writer| writer.hash != this.hash && writer.made > this.made).map(|writer| Newer { by: writer.made - this.made })
+    }
 }
 
-/// Removes other builds' files beyond the newest [`OTHER_BUILDS`]. The shared
-/// `.dxcache` stays: a running older build owns it.
-fn prune_other_builds(root: &Path) {
-    let stale = other_builds(root).into_iter()
-        .filter(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(build_file))
-        .skip(OTHER_BUILDS);
-    // Best effort: a build still running recreates its file on its next save.
-    for path in stale { let _ = std::fs::remove_file(path); }
+/// How a save went.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Save {
+    /// Written, or nothing new to write.
+    Done,
+    /// A newer dxlint owns the file: nothing was written.
+    Outranked(Newer),
+}
+
+/// A newer dxlint than this one, which owns the cache file.
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+pub struct Newer {
+    /// How many seconds after this one it was made.
+    pub by: u64,
+}
+
+impl std::fmt::Display for Newer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (amount, unit) = match self.by {
+            by if by < 120 => (by, "seconds"),
+            by if by < 7200 => (by / 60, "minutes"),
+            by if by < 172_800 => (by / 3600, "hours"),
+            by => (by / 86_400, "days"),
+        };
+        write!(f, "this dxlint is out of date: a dxlint made {amount} {unit} later owns `{FILE_NAME}`, so this one saves no results; restart or update it")
+    }
+}
+
+/// Removes the `.dxcache-<build>` files earlier dxlints kept beside the
+/// config, one per build.
+fn remove_build_files(root: &Path) {
+    let is_build_file = |name: &str| name.strip_prefix(FILE_NAME).and_then(|rest| rest.strip_prefix('-'))
+        .is_some_and(|build| build.len() == 16 && build.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let Ok(entries) = std::fs::read_dir(root) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(is_build_file) {
+            // Best effort: a leftover only costs space.
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// What kind of read `dep` is, for explainers.
@@ -99,7 +125,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCH";
+const MAGIC: &[u8; 4] = b"ZLCI";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -218,7 +244,7 @@ pub enum Cold {
     Missing,
     /// Written in another format, or unreadable.
     Format,
-    /// None from this dxlint executable yet, but another build's is there.
+    /// Written by another dxlint build.
     Dxlint,
     /// Items every result depends on changed: the edited or added ones as
     /// they read now, and the removed ones as they read then. Both empty:
@@ -313,11 +339,7 @@ impl Cache {
         let key = key(linter.fingerprint);
         let bytes = std::fs::read(&path).ok();
         let opened = bytes.as_deref().map(hash_bytes);
-        let (runs, earlier) = match &bytes {
-            Some(bytes) => (decode_runs(bytes), false),
-            None => earlier_build(&linter.root),
-        };
-        if let Some(runs) = runs { linter.commands.restore(runs) }
+        if let Some(runs) = bytes.as_deref().and_then(decode_runs) { linter.commands.restore(runs) }
         let items = ConfigItems::of(linter);
         let saved = bytes.as_deref().and_then(|bytes| decode(bytes, key, &linter.root));
         let scoped = linter.fronts.items().to_vec();
@@ -325,7 +347,6 @@ impl Cache {
         let moved = Moved::between(&then, &scoped);
         let cold = match (&bytes, &saved) {
             (_, Some(_)) => None,
-            (None, None) if earlier => Some(Cold::Dxlint),
             (None, None) => Some(Cold::Missing),
             (Some(bytes), None) => Some(why_cold(bytes, key, &items, &linter.root)),
         };
@@ -674,16 +695,22 @@ impl Cache {
     /// Writes the cache: this run's results, plus (unless `prune`, for a
     /// run that saw every file) older results for files not seen this run,
     /// the newest any run saved for these rules: others write it meanwhile.
-    /// Nothing is written when nothing changed.
-    pub fn save(self, prune: bool) -> io::Result<()> {
+    /// Nothing is written when nothing changed, or when a newer dxlint
+    /// wrote the file.
+    pub fn save(self, prune: bool) -> io::Result<Save> {
         let fresh = self.fresh.into_inner().unwrap_or_default();
         let pruned = prune && self.saved.entries.keys().any(|k| !fresh.contains_key(k));
         if !self.changed.load(Ordering::Relaxed) && !pruned {
-            return Ok(());
+            return Ok(Save::Done);
+        }
+        let on_disk = std::fs::read(&self.path).ok();
+        let parts = on_disk.as_deref().and_then(sections);
+        if let Some(newer) = Build::newer(parts.as_ref().map(|parts| parts.build)) {
+            return Ok(Save::Outranked(newer));
         }
         let newer = if prune { None } else {
-            std::fs::read(&self.path).ok().filter(|bytes| Some(hash_bytes(bytes)) != self.opened)
-                .and_then(|bytes| decode(&bytes, self.key, &self.root))
+            on_disk.as_deref().filter(|bytes| Some(hash_bytes(bytes)) != self.opened)
+                .and_then(|bytes| decode(bytes, self.key, &self.root))
         };
         let mut tables = self.tables.into_inner().unwrap_or_default();
         tables.writer.root = self.root.clone();
@@ -749,14 +776,14 @@ impl Cache {
                 w.diag(d);
             }
         }
-        // The newest mappings any writer saved.
-        let mapped = std::fs::read(&self.path).ok().and_then(|bytes| sections(&bytes).map(|s| s.mapped.to_vec())).unwrap_or_default();
+        // The newest mappings this build's mapper saved.
+        let mapped = parts.filter(|parts| parts.build.hash == Build::this().hash).map(|parts| parts.mapped).unwrap_or_default();
         let mut header = Vec::new();
         let config = encode_config(&self.items.labelled(&self.root), &self.scoped);
-        w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), &mapped, &config);
+        w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), mapped, &config);
         write_aside(&self.path, &header, &w.out)?;
-        prune_other_builds(&self.root);
-        Ok(())
+        remove_build_files(&self.root);
+        Ok(Save::Done)
     }
 }
 
@@ -770,9 +797,11 @@ fn write_aside(path: &Path, head: &[u8], body: &[u8]) -> io::Result<()> {
     })
 }
 
-/// A cache file's parts: command runs, mappings and what the key counts
-/// ([`encode_config`]), which outlive its key, then lint's key and results.
+/// A cache file's parts: the build that wrote it, command runs, mappings and
+/// what the key counts ([`encode_config`]), which outlive its key, then
+/// lint's key and results.
 struct Sections<'a> {
+    build: Build,
     runs: &'a [u8],
     mapped: &'a [u8],
     config: &'a [u8],
@@ -782,13 +811,14 @@ struct Sections<'a> {
 fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
     let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
     if r.take(4)? != MAGIC { return None }
+    let build = Build { hash: r.u64()?, made: r.u64()? };
     let len = usize::try_from(r.u64()?).ok()?;
     let runs = r.take(len)?;
     let len = usize::try_from(r.u64()?).ok()?;
     let mapped = r.take(len)?;
     let len = usize::try_from(r.u64()?).ok()?;
     let config = r.take(len)?;
-    Some(Sections { runs, mapped, config, rest: &bytes[r.at..] })
+    Some(Sections { build, runs, mapped, config, rest: &bytes[r.at..] })
 }
 
 /// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped,
@@ -823,7 +853,7 @@ impl MappedCache {
     pub fn open(root: &Path, fingerprint: u64, transforms: HashMap<String, TransformState>, fronts: super::fronts::Fronts) -> MappedCache {
         let path = path(root);
         let key = key(fingerprint);
-        let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key)).unwrap_or_default();
+        let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(own_sections(&bytes)?.mapped, key)).unwrap_or_default();
         let mut transforms: Vec<_> = transforms.into_iter().collect();
         transforms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         MappedCache { path, root: root.to_path_buf(), key, transforms, fronts, saved, fresh: HashMap::new() }
@@ -867,23 +897,30 @@ impl MappedCache {
     }
 
     /// Writes this run's mappings over the newest saved ones, dropping files
-    /// that are gone; lint's section stays as the file has it.
-    pub fn save(self) -> io::Result<()> {
-        if self.fresh.is_empty() { return Ok(()) }
+    /// that are gone; lint's section stays as the file has it. Nothing is
+    /// written when a newer dxlint wrote the file.
+    pub fn save(self) -> io::Result<Save> {
+        if self.fresh.is_empty() { return Ok(Save::Done) }
         let bytes = std::fs::read(&self.path).ok();
         let parts = bytes.as_deref().and_then(sections);
-        let mut entries = parts.as_ref().and_then(|parts| decode_mapped(parts.mapped, self.key)).unwrap_or_default();
+        if let Some(newer) = Build::newer(parts.as_ref().map(|parts| parts.build)) { return Ok(Save::Outranked(newer)) }
+        let own = parts.as_ref().filter(|parts| parts.build.hash == Build::this().hash);
+        let mut entries = own.and_then(|parts| decode_mapped(parts.mapped, self.key)).unwrap_or_default();
         entries.extend(self.fresh);
         entries.retain(|rel, _| super::reads::is_file_unrecorded(&self.root.join(rel)));
         let mapped = encode_mapped(self.key, &entries);
-        let (runs, config, rest) = match &parts {
-            Some(parts) => (parts.runs.to_vec(), parts.config, parts.rest),
+        // Another build's lint results never pass as this one's; command
+        // outputs outlive builds.
+        let runs = parts.as_ref().map_or_else(|| encode_runs(&[]), |parts| parts.runs.to_vec());
+        let (config, rest) = match own {
+            Some(parts) => (parts.config, parts.rest),
             // No lint results: a key no run has.
-            None => (encode_runs(&[]), &[][..], &[0u8; 8][..]),
+            None => (&[][..], &[0u8; 8][..]),
         };
         let mut head = Vec::new();
         Writer::sections(&mut head, &runs, &mapped, config);
-        write_aside(&self.path, &head, rest)
+        write_aside(&self.path, &head, rest)?;
+        Ok(Save::Done)
     }
 }
 
@@ -949,21 +986,19 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>>
 
 /// The rule state the cache belongs to.
 fn key(fingerprint: u64) -> u64 {
-    hash_bytes(&[MAGIC.as_slice(), &fingerprint.to_le_bytes(), &exe_hash().to_le_bytes()].concat())
+    hash_bytes(&[MAGIC.as_slice(), &fingerprint.to_le_bytes()].concat())
 }
 
-/// This dxlint executable's hash.
-fn exe_hash() -> u64 {
-    static EXE: OnceLock<u64> = OnceLock::new();
-    // A dxlint that cannot read itself never reuses anything.
-    *EXE.get_or_init(|| {
-        std::env::current_exe().and_then(std::fs::read).map_or_else(|_| std::process::id().into(), |bytes| hash_bytes(&bytes))
-    })
+/// A cache file's parts when this build wrote it: only its results and
+/// mappings hold for it.
+fn own_sections(bytes: &[u8]) -> Option<Sections<'_>> {
+    sections(bytes).filter(|parts| parts.build.hash == Build::this().hash)
 }
 
 /// Why a cache file holds nothing for `key`.
 fn why_cold(bytes: &[u8], key: u64, items: &ConfigItems, root: &Path) -> Cold {
     let Some(parts) = sections(bytes) else { return Cold::Format };
+    if parts.build.hash != Build::this().hash { return Cold::Dxlint }
     if parts.config.is_empty() { return Cold::Missing }
     let saved_key = parts.rest.get(..8).and_then(|head| head.try_into().ok()).map(u64::from_le_bytes);
     let Some((then, _)) = decode_config(parts.config).filter(|_| saved_key != Some(key)) else { return Cold::Format };
@@ -1218,7 +1253,10 @@ impl Writer {
     }
 
     fn sections(header: &mut Vec<u8>, runs: &[u8], mapped: &[u8], config: &[u8]) {
+        let build = Build::this();
         header.extend_from_slice(MAGIC);
+        header.extend_from_slice(&build.hash.to_le_bytes());
+        header.extend_from_slice(&build.made.to_le_bytes());
         for section in [runs, mapped, config] {
             header.extend_from_slice(&(section.len() as u64).to_le_bytes());
             header.extend_from_slice(section);
@@ -1524,7 +1562,7 @@ fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
 }
 
 fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
-    let mut r = Reader { bytes: sections(bytes)?.rest, at: 0, root, strings: Vec::new() };
+    let mut r = Reader { bytes: own_sections(bytes)?.rest, at: 0, root, strings: Vec::new() };
     if r.u64()? != key {
         return None;
     }
@@ -1920,23 +1958,32 @@ mod tests {
         assert_eq!(runs(), 2);
     }
 
+    /// Makes the cache file at `path` read as `build` wrote it.
+    fn written_by(path: &Path, build: Build) {
+        let mut bytes = std::fs::read(path).expect("cache");
+        bytes[4..12].copy_from_slice(&build.hash.to_le_bytes());
+        bytes[12..20].copy_from_slice(&build.made.to_le_bytes());
+        std::fs::write(path, bytes).expect("cache");
+    }
+
     #[test]
-    fn other_builds_caches_survive_this_ones_saves() {
-        let root = project("other-builds");
-        let older = root.join(FILE_NAME);
-        let other = root.join(format!("{FILE_NAME}-00000000000000ab"));
-        std::fs::write(&older, b"ZLCG an older build's cache").expect("older");
-        std::fs::write(&other, b"ZLCH another build's cache").expect("other");
+    fn an_older_dxlint_never_saves_over_a_newer_ones_cache() {
+        let root = project("newer-build");
         let linter = crate::engine::tests::linter_at(&root, "");
+        let first = Cache::open(&linter);
+        store(&first, "a");
+        first.save(false).expect("save");
+        let this = Build::this();
+        written_by(&path(&root), Build { hash: this.hash ^ 1, made: this.made + 1 });
+        let newer = std::fs::read(path(&root)).expect("cache");
         let lint = Cache::open(&linter);
-        store(&lint, "a");
+        assert_eq!(lint.cold(), Some(&Cold::Dxlint));
+        store(&lint, "b");
         lint.save(false).expect("save");
         let mut mapped = MappedCache::open(&root, linter.fingerprint, HashMap::new(), Default::default());
         mapped.store("a", "a", &Mapped { text: "b".into(), pieces: Vec::new(), problems: Vec::new() }, &[]);
         mapped.save().expect("save");
-        assert_eq!(std::fs::read(&older).expect("older"), b"ZLCG an older build's cache");
-        assert_eq!(std::fs::read(&other).expect("other"), b"ZLCH another build's cache");
-        assert!(Cache::open(&linter).lookup(&linter, "a", "a").is_some());
+        assert_eq!(std::fs::read(path(&root)).expect("cache"), newer);
     }
 
     #[test]
@@ -1950,33 +1997,32 @@ mod tests {
         assert_eq!(linter.commands.answer("counted", &[]), super::super::commands::Answer::Ready("payload\n".into()));
         store(&first, "a");
         first.save(false).expect("save");
-        // What this build saved, as an earlier build would have left it.
-        std::fs::rename(path(&root), root.join(format!("{FILE_NAME}-00000000000000ab"))).expect("rename");
+        // What this build saved, as an older build would have left it.
+        written_by(&path(&root), Build { hash: Build::this().hash ^ 1, made: 0 });
         let next = crate::engine::tests::linter_at(&root, command);
         let opened = Cache::open(&next);
         assert_eq!(opened.cold(), Some(&Cold::Dxlint));
         assert!(opened.lookup(&next, "a", "a").is_none());
         assert_eq!(next.commands.answer("counted", &[]), super::super::commands::Answer::Ready("payload\n".into()));
         assert_eq!(runs(), 1);
+        store(&opened, "a");
+        opened.save(false).expect("save");
+        let bytes = std::fs::read(path(&root)).expect("cache");
+        assert_eq!(sections(&bytes).map(|parts| parts.build), Some(Build::this()), "a newer build takes the file over");
     }
 
     #[test]
-    fn a_save_keeps_the_newest_other_builds_files() {
-        let root = project("prune-builds");
-        let names: Vec<PathBuf> = (1..=4).map(|n| root.join(format!("{FILE_NAME}-{n:016x}"))).collect();
+    fn a_save_removes_the_files_earlier_dxlints_kept_per_build() {
+        let root = project("build-files");
+        let builds: Vec<PathBuf> = (1..=2).map(|n| root.join(format!("{FILE_NAME}-{n:016x}"))).collect();
+        for build in &builds { std::fs::write(build, "old").expect("build file") }
         let claims = root.join(format!("{FILE_NAME}-claims.json"));
         std::fs::write(&claims, "{}").expect("claims");
-        let start = std::time::SystemTime::now() - std::time::Duration::from_secs(100);
-        for (age, name) in names.iter().enumerate() {
-            let file = std::fs::File::create(name).expect("build file");
-            file.set_modified(start + std::time::Duration::from_secs(age as u64 * 10)).expect("mtime");
-        }
         let linter = crate::engine::tests::linter_at(&root, "");
         let cache = Cache::open(&linter);
         store(&cache, "a");
         cache.save(false).expect("save");
-        let kept: Vec<bool> = names.iter().map(|name| name.exists()).collect();
-        assert_eq!(kept, [false, false, true, true]);
+        assert!(builds.iter().all(|build| !build.exists()));
         assert!(claims.exists() && path(&root).exists());
     }
 

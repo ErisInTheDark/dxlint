@@ -246,6 +246,9 @@ async function start(settle = starting()) {
       recolour();
       hostServers(client);
     });
+    // A newer dxlint owns the cache: restart if that starts another binary
+    // (the server shows the error otherwise).
+    client.onNotification("dxlint/outdated", onBuildChanged);
     // A new server may name other token types.
     legend = client.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes ?? [];
     recolour();
