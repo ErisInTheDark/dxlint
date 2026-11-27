@@ -100,17 +100,31 @@ fn rs_ts_crate_source(crate) = if crate == "_" then "src" else crate "/src"
 fn rs_ts_own_crate(ctx, spec) = spec == rs_ts_spec(ctx.crate, []) || starts_with(spec, "@rs/" rs_ts_crate_source(ctx.crate) "/")
 
 # A `use`/type path's module part as a specifier, or null when it names
-# nothing outside this file (lexical names, `Self`). `std`, `core` and
-# `alloc` are the prelude's ambient modules; other first segments are crates.
-fn rs_ts_module_spec(ctx, segments) = when {
-  count(segments) == 0 then rs_ts_spec(ctx.crate, ctx.module)
-  first(segments) == "crate" then rs_ts_spec(ctx.crate, drop(segments, 1))
-  first(segments) == "self" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module drop(segments, 1))
-  first(segments) == "super" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, rs_ts_up(ctx.module, segments) rs_ts_after_supers(segments))
-  first(segments) ~ /std|core|alloc/ then "@rust/" join(segments, "/")
-  first(segments) in ctx.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module segments)
-  else then rs_ts_spec(first(segments), drop(segments, 1))
+# nothing outside this file (lexical names, `Self`). A first segment a `use`
+# brought in (`use crate::io;`, then `io::Result`) reads through that `use`;
+# `std`, `core` and `alloc` are the prelude's ambient modules; other first
+# segments are crates.
+fn rs_ts_module_spec(ctx, segments) = {
+  value alias: if count(segments) == 0 then null else rs_ts_module_alias(ctx, first(segments))
+  value when {
+    count(segments) == 0 then rs_ts_spec(ctx.crate, ctx.module)
+    first(segments) == "crate" then rs_ts_spec(ctx.crate, drop(segments, 1))
+    first(segments) == "self" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module drop(segments, 1))
+    first(segments) == "super" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, rs_ts_up(ctx.module, segments) rs_ts_after_supers(segments))
+    first(segments) in ctx.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module segments)
+    first(segments) ~ /std|core|alloc/ then "@rust/" join(segments, "/")
+    alias != null then rs_ts_module_spec(ctx, alias drop(segments, 1))
+    else then rs_ts_spec(first(segments), drop(segments, 1))
+  }
 }
+# The path a module `name` was brought in by (`use crate::io;` and
+# `use crate::io::{self, Read};` give [crate, io]), or null.
+fn rs_ts_module_alias(ctx, name) = {
+  value leaf: find(filter(rs_ts_all_leaves(ctx.items), l => !l.glob), l => rs_ts_plain("{l.alias ?? rs_ts_leaf_name(l)}") == name)
+  value path: if leaf == null then null else if last(leaf.segments) == "self" then take(leaf.segments, count(leaf.segments) - 1) else leaf.segments
+  value if path == null || first(path) == name then null else path
+}
+fn rs_ts_leaf_name(leaf) = if last(leaf.segments) == "self" then last(take(leaf.segments, count(leaf.segments) - 1)) else last(leaf.segments)
 fn rs_ts_supers(segments) = fold(segments, { n: 0, done: false }, (state, s) => if state.done || s != "super" then { n: state.n, done: true } else { n: state.n + 1, done: false }).n
 fn rs_ts_up(module, segments) = take(module, count(module) - rs_ts_supers(segments))
 fn rs_ts_after_supers(segments) = drop(segments, rs_ts_supers(segments))
