@@ -1537,7 +1537,16 @@ Methods are expressions with three functions only they can call:
 `map_file(path, text)` (the mapping as `map` returns it), `config_identity(path)`
 (text that changes whenever the config `path` falls under does; it reads the
 config afresh) and `config_files(path)`. Write the translation as ordinary
-`fn`s.
+`fn`s. A method's name may be a string, for protocols whose method names
+are not words (`method "textDocument/hover" (params) = ...`).
+
+A protocol can also stand in front of an [editor server](#editor-servers)
+(its `protocol` line): its methods answer the editor's requests of that
+name, and every other message passes between the editor and the server as
+it is. There, methods call `forward(params)` (the same request, answered by
+the server), `ask(method, params)` (another request to the server) and
+`hover_at(uri, position)` (what the config's [hovers](#hovers) say there,
+or null).
 
 ### Integrations
 
@@ -1565,11 +1574,14 @@ server rust {
   files "**/*.rs"
   options "{ \"runExternalCode\": true }"
   document "tsconfig.json" from ".rs/tsconfig.json"
+  protocol rust_editor
 }
 ```
 
 Hovering a declaration of the project, or a use of one, shows it in Rust
-with its `///` docs ([Hovers](#hovers)). The [server](#editor-servers) gets
+with its `///` docs ([Hovers](#hovers)), and TypeScript's own hovers show
+their code as Rust: std's `rust_editor` protocol does both, and drops the
+inlay hints TypeScript repeats. The [server](#editor-servers) gets
 std's project config as an unsaved
 `tsconfig.json`: every `.rs` file outside `target`, and std's prelude as
 every global there is (`noLib`: Rust's std types with their methods, so
@@ -1698,11 +1710,12 @@ in rs_fn hover fn-signatures as "```rust\n{slice(text, 0, body.offset - offset)}
 }
 ```
 
-A [hosted server](#editor-servers)'s hover asks the server where the thing
-under the cursor is declared, and shows the innermost `hover` there (the
-narrowest `report at` span holding that spot) instead of the server's own
-answer; without one, the server's answer stays. std's Rust declarations come
-with `import .rs/typescript`.
+Editors see them through a [protocol](#adapters-speaking-a-tools-own-protocol)
+in front of a hosted server: `hover_at(uri, position)` gives the innermost
+`hover` there (the narrowest `report at` span holding that spot). std's
+`rust_editor` asks the server where the thing under the cursor is declared
+and shows the `hover` there, else the server's own answer; std's Rust
+declarations come with `import .rs/typescript`.
 
 ## Editor and tooling
 
@@ -1759,12 +1772,19 @@ server typescript {
   the root config's folder (a real file there wins), holding `file`: a
   library file (`.rs/tsconfig.json`) or a path from the declaring `.dx`. A
   project config the server looks for, say, without one in the repository
+- `protocol name`: a `protocol` whose methods answer the editor's requests
+  of their names in its place ([Adapters](#adapters-speaking-a-tools-own-protocol));
+  the rest reach the server untouched
 - `dxlint.showLocations` shows the locations a code lens passes it, for
   servers that take a command name for that
 - servers announcing Visual Studio's auto insert (`_vs_onAutoInsert`, such as
   closing tags) get it as you type
 
-Everything else they offer works as with any language client. Turn off the
+The extension runs each as `dxlint host <name>`, which starts the program
+and stands between it and the editor (opening its documents, answering its
+protocol's methods), so how a hosted server behaves changes with dxlint and
+the `.dx`, never with the extension. Everything else they offer works as
+with any language client. Turn off the
 extensions that would start the same server (for TypeScript 7: *TypeScript 7*
 and the built-in *TypeScript and JavaScript Language Features*, for the
 workspace), or both run. **dxlint: Restart hosted servers** restarts them;

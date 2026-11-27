@@ -2101,7 +2101,12 @@ impl<'a> Parser<'a> {
                 self.bump();
             } else {
                 self.bump();
-                if let Some(method) = self.ident("a method name") {
+                // LSP's method names hold `/`: those are written as strings.
+                let method = match self.peek() {
+                    Some(t) if t.kind == Tk::Ident => self.ident("a method name"),
+                    _ => self.string("a method name").map(|(text, span)| Name { text, span }),
+                };
+                if let Some(method) = method {
                     let params = (self.expect(Tk::LParen, "`(` and the request's parameter name").is_some())
                         .then(|| self.ident("the request's parameter name")).flatten();
                     let body = params.as_ref().and_then(|_| self.expect(Tk::RParen, "`)`"))
@@ -3315,7 +3320,7 @@ impl<'a> Parser<'a> {
         if self.expect(Tk::LBrace, "`{` after the server name").is_none() { return }
         let mut server = ServerDef {
             name, argv: Vec::new(), files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
-            commands: Vec::new(), documents: Vec::new(), span: kw.span,
+            commands: Vec::new(), documents: Vec::new(), protocol: None, span: kw.span,
         };
         loop {
             let Some(token) = self.peek() else {
@@ -3405,6 +3410,7 @@ impl<'a> Parser<'a> {
                     server.commands.push(ServerCommand { title, action });
                 }
             }
+            "protocol" => server.protocol = self.ident("the protocol answering the editor's requests"),
             "document" => {
                 let Some((path, _)) = self.string("where it opens, relative to the root config's folder") else { return };
                 self.skip(false, true);
@@ -3447,7 +3453,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command` or `document`";
+const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command`, `document` or `protocol`";
 
 /// Words of a command line: whitespace separates them, double quotes keep
 /// one together (no other expansion happens).
@@ -3505,9 +3511,13 @@ mod tests {
         let config = ok(concat!(
             "server ts {\n  run \"bin/ls --lsp\"\n  files \"**/*.ts\" \"**/*.js\"\n  options \"{ \\\"a\\\": true }\"\n",
             "  settings \"x\", \"y\" merged\n  command \"Sort\" source_action \"source.sort\"\n",
-            "  command \"Source\" locations \"custom/source\"\n}\n",
+            "  command \"Source\" locations \"custom/source\"\n  protocol editor\n}\n",
+            "protocol editor {\n  method \"textDocument/hover\" (params) = params\n  method initialize (params) = null\n}\n",
         ));
         let [server] = &config.servers[..] else { panic!("{:#?}", config.servers) };
+        assert_eq!(server.protocol.as_ref().map(|p| p.text.as_str()), Some("editor"));
+        let methods: Vec<&str> = config.protocols[0].methods.iter().map(|(name, _)| name.text.as_str()).collect();
+        assert_eq!(methods, ["textDocument/hover", "initialize"]);
         assert_eq!((server.argv.as_slice(), server.files.len(), server.options.as_deref()), (&["bin/ls".to_string(), "--lsp".into()][..], 2, Some("{ \"a\": true }")));
         assert!(server.merged_settings && server.settings == ["x", "y"]);
         assert!(matches!(&server.commands[..], [ServerCommand { action: ServerAction::SourceAction(_), .. }, ServerCommand { action: ServerAction::Locations(_), .. }]));

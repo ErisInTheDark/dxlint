@@ -442,7 +442,7 @@ fn preview(output: &mut Output<'_>, server: &mut Server, paths: &[PathBuf]) -> u
     code
 }
 
-fn from_json(value: &serde_json::Value) -> Value<'static> {
+pub(super) fn from_json(value: &serde_json::Value) -> Value<'static> {
     match value {
         serde_json::Value::Null => Value::Null,
         serde_json::Value::Bool(b) => Value::Bool(*b),
@@ -453,7 +453,7 @@ fn from_json(value: &serde_json::Value) -> Value<'static> {
     }
 }
 
-fn to_json(value: &Value<'_>) -> serde_json::Value {
+pub(super) fn to_json(value: &Value<'_>) -> serde_json::Value {
     match value {
         Value::Null => serde_json::Value::Null,
         Value::Bool(b) => json!(b),

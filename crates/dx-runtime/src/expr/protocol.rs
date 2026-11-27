@@ -1,7 +1,7 @@
-//! What `protocol` methods (served by `dxlint map --protocol`) ask the
-//! process serving them: a file's mapping and its config's identity. The
-//! server installs a [`Host`] for its lifetime; elsewhere these functions
-//! fail.
+//! What `protocol` methods ask the process serving them: a file's mapping
+//! and its config's identity (`dxlint map --protocol`), or the server a
+//! `server` block runs and its `hover`s (`dxlint host`). The serving process
+//! installs a [`Host`] for its lifetime; elsewhere these functions fail.
 
 use std::cell::RefCell;
 
@@ -16,7 +16,23 @@ pub trait Host {
     fn config_identity(&mut self, path: &str) -> Result<Value<'static>, String>;
     /// The config files a change to which changes mappings under `path`.
     fn config_files(&mut self, path: &str) -> Result<Value<'static>, String>;
+    /// The request the method answers, with `params`, answered by the server
+    /// it fronts.
+    fn forward(&mut self, _params: Value<'static>) -> Result<Value<'static>, String> {
+        Err(HOSTED.to_owned())
+    }
+    /// Another request to the server it fronts.
+    fn ask(&mut self, _method: &str, _params: Value<'static>) -> Result<Value<'static>, String> {
+        Err(HOSTED.to_owned())
+    }
+    /// What the config's `hover`s show for the file `uri` at `position`
+    /// (`{ line, character }`), or null.
+    fn hover_at(&mut self, _uri: &str, _position: Value<'static>) -> Result<Value<'static>, String> {
+        Err(HOSTED.to_owned())
+    }
 }
+
+const HOSTED: &str = "only a `server`'s protocol, which `dxlint host` runs, fronts a server";
 
 thread_local! {
     static HOST: RefCell<Option<Box<dyn Host>>> = const { RefCell::new(None) };
@@ -39,6 +55,6 @@ impl Drop for Installed {
 pub(super) fn with<'s>(name: &str, ask: impl FnOnce(&mut dyn Host) -> Result<Value<'static>, String>) -> Result<Value<'s>, String> {
     HOST.with(|slot| match slot.borrow_mut().as_deref_mut() {
         Some(host) => ask(host),
-        None => Err(format!("`{name}` answers only inside a `protocol` method served by `dxlint map --protocol`")),
+        None => Err(format!("`{name}` answers only inside a `protocol` method (`dxlint map --protocol`, or a `server`'s)")),
     })
 }

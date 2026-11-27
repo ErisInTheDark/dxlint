@@ -1,0 +1,55 @@
+# `rust_editor`: the protocol a `server` running TypeScript 7 on Rust files
+# names (`protocol rust_editor`). Hovers show the Rust declaration the
+# `hover`s describe (`.rs/hover`), else TypeScript's answer as Rust code;
+# TypeScript's repeated inlay hints go. Other requests reach TypeScript as
+# they are.
+
+protocol rust_editor {
+  method "textDocument/hover" (params) = rs_editor_hover(params, forward(params))
+  method "textDocument/inlayHint" (params) = editor_unique_hints(forward(params))
+}
+
+define {
+
+# TypeScript finds where the hovered thing is declared; a `hover` there
+# describes it.
+fn rs_editor_hover(params, theirs) = {
+  value place: editor_first_location(ask("textDocument/definition", params))
+  value ours: if place == null then null else hover_at(place.uri, place.position)
+  value if ours != null
+    then { contents: { kind: "markdown", value: ours }, range: get(theirs, "range") }
+    else editor_relabel_hover(theirs, "rust")
+}
+
+# Where a definition answer (a location, a location link, or a list of
+# either) first points: `{ uri, position }`, or null.
+fn editor_first_location(answer) = {
+  value place: if type_of(answer) == "list" then first(answer) else answer
+  value when {
+    type_of(place) != "record" then null
+    get(place, "targetUri") != null then { uri: get(place, "targetUri"), position: get(get(place, "targetSelectionRange") ?? get(place, "targetRange"), "start") }
+    else then { uri: get(place, "uri"), position: get(get(place, "range"), "start") }
+  }
+}
+
+# A hover whose code blocks read in `language`: the server speaks its own,
+# but shows code of a file it reads through a mapping.
+fn editor_relabel_hover(hover, language) = if type_of(hover) != "record" then hover else { contents: editor_relabel_contents(get(hover, "contents"), language), range: get(hover, "range") }
+fn editor_relabel_contents(contents, language) = when {
+  type_of(contents) == "list" then map(contents, part => editor_relabel_contents(part, language))
+  type_of(contents) == "str" then editor_relabel_markdown(contents, language)
+  get(contents, "kind") != null then { kind: get(contents, "kind"), value: editor_relabel_markdown(get(contents, "value"), language) }
+  else then { language: language, value: get(contents, "value") }
+}
+fn editor_relabel_markdown(text, language) = re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, "${{1}}" language)
+
+# Inlay hints without repeats of one label at one place (TypeScript 7
+# answers a mapped file once per stretch of it that maps back).
+fn editor_unique_hints(hints) = if type_of(hints) != "list" then hints else fold(hints, { seen: [], kept: [] }, (state, hint) => {
+  value label: get(hint, "label")
+  value text: if type_of(label) == "list" then join(map(label, part => get(part, "value")), "") else label
+  value key: "{get(get(hint, 'position'), 'line')}:{get(get(hint, 'position'), 'character')}:{get(hint, 'kind')}:{text}"
+  value if key in state.seen then state else { seen: state.seen [key], kept: state.kept [hint] }
+}).kept
+
+}

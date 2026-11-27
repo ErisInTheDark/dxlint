@@ -46,14 +46,17 @@ pub struct ServerDef {
     pub settings: Vec<String>,
     pub merged_settings: bool,
     pub commands: Vec<ServerCommand>,
-    /// `document "path" from "file"`: documents editors open unsaved for it.
+    /// `document "path" from "file"`: documents opened unsaved for it.
     pub documents: Vec<ServerDocument>,
+    /// `protocol name`: the `protocol` whose methods answer the editor's
+    /// requests (`forward` asks the server); the rest pass to the server.
+    pub protocol: Option<Name>,
     pub span: Span,
 }
 
 /// `document "path" from "file"` in a `server` block: `text` (the file's),
-/// opened unsaved at `path` under the root config's folder unless a real file
-/// is there (a project config a server finds by walking up, say).
+/// opened unsaved for the server at `path` under the root config's folder
+/// unless a real file is there (a project config it finds by walking up).
 #[derive(Clone, Debug)]
 pub struct ServerDocument {
     pub path: String,

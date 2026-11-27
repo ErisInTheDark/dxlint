@@ -1,25 +1,13 @@
 // Language servers a project's `.dx` declares (`server` items, as
-// `dxlint/servers` lists them), run by the extension. Owning their clients
-// lets dxlint colour files without racing or waiting for them: for files
-// dxlint colours, a hosted server answers the editor's semantic token asks
-// with nothing at once, and dxlint asks it for its tokens itself.
+// `dxlint/servers` lists them), run by the extension through `dxlint host`,
+// which decides what reaches them. Owning their clients lets dxlint colour
+// files without racing or waiting for them: for files dxlint colours, a
+// hosted server answers the editor's semantic token asks with nothing at
+// once, and dxlint asks it for its tokens itself.
 
-const nodePath = require("node:path");
-const fs = require("node:fs");
-
-// Everything about a declared server that a running client depends on.
+// A declared server as `dxlint/servers` describes it: any change restarts it.
 function identity(spec) {
-  return JSON.stringify([spec.cwd, spec.name, spec.argv, spec.files, spec.options, spec.settings, spec.mergedSettings, spec.commands, spec.documents]);
-}
-
-// The unsaved documents a server is opened with (`document` lines): each at
-// its path under the server's folder, skipped where a real file is (the
-// project's own config wins). `exists(path)`: whether a file is there.
-function documentsToOpen(spec, exists) {
-  const languages = { ".json": "jsonc", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".js": "javascript" };
-  return (spec.documents ?? [])
-    .map(({ path, text }) => ({ file: nodePath.join(spec.cwd, path), text, languageId: languages[nodePath.extname(path)] ?? "plaintext" }))
-    .filter(({ file }) => !exists(file));
+  return JSON.stringify(spec);
 }
 
 // Which running servers (`running`: identities) stop, and which wanted
@@ -74,50 +62,13 @@ function configured(sent, item) {
   return undefined;
 }
 
-// `hints` without repeats of one label at one place. TypeScript 7 answers a
-// mapped file once per stretch of it that maps back, so a call a transform
-// split into several stretches gets its parameter hints once per stretch.
-function uniqueHints(hints) {
-  if (!Array.isArray(hints)) {
-    return hints;
-  }
-  const seen = new Set();
-  return hints.filter((hint) => {
-    const label = typeof hint.label === "string" ? hint.label : hint.label.map((part) => part.value).join("");
-    const key = `${hint.position.line}:${hint.position.character}:${hint.kind}:${label}`;
-    return !seen.has(key) && seen.add(key);
-  });
-}
-
-// `markdown` with its fenced code blocks in `language`: a server answering
-// for a file it reads through a mapping speaks its own language, but the
-// code it shows reads as the file's.
-function relabelFences(markdown, language) {
-  return markdown.replace(/^(\s*(?:```|~~~))[\w+-]+[ \t]*$/gm, `$1${language}`);
-}
-
-// Where a definition answer (a location, location links, or a list of
-// either) first points, as `{ uri, position }` in protocol terms; null for none.
-function firstLocation(definition) {
-  const first = Array.isArray(definition) ? definition[0] : definition;
-  if (!first) {
-    return null;
-  }
-  return first.targetUri
-    ? { uri: first.targetUri, position: (first.targetSelectionRange ?? first.targetRange).start }
-    : { uri: first.uri, position: first.range.start };
-}
-
 // The hosted clients. `isColoured(document)`: whether dxlint colours it.
-// `describe(uri, position)`: what dxlint's `hover`s show for the declaration
-// there (markdown), or null.
 class HostedServers {
-  constructor({ vscode, LanguageClient, isColoured, output, describe }) {
+  constructor({ vscode, LanguageClient, isColoured, output }) {
     this.vscode = vscode;
     this.LanguageClient = LanguageClient;
     this.isColoured = isColoured;
     this.output = output;
-    this.describe = describe;
     // Identity -> { spec, client, disposables }.
     this.running = new Map();
     // Updates run one after another, each seeing what the last one left.
@@ -160,26 +111,6 @@ class HostedServers {
         provideDocumentSemanticTokens: (document, token, next) => (coloured(document) ? null : next(document, token)),
         provideDocumentSemanticTokensEdits: (document, previous, token, next) => (coloured(document) ? null : next(document, previous, token)),
         provideDocumentRangeSemanticTokens: (document, range, token, next) => (coloured(document) ? null : next(document, range, token)),
-        provideInlayHints: async (document, range, token, next) => uniqueHints(await next(document, range, token)),
-        // The server finds the declaration; a `.dx` `hover` for it, when there
-        // is one, says what it is instead of the server.
-        provideHover: async (document, position, token, next) => {
-          const theirs = await next(document, position, token);
-          const params = client.code2ProtocolConverter.asTextDocumentPositionParams(document, position);
-          const definition = await client.sendRequest("textDocument/definition", params, token).catch(() => null);
-          const at = firstLocation(definition);
-          const ours = at && this.describe ? await this.describe(at.uri, at.position).catch(() => null) : null;
-          if (ours) {
-            return new vscode.Hover(new vscode.MarkdownString(ours), theirs?.range);
-          }
-          if (!theirs) {
-            return theirs;
-          }
-          const contents = theirs.contents.map((part) => (part instanceof vscode.MarkdownString
-            ? new vscode.MarkdownString(relabelFences(part.value, document.languageId))
-            : part));
-          return new vscode.Hover(contents, theirs.range);
-        },
         workspace: {
           configuration: async (params, token, next) => {
             const answers = await next(params, token);
@@ -204,10 +135,6 @@ class HostedServers {
       return;
     }
     send();
-    for (const { file, text, languageId } of documentsToOpen(spec, fs.existsSync)) {
-      const textDocument = { uri: client.code2ProtocolConverter.asUri(vscode.Uri.file(file)), languageId, version: 1, text };
-      client.sendNotification("textDocument/didOpen", { textDocument }).catch(() => {});
-    }
     hosted.disposables.push(
       vscode.workspace.onDidChangeConfiguration((e) => spec.settings.some((section) => e.affectsConfiguration(section)) && send()),
       autoInsert(vscode, client, (document) => this.serves(client, document)),
@@ -335,4 +262,4 @@ function showLocations(vscode, uri, position, locations) {
   return vscode.commands.executeCommand("editor.action.showReferences", vscode.Uri.parse(uri), at, found);
 }
 
-module.exports = { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation, relabelFences, HostedServers, runCommand, showLocations };
+module.exports = { changes, settings, configured, HostedServers, runCommand, showLocations };

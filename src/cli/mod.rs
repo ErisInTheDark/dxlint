@@ -3,6 +3,7 @@
 mod conformance;
 mod eval;
 mod fixtures;
+mod host;
 mod info;
 mod lint;
 mod map;
@@ -278,6 +279,11 @@ enum Command {
     Conformance,
     /// Run the language server on stdio
     Lsp,
+    /// Run a `server` the config declares, relaying it with an editor on stdio
+    Host {
+        /// The server's name
+        server: String,
+    },
 }
 
 thread_local! {
@@ -379,6 +385,9 @@ where
         }
         return crate::lsp::run(input, stdout, &mut stderr);
     }
+    if let Some(Command::Host { server }) = &cli.command {
+        return host::run(cwd, server, input, stdout, &mut stderr);
+    }
     if let Some(Command::Map(args)) = &cli.command {
         if cli.lint.sources.is_some() || !cli.lint.paths.is_empty() || cli.lint.fix || cli.lint.fix_preview
             || cli.lint.jobs.is_some() || cli.lint.semantic_budget.is_some()
@@ -475,7 +484,7 @@ where
         Some(Command::Functions) => info::functions(&mut output),
         Some(Command::Conformance) => unreachable!("conformance owns its input"),
         Some(Command::Map(_)) => unreachable!("map owns its streams"),
-        Some(Command::Lsp) => unreachable!("LSP owns its streams"),
+        Some(Command::Lsp | Command::Host { .. }) => unreachable!("they own their streams"),
     }
 }
 

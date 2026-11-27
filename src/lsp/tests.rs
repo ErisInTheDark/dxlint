@@ -425,7 +425,7 @@ fn dx_files_are_coloured_by_what_their_words_are() {
 }
 
 #[test]
-fn servers_run_programs_named_by_path_from_their_config_folder() {
+fn servers_run_through_dxlint_host_with_what_it_reads() {
     let dir = project("lsp-servers");
     std::fs::write(dir.join("project.json"), "{}").expect("document");
     std::fs::write(dir.join(".dx"), format!("{CONFIG}\nserver ls {{\n  run \"bin/ls --lsp\"\n  files \"**/*.t\"\n  options \"{{ \\\"a\\\": 1 }}\"\n  document \"tsconfig.json\" from \"project.json\"\n}}\nserver path {{\n  run \"ls\"\n  files \"*\"\n}}\n")).expect("config");
@@ -433,22 +433,11 @@ fn servers_run_programs_named_by_path_from_their_config_folder() {
     c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&dir.join("a.t")), "languageId": "t", "version": 1, "text": "BAD\n" } }));
     c.diagnostics_for(&dir.join("a.t"));
     let servers = c.request("dxlint/servers", json!({}));
-    assert_eq!(servers[0]["argv"], json!([crate::config::source::normalize_path(&dir.join("bin/ls")), "--lsp"]), "{servers:#?}");
+    // The editor runs each through `dxlint host`, which runs its program.
+    assert_eq!(servers[0]["argv"].as_array().map(|argv| argv[1..].to_vec()), Some(vec![json!("host"), json!("ls")]), "{servers:#?}");
+    assert_eq!(servers[0]["program"], json!(["bin/ls", "--lsp"]));
     assert_eq!(servers[0]["options"], json!({ "a": 1 }));
     assert_eq!(servers[0]["documents"], json!([{ "path": "tsconfig.json", "text": "{}" }]));
-    assert_eq!(servers[1]["argv"], json!(["ls"]), "a bare name stays for PATH");
-    c.shutdown();
-}
-
-#[test]
-fn declaration_hovers_answer_for_files_not_open() {
-    let dir = project("lsp-declaration-hover");
-    std::fs::write(dir.join(".dx"), format!("{CONFIG}\nin bad hover bad-word as \"`{{text}}` is bad\"\n")).expect("config");
-    std::fs::write(dir.join("b.t"), "ok BAD\n").expect("file");
-    let mut c = Client::start(&dir);
-    let at = |c: &mut Client, character: u32| c.request("dxlint/hover", json!({ "textDocument": { "uri": uri(&dir.join("b.t")) }, "position": { "line": 0, "character": character } }));
-    assert_eq!(at(&mut c, 4), json!("`BAD` is bad"));
-    assert_eq!(at(&mut c, 0), Value::Null);
     c.shutdown();
 }
 

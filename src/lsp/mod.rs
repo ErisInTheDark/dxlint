@@ -11,7 +11,7 @@ mod live_cache;
 mod projects;
 mod scan;
 pub(crate) mod transport;
-mod uri;
+pub(crate) mod uri;
 
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Write};
@@ -294,7 +294,6 @@ impl Server {
                     "textDocument/formatting" => self.out.respond(id, self.format(params)),
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
                     "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
-                    "dxlint/hover" => self.out.respond(id, self.declaration_hover(params)),
                     "dxlint/servers" => self.out.respond(id, self.servers()),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
@@ -1048,18 +1047,18 @@ impl Server {
     }
 
     /// `dxlint/servers`: the language servers loaded root configs declare
-    /// (none in an untrusted workspace), for the editor to run. A program
-    /// written as a path runs from the config's folder.
+    /// (none in an untrusted workspace), for the editor to run: each through
+    /// `dxlint host`, which runs its program from the config's folder and
+    /// answers what its `protocol` covers. The editor restarts one whose
+    /// entry changes (its `documents`, `protocol`, `program`...).
     fn servers(&self) -> Value {
         if self.projects.commands.is_none() {
             return json!([]);
         }
-        let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().map(move |server| {
+        let exe = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_else(|_| "dxlint".to_owned());
+        let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().map(|server| {
             use crate::config::ast::ServerAction;
-            let mut argv = server.argv.clone();
-            if argv[0].contains(['/', '\\']) {
-                argv[0] = normalize_path(&linter.root.join(&argv[0])).to_string_lossy().into_owned();
-            }
+            let argv = vec![exe.clone(), "host".to_owned(), server.name.text.clone()];
             let commands: Vec<Value> = server.commands.iter().map(|command| match &command.action {
                 ServerAction::SourceAction(kind) => json!({ "title": command.title, "sourceAction": kind }),
                 ServerAction::Locations(method) => json!({ "title": command.title, "locations": method }),
@@ -1073,6 +1072,8 @@ impl Server {
                 "settings": server.settings,
                 "mergedSettings": server.merged_settings,
                 "commands": commands,
+                "program": server.argv,
+                "protocol": server.protocol.as_ref().map(|protocol| protocol.text.as_str()),
                 "documents": server.documents.iter().map(|document| json!({ "path": document.path, "text": document.text })).collect::<Vec<_>>(),
             })
         })).collect::<Vec<_>>();
@@ -1099,18 +1100,6 @@ impl Server {
             Some(md) => json!({ "contents": { "kind": "markdown", "value": format!("**dxlint**\n\n{md}") } }),
             None => Value::Null,
         }
-    }
-
-    /// `dxlint/hover`: what the file's `hover` rules show at a position (an
-    /// editor asks at a declaration another server found), as markdown, or
-    /// null.
-    fn declaration_hover(&self, params: &Value) -> Value {
-        let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
-        let Some(linter) = self.projects.linter_for(&path) else { return Value::Null };
-        let Some(text) = self.text_of(&path) else { return Value::Null };
-        let pos = &params["position"];
-        let offset = LineIndex::new(&text).from_utf16(&text, pos["line"].as_u64().unwrap_or(0) as u32, pos["character"].as_u64().unwrap_or(0) as u32);
-        linter.hover(&path, &text, offset).map_or(Value::Null, Value::String)
     }
 
     fn format(&self, params: &Value) -> Value {
