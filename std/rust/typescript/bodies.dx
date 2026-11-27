@@ -313,14 +313,18 @@ fn rs_ts_segment(b, s, last) = if s == null then "$_" else rs_ts_name(s.name) (i
 fn rs_ts_property(name) = if starts_with("{name}", "r#") then renamed(name, rs_ts_plain("{name}")) else copy(name)
 
 # Macros: std's take their arguments as a prelude function (`vec![a]` is
-# `$vec(a)`, the name copied so tools reach it); others are `any` for now.
+# `$vec(a)`, the name copied so tools reach it); one named by a bare name is
+# its `macro_rules!` (`m!(a)` is `m$(a)`, see `rs_ts_macro_rules`).
 @macro rs_ts_std_macros ["vec", "format", "print", "println", "eprint", "eprintln", "write", "writeln", "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "unreachable", "todo", "unimplemented", "dbg", "matches", "info", "warn", "error", "debug", "trace", "anyhow", "bail", "ensure", "format_args", "concat", "stringify", "include_str", "include_bytes", "env", "line", "file", "column", "cfg"]
+# std's other macros, which the prelude doesn't declare.
+@macro rs_ts_std_other_macros ["thread_local", "include", "compile_error", "module_path", "option_env", "concat_idents", "global_asm", "asm", "trace_macros", "log_syntax"]
 fn rs_ts_macro(b, e) = {
   value name: last(e.path.segment.nodes).name
   value arguments: if e.body is rs_macro_arguments then e.body.argument.nodes ?? [] else []
   value when {
     "{name}" == "vec" && e.body is rs_macro_arguments && e.body.length != null then "$repeat(" rs_ts_arguments(b, arguments) ", " rs_ts_expr(b, e.body.length) ")"
     rs_ts_plain("{name}") in @rs_ts_std_macros then "$" copy(name) "(" join(map(arguments, x => rs_ts_macro_argument(b, x)), ", ") join(map(arguments, x => rs_ts_captures(x)), "") ")"
+    count(e.path.segment.nodes) == 1 && !(rs_ts_plain("{name}") in @rs_ts_std_other_macros) then rs_ts_macro_name(name) "(" rs_ts_arguments(b, arguments) ")"
     else then "$macro(" rs_ts_arguments(b, arguments) ")"
   }
 }

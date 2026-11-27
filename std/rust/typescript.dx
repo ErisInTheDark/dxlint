@@ -144,7 +144,7 @@ fn rs_ts_use_import(ctx, leaf) = {
 # visible there (`$in<module>_X`, see `rs_ts_scope_exports`).
 fn rs_ts_ancestral(ctx, spec) = ctx.inline == 0 && (spec == rs_ts_spec(ctx.crate, []) || starts_with(rs_ts_spec(ctx.crate, ctx.module) "/", spec "/"))
 fn rs_ts_scoped(spec, name) = "$in{fnv_hash(spec)}_{name}"
-fn rs_ts_use(ctx, use) = join(map(rs_ts_use_leaves(use.tree, [], []), leaf => if leaf.glob then rs_ts_use_glob(ctx, leaf, use.visibility != null) else rs_ts_use_here(ctx, rs_ts_use_import(ctx, leaf), use.visibility != null)), "")
+fn rs_ts_use(ctx, use) = join(map(rs_ts_value_leaves(ctx, rs_ts_use_leaves(use.tree, [], [])), leaf => if leaf.glob then rs_ts_use_glob(ctx, leaf, use.visibility != null) else rs_ts_use_here(ctx, rs_ts_use_import(ctx, leaf), use.visibility != null)), "")
 # `pub use m::*` re-exports m; a private glob's names come in through
 # `rs_ts_glob_imports`.
 fn rs_ts_use_glob(ctx, leaf, public) = {
@@ -177,7 +177,7 @@ fn rs_ts_scope_exports(ctx, file) = {
   value up: if ctx.module == [] then null else rs_ts_scoped(rs_ts_spec(ctx.crate, take(ctx.module, count(ctx.module) - 1)), "")
   value items: filter(ctx.items, i => i not (rs_use, rs_impl, rs_macro_call, rs_macro_rules, rs_extern_block, rs_mod) && "{i.name}" != "_")
   value mods: filter(ctx.items, i => i is rs_mod)
-  value leaves: filter(map(filter(rs_ts_all_leaves(ctx.items), l => !l.glob), l => rs_ts_use_import(ctx, l)), u => u != null)
+  value leaves: filter(map(filter(rs_ts_value_leaves(ctx, rs_ts_all_leaves(ctx.items)), l => !l.glob), l => rs_ts_use_import(ctx, l)), u => u != null)
   value globbed: rs_ts_glob_names(ctx, file)
   value seen: map(items, i => rs_ts_name_text(i.name)) map(mods, m => "$mod_" rs_ts_plain("{m.name}") " as " here rs_ts_plain("{m.name}")) map(leaves, u => rs_ts_name_text(u.local)) globbed
   value own: map(filter(items, i => i.visibility != null), i => rs_ts_name_text(i.name))
@@ -342,7 +342,7 @@ fn rs_ts_self_parameter(f) = find(f.parameters.parameter.nodes ?? [], p => p is 
 fn rs_ts_file(file, path) = {
   value items: file.item.nodes ?? []
   value ctx: rs_ts_context(path, items)
-  value "export {{}};\n" rs_ts_hoisted_uses(ctx, file) rs_ts_namespace_imports(ctx, file) rs_ts_glob_imports(ctx, file) rs_ts_items(ctx, items) rs_ts_scope_exports(ctx, file)
+  value "export {{}};\n" rs_ts_hoisted_uses(ctx, file) rs_ts_namespace_imports(ctx, file) rs_ts_glob_imports(ctx, file) rs_ts_macro_imports(ctx, file) rs_ts_items(ctx, items) rs_ts_scope_exports(ctx, file)
 }
 
 fn rs_ts_items(ctx, items) = join(map(items, i => rs_ts_item(ctx, i)), "\n")
@@ -361,7 +361,46 @@ fn rs_ts_item(ctx, item) = when item is {
     else then "export const " rs_ts_name(item.name) (if item.type == null then "" else ": " rs_ts_type(ctx, item.type)) " = " rs_ts_expr(rs_tb(ctx, false), item.value) ";"
   }
   rs_extern_block then rs_ts_items(ctx, item.items.item.nodes ?? [])
+  rs_macro_rules then rs_ts_macro_rules(ctx, item)
   else then ""
+}
+
+# ---- macros -------------------------------------------------------------------
+
+# A macro is the function `m$` (`$`: macros have a namespace of their own),
+# answering `any`: what it expands to depends on another file's text, which a
+# mapping never reads. `#[macro_export]` puts one at its crate's root, as Rust
+# does. Calls: `rs_ts_macro`.
+fn rs_ts_macro_name(name) = renamed(name, rs_ts_plain("{name}") "$")
+fn rs_ts_macro_rules(ctx, m) = {
+  value root: rs_ts_spec(ctx.crate, [])
+  value exported: ctx.inline == 0 && find(m.attribute.nodes ?? [], a => "{a.path}" == "macro_export") != null && rs_ts_spec(ctx.crate, ctx.module) != root
+  value signature: "(...args: any[]): any;"
+  value if exported
+    then "export declare function " rs_ts_plain("{m.name}") "$" signature "\ndeclare module " json_string(root) " {{ export function " rs_ts_macro_name(m.name) signature " }}"
+    else "export declare function " rs_ts_macro_name(m.name) signature
+}
+# The macros a file calls by a bare name and does not define, imported from
+# the `use` naming each, else from the crate root (where exported ones live,
+# and which sees every macro defined before its modules).
+fn rs_ts_macro_imports(ctx, file) = {
+  value used: filter(map(filter(rs_ts_all_leaves(file.descendants(rs_use)), l => !l.glob), l => rs_ts_use_import(ctx, l)), i => i != null && i.path == [])
+  value join(map(rs_ts_called_macros(ctx.items), n => {
+    value through: find(used, i => rs_ts_plain("{i.local}") == n)
+    value "import {{ " (through?.export ?? n) "$ as " n "$ }} from " json_string(through?.spec ?? rs_ts_spec(ctx.crate, [])) ";\n"
+  }), "")
+}
+# The macros `items` call by a bare name, other than std's and their own.
+fn rs_ts_called_macros(items) = {
+  value defined: { value items; flat_map (i) i.descendants(rs_macro_rules) (if i is rs_macro_rules then [i] else []); map (m) rs_ts_plain("{m.name}") }
+  value calls: { value items; flat_map (i) i.descendants(rs_macro_call) (if i is rs_macro_call then [i] else []) }
+  value unique({ value calls; filter (c) count(c.path.segment.nodes) == 1; map (c) rs_ts_plain("{first(c.path.segment.nodes).name}"); filter (n) !(n in @rs_ts_std_macros) && !(n in @rs_ts_std_other_macros) && !(n in defined) })
+}
+# Use leaves other than those naming a macro the scope calls, which import
+# the macro instead (`rs_ts_macro_imports`).
+fn rs_ts_value_leaves(ctx, leaves) = {
+  value macros: rs_ts_called_macros(ctx.items)
+  value if macros == [] then leaves else filter(leaves, l => l.glob || !(rs_ts_plain("{l.alias ?? last(l.segments)}") in macros))
 }
 # Only `pub` modules export: Rust reaches a private child by its path, which
 # lowers to the child's own module.

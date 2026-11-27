@@ -29,7 +29,7 @@ fn rs_hover_docs(before) = {
 # the declaration starting at `offset`), trimmed, its lines without the
 # declaration's own `indent`, cut to 16 lines.
 fn rs_hover_code(text, offset, start, end, indent) = {
-  value code: re_replace(trim(slice(text, start - offset, end - offset)), "(?m)^" re_escape(indent), "")
+  value code: re_replace(re_replace(trim(slice(text, start - offset, end - offset)), /\r/, ""), "(?m)^" re_escape(indent), "")
   value lines: split(code, "\n")
   value if count(lines) <= 16 then code else join(take(lines, 15), "\n") "\n    ..."
 }
@@ -51,6 +51,9 @@ in rs_variant hover rs-hover-variant as rs_hover("{containing(rs_enum)?.name}\n"
   report at { start: name.offset, end: name.end_offset }
 }
 in rs_const, rs_static, rs_type_alias hover rs-hover-item as rs_hover(rs_hover_owner(containing(rs_impl) ?? containing(rs_trait)) rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), end_offset, indent), text_before) {
+  report at { start: name.offset, end: name.end_offset }
+}
+in rs_macro_rules hover rs-hover-macro as rs_hover(rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), end_offset, indent), text_before) {
   report at { start: name.offset, end: name.end_offset }
 }
 in rs_mod hover rs-hover-mod as rs_hover(rs_hover_code(text, offset, rs_hover_start(attribute.nodes, offset), items?.offset ?? end_offset, indent), text_before) {

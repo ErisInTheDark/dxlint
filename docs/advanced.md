@@ -1585,8 +1585,10 @@ std's project config as an unsaved
 `tsconfig.json`: every `.rs` file outside `target`, and std's prelude as
 every global there is (`noLib`: Rust's std types with their methods, so
 completion offers no JavaScript). A crate other crates name (`dts::x`)
-resolves when its folder has its name. Other std modules, dependencies and
-macros other than std's read as `any`; TypeScript checks nothing (`noCheck`),
+resolves when its folder has its name. A call of the project's own
+`macro_rules!` macro (by its bare name) goes to its definition and hovers
+it, its arguments typed as expressions, but what it expands to reads as
+`any`, as do other std modules and dependencies; TypeScript checks nothing (`noCheck`),
 so its errors, shaped for TypeScript, stay out of Rust files.
 
 **esbuild** gets the same output with a source map:
