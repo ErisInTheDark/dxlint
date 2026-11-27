@@ -1,6 +1,7 @@
 //! The config's [`ScopedItem`]s: items that touch only the files their globs
-//! match (`extend parser` blocks gated by `files`, `ignore` lines), which the
-//! fingerprint leaves out, so an edit to one only touches those files.
+//! match (`extend parser` blocks gated by `files`, `ignore` and `lang` lines,
+//! layers by their languages), which the fingerprint leaves out, so an edit
+//! to one only touches those files.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -45,6 +46,7 @@ impl Fronts {
 pub struct Moved {
     parse: Vec<PathGlobs>,
     ignore: Vec<PathGlobs>,
+    layer: Vec<PathGlobs>,
 }
 
 impl Moved {
@@ -54,7 +56,7 @@ impl Moved {
             let (old, new) = (then.get(at), now.get(at));
             if old == new { continue }
             for item in [old, new].into_iter().flatten() {
-                let list = match item.kind { ScopedKind::Parse => &mut moved.parse, ScopedKind::Ignore => &mut moved.ignore };
+                let list = match item.kind { ScopedKind::Parse => &mut moved.parse, ScopedKind::Ignore => &mut moved.ignore, ScopedKind::Layer => &mut moved.layer };
                 list.push(globs(&item.globs));
             }
         }
@@ -62,7 +64,12 @@ impl Moved {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.parse.is_empty() && self.ignore.is_empty()
+        self.parse.is_empty() && self.ignore.is_empty() && self.layer.is_empty()
+    }
+
+    /// Whether a moved layer or language matches `rel`: it reads anew.
+    pub fn layer(&self, rel: &Path) -> bool {
+        self.layer.iter().any(|globs| globs.matches(rel))
     }
 
     /// Whether a moved parse item matches `rel`: its parse may differ.

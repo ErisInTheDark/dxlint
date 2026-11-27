@@ -542,10 +542,22 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         .collect();
     let commands = commands(&config, root.clone());
     let rule_states = rules.iter().map(|rule| rule_state(&rule.name, &config)).collect();
+    let (layers, unplaced) = scope_layers(&config, &grammar, &occurs);
+    let mut scoped = std::mem::take(&mut config.scoped_items);
+    scoped.extend(layers);
+    let mut shared_items = std::mem::take(&mut config.shared_items);
+    let fingerprint = {
+        use std::hash::Hasher;
+        let mut hash = crate::fx_hash::FxHasher::default();
+        hash.write_u64(fingerprint);
+        for item in &unplaced { hash.write_u64(item.hash) }
+        if unplaced.is_empty() { fingerprint } else { hash.finish() }
+    };
+    shared_items.extend(unplaced.into_iter().map(|item| crate::config::ast::SharedItem { at: item.at, hash: item.hash }));
     let mut compiled = Compiled {
         identity,
-        fronts: super::fronts::Fronts::new(std::mem::take(&mut config.scoped_items)),
-        shared_items: std::mem::take(&mut config.shared_items).into(),
+        fronts: super::fronts::Fronts::new(scoped),
+        shared_items: shared_items.into(),
         rule_states,
         scopes,
         unit_overlays,
@@ -767,6 +779,48 @@ fn extend_rules(config: &mut crate::config::ast::Config, errors: &mut Vec<Config
             config.rules.push(copy);
         }
     }
+}
+
+/// Each [`LayerItem`](crate::config::ast::LayerItem) as an item scoped to the
+/// files of the languages its matcher can reach: where it occurs, and where
+/// any matcher whose pattern names it (or specialises it) does. Items whose
+/// matcher the build dropped stay everyone's (returned apart).
+fn scope_layers(config: &Config, grammar: &crate::grammar::Grammar, occurs: &[Vec<bool>]) -> (Vec<crate::config::ast::ScopedItem>, Vec<crate::config::ast::LayerItem>) {
+    use crate::config::ast::{ScopedItem, ScopedKind};
+    // Who names whom: a referenced matcher reaches its referrers' languages.
+    let mut referrers: std::collections::HashMap<&str, Vec<&str>> = Default::default();
+    for def in &config.matchers {
+        let mut named = Vec::new();
+        if let Some((pat, _)) = &def.pattern {
+            pat.walk(&mut |p| if let crate::pattern::Pat::Ref { name, .. } = p { named.push(name.to_string()) });
+        }
+        named.extend(def.like.iter().map(|base| base.text.clone()));
+        for name in named {
+            let referred: &str = config.matchers.iter().find(|other| other.name.text == name).map_or("", |other| other.name.text.as_str());
+            if !referred.is_empty() { referrers.entry(referred).or_default().push(def.name.text.as_str()) }
+        }
+    }
+    let lang_globs = |lang: &str| config.langs.iter().rev().find(|def| def.name.text == lang).map(|def| def.globs.iter().map(|(glob, _)| glob.clone()).collect::<Vec<_>>());
+    let mut scoped = Vec::new();
+    let mut unplaced = Vec::new();
+    for item in &config.layer_items {
+        let mut langs = vec![false; grammar.langs.len()];
+        let (mut seen, mut stack, mut placed) = (std::collections::HashSet::new(), vec![item.matcher.as_str()], true);
+        while let Some(name) = stack.pop() {
+            if !seen.insert(name) { continue }
+            let Some(id) = grammar.matcher(name) else { placed = false; break };
+            for (lang, occurs) in occurs.iter().enumerate() { langs[lang] |= occurs[id as usize] }
+            stack.extend(referrers.get(name).into_iter().flatten().copied());
+        }
+        // One that shows up nowhere stays everyone's too: nothing to scope it by.
+        let globs: Option<Vec<String>> = (placed && langs.contains(&true)).then(|| langs.iter().enumerate().filter(|(_, &on)| on)
+            .map(|(lang, _)| lang_globs(&grammar.langs[lang].name)).collect::<Option<Vec<_>>>().map(|globs| globs.concat())).flatten();
+        match globs {
+            Some(globs) => scoped.push(ScopedItem { kind: ScopedKind::Layer, globs, hash: item.hash }),
+            None => unplaced.push(item.clone()),
+        }
+    }
+    (scoped, unplaced)
 }
 
 /// Per transform, from the parsed config alone: its [`rule_state`] (the

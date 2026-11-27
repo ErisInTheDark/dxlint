@@ -449,6 +449,8 @@ impl<'a> Parser<'a> {
             return;
         }
         if self.at_attributes() { return self.attributes_item(ctx) }
+        if self.at_layer() { return self.layer_item(ctx) }
+        if self.peek().is_some_and(|token| token.is_ident("lang")) && self.line_without_block() { return self.lang_item(ctx) }
         // A macro counts where it expands, in the tokens it gives each use.
         if self.peek().is_some_and(|t| t.is_ident("@macro")) {
             let outer = self.ts.apart();
@@ -522,6 +524,73 @@ impl<'a> Parser<'a> {
         } else {
             self.config.helpers.push(RuleHelper { names, hash, words: words.into(), at });
         }
+    }
+
+    /// `match name ...` or `in <selectors> match name ...` on one line: a
+    /// [`LayerItem`], which the build scopes to its matcher's languages.
+    fn layer_item(&mut self, ctx: Option<&Context>) {
+        let at = self.item_start();
+        let held = self.config.matchers.len();
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        let matcher = (self.config.matchers.len() == held + 1).then(|| self.config.matchers[held].name.text.clone());
+        let (hash, _) = self.ts.rejoin(outer, matcher.is_none());
+        match matcher {
+            Some(matcher) => self.config.layer_items.push(LayerItem { matcher, hash, at }),
+            None => self.config.shared_items.push(SharedItem { at, hash }),
+        }
+    }
+
+    /// `lang name "glob" ...` without a block: only the files of its globs
+    /// depend on it.
+    fn lang_item(&mut self, ctx: Option<&Context>) {
+        let at = self.item_start();
+        let held = self.config.langs.len();
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        let globs: Option<Vec<String>> = (self.config.langs.len() == held + 1)
+            .then(|| self.config.langs[held].globs.iter().map(|(glob, _)| glob.clone()).collect());
+        let (hash, _) = self.ts.rejoin(outer, globs.is_none());
+        match globs {
+            Some(globs) => self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Layer, globs, hash }),
+            None => self.config.shared_items.push(SharedItem { at, hash }),
+        }
+    }
+
+    /// Whether a one-line matcher item comes next: `match ...`, or
+    /// `in <selectors> match ...`, with no block.
+    fn at_layer(&mut self) -> bool {
+        let Some(first) = self.peek() else { return false };
+        if !first.is_ident("match") {
+            if !first.is_ident("in") { return false }
+            let mut ahead = 1;
+            loop {
+                let Some(token) = self.ts.peek_raw(ahead) else { return false };
+                if token.is_ident("match") { break }
+                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && ["let", "rule", "transform", "highlight", "indent", "forward", "when"].contains(&&*token.text) { return false }
+                ahead += 1;
+            }
+        }
+        self.line_without_block()
+    }
+
+    /// Whether the next item's line holds no `{` outside brackets.
+    fn line_without_block(&mut self) -> bool {
+        let mut depth = 0usize;
+        for ahead in 0.. {
+            let Some(token) = self.ts.peek_raw(ahead) else { return true };
+            match token.kind {
+                Tk::Newline if depth == 0 => return true,
+                Tk::LBrace if depth == 0 => return false,
+                Tk::LParen | Tk::LBrack | Tk::LBrace => depth += 1,
+                Tk::RParen | Tk::RBrack | Tk::RBrace => {
+                    if depth == 0 { return true }
+                    depth -= 1;
+                }
+                _ => {}
+            }
+        }
+        true
     }
 
     /// Whether [`Parser::attributes_item`]'s shape comes next.

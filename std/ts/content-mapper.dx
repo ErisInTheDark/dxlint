@@ -61,10 +61,30 @@ fn ts_mapper_atom(start, end, at) = [start, end - start, at.start, at.end - at.s
 fn ts_mapper_alias(p, cuts) = if count(between(cuts, p.source.offset, p.source.end_offset)) > 0 then [ts_mapper_atom(p.output.offset, p.output.end_offset, ts_mapper_tail(p, cuts))]
   else [[p.output.offset, p.output.end_offset - p.output.offset, p.source.offset, p.source.end_offset - p.source.offset, 2]]
 
-# Kind 0 is verbatim.
-fn ts_mapper_tuple(p, segment) = if p.kind == "mirror" then segment [0, 0] else segment [0]
+# Kind 0 is verbatim. A segment starting at a `hintless` place takes every
+# feature but inlay hints (TypeScript's feature bits: twenty, hints 1 << 12).
+fn ts_mapper_tuple(p, segment, hintless) = when {
+  p.kind == "mirror" then segment [0, 0]
+  contains(hintless, first(drop(segment, 2))) then segment [0, 1044479]
+  else then segment [0]
+}
 
-fn ts_mapper_piece(p, cuts) = if p.kind == "renamed" then ts_mapper_alias(p, cuts) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s))
+fn ts_mapper_piece(p, cuts, hintless) = if p.kind == "renamed" then ts_mapper_alias(p, cuts) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s, hintless))
+
+# Arguments of made-up calls (`int.$into(` then `"1"`): TypeScript would hint
+# their parameter names, which name nothing written there. A verbatim piece
+# right after made-up text ending in `(` or `,` takes no inlay hints at its
+# first character, where TypeScript places them; a cut after that character
+# keeps the rest of the piece as it was.
+fn ts_mapper_hintless(out, pairs) = {
+  value pairs
+  filter (pair) last(pair).kind != "mirror" && last(pair).kind != "renamed" && {
+    value from: if first(pair) == null then 0 else first(pair).output.end_offset
+    value last(pair).output.offset > from && re_test(byte_slice(out, from, last(pair).output.offset), /[(,]\s*$/)
+  }
+  map (pair) last(pair).source.offset
+}
+fn ts_mapper_after_first(text, offsets) = map(offsets, at => at + byte_len(byte_char(text, at, false)))
 
 # Made-up text from `start` to `end`, right after verbatim piece `before`: an
 # atom on the source before it. TypeScript reads a cursor at a segment's end
@@ -92,16 +112,17 @@ fn ts_mapper_end(text, last_piece, cuts, length) = when {
 }
 
 # Pieces come in output order; so do the segments.
-fn ts_mapper_mappings(text, pieces, length) = {
+fn ts_mapper_mappings(text, out, pieces, length) = {
   value pairs: zip([null] pieces, pieces)
-  value cuts: ts_mapper_cuts(pieces, ts_mapper_lines(text, pieces, pairs, length))
-  value { value pairs; flat_map (pair) ts_mapper_gap(text, first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts) } ts_mapper_end(text, last(pieces), cuts, length)
+  value hintless: ts_mapper_hintless(out, pairs)
+  value cuts: ts_mapper_cuts(pieces, ts_mapper_lines(text, pieces, pairs, length) ts_mapper_after_first(text, hintless))
+  value { value pairs; flat_map (pair) ts_mapper_gap(text, first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts, hintless) } ts_mapper_end(text, last(pieces), cuts, length)
 }
 
 fn ts_content_mapping(mapped, content) = {
   text: mapped.text,
   extension: ".ts",
-  mappings: ts_mapper_mappings(content, mapped.pieces, byte_len(mapped.text)),
+  mappings: ts_mapper_mappings(content, mapped.text, mapped.pieces, byte_len(mapped.text)),
   diagnostics: map(mapped.problems, p => { messageText: p.message, start: p.offset, length: p.end_offset - p.offset }),
 }
 

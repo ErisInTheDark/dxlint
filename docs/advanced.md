@@ -1396,8 +1396,10 @@ changed. Editing a rule's lines (an `override` of it, or its lines in a
 `files` block, included), or a `fn` or `let` only rules use, reruns just the
 rules it touches; so do `in x { let ... }` blocks and `forward` lines (for
 the rules reading what they define), a `files` block's globs (for its rules)
-and adding an `import` whose file holds only those. An `ignore` line lints
-again only the files it matched or matches. An `extend parser` block with
+and adding an `import` whose file holds only those. An `ignore` or `lang`
+line lints again only the files it matched or matches, and a one-line `match`
+only the files of the languages its matcher shows up in (directly, or inside
+another matcher's pattern), with what reads them. An `extend parser` block with
 `files` that holds only `node`s and productions touches only the files it
 matches: after an edit to it, one whose parse comes out the same (and what
 reads it) keeps its results. Any other config change

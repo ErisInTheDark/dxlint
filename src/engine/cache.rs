@@ -442,7 +442,7 @@ impl Cache {
         let content = hash_bytes(text.as_bytes());
         self.texts.write().expect("cache texts").insert(self.root.join(rel), content);
         let path = self.root.join(rel);
-        if entry.content != content || self.moved.ignore(&linter.relative(&path)) || !self.parses_as_saved(linter, &path, Some(text)) {
+        if entry.content != content || self.moved.ignore(&linter.relative(&path)) || !self.reads_as_saved(linter, &path, Some(text)) {
             return None;
         }
         if !self.holds(linter, &entry.refs) {
@@ -557,14 +557,20 @@ impl Cache {
             // A text read that found nothing still finds nothing while no
             // file is there: its directory's listing answers that.
             Dep::Text(path, super::reads::MISSING) => !self.listed_file(path),
-            Dep::Text(path, hash) => self.text_hash(path) == *hash && self.parses_as_saved(linter, path, None),
+            Dep::Text(path, hash) => self.text_hash(path) == *hash && self.reads_as_saved(linter, path, None),
             // A part or the outside of an unchanged file holds; a changed one
             // needs a look.
-            dep @ Dep::Part(parts, _) => self.text_hash(&parts.path) == parts.hash && self.parses_as_saved(linter, &parts.path, None) || linter.holds(dep),
-            dep @ Dep::Outside(path, bodies) => self.text_hash(path) == bodies.hash && self.parses_as_saved(linter, path, None) || linter.holds(dep),
+            dep @ Dep::Part(parts, _) => self.text_hash(&parts.path) == parts.hash && self.reads_as_saved(linter, &parts.path, None) || linter.holds(dep),
+            dep @ Dep::Outside(path, bodies) => self.text_hash(path) == bodies.hash && self.reads_as_saved(linter, path, None) || linter.holds(dep),
             Dep::Requested(request, hash) => super::reads::request_holds(request, *hash, &|path| self.path_kind(path)),
             dep => linter.holds(dep),
         })
+    }
+
+    /// Whether `path` reads as when saved: no moved layer or language
+    /// matches it, and it parses as then ([`Cache::parses_as_saved`]).
+    fn reads_as_saved(&self, linter: &Linter, path: &Path, text: Option<&str>) -> bool {
+        self.moved.is_empty() || !self.moved.layer(&linter.relative(path)) && self.parses_as_saved(linter, path, text)
     }
 
     /// Whether `path` (with `text`, else its current one) parses as when
@@ -972,7 +978,7 @@ fn encode_config(items: &[(String, u64)], scoped: &[ScopedItem]) -> Vec<u8> {
     out
 }
 
-const SCOPED_KINDS: [ScopedKind; 2] = [ScopedKind::Parse, ScopedKind::Ignore];
+const SCOPED_KINDS: [ScopedKind; 3] = [ScopedKind::Parse, ScopedKind::Ignore, ScopedKind::Layer];
 
 fn decode_config(bytes: &[u8]) -> Option<(Vec<(String, u64)>, Vec<ScopedItem>)> {
     let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
@@ -1807,27 +1813,29 @@ mod tests {
     #[test]
     fn a_cache_made_for_other_shared_items_names_them() {
         let root = project("cold");
-        let config = |word: &str, rule: &str, extra: &str| format!("in .t match word /{word}/\n{extra}\nin word rule spot warn \"{rule}\"");
+        // Matchers with blocks: everyone's (one-line ones are scoped).
+        let config = |word: &str, rule: &str, extra: &str| format!("in .t match word /{word}/ {{\n  match deep /q/\n}}\n{extra}\nin word rule spot warn \"{rule}\"");
+        let digits = "in .t match digits /[0-9]+/ {\n  match deeper /q/\n}";
         let open = |text: &str| {
             let linter = crate::engine::tests::linter_at(&root, text);
             let cache = Cache::open(&linter);
             (linter, cache)
         };
-        let (_, first) = open(&config("[a-z]+", "spot", "in .t match digits /[0-9]+/"));
+        let (_, first) = open(&config("[a-z]+", "spot", digits));
         assert_eq!(first.cold(), Some(&Cold::Missing));
         store(&first, "a");
         first.save(false).expect("save");
         // A rule's own line keeps the rest: no cold start.
-        let (_, rule_edit) = open(&config("[a-z]+", "spotted", "in .t match digits /[0-9]+/"));
+        let (_, rule_edit) = open(&config("[a-z]+", "spotted", digits));
         assert_eq!(rule_edit.cold(), None);
-        let (_, edited) = open(&config("[a-y]+", "spot", "in .t match digits /[0-9]+/"));
+        let (_, edited) = open(&config("[a-y]+", "spot", digits));
         let Some(Cold::Config { changed, removed }) = edited.cold() else { panic!("{:?}", edited.cold()) };
         assert!(matches!(&changed[..], [one] if one.starts_with("test.dx:") && one.contains("match")) && removed.is_empty(), "{changed:?} {removed:?}");
         let (_, gone) = open(&config("[a-z]+", "spot", ""));
         let Some(Cold::Config { changed, removed }) = gone.cold() else { panic!("{:?}", gone.cold()) };
         assert!(changed.is_empty() && matches!(&removed[..], [one] if one.contains("match")), "{changed:?} {removed:?}");
         // Moving an item changes the key, not what any item says.
-        let (_, moved) = open(&format!("in .t match digits /[0-9]+/\n{}", config("[a-z]+", "spot", "")));
+        let (_, moved) = open(&format!("{digits}\n{}", config("[a-z]+", "spot", "")));
         assert_eq!(moved.cold(), Some(&Cold::Config { changed: vec![], removed: vec![] }));
     }
 
@@ -2000,6 +2008,32 @@ mod tests {
         // The later `|=` is tried first: swapped, `.x` reads as the other node.
         let (linter, swapped) = open(&config("ts_dot_b", "ts_dot_a"));
         assert!(swapped.lookup(&linter, "uses.wts", "f(.x);\n").is_none());
+    }
+
+    #[test]
+    fn layer_and_language_edits_lint_again_only_their_languages_files() {
+        let root = project("layer-edit");
+        let config = |word: &str, globs: &str| format!(concat!(
+            "lang q {}\nmatch q_word /{}/\nin .q match q_name (q_word)\nin q_name rule q-names warn \"{{text}}\"\n",
+            "in .t match t_word /[a-z]+/\nin t_word rule t-words warn \"{{text}}\"\n"), globs, word);
+        let open = |text: &str| {
+            let linter = crate::engine::tests::linter_at(&root, text);
+            let cache = Cache::open(&linter);
+            (linter, cache)
+        };
+        let files = ["a.t", "b.q"];
+        let (linter, first) = open(&config("[a-z]+", "\"*.q\""));
+        for rel in files { first.store(&linter, rel, rel, &[], Arc::default()) }
+        first.save(false).expect("save");
+        let kept = |text: &str| {
+            let (linter, cache) = open(text);
+            assert_eq!(cache.cold(), None, "{text}");
+            files.map(|rel| cache.lookup(&linter, rel, rel).is_some())
+        };
+        // `q_word` shows up only inside `q_name`'s pattern: `.q` files.
+        assert_eq!(kept(&config("[a-y]+", "\"*.q\"")), [true, false]);
+        assert_eq!(kept(&config("[a-z]+", "\"*.q\" \"*.qq\"")), [true, false]);
+        assert_eq!(kept(&config("[a-z]+", "\"*.q\"")), [true, true]);
     }
 
     #[test]

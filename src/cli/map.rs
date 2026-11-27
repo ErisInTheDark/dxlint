@@ -165,7 +165,7 @@ impl Server {
         let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
-        let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint, crate::engine::transform_states(&loaded.config),
+        let cache = self.cache.then(|| MappedCache::open(&root, loaded.layout_fingerprint(), crate::engine::transform_states(&loaded.config),
             crate::engine::fronts::Fronts::new(loaded.config.scoped_items.clone())));
         let mut read = Config { root, sources, cache, state: State::Read(loaded), profile: self.profile };
         // Errors in reading it show at once, as building prints them.
@@ -615,6 +615,34 @@ mod tests {
         let atoms: Vec<&str> = segments.iter().filter(|segment| segment[4] == 1)
             .map(|segment| &text[segment[2] as usize..(segment[2] + segment[3]) as usize]).collect();
         assert_eq!(atoms, ["class A {", "\t"], "{result}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// An argument of a made-up call takes no inlay hints where TypeScript
+    /// places them (its first character); the rest of it, and the calls
+    /// written in it, keep every feature.
+    #[test]
+    fn arguments_of_made_up_calls_take_no_inlay_hints() {
+        let config = concat!(
+            "import .ts\n",
+            "lang js \"*.ts\" \"*.wts\"\n",
+            "in ts_call transform wrap {\n  rewrite {\n    at { start: offset, end: offset } as \"w(\"\n    at { start: end_offset, end: end_offset } as \")\"\n  }\n}\n",
+        );
+        let text = "f(1);\n";
+        let dir = dir("hintless", config, text);
+        let args = MapArgs { paths: Vec::new(), protocol: Some(".ts/content-mapper".into()) };
+        let replies = serve(&args, &[
+            request(1, "initialize", json!({})),
+            request(2, "openProject", json!({ "configFileName": dir.join("tsconfig.json") })),
+            request(3, "transform", json!({ "fileName": dir.join("a.wts"), "content": text })),
+        ], &dir);
+        let result = &replies[2]["result"];
+        assert_eq!(result["text"], "w(f(1));\n", "{result}");
+        let segments: Vec<Vec<u64>> = serde_json::from_value(result["mappings"].clone()).unwrap();
+        let verbatim: Vec<(u64, u64, Option<u64>)> = segments.iter().filter(|segment| segment[4] == 0)
+            .map(|segment| (segment[2], segment[3], segment.get(5).copied())).collect();
+        assert_eq!(verbatim[0], (0, 1, Some(1_044_479)), "`f` starts the argument: {result}");
+        assert!(verbatim[1..].iter().all(|&(_, _, features)| features.is_none()), "{result}");
         std::fs::remove_dir_all(dir).ok();
     }
 

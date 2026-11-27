@@ -91,6 +91,9 @@ pub struct Config {
     /// Items that touch only the files their globs match, which the
     /// fingerprint leaves out ([`ScopedItem`]).
     pub scoped_items: Vec<ScopedItem>,
+    /// One-line `match` items, which the fingerprint leaves out: the build
+    /// scopes each to the languages its matcher can reach.
+    pub layer_items: Vec<LayerItem>,
     /// Global `ignore "glob"` items: files never linted.
     pub ignores: Vec<(String, Span)>,
     /// `command name "program args"`: programs rules may run
@@ -795,6 +798,19 @@ pub enum ScopedKind {
     Parse,
     /// An `ignore` line: the files it matches are not linted.
     Ignore,
+    /// A `lang` line or a layer: the files it matches are read anew, and so
+    /// are what other files read of them.
+    Layer,
+}
+
+/// A one-line `match` item: the matcher it defines or attaches, and its
+/// share of what the config parsed.
+#[derive(Clone, Debug)]
+pub struct LayerItem {
+    pub matcher: String,
+    pub hash: u64,
+    /// Its first token.
+    pub at: Span,
 }
 
 /// `rule name [severity [message]] [{ set option value; clauses }]`
