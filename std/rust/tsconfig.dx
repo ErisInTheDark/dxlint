@@ -1,7 +1,7 @@
 # The TypeScript project for a Rust workspace (`.rs/typescript`): a
-# `server`'s `document "tsconfig.json" as rs_tsconfig(...)`, given
-# `cargo metadata --format-version 1`'s output (or null for the workspace's
-# own crates only).
+# `server`'s `document "tsconfig.json" as rs_tsconfig(metadata, sysroot)`,
+# given `cargo metadata --format-version 1`'s and `rustc --print sysroot`'s
+# output (either null when unknown).
 #
 # Modules are `paths` keys: two wildcards reach every crate of the workspace
 # (a crate's folder is its name). Dependencies are declaration bundles
@@ -21,11 +21,18 @@ fn rs_libraries(metadata) = {
   map (t) { name: t.name, folder: re_replace(re_replace(t.src_path, /\\/, "/"), /\/[^\/]*$/, "") }
 }
 fn rs_bundle_path(library) = ".dxlint/rust/{library.name}.d.ts"
+# Rust's own crates, from the toolchain's sources (`rustc --print sysroot`'s
+# output, or null): `rust-src` holds them.
+fn rs_std_libraries(sysroot) = if sysroot == null || trim(sysroot) == "" then [] else {
+  value library: re_replace(trim(sysroot), /\\/, "/") "/lib/rustlib/src/rust/library"
+  value map(["core", "alloc", "std"], name => { name: name, folder: "{library}/{name}/src" })
+}
 
-# One declarations file per dependency (`documents as rs_bundles(...)`):
-# each of its files, signatures only, as the module its path names. TypeScript
-# loads one file per crate instead of one per module.
-fn rs_bundles(metadata) = map(rs_libraries(metadata), library => {
+# One declarations file per dependency and per crate of Rust's own
+# (`documents as rs_bundles(...)`): each of its files, signatures only, as the
+# module its path names. TypeScript loads one file per crate instead of one
+# per module.
+fn rs_bundles(metadata, sysroot) = map(rs_std_libraries(sysroot) rs_libraries(metadata), library => {
   path: rs_bundle_path(library),
   parts: { value list_files(library.folder, "rs"); flat_map (file) [
     "declare module " json_string(rs_ts_spec(library.name, rs_ts_module_path(file))) " {{\n",
@@ -34,8 +41,8 @@ fn rs_bundles(metadata) = map(rs_libraries(metadata), library => {
   ] }
 })
 
-fn rs_tsconfig(metadata) = {
-  value bundles: map(rs_libraries(metadata), library => json_string(rs_bundle_path(library)))
+fn rs_tsconfig(metadata, sysroot) = {
+  value bundles: map(rs_std_libraries(sysroot) rs_libraries(metadata), library => json_string(rs_bundle_path(library)))
   value own: [
     { key: "@rs-root/*", values: ["./*/main.rs", "./*/lib.rs"] },
     { key: "@rs/*", values: ["./*.rs", "./*/mod.rs"] }

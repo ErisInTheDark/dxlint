@@ -1574,13 +1574,14 @@ root `.dx`
 import .rs/typescript
 
 command cargo_metadata "cargo metadata --format-version 1" reads "Cargo.lock"
+command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
 
 server rust {
   run "node node_modules/typescript/bin/tsc --lsp --stdio"
   files "**/*.rs"
   options "{ \"runExternalCode\": true }"
-  document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []))
-  documents as rs_bundles(command_text("cargo_metadata", []))
+  document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
+  documents as rs_bundles(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
   protocol rust_editor
 }
 ```
@@ -1597,8 +1598,9 @@ resolves when its folder has its name. Each dependency is one unsaved
 declarations file (`.dxlint/rust/<crate>.d.ts`) made from its sources
 where Cargo keeps them (`cargo metadata`, which downloads what is missing on
 its first run, then again whenever `Cargo.lock` changes), signatures only;
-going to a definition there lands on the Rust source. What dependencies
-declare inside macros is missing. A call of the project's own `macro_rules!` macro (by its bare name)
+going to a definition there lands on the Rust source. So are Rust's own
+`core`, `alloc` and `std`, from the toolchain's sources (the `rust-src`
+component). What they declare inside macros is missing. A call of the project's own `macro_rules!` macro (by its bare name)
 goes to its definition and hovers it, its arguments typed as expressions,
 but what it expands to reads as `any`, as do other std modules;
 TypeScript checks nothing (`noCheck`), so its errors, shaped for
