@@ -3306,7 +3306,14 @@ impl<'a> Parser<'a> {
             self.errors.push(ConfigError::new(line_span, "a command needs a program to run"));
             return;
         }
-        self.config.commands.push(CommandDef { name, argv, batch, span });
+        self.skip(false, true);
+        let reads = if self.ts.peek_raw(0).is_some_and(|t| t.is_ident("reads")) {
+            self.ts.next_raw();
+            let reads: Vec<String> = self.globs("a file the program reads, from the root").into_iter().map(|(path, _)| path).collect();
+            if reads.is_empty() { return }
+            reads
+        } else { Vec::new() };
+        self.config.commands.push(CommandDef { name, argv, batch, reads, span });
         self.end_of_item();
     }
 
@@ -3414,14 +3421,30 @@ impl<'a> Parser<'a> {
             "document" => {
                 let Some((path, _)) = self.string("where it opens, relative to the root config's folder") else { return };
                 self.skip(false, true);
-                let Some(from) = self.ident("`from`") else { return };
-                if &*from.text != "from" {
-                    self.errors.push(ConfigError::new(from.span, "a server document is `document \"path\" from \"file\"`"));
-                    return;
-                }
-                let Some((file, span)) = self.string("the file it holds: a library file (`.rs/tsconfig.json`) or a path") else { return };
-                if let Some(text) = self.document_text(&file, span) {
-                    server.documents.push(ServerDocument { path, text });
+                let Some(how) = self.ident("`from` or `as`") else { return };
+                match &*how.text {
+                    "from" => {
+                        let Some((file, span)) = self.string("the file it holds: a library file or a path") else { return };
+                        if let Some(text) = self.document_text(&file, span) {
+                            server.documents.push(ServerDocument { path, source: DocumentSource::Text(text) });
+                        }
+                    }
+                    "as" => {
+                        let start = self.peek().map(|t| t.span);
+                        let Some(body) = self.expr() else { return };
+                        let end = self.ts.peek_raw(0).map(|t| t.span);
+                        let expression = match (start, end) {
+                            (Some(start), Some(end)) if start.file == end.file => {
+                                let text = &self.sources.get(start.file).text;
+                                text.get(start.start as usize..end.start as usize).unwrap_or_default().trim().to_owned()
+                            }
+                            _ => format!("{body:?}"),
+                        };
+                        let function = ServerDocument::function_name(&server.name.text, &path);
+                        self.config.functions.push(FnDef { name: Name { text: function.clone(), span: how.span }, params: Vec::new(), body: body.into(), mentions: Default::default() }.into());
+                        server.documents.push(ServerDocument { path, source: DocumentSource::Computed { function, expression } });
+                    }
+                    _ => self.errors.push(ConfigError::new(how.span, "a server document is `document \"path\" from \"file\"` or `document \"path\" as <expression>`")),
                 }
             }
             word => self.errors.push(ConfigError::new(token.span, format!("`{word}` is not a server line")).note(SERVER_LINES)),
@@ -3539,14 +3562,24 @@ mod tests {
                     .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no such file"))
             }
         }
-        let config = "server s {\n  run \"x\"\n  files \"*\"\n  document \"tsconfig.json\" from \"editor/project.json\"\n  document \"b.json\" from \"missing.json\"\n  document \"c.json\" from \".nope/x.json\"\n}\n";
+        let config = concat!(
+            "command meta \"cargo metadata\" reads \"Cargo.lock\" \"Cargo.toml\"\n",
+            "server s {\n  run \"x\"\n  files \"*\"\n  document \"tsconfig.json\" from \"editor/project.json\"\n",
+            "  document \"d.json\" as \"[\" \"]\"\n",
+            "  document \"b.json\" from \"missing.json\"\n  document \"c.json\" from \".nope/x.json\"\n}\n",
+        );
         let provider = Files([(".dx", config), ("editor/project.json", "{ \"a\": 1 }")]
             .into_iter().map(|(name, text)| (normalize_path(&Path::new("/p").join(name)), text.to_string())).collect());
         let mut sources = SourceMap::default();
         let mut parser = Parser::new(&mut sources, &provider);
         parser.parse_entry(Path::new("/p/.dx"));
         let [server] = &parser.config.servers[..] else { panic!("{:#?}", parser.errors) };
-        assert!(matches!(&server.documents[..], [ServerDocument { path, text }] if path == "tsconfig.json" && text == "{ \"a\": 1 }"), "{:#?}", server.documents);
+        assert!(matches!(&server.documents[..], [
+            ServerDocument { path, source: DocumentSource::Text(text) },
+            ServerDocument { path: computed, source: DocumentSource::Computed { function, expression } },
+        ] if path == "tsconfig.json" && text == "{ \"a\": 1 }" && computed == "d.json" && expression == "\"[\" \"]\""
+            && parser.config.functions.iter().any(|f| f.name.text == *function && f.params.is_empty())), "{:#?}", server.documents);
+        assert_eq!(parser.config.commands[0].reads, ["Cargo.lock", "Cargo.toml"]);
         for expected in ["cannot read", "no library file"] {
             assert!(parser.errors.iter().any(|e| e.message.contains(expected)), "{expected}: {:#?}", parser.errors);
         }

@@ -175,6 +175,10 @@ impl Lanes {
 pub struct Declared {
     pub argv: Vec<String>,
     pub batch: bool,
+    /// `reads "path"...`: a program that knows no `dxlint-input` lines: all
+    /// its stdout is the payload, these files (from the root) its inputs, and
+    /// any output, stderr's too, counts as progress.
+    pub reads: Vec<String>,
 }
 
 #[derive(Default)]
@@ -279,17 +283,31 @@ impl Commands {
         }).collect();
         let mut threads = Vec::new();
         for key in stale {
-            let Some(declared) = self.declared.get(&key.0) else { continue };
+            if !self.declared.contains_key(&key.0) { continue }
             runs.insert(key.clone(), Slot::Running);
-            let (commands, argv) = (self.clone(), declared.argv.clone());
+            let commands = self.clone();
             threads.push(std::thread::spawn(move || {
                 let claim = Claim { commands: &commands, key: &key };
-                let run = Arc::new(commands.run(&key.0, &argv, &key.1));
+                let run = Arc::new(commands.run(&key.0, &commands.declared[&key.0], &key.1));
                 commands.runs.lock().expect("command runs").insert(key.clone(), Slot::Done(run));
                 drop(claim);
             }));
         }
         Prefetch(threads)
+    }
+
+    /// The files the finished run answering `name` with `args` read: what it
+    /// reported, or what the command declares it `reads` (a failed run
+    /// reports nothing, yet one of those changing may fix it).
+    pub fn inputs(&self, name: &str, args: &[String]) -> Vec<PathBuf> {
+        let Some(declared) = self.declared.get(name) else { return Vec::new() };
+        let args = if declared.batch { &[][..] } else { args };
+        let reported = match self.runs.lock().expect("command runs").get(&(name.to_owned(), args.to_vec())) {
+            Some(Slot::Done(run)) => run.inputs.iter().map(|(path, _)| path.clone()).collect(),
+            _ => Vec::new(),
+        };
+        if !reported.is_empty() { return reported }
+        declared.reads.iter().map(|path| crate::config::source::normalize_path(&self.root.join(path))).collect()
     }
 
     /// Each run this process made, with how long it took.
@@ -343,7 +361,7 @@ impl Commands {
                 let claim = Claim { commands: self, key: &key };
                 let run = {
                     let _blocked = self.lanes.block();
-                    Arc::new(self.run(name, &declared.argv, args))
+                    Arc::new(self.run(name, declared, args))
                 };
                 self.runs.lock().expect("command runs").insert(key.clone(), Slot::Done(run.clone()));
                 drop(claim);
@@ -354,9 +372,10 @@ impl Commands {
                 reads::read(&marker);
                 if !matches!(runs.get(&key), Some(Slot::Running)) {
                     runs.insert(key.clone(), Slot::Running);
-                    let (commands, argv) = (self.clone(), declared.argv.clone());
+                    let commands = self.clone();
                     std::thread::spawn(move || {
-                        let run = Arc::new(commands.run(&key.0, &argv, &key.1));
+                        let declared = &commands.declared[&key.0];
+                        let run = Arc::new(commands.run(&key.0, declared, &key.1));
                         let done = format!("{:?}", run.result.as_ref().map(|payload| reads::hash_bytes(payload.as_bytes())));
                         commands.runs.lock().expect("command runs").insert(key, Slot::Done(run));
                         reads::set_buffer(&marker, &done);
@@ -392,13 +411,17 @@ impl Commands {
         }
     }
 
-    fn run(&self, name: &str, argv: &[String], args: &[String]) -> Run {
+    fn run(&self, name: &str, declared: &Declared, args: &[String]) -> Run {
         let started = Instant::now();
-        let output = execute(&self.root, argv, args);
+        let output = execute(&self.root, &declared.argv, args, !declared.reads.is_empty());
         self.times.lock().expect("command times").push((name.to_owned(), started.elapsed()));
         match output {
             Ok(stdout) => {
-                let (inputs, payload) = split_output(&stdout);
+                let (inputs, payload) = if declared.reads.is_empty() {
+                    split_output(&stdout)
+                } else {
+                    (declared.reads.iter().map(String::as_str).collect(), stdout.as_str())
+                };
                 let inputs = inputs.into_iter().map(|path| {
                     let path = crate::config::source::normalize_path(&self.root.join(path));
                     let hash = reads::disk_hash(&path);
@@ -446,15 +469,16 @@ fn is_progress(line: &[u8]) -> bool {
     [INPUT_PREFIX, PAYLOAD_PREFIX, ERROR_PREFIX].iter().any(|prefix| line.starts_with(prefix.as_bytes()))
 }
 
-/// All of `stdout`, calling `progress` as each progress line arrives.
-fn read_output(stdout: impl std::io::Read, mut progress: impl FnMut()) -> std::io::Result<Vec<u8>> {
+/// All of `stdout`, calling `progress` as each progress line arrives (every
+/// line, when `any_line`).
+fn read_output(stdout: impl std::io::Read, any_line: bool, mut progress: impl FnMut()) -> std::io::Result<Vec<u8>> {
     use std::io::BufRead;
     let mut stdout = std::io::BufReader::new(stdout);
     let mut bytes = Vec::new();
     loop {
         let start = bytes.len();
         if stdout.read_until(b'\n', &mut bytes)? == 0 { return Ok(bytes) }
-        if is_progress(&bytes[start..]) { progress() }
+        if any_line || is_progress(&bytes[start..]) { progress() }
     }
 }
 
@@ -466,9 +490,9 @@ fn elapsed_ms(started: Instant) -> u64 {
 }
 
 /// Runs `argv` plus `args` in `root` with no stdin, killed after
-/// [`QUIET_LIMIT`] without progress; stdout, or why it failed.
-fn execute(root: &Path, argv: &[String], args: &[String]) -> Result<String, String> {
-    use std::io::Read;
+/// [`QUIET_LIMIT`] without progress (any output line, stderr's too, when
+/// `any_output`); stdout, or why it failed.
+fn execute(root: &Path, argv: &[String], args: &[String], any_output: bool) -> Result<String, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     let (program, fixed) = argv.split_first().ok_or_else(|| "empty command".to_owned())?;
     let mut command = std::process::Command::new(program);
@@ -485,15 +509,22 @@ fn execute(root: &Path, argv: &[String], args: &[String]) -> Result<String, Stri
     let moved_ms = Arc::new(AtomicU64::new(0));
     let out = {
         let moved_ms = moved_ms.clone();
-        std::thread::spawn(move || read_output(stdout, || moved_ms.store(elapsed_ms(started), Ordering::Relaxed)))
+        std::thread::spawn(move || read_output(stdout, any_output, || moved_ms.store(elapsed_ms(started), Ordering::Relaxed)))
     };
-    let err = std::thread::spawn(move || { let mut text = String::new(); let _ = stderr.read_to_string(&mut text); text });
+    let err = {
+        let moved_ms = moved_ms.clone();
+        std::thread::spawn(move || {
+            let bytes = read_output(&mut stderr, any_output, || moved_ms.store(elapsed_ms(started), Ordering::Relaxed)).unwrap_or_default();
+            String::from_utf8_lossy(&bytes).into_owned()
+        })
+    };
     let status = loop {
         if let Some(status) = child.try_wait().map_err(|e| e.to_string())? { break status }
         if Duration::from_millis(elapsed_ms(started).saturating_sub(moved_ms.load(Ordering::Relaxed))) > QUIET_LIMIT {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(format!("`{program}` went {} s without progress (a `dxlint-input`, `dxlint-payload` or `dxlint-error` line)", QUIET_LIMIT.as_secs()));
+            let progress = if any_output { "any output" } else { "a `dxlint-input`, `dxlint-payload` or `dxlint-error` line" };
+            return Err(format!("`{program}` went {} s without progress ({progress})", QUIET_LIMIT.as_secs()));
         }
         std::thread::sleep(Duration::from_millis(20));
     };
@@ -532,7 +563,7 @@ mod tests {
         let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-lock-test"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
-        let node = |code: &str| Declared { argv: vec!["node".to_owned(), "-e".to_owned(), code.to_owned()], batch: false };
+        let node = |code: &str| Declared { argv: vec!["node".to_owned(), "-e".to_owned(), code.to_owned()], batch: false, reads: Vec::new() };
         let waits = "const fs = require('fs'); fs.writeFileSync('started', ''); const start = Date.now(); while (!fs.existsSync('token')) { if (Date.now() - start > 20000) process.exit(3); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20); } process.stdout.write('ok')";
         let commands = Arc::new(Commands::new(dir.clone(), [("waits".to_owned(), node(waits)), ("writes".to_owned(), node("require('fs').writeFileSync('token', '')"))]));
         let running = commands.clone();
@@ -578,7 +609,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("input.txt"), "a").expect("input");
         let script = "const fs = require('fs'); fs.appendFileSync('runs.txt', 'x'); process.stdout.write('dxlint-input input.txt\\n' + fs.readFileSync('input.txt', 'utf8'))";
-        let node = |code: &str| Declared { argv: vec!["node".to_owned(), "-e".to_owned(), code.to_owned()], batch: false };
+        let node = |code: &str| Declared { argv: vec!["node".to_owned(), "-e".to_owned(), code.to_owned()], batch: false, reads: Vec::new() };
         let commands = Arc::new(Commands::new(dir.clone(), [("read".to_owned(), node(script)), ("fail".to_owned(), node("console.error('boom'); process.exit(3)"))]));
         let runs = || std::fs::read_to_string(dir.join("runs.txt")).map_or(0, |runs| runs.len());
         assert_eq!(commands.answer("read", &[]), Answer::Ready("a".into()));
@@ -593,13 +624,32 @@ mod tests {
     }
 
     #[test]
+    fn a_program_without_input_lines_answers_with_all_its_output_and_reruns_when_a_read_file_changes() {
+        let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-reads-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("lock.txt"), "a").expect("input");
+        let script = "const fs = require('fs'); fs.appendFileSync('runs.txt', 'x'); console.error('working'); process.stdout.write('dxlint-input not-an-input\\n' + fs.readFileSync('lock.txt', 'utf8'))";
+        let declared = Declared { argv: vec!["node".to_owned(), "-e".to_owned(), script.to_owned()], batch: false, reads: vec!["lock.txt".to_owned()] };
+        let commands = Arc::new(Commands::new(dir.clone(), [("meta".to_owned(), declared)]));
+        let runs = || std::fs::read_to_string(dir.join("runs.txt")).map_or(0, |runs| runs.len());
+        assert_eq!(commands.answer("meta", &[]), Answer::Ready("dxlint-input not-an-input\na".into()));
+        assert_eq!(commands.answer("meta", &[]), Answer::Ready("dxlint-input not-an-input\na".into()));
+        assert_eq!(runs(), 1);
+        std::fs::write(dir.join("lock.txt"), "b").expect("input");
+        assert_eq!(commands.answer("meta", &[]), Answer::Ready("dxlint-input not-an-input\nb".into()));
+        assert_eq!(runs(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn prefetch_reruns_only_stale_runs_a_saved_result_read_and_askers_take_them() {
         let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-prefetch-test"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("input.txt"), "a").expect("input");
         let script = "const fs = require('fs'); fs.appendFileSync('runs.txt', 'x'); process.stdout.write('dxlint-input input.txt\\n' + fs.readFileSync('input.txt', 'utf8'))";
-        let process = || Arc::new(Commands::new(dir.clone(), [("read".to_owned(), Declared { argv: vec!["node".to_owned(), "-e".to_owned(), script.to_owned()], batch: false })]));
+        let process = || Arc::new(Commands::new(dir.clone(), [("read".to_owned(), Declared { argv: vec!["node".to_owned(), "-e".to_owned(), script.to_owned()], batch: false, reads: Vec::new() })]));
         let runs = || std::fs::read_to_string(dir.join("runs.txt")).map_or(0, |runs| runs.len());
         let first = process();
         assert_eq!(first.answer("read", &[]), Answer::Ready("a".into()));
@@ -626,7 +676,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("dir");
         std::fs::write(dir.join("input.txt"), "a").expect("input");
-        let declared = |argv: &[&str]| Declared { argv: argv.iter().map(|&word| word.to_owned()).collect(), batch: false };
+        let declared = |argv: &[&str]| Declared { argv: argv.iter().map(|&word| word.to_owned()).collect(), batch: false, reads: Vec::new() };
         let commands = Arc::new(Commands::new(dir.clone(), [
             ("read".to_owned(), declared(&["node", "-e", "process.stdout.write('dxlint-input input.txt\\nok')"])),
             ("refuses".to_owned(), declared(&["node", "-e", "process.exit(3)"])),
@@ -647,7 +697,10 @@ mod tests {
     fn inputs_and_sections_are_progress_and_output_stays_whole() {
         let stdout = "dxlint-input a.ts\r\ndxlint-payload 1\nline\ndxlint-error 2\nwhy\ndxlint-payload 3";
         let mut progress = 0;
-        let bytes = read_output(stdout.as_bytes(), || progress += 1).expect("read");
+        let bytes = read_output(stdout.as_bytes(), false, || progress += 1).expect("read");
         assert_eq!((progress, bytes.as_slice()), (4, stdout.as_bytes()));
+        let mut lines = 0;
+        read_output(stdout.as_bytes(), true, || lines += 1).expect("read");
+        assert_eq!(lines, 6, "a program declaring what it reads makes progress with any line");
     }
 }

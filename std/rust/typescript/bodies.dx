@@ -345,12 +345,12 @@ fn rs_ts_captures(e) = join(map(rs_ts_capture_matches(e), m => {
 # ---- function bodies ------------------------------------------------------------
 
 # A body: statements, the tail returned when the fn returns a value.
-fn rs_ts_fn_body(ctx, f, self_value) = if f.body == null then ";" else " {{ " rs_ts_block_inner(rs_tb(rs_ts_with_value(ctx, self_value), "async" in (f.qualifier ?? [])), f.body, f.return_type != null) " }}"
+fn rs_ts_fn_body(ctx, f, self_value) = if f.body == null || ctx.signatures then ";" else " {{ " rs_ts_block_inner(rs_tb(rs_ts_with_value(ctx, self_value), "async" in (f.qualifier ?? [])), f.body, f.return_type != null) " }}"
 # The context a body reads `Self` in: the impl's type and its value name.
-fn rs_ts_with_value(ctx, self_value) = { crate: ctx.crate, module: ctx.module, inline: ctx.inline, self_type: ctx.self_type, items: ctx.items, extends: false, mods: ctx.mods, self_value: self_value }
+fn rs_ts_with_value(ctx, self_value) = { crate: ctx.crate, module: ctx.module, signatures: ctx.signatures, inline: ctx.inline, self_type: ctx.self_type, items: ctx.items, extends: false, mods: ctx.mods, self_value: self_value }
 # An impl's fns with bodies, as functions beside the declarations: methods
 # take `this`, all declare the impl's type parameters with their own.
-fn rs_ts_impl_bodies(ctx, i, self_value) = join(map(filter(i.items.item.nodes ?? [], f => f is rs_fn && f.body != null), f => {
+fn rs_ts_impl_bodies(ctx, i, self_value) = if ctx.signatures then "" else join(map(filter(i.items.item.nodes ?? [], f => f is rs_fn && f.body != null), f => {
   value receiver: rs_ts_self_parameter(f)
   value parameters: rs_ts_parameters(ctx, f.parameters)
   value this: if receiver == null then "" else "this: " unmarked(ctx.self_type ?? "any") (if parameters == "" then "" else ", ")

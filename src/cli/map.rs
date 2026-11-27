@@ -135,12 +135,14 @@ impl Server {
         }
     }
 
-    /// The config `path` (a file or directory) falls under.
+    /// The config `path` (a file or directory) falls under; for a file under
+    /// none (a dependency's source a project's files import), the one the
+    /// mapper started in.
     fn config_of(&self, path: &Path) -> Option<PathBuf> {
         if let Some(config) = &self.config { return Some(config.clone()) }
         let path = normalize_path(&self.cwd.join(path));
         let directory = if path.is_dir() { path.as_path() } else { path.parent()? };
-        config::find(directory)
+        config::find(directory).or_else(|| config::find(&self.cwd))
     }
 
     /// The config `path` falls under, by its key in [`Self::configs`]; read
@@ -442,28 +444,7 @@ fn preview(output: &mut Output<'_>, server: &mut Server, paths: &[PathBuf]) -> u
     code
 }
 
-pub(super) fn from_json(value: &serde_json::Value) -> Value<'static> {
-    match value {
-        serde_json::Value::Null => Value::Null,
-        serde_json::Value::Bool(b) => Value::Bool(*b),
-        serde_json::Value::Number(n) => Value::Num(n.as_f64().unwrap_or(f64::NAN)),
-        serde_json::Value::String(s) => Value::from(s.clone()),
-        serde_json::Value::Array(items) => Value::list(items.iter().map(from_json).collect()),
-        serde_json::Value::Object(entries) => Value::record(entries.iter().map(|(key, value)| (key.clone().into(), from_json(value))).collect::<Vec<_>>()),
-    }
-}
-
-pub(super) fn to_json(value: &Value<'_>) -> serde_json::Value {
-    match value {
-        Value::Null => serde_json::Value::Null,
-        Value::Bool(b) => json!(b),
-        Value::Num(n) if n.fract() == 0.0 && n.abs() < 9_007_199_254_740_992.0 => json!(*n as i64),
-        Value::Num(n) => json!(n),
-        Value::List(items) => serde_json::Value::Array(items.iter().map(to_json).collect()),
-        Value::Record(entries) => serde_json::Value::Object(entries.iter().map(|(key, value)| (key.to_string(), to_json(value))).collect()),
-        other => serde_json::Value::String(other.text().into_owned()),
-    }
-}
+use crate::expr::json::{from_json, to_json};
 
 #[cfg(test)]
 mod tests {

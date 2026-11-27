@@ -594,7 +594,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
 /// The programs a config declares, run from `root`.
 fn commands(config: &Config, root: PathBuf) -> std::sync::Arc<super::commands::Commands> {
     std::sync::Arc::new(super::commands::Commands::new(root,
-        config.commands.iter().map(|command| (command.name.text.clone(), super::commands::Declared { argv: command.argv.clone(), batch: command.batch }))))
+        config.commands.iter().map(|command| (command.name.text.clone(), super::commands::Declared { argv: command.argv.clone(), batch: command.batch, reads: command.reads.clone() }))))
 }
 
 #[cfg(test)]

@@ -1,33 +1,48 @@
 //! `dxlint host <server>`: runs a `server` the root config declares, standing
-//! between it and the editor. The server's `document`s open unsaved after
-//! `initialized`; a request its `protocol` has a method for is answered by
-//! that method, which may `forward` it, `ask` the server more and read the
-//! config's `hover`s; everything else passes through as it is.
+//! between it and the editor. A request its `protocol` has a method for is
+//! answered by that method, which may `forward` it, `ask` the server more and
+//! read the config's `hover`s; everything else passes through as it is.
+//!
+//! The server's `document`s open unsaved after `initialized`. One computed
+//! by an expression (`document "path" as ...`) is worked out on a thread of
+//! its own while the editor shows progress, then opened; the editor is asked
+//! to watch the files the commands it ran read, and a change to one works it
+//! out again, the server getting the new text when it differs.
 
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 
 use serde_json::{json, Value as Json};
 
-use super::map::{from_json, to_json};
-use crate::config::ast::ServerDocument;
+use crate::config::ast::{DocumentSource, ServerDocument};
 use crate::config::source::{normalize_path, Disk};
 use crate::config::{self};
+use crate::engine::commands::Answer;
 use crate::engine::Linter;
+use crate::expr::json::{from_json, to_json};
 use crate::expr::Value;
 use crate::line_index::LineIndex;
 use crate::lsp::{transport, uri};
 
-/// A message from either side, or one side ending.
+/// A message from either side, one side ending, or computed documents.
 enum Event {
     Editor(Json),
     Server(Json),
     EditorClosed,
     ServerClosed,
+    Documents(Computed),
+}
+
+/// What working out the computed documents gave: each one's path and text
+/// (or why it failed), and the files the commands they ran read.
+struct Computed {
+    texts: Vec<(String, Result<String, String>)>,
+    inputs: Vec<PathBuf>,
 }
 
 /// Both sides of the line, as methods reach them while they run.
@@ -35,17 +50,24 @@ struct Line {
     to_server: Sender<Json>,
     to_editor: Sender<Json>,
     events: Receiver<Event>,
-    /// What the editor said while a method waited on the server.
+    /// Where threads of this process post their events.
+    wake: Sender<Event>,
+    /// What the editor said (or a thread posted) while a method waited on
+    /// the server.
     queued: VecDeque<Event>,
     next: u64,
 }
 
 impl Line {
+    fn id(&mut self) -> String {
+        self.next += 1;
+        format!("dxlint-host-{}", self.next)
+    }
+
     /// Asks the server and waits for its answer (null when it answers with
     /// an error), passing on what else it says meanwhile.
     fn request(&mut self, method: &str, params: Json) -> Result<Json, String> {
-        self.next += 1;
-        let id = format!("dxlint-host-{}", self.next);
+        let id = self.id();
         let _ = self.to_server.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         loop {
             match self.events.recv() {
@@ -53,7 +75,7 @@ impl Line {
                     return Ok(message.get("result").cloned().unwrap_or(Json::Null));
                 }
                 Ok(Event::Server(message)) => { let _ = self.to_editor.send(message); }
-                Ok(event @ (Event::Editor(_) | Event::EditorClosed)) => self.queued.push_back(event),
+                Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_))) => self.queued.push_back(event),
                 Ok(Event::ServerClosed) | Err(_) => return Err("the server is gone".to_owned()),
             }
         }
@@ -63,7 +85,7 @@ impl Line {
 /// What a running method's `forward`, `ask` and `hover_at` reach.
 struct Hosted {
     line: Rc<RefCell<Line>>,
-    linter: Rc<Linter>,
+    linter: Arc<Linter>,
     /// The request the running method answers.
     method: Rc<RefCell<String>>,
 }
@@ -101,12 +123,190 @@ impl crate::expr::protocol::Host for Hosted {
     }
 }
 
+/// What a computed document's expression reaches: the root config's
+/// commands, run to the end.
+struct Computing {
+    linter: Arc<Linter>,
+    /// The commands it ran, by name and arguments.
+    ran: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+}
+
+impl crate::expr::protocol::Host for Computing {
+    fn map_file(&mut self, _: &str, _: &str) -> Result<Value<'static>, String> {
+        Err("`map_file` answers in `dxlint map --protocol`".to_owned())
+    }
+
+    fn config_identity(&mut self, _: &str) -> Result<Value<'static>, String> {
+        Err("`config_identity` answers in `dxlint map --protocol`".to_owned())
+    }
+
+    fn config_files(&mut self, _: &str) -> Result<Value<'static>, String> {
+        Err("`config_files` answers in `dxlint map --protocol`".to_owned())
+    }
+
+    fn command_text(&mut self, name: &str, args: Vec<String>) -> Result<Value<'static>, String> {
+        let answer = self.linter.commands.answer(name, &args);
+        self.ran.borrow_mut().push((name.to_owned(), args));
+        // A document still opens without the command's part (a project
+        // config without its dependencies, say); the output says why.
+        let why = match answer {
+            Answer::Ready(text) => return Ok(Value::from(text.to_string())),
+            Answer::Failed(why) => why.to_string(),
+            Answer::Disabled => "commands don't run in an untrusted workspace".to_owned(),
+            Answer::Pending | Answer::Unknown => "no answer".to_owned(),
+        };
+        eprintln!("dxlint host: command `{name}` failed: {why}");
+        Ok(Value::Null)
+    }
+}
+
+/// Works out `documents` (the computed ones) and posts the outcome.
+fn compute(linter: Arc<Linter>, documents: Vec<(String, String)>, wake: Sender<Event>) {
+    std::thread::spawn(move || {
+        // A failed run reports no inputs to wait on: each attempt runs it again.
+        linter.commands.forget_failures();
+        let ran = Rc::new(RefCell::new(Vec::new()));
+        let texts = {
+            let _host = crate::expr::protocol::install(Box::new(Computing { linter: linter.clone(), ran: ran.clone() }));
+            documents.into_iter().map(|(path, function)| {
+                let text = crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned());
+                (path, text)
+            }).collect()
+        };
+        let mut inputs: Vec<PathBuf> = ran.borrow().iter().flat_map(|(name, args)| linter.commands.inputs(name, args)).collect();
+        inputs.sort();
+        inputs.dedup();
+        let _ = wake.send(Event::Documents(Computed { texts, inputs }));
+    });
+}
+
+/// The server's documents: those opened (by path: uri, version, text), the
+/// files watched for the computed ones, and whether they are being worked
+/// out (`again`: once more after that).
+struct Documents<'d> {
+    documents: &'d [ServerDocument],
+    root: &'d Path,
+    opened: HashMap<String, (String, u64, String)>,
+    watched: Vec<PathBuf>,
+    computing: bool,
+    again: bool,
+    /// The ids of requests this process sent the editor, whose answers it
+    /// keeps from the server.
+    ours: HashSet<String>,
+}
+
+impl<'d> Documents<'d> {
+    fn new(documents: &'d [ServerDocument], root: &'d Path) -> Self {
+        Documents { documents, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, ours: HashSet::new() }
+    }
+
+    /// Where `path` opens, unless a real file is there.
+    fn place(&self, path: &str) -> Option<PathBuf> {
+        let full = normalize_path(&self.root.join(path));
+        (!full.exists()).then_some(full)
+    }
+
+    /// Sends the server `text` for `path`: opened first time, changed after.
+    fn send(&mut self, line: &Line, path: &str, text: String) {
+        let Some(full) = self.place(path) else { return };
+        match self.opened.get_mut(path) {
+            Some((_, _, same)) if *same == text => {}
+            Some((uri, version, old)) => {
+                *version += 1;
+                *old = text.clone();
+                let _ = line.to_server.send(json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
+                    "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": text }] } }));
+            }
+            None => {
+                let language = match full.extension().and_then(|e| e.to_str()) {
+                    Some("json") => "jsonc",
+                    Some("ts" | "mts" | "cts") => "typescript",
+                    Some("js" | "mjs" | "cjs") => "javascript",
+                    _ => "plaintext",
+                };
+                let uri = uri::from_path(&full);
+                let _ = line.to_server.send(json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
+                    "textDocument": { "uri": uri, "languageId": language, "version": 1, "text": text } } }));
+                self.opened.insert(path.to_owned(), (uri, 1, text));
+            }
+        }
+    }
+
+    /// The server is ready: fixed documents open, computed ones start.
+    fn start(&mut self, line: &mut Line, linter: &Arc<Linter>) {
+        for document in self.documents {
+            if let DocumentSource::Text(text) = &document.source { self.send(line, &document.path, text.clone()) }
+        }
+        self.recompute(line, linter);
+    }
+
+    fn recompute(&mut self, line: &mut Line, linter: &Arc<Linter>) {
+        let computed: Vec<(String, String)> = self.documents.iter().filter_map(|document| match &document.source {
+            DocumentSource::Computed { function, .. } => Some((document.path.clone(), function.clone())),
+            DocumentSource::Text(_) => None,
+        }).collect();
+        if computed.is_empty() { return }
+        if self.computing {
+            self.again = true;
+            return;
+        }
+        self.computing = true;
+        let paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
+        self.progress(line, json!({ "kind": "begin", "title": "dxlint", "message": format!("preparing {}", paths.join(", ")) }));
+        compute(linter.clone(), computed, line.wake.clone());
+    }
+
+    /// Reports work on the documents in the editor's status bar.
+    fn progress(&mut self, line: &mut Line, value: Json) {
+        if value["kind"] == "begin" {
+            let id = line.id();
+            self.ours.insert(id.clone());
+            let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "window/workDoneProgress/create", "params": { "token": PROGRESS } }));
+        }
+        let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "method": "$/progress", "params": { "token": PROGRESS, "value": value } }));
+    }
+
+    fn computed(&mut self, line: &mut Line, linter: &Arc<Linter>, computed: Computed) {
+        self.computing = false;
+        let mut failed = Vec::new();
+        for (path, text) in computed.texts {
+            match text {
+                Ok(text) => self.send(line, &path, text),
+                Err(why) => failed.push(format!("{path}: {why}")),
+            }
+        }
+        for why in &failed { eprintln!("dxlint host: document {why}") }
+        let message = if failed.is_empty() { "ready".to_owned() } else { "failed (see this server's output)".to_owned() };
+        self.progress(line, json!({ "kind": "end", "message": message }));
+        if computed.inputs != self.watched && !computed.inputs.is_empty() {
+            self.watched = computed.inputs;
+            let id = line.id();
+            self.ours.insert(id.clone());
+            let watchers: Vec<Json> = self.watched.iter().map(|path| json!({ "globPattern": path.to_string_lossy().replace('\\', "/") })).collect();
+            let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "client/registerCapability", "params": { "registrations": [{
+                "id": format!("dxlint-host-inputs-{id}"), "method": "workspace/didChangeWatchedFiles", "registerOptions": { "watchers": watchers } }] } }));
+        }
+        if std::mem::take(&mut self.again) { self.recompute(line, linter) }
+    }
+
+    /// Whether an editor's file event names a file the computed documents
+    /// read.
+    fn touched(&self, params: &Json) -> bool {
+        params["changes"].as_array().into_iter().flatten()
+            .filter_map(|change| uri::to_path(change["uri"].as_str()?))
+            .any(|path| self.watched.iter().any(|watched| normalize_path(&path) == *watched))
+    }
+}
+
+const PROGRESS: &str = "dxlint-host-documents";
+
 /// The relay itself: answers the editor's messages until a side ends.
 /// `methods`: the protocol's (request method, `fn` answering it).
 fn relay(linter: Linter, methods: &[(String, String)], documents: &[ServerDocument], root: &Path, line: Line) {
-    let linter = Rc::new(linter);
+    let linter = Arc::new(linter);
     let line = Rc::new(RefCell::new(line));
     let running = Rc::new(RefCell::new(String::new()));
+    let mut documents = Documents::new(documents, root);
     let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone() }));
     loop {
         let queued = line.borrow_mut().queued.pop_front();
@@ -123,8 +323,16 @@ fn relay(linter: Linter, methods: &[(String, String)], documents: &[ServerDocume
                 continue;
             }
             Event::EditorClosed | Event::ServerClosed => return,
+            Event::Documents(computed) => {
+                documents.computed(&mut line.borrow_mut(), &linter, computed);
+                continue;
+            }
             Event::Editor(message) => message,
         };
+        // The editor's answer to a request of ours.
+        if message.get("method").is_none() && message["id"].as_str().is_some_and(|id| documents.ours.remove(id)) {
+            continue;
+        }
         let asked = message["method"].as_str().map(str::to_owned);
         let answering = asked.as_deref().and_then(|asked| methods.iter().find(|(name, _)| name == asked));
         match (message.get("id"), answering) {
@@ -137,30 +345,15 @@ fn relay(linter: Linter, methods: &[(String, String)], documents: &[ServerDocume
                 let _ = line.borrow().to_editor.send(reply);
             }
             _ => {
+                let touched = asked.as_deref() == Some("workspace/didChangeWatchedFiles") && documents.touched(&message["params"]);
                 let _ = line.borrow().to_server.send(message);
-                if asked.as_deref() == Some("initialized") {
-                    open_documents(&line.borrow().to_server, documents, root);
+                match asked.as_deref() {
+                    Some("initialized") => documents.start(&mut line.borrow_mut(), &linter),
+                    _ if touched => documents.recompute(&mut line.borrow_mut(), &linter),
+                    _ => {}
                 }
             }
         }
-    }
-}
-
-/// The server's `document`s, opened unsaved where no file is.
-fn open_documents(to_server: &Sender<Json>, documents: &[ServerDocument], root: &Path) {
-    for document in documents {
-        let path = normalize_path(&root.join(&document.path));
-        if path.exists() {
-            continue;
-        }
-        let language = match path.extension().and_then(|e| e.to_str()) {
-            Some("json") => "jsonc",
-            Some("ts" | "mts" | "cts") => "typescript",
-            Some("js" | "mjs" | "cjs") => "javascript",
-            _ => "plaintext",
-        };
-        let text_document = json!({ "uri": uri::from_path(&path), "languageId": language, "version": 1, "text": document.text });
-        let _ = to_server.send(json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": text_document } }));
     }
 }
 
@@ -228,7 +421,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
         let _ = events_tx.send(closed);
     });
     pump(events_tx.clone(), Box::new(input), Event::Editor, Event::EditorClosed);
-    pump(events_tx, Box::new(child.stdout.take().expect("piped")), Event::Server, Event::ServerClosed);
+    pump(events_tx.clone(), Box::new(child.stdout.take().expect("piped")), Event::Server, Event::ServerClosed);
     let write = |out: Box<dyn Write + Send>| {
         let (tx, rx) = mpsc::channel::<Json>();
         std::thread::spawn(move || {
@@ -241,7 +434,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     };
     let to_server = write(Box::new(child.stdin.take().expect("piped")));
     let to_editor = write(Box::new(output));
-    relay(linter, &methods, &server.documents, &root, Line { to_server, to_editor, events, queued: VecDeque::new(), next: 0 });
+    relay(linter, &methods, &server.documents, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
     let _ = child.kill();
     0
 }
@@ -250,30 +443,46 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
 mod tests {
     use super::*;
 
-    /// A relay over channels, with a server answering as `answer` does.
-    fn relayed(config: &str, editor: Vec<Json>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
+    /// A relay over channels, with a server answering as `answer` does; the
+    /// editor sends `editor`, then, after the documents are worked out, a
+    /// change to `changed` (if any). Returns what each side was sent.
+    fn relayed(root: &Path, config: &str, editor: Vec<Json>, changed: Option<(&Path, &str)>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
         let loaded = config::load_text("test.dx", config, &Disk);
         let protocols = loaded.config.protocols.clone();
-        let built = crate::engine::build_for_lint(loaded, PathBuf::from("/root"));
+        let built = crate::engine::build_for_lint(loaded, root.to_path_buf());
         assert!(built.errors.is_empty(), "{:?}", built.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>());
         let linter = built.linter.expect("builds");
         let methods: Vec<(String, String)> = protocols.iter().flat_map(|p| p.methods.iter().map(|(m, f)| (m.text.clone(), f.clone()))).collect();
-        let documents = vec![ServerDocument { path: "virtual.json".into(), text: "{}".into() }];
+        let documents = linter.servers.first().map(|server| server.documents.clone()).unwrap_or_default();
         let (events_tx, events) = mpsc::channel();
         let (to_server, server_rx) = mpsc::channel::<Json>();
         let (to_editor, editor_rx) = mpsc::channel::<Json>();
         let server_events = events_tx.clone();
-        // It answers each request, and stops once a document opens.
+        let editor_events = events_tx.clone();
+        let changed = changed.map(|(path, text)| (path.to_path_buf(), text.to_owned()));
+        // It answers each request; once the documents are all open (and
+        // changed, when a change was asked for), the line closes.
+        let opens = documents.len();
         let server = std::thread::spawn(move || {
             let mut seen = Vec::new();
+            let (mut opened, mut changes, mut announced) = (0, 0, false);
             for message in server_rx {
                 if let (Some(id), Some(_)) = (message.get("id"), message.get("method")) {
                     let _ = server_events.send(Event::Server(json!({ "jsonrpc": "2.0", "id": id, "result": answer(&message) })));
                 }
-                let opened = message["method"] == "textDocument/didOpen";
+                if message["method"] == "textDocument/didOpen" { opened += 1 }
+                if message["method"] == "textDocument/didChange" { changes += 1 }
                 seen.push(message);
-                if opened {
-                    let _ = server_events.send(Event::ServerClosed);
+                if opened < opens { continue }
+                match &changed {
+                    Some((path, text)) if !announced => {
+                        announced = true;
+                        std::fs::write(path, text).expect("change");
+                        let _ = editor_events.send(Event::Editor(json!({ "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
+                            "params": { "changes": [{ "uri": uri::from_path(path), "type": 2 }] } })));
+                    }
+                    Some(_) if changes == 0 => {}
+                    _ => { let _ = server_events.send(Event::ServerClosed); }
                 }
             }
             seen
@@ -281,7 +490,7 @@ mod tests {
         for message in editor {
             events_tx.send(Event::Editor(message)).expect("send");
         }
-        relay(linter, &methods, &documents, Path::new("/nowhere-real"), Line { to_server, to_editor, events, queued: VecDeque::new(), next: 0 });
+        relay(linter, &methods, &documents, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 
@@ -289,22 +498,63 @@ mod tests {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": { "n": id } })
     }
 
+    fn initialized() -> Json {
+        json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} })
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = normalize_path(&std::env::temp_dir().join("dxlint-host-tests").join(name));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("dir");
+        root
+    }
+
     #[test]
     fn methods_answer_through_the_server_and_the_rest_passes() {
+        let root = scratch("methods");
         let config = r#"
             protocol editor {
               method "a/twice" (params) = { first: forward(params), other: ask("b/other", params) }
             }
+            server s {
+              run "x"
+              files "*"
+              document "virtual.json" as "[" "]"
+            }
         "#;
-        let (editor, server) = relayed(config, vec![
-            request(1, "a/twice"),
-            request(2, "c/plain"),
-            json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }),
-        ], |message| json!(format!("{} {}", message["method"].as_str().unwrap_or(""), message["params"]["n"])));
+        let (editor, server) = relayed(&root, config, vec![request(1, "a/twice"), request(2, "c/plain"), initialized()], None,
+            |message| json!(format!("{} {}", message["method"].as_str().unwrap_or(""), message["params"]["n"])));
         let answer = |id: u64| editor.iter().find(|m| m["id"] == id).map(|m| m["result"].clone());
         assert_eq!(answer(1), Some(json!({ "first": "a/twice 1", "other": "b/other 1" })), "{editor:#?}");
         assert_eq!(answer(2), Some(json!("c/plain 2")), "a request without a method passes through");
         let methods: Vec<&str> = server.iter().filter_map(|m| m["method"].as_str()).collect();
         assert_eq!(methods, ["a/twice", "b/other", "c/plain", "initialized", "textDocument/didOpen"], "the document opens after `initialized`");
+        assert_eq!(server[4]["params"]["textDocument"]["text"], "[]");
+    }
+
+    #[test]
+    fn a_computed_document_follows_the_files_its_commands_read() {
+        let root = scratch("computed");
+        std::fs::write(root.join("lock.txt"), "one").expect("input");
+        let config = r#"
+            command meta "node -e \"process.stdout.write(require('fs').readFileSync('lock.txt', 'utf8'))\"" reads "lock.txt"
+            server s {
+              run "x"
+              files "*"
+              document "made.json" as "{{\"from\": " json_string(command_text("meta", [])) "}}"
+            }
+        "#;
+        let (editor, server) = relayed(&root, config, vec![initialized()], Some((&root.join("lock.txt"), "two")), |_| Json::Null);
+        let texts: Vec<String> = server.iter().filter_map(|m| match m["method"].as_str()? {
+            "textDocument/didOpen" => m["params"]["textDocument"]["text"].as_str().map(str::to_owned),
+            "textDocument/didChange" => m["params"]["contentChanges"][0]["text"].as_str().map(str::to_owned),
+            _ => None,
+        }).collect();
+        assert_eq!(texts, ["{\"from\": \"one\"}", "{\"from\": \"two\"}"], "{server:#?}");
+        let registration = editor.iter().find(|m| m["method"] == "client/registerCapability").expect("watch request");
+        let watched = &registration["params"]["registrations"][0]["registerOptions"]["watchers"][0]["globPattern"];
+        assert!(watched.as_str().is_some_and(|glob| glob.ends_with("lock.txt")), "{registration:#?}");
+        assert!(editor.iter().any(|m| m["method"] == "$/progress" && m["params"]["value"]["kind"] == "begin"), "progress shows while it works");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

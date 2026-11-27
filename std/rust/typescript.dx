@@ -11,6 +11,7 @@ import .rs
 import .rs/typescript/bodies
 import .rs/hover
 import .rs/editor
+import .rs/tsconfig
 
 # Editors hovering Rust through TypeScript show the Rust declaration.
 rule rs-hover-*
@@ -58,17 +59,30 @@ fn rs_ts_name_list(names) = if names == [] then "" else "<" join(names, ", ") ">
 # `inline`: inline mod depth; `self_type`: what `Self` lowers to;
 # `extends`: lowering a heritage clause, which takes no `import(...)` type.
 # `self_value`: what `Self` lowers to in a value (set for bodies).
-fn rs_ts_ctx(crate, module, inline, self_type, items, extends) = { crate: crate, module: module, inline: inline, self_type: self_type, items: items, extends: extends, mods: map(filter(items, i => i is rs_mod), m => rs_ts_plain("{m.name}")), self_value: null }
-fn rs_ts_context(file, items) = rs_ts_ctx(rs_ts_crate(file), rs_ts_module_path(file), 0, null, items, false)
-fn rs_ts_with(ctx, self_type) = rs_ts_ctx(ctx.crate, ctx.module, ctx.inline, self_type, ctx.items, false)
-fn rs_ts_inside(ctx, items) = rs_ts_ctx(ctx.crate, ctx.module, ctx.inline + 1, null, items, false)
-fn rs_ts_extending(ctx) = rs_ts_ctx(ctx.crate, ctx.module, ctx.inline, ctx.self_type, ctx.items, true)
+fn rs_ts_ctx(base, inline, self_type, items, extends) = { crate: base.crate, module: base.module, signatures: base.signatures, inline: inline, self_type: self_type, items: items, extends: extends, mods: map(filter(items, i => i is rs_mod), m => rs_ts_plain("{m.name}")), self_value: null }
+# A file outside the project is a dependency's source: only its signatures
+# matter, so bodies go.
+fn rs_ts_context(file, items) = rs_ts_ctx({ crate: rs_ts_crate(file), module: rs_ts_module_path(file), signatures: rs_ts_outside(file) }, 0, null, items, false)
+fn rs_ts_with(ctx, self_type) = rs_ts_ctx(ctx, ctx.inline, self_type, ctx.items, false)
+fn rs_ts_inside(ctx, items) = rs_ts_ctx(ctx, ctx.inline + 1, null, items, false)
+fn rs_ts_extending(ctx) = rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.items, true)
 fn rs_ts_plain_ctx(ctx) = if ctx.extends then rs_ts_with(ctx, ctx.self_type) else ctx
 
 # ---- module paths ----------------------------------------------------------
 
 # `dts/src/a/b.rs`: crate `dts`, module [a, b]; `src/main.rs`: crate `_`, [].
-fn rs_ts_crate(file) = { value re_find(file, /^(?:.*\/)?src\//) ?? ""; re_replace /\/?src\/$/ ""; nonempty } ?? "_"
+# A dependency's file (outside the project, `.../glam-0.29.2/src/lib.rs`):
+# its package folder without the version, as Rust names the crate (`glam`).
+fn rs_ts_crate(file) = if rs_ts_outside(file) then rs_ts_package(file) else { value re_find(file, /^(?:.*\/)?src\//) ?? ""; re_replace /\/?src\/$/ ""; nonempty } ?? "_"
+fn rs_ts_package(file) = {
+  value re_find(file, /^(?:.*\/)?src\//) ?? ""
+  re_replace /\/src\/$/ ""
+  re_replace /^.*\// ""
+  re_replace /-[0-9]+\.[0-9]+\.[0-9]+.*$/ ""
+  re_replace /-/ "_"
+  nonempty
+} ?? "_"
+fn rs_ts_outside(file) = file ~ /(?:[A-Za-z]:\/|\/|\.\.\/).*/
 fn rs_ts_module_path(file) = {
   value re_replace(file, /^(?:.*\/)?src\//, "")
   re_replace /\.rs$/ ""
@@ -191,7 +205,7 @@ fn rs_ts_hoisted_uses(ctx, file) = join({
   filter (m) m.items != null
   flat_map (m) {
     value items: m.items.item.nodes ?? []
-    value inner: rs_ts_ctx(ctx.crate, ctx.module, 1, null, items, false)
+    value inner: rs_ts_ctx(ctx, 1, null, items, false)
     value map(filter(map(rs_ts_all_leaves(items), l => rs_ts_use_import(inner, l)), i => i != null), i => "import {{ {i.export} as $use{i.at} }} from {json_string(i.spec)};\n")
   }
 }, "")
@@ -349,7 +363,7 @@ fn rs_ts_items(ctx, items) = join(map(items, i => rs_ts_item(ctx, i)), "\n")
 fn rs_ts_item(ctx, item) = when item is {
   rs_use then rs_ts_use(ctx, item)
   rs_mod then rs_ts_mod(ctx, item)
-  rs_fn then "export " (if item.body == null then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
+  rs_fn then "export " (if item.body == null || ctx.signatures then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null && !ctx.signatures then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
   rs_struct then rs_ts_struct(ctx, item)
   rs_enum then rs_ts_enum(ctx, item)
   rs_trait then rs_ts_trait(ctx, item)

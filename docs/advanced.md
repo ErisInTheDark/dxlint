@@ -770,6 +770,11 @@ followed by why that one failed. Each `command_output` call gets its section.
 Every `dxlint-input`, `dxlint-payload` or `dxlint-error` line is progress and
 restarts the 60 s clock, so a long batch that prints its inputs early and each
 section as it finishes gets 60 s per section.
+A program that knows none of this names the files it reads in the
+declaration instead: `command meta "cargo metadata --format-version 1" reads
+"Cargo.lock"` makes all of its output the payload, runs again when
+`Cargo.lock` changes, and counts any line it prints, on stderr too, as
+progress.
 A whole-project lint starts every kept run whose files changed, and that a
 cached result asked for, as it begins, so the run overlaps the lint instead of
 starting when the first file asks; a lint of named paths never does. `--stats`
@@ -1568,11 +1573,13 @@ root `.dx`
 ```dx
 import .rs/typescript
 
+command cargo_metadata "cargo metadata --format-version 1" reads "Cargo.lock"
+
 server rust {
   run "node node_modules/typescript/bin/tsc --lsp --stdio"
   files "**/*.rs"
   options "{ \"runExternalCode\": true }"
-  document "tsconfig.json" from ".rs/tsconfig.json"
+  document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []))
   protocol rust_editor
 }
 ```
@@ -1585,11 +1592,15 @@ std's project config as an unsaved
 `tsconfig.json`: every `.rs` file outside `target`, and std's prelude as
 every global there is (`noLib`: Rust's std types with their methods, so
 completion offers no JavaScript). A crate other crates name (`dts::x`)
-resolves when its folder has its name. A call of the project's own
-`macro_rules!` macro (by its bare name) goes to its definition and hovers
-it, its arguments typed as expressions, but what it expands to reads as
-`any`, as do other std modules and dependencies; TypeScript checks nothing (`noCheck`),
-so its errors, shaped for TypeScript, stay out of Rust files.
+resolves when its folder has its name. Dependencies resolve to their
+sources where Cargo keeps them (`cargo metadata`, which downloads what is
+missing on its first run, then again whenever `Cargo.lock` changes); they
+are read for their signatures only, and what they declare inside macros is
+missing. A call of the project's own `macro_rules!` macro (by its bare name)
+goes to its definition and hovers it, its arguments typed as expressions,
+but what it expands to reads as `any`, as do other std modules;
+TypeScript checks nothing (`noCheck`), so its errors, shaped for
+TypeScript, stay out of Rust files.
 
 **esbuild** gets the same output with a source map:
 
@@ -1771,8 +1782,13 @@ server typescript {
   locations it answers
 - `document "path" from "file"`: opened for it, unsaved, at `path` under
   the root config's folder (a real file there wins), holding `file`: a
-  library file (`.rs/tsconfig.json`) or a path from the declaring `.dx`. A
-  project config the server looks for, say, without one in the repository
+  library file or a path from the declaring `.dx`. A project config the
+  server looks for, say, without one in the repository. `document "path" as
+  <expression>` holds what the expression gives instead, where
+  `command_text(name, args)` is a [command](#commands)'s output (null when
+  it fails, the server's output saying why): it is worked
+  out after the server starts (the editor shows progress meanwhile), and
+  again whenever a file those commands read changes
 - `protocol name`: a `protocol` whose methods answer the editor's requests
   of their names in its place ([Adapters](#adapters-speaking-a-tools-own-protocol));
   the rest reach the server untouched

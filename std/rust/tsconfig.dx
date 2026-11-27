@@ -1,0 +1,47 @@
+# The TypeScript project for a Rust workspace (`.rs/typescript`): a
+# `server`'s `document "tsconfig.json" as rs_tsconfig(...)`, given
+# `cargo metadata --format-version 1`'s output (or null for the workspace's
+# own crates only).
+#
+# Modules are `paths` keys: two wildcards reach every crate of the workspace
+# (a crate's folder is its name), and each dependency's library gets keys of
+# its own, pointing at its source.
+
+define {
+
+fn rs_tsconfig(metadata) = {
+  value parsed: if metadata == null then null else json_parse(metadata)
+  value members: parsed?.workspace_members ?? []
+  value libraries: {
+    value parsed?.packages ?? []
+    filter (p) !(p.id in members)
+    map (p) find(p.targets ?? [], t => "lib" in t.kind || "rlib" in t.kind)
+    filter (t) t != null
+  }
+  value own: [
+    { key: "@rs-root/*", values: ["./*/main.rs", "./*/lib.rs"] },
+    { key: "@rs/*", values: ["./*.rs", "./*/mod.rs"] }
+  ]
+  value dependencies: { value libraries; flat_map (t) {
+    value source: re_replace(t.src_path, /\\/, "/")
+    value folder: re_replace(source, /\/[^\/]*$/, "")
+    value [
+      { key: "@rs-root/{t.name}/src", values: [source] },
+      { key: "@rs/{t.name}/src/*", values: ["{folder}/*.rs", "{folder}/*/mod.rs"] }
+    ]
+  } }
+  value paths: join(map(own dependencies, p => "\n      " json_string(p.key) ": [" join(map(p.values, v => json_string(v)), ", ") "]"), ",")
+  value ("{{\n"
+    "  \"contentMappers\": [{{ \"package\": \"@inthedark/dxlint\", \"extensions\": [\".rs\"] }}],\n"
+    "  \"compilerOptions\": {{\n"
+    "    \"strict\": true, \"noImplicitAny\": false, \"noCheck\": true, \"noLib\": true, \"noEmit\": true,\n"
+    "    \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": [],\n"
+    "    \"paths\": {{" paths "\n    }}\n"
+    "  }},\n"
+    "  \"files\": [\"node_modules/@inthedark/dxlint/std/rust/prelude.d.ts\"],\n"
+    "  \"include\": [\"**/*.rs\"],\n"
+    "  \"exclude\": [\"target\", \"node_modules\"]\n"
+    "}}\n")
+}
+
+}

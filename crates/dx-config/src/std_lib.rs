@@ -81,7 +81,7 @@ fn cached(relative: String) -> Option<&'static str> {
 }
 
 /// A file `std` ships besides its `.dx` ones, by its path under `std/`
-/// (`rust/tsconfig.json`).
+/// (`rust/prelude.d.ts`).
 pub fn file(path: &str) -> Option<&'static str> {
     cached(format!("std/{path}"))
 }

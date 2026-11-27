@@ -11,6 +11,7 @@ pub mod pipeline;
 pub mod placeholder;
 pub mod fold;
 pub mod indent;
+pub mod json;
 mod lookaround;
 pub mod protocol;
 pub mod numeric;

@@ -319,6 +319,22 @@ pub static FUNCTIONS: &[Function] = &[
         call: |a| super::protocol::with("ask", |host| host.ask(&a[0].text(), a[1].clone().into_owned())),
     },
     Function {
+        name: "command_text",
+        signature: "command_text(name, args)",
+        doc: "in a `server`'s `document ... as` expression: what the root config's command `name` prints for `args` (a list of texts), run to the end; null when it fails (the server's output says why)",
+        min: 2,
+        max: 2,
+        call: |a| super::protocol::with("command_text", |host| host.command_text(&a[0].text(), a[1].item_slice().iter().map(|arg| arg.text().into_owned()).collect())),
+    },
+    Function {
+        name: "json_parse",
+        signature: "json_parse(text)",
+        doc: "the value JSON `text` spells (objects as records, arrays as lists); an error when it isn't JSON",
+        min: 1,
+        max: 1,
+        call: |a| serde_json::from_str::<serde_json::Value>(&a[0].text()).map(|json| super::json::from_json(&json)).map_err(|e| format!("not JSON: {e}")),
+    },
+    Function {
         name: "hover_at",
         signature: "hover_at(uri, position)",
         doc: "in a `server`'s `protocol` method: the markdown the config's `hover`s show for file `uri` at `position` (`{ line, character }`), or null",

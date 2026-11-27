@@ -461,6 +461,10 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
     for protocol in &config.protocols {
         needed.extend(protocol.methods.iter().map(|(_, function)| function.as_str()));
     }
+    // Computed server documents answer `dxlint host`.
+    for document in config.servers.iter().flat_map(|server| &server.documents) {
+        if let crate::config::ast::DocumentSource::Computed { function, .. } = &document.source { needed.insert(function.as_str()); }
+    }
     // Option values are checked while the config builds.
     for schema in &config.schemas {
         if let crate::config::schema::Schema::Checked(_, check) = &schema.schema { needed.insert(&check.text); }

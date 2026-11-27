@@ -28,6 +28,10 @@ pub struct CommandDef {
     /// `command name batch "..."`: one run, without arguments, prints a
     /// section per argument list.
     pub batch: bool,
+    /// `reads "path"...`: a program that doesn't print `dxlint-input`
+    /// lines; all its output is the payload, and these files (from the
+    /// root) are its inputs.
+    pub reads: Vec<String>,
     pub span: Span,
 }
 
@@ -54,13 +58,32 @@ pub struct ServerDef {
     pub span: Span,
 }
 
-/// `document "path" from "file"` in a `server` block: `text` (the file's),
-/// opened unsaved for the server at `path` under the root config's folder
-/// unless a real file is there (a project config it finds by walking up).
+/// `document "path" from "file"` or `document "path" as <expr>` in a
+/// `server` block: opened unsaved for the server at `path` under the root
+/// config's folder unless a real file is there (a project config it finds by
+/// walking up).
 #[derive(Clone, Debug)]
 pub struct ServerDocument {
     pub path: String,
-    pub text: String,
+    pub source: DocumentSource,
+}
+
+#[derive(Clone, Debug)]
+pub enum DocumentSource {
+    /// `from "file"`: that file's text, read with the config.
+    Text(String),
+    /// `as <expr>`: what the `fn` named `function` (no parameters) gives,
+    /// computed by `dxlint host`; `expression` is its source, so an edit to
+    /// it changes the server.
+    Computed { function: String, expression: String },
+}
+
+impl ServerDocument {
+    /// The name of the `fn` computing `server`'s document at `path`: no `fn`
+    /// a config writes can have it.
+    pub fn function_name(server: &str, path: &str) -> String {
+        format!("server:{server}:document:{path}")
+    }
 }
 
 /// `command "Title" ...` in a `server` block: an editor command.

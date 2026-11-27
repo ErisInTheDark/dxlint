@@ -1057,7 +1057,7 @@ impl Server {
         }
         let exe = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_else(|_| "dxlint".to_owned());
         let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().map(|server| {
-            use crate::config::ast::ServerAction;
+            use crate::config::ast::{DocumentSource, ServerAction};
             let mut argv = vec![exe.clone(), "host".to_owned(), server.name.text.clone()];
             // The host reads the library this server reads, wherever its
             // executable lies.
@@ -1079,7 +1079,10 @@ impl Server {
                 "commands": commands,
                 "program": server.argv,
                 "protocol": server.protocol.as_ref().map(|protocol| protocol.text.as_str()),
-                "documents": server.documents.iter().map(|document| json!({ "path": document.path, "text": document.text })).collect::<Vec<_>>(),
+                "documents": server.documents.iter().map(|document| match &document.source {
+                    DocumentSource::Text(text) => json!({ "path": document.path, "text": text }),
+                    DocumentSource::Computed { expression, .. } => json!({ "path": document.path, "expression": expression }),
+                }).collect::<Vec<_>>(),
             })
         })).collect::<Vec<_>>();
         Value::Array(servers)
