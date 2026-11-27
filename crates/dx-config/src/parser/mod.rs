@@ -109,6 +109,9 @@ pub struct Parser<'a> {
     overriding: Option<Span>,
     /// Rules `override` replaced: the rule item that did it counts toward them.
     replaced: Vec<String>,
+    /// The globs of the `extend parser` block just read, when they gate all
+    /// of it ([`Config::front_items`]).
+    front_globs: Option<Vec<String>>,
     /// Inside a rule's `each ... { }` block: `let`s and `when`s are per item.
     item_block: bool,
     /// Macros the current rule block defined, removed when it closes.
@@ -182,6 +185,7 @@ impl<'a> Parser<'a> {
             no_in: false,
             overriding: None,
             replaced: Vec::new(),
+            front_globs: None,
             item_block: false,
             local_macros: Vec::new(),
             defining: 0,
@@ -451,8 +455,25 @@ impl<'a> Parser<'a> {
             self.ts.rejoin(outer, false);
             return;
         }
+        if self.peek().is_some_and(|token| token.is_ident("extend")) && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("parser")) {
+            return self.extension_item(ctx);
+        }
         if !self.at_rule_item() { return self.shared_item(ctx) }
         self.rule_item(ctx)
+    }
+
+    /// `extend parser`: everyone's, unless its `files` gate all of it; then
+    /// a [`FrontItem`] that only the files it matches depend on.
+    fn extension_item(&mut self, ctx: Option<&Context>) {
+        let at = self.item_start();
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        let globs = self.front_globs.take();
+        let (hash, _) = self.ts.rejoin(outer, globs.is_none());
+        match globs {
+            Some(globs) => self.config.front_items.push(FrontItem { globs, hash }),
+            None => self.config.shared_items.push(SharedItem { at, hash }),
+        }
     }
 
     /// A `rule` line or definition: its token hash counts toward the rules it

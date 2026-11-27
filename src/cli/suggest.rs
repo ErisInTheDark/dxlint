@@ -89,7 +89,7 @@ impl Lint<'_> {
             (Some(only), _) => self.run.lint_only(path, text, only),
             (None, Some(cache)) => {
                 let (diags, reads) = self.run.lint_tracked(path, text);
-                cache.store(&rel, text, &diags, reads.into());
+                cache.store(self.run.linter(), &rel, text, &diags, reads.into());
                 diags
             }
             (None, None) => self.run.lint(path, text),

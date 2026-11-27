@@ -47,6 +47,21 @@ pub struct Loaded {
     pub fingerprint: u64,
 }
 
+impl Loaded {
+    /// A hash of everything parsed, what the fingerprint leaves out included
+    /// (rule items, helpers, front items): equal identities mean equal
+    /// outputs, mappings included.
+    pub fn identity(&self) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = dx_core::fx_hash::FxHasher::default();
+        hash.write_u64(self.fingerprint);
+        for item in &self.config.rule_items { hash.write_u64(item.hash) }
+        for helper in &self.config.helpers { hash.write_u64(helper.hash) }
+        for item in &self.config.front_items { hash.write_u64(item.hash) }
+        hash.finish()
+    }
+}
+
 pub fn load_file(path: &Path, provider: &dyn SourceProvider) -> Loaded {
     let mut sources = SourceMap::default();
     let mut parser = parser::Parser::new(&mut sources, provider);

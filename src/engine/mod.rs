@@ -9,6 +9,7 @@ mod units;
 pub mod cache;
 pub mod diagnostic;
 mod fix;
+pub mod fronts;
 pub use dx_grammar::frontend;
 mod inspect;
 pub(crate) use dx_runtime::language_options;
@@ -294,6 +295,12 @@ pub struct Compiled {
     /// expanded). Not where the project lies: cached results keep paths
     /// relative to the root, so a cache moves with its checkout.
     pub fingerprint: u64,
+    /// Everything parsed, what the fingerprint leaves out included
+    /// ([`crate::config::Loaded::identity`]).
+    pub identity: u64,
+    /// The `extend parser` blocks only the files they match depend on, which
+    /// the fingerprint leaves out.
+    pub fronts: fronts::Fronts,
     /// The items the fingerprint counts, each with its share of it.
     pub(crate) shared_items: std::sync::Arc<[crate::config::ast::SharedItem]>,
     /// Per rule of `rules`: a hash of the config items that touch it, which
@@ -496,6 +503,12 @@ pub struct LintRun<'a> {
     programs: program::Snapshot,
     /// Threads one big file's rule groups may use.
     rule_jobs: usize,
+}
+
+impl<'a> LintRun<'a> {
+    pub fn linter(&self) -> &'a Linter {
+        self.linter
+    }
 }
 
 impl LintRun<'_> {
@@ -1327,6 +1340,22 @@ impl Linter {
                 d.suggestions.insert(0, Suggestion { title: format!("Fix: {}", d.message), fix });
             }
         }
+    }
+
+    /// Which [`Compiled::fronts`] shape `path`'s parse: 0 when none.
+    pub fn front_state(&self, path: &Path) -> u64 {
+        self.fronts.state(&self.relative(path))
+    }
+
+    /// The shape of `text`'s parse as `path` ([`crate::grammar::frontend::Frontend::shape`]),
+    /// as lint reads it (recovering); 0 where no front end reads it.
+    pub fn tree_shape(&self, path: &Path, text: &str) -> u64 {
+        let rel = self.relative(path);
+        let Some(lang) = self.grammar.lang_for(&rel) else { return 0 };
+        let Some(front) = self.grammar.native_for(lang) else { return 0 };
+        let options: Vec<_> = self.language_options.values(lang, &rel).collect();
+        let frontend = &self.grammar.natives[front].frontend;
+        frontend.parse(text, &rel, &options, true).map_or(1, |parsed| frontend.shape(&parsed) | 2)
     }
 
     /// Whether `text` parses whole (no recovery) as `path`'s language;

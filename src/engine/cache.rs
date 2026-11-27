@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use super::{Diagnostic, Edit, Fix, Linter, Suggestion, TransformState};
 use super::transform::{Mapped, Piece, PieceKind, Problem};
-use crate::config::ast::Severity;
+use crate::config::ast::{FrontItem, Severity};
+use crate::path_globs::PathGlobs;
 use super::reads::{hash_bytes, Dep, Reads, Scan, ScanTest};
 
 /// What every cache file's name starts with, and the file fixture scenarios
@@ -117,6 +118,9 @@ struct SavedScan {
 
 struct Entry {
     content: u64,
+    /// The shape of its parse ([`Linter::tree_shape`]) when front items
+    /// shaped it, else 0: after an edit to one, an equal shape still holds.
+    tree: u64,
     refs: Refs,
     diags: Vec<Diagnostic>,
     /// Its rules' states, in [`Saved::rule_states`].
@@ -137,9 +141,9 @@ enum Found {
 enum Fresh {
     /// The saved entry still holds.
     Kept,
-    New { content: u64, reads: Arc<Reads>, diags: Vec<Diagnostic> },
+    New { content: u64, tree: u64, reads: Arc<Reads>, diags: Vec<Diagnostic> },
     /// Its reads in [`Cache::tables`] already ([`Cache::compacting`]).
-    Interned { content: u64, refs: Refs, diags: Vec<Diagnostic> },
+    Interned { content: u64, tree: u64, refs: Refs, diags: Vec<Diagnostic> },
 }
 
 /// What a saved cache holds.
@@ -196,6 +200,13 @@ pub struct Cache {
     items: ConfigItems,
     /// Why nothing saved could be used, when a cache was there.
     cold: Option<Cold>,
+    /// This run's front items, saved for the next one to compare.
+    fronts: Vec<FrontItem>,
+    /// The globs of the front items edited, added or removed since the save:
+    /// files they match parse anew, and hold while the shape is the same.
+    moved_fronts: Vec<PathGlobs>,
+    /// Whether a file those match still parses as saved, asked once per run.
+    same_shape: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, bool>>,
 }
 
 /// Why a run found no saved results it could use.
@@ -307,6 +318,12 @@ impl Cache {
         if let Some(runs) = runs { linter.commands.restore(runs) }
         let items = ConfigItems::of(linter);
         let saved = bytes.as_deref().and_then(|bytes| decode(bytes, key, &linter.root));
+        let fronts = linter.fronts.items().to_vec();
+        let saved_fronts = saved.as_ref().and_then(|_| decode_config(sections(bytes.as_deref()?)?.config)).map(|(_, fronts)| fronts).unwrap_or_default();
+        let moved_fronts = saved_fronts.iter().filter(|front| !fronts.contains(front))
+            .chain(fronts.iter().filter(|front| !saved_fronts.contains(front)))
+            .map(|front| PathGlobs::new(front.globs.iter().map(String::as_str)).unwrap_or_default())
+            .collect();
         let cold = match (&bytes, &saved) {
             (_, Some(_)) => None,
             (None, None) if earlier => Some(Cold::Dxlint),
@@ -349,6 +366,9 @@ impl Cache {
             rules_rerun: AtomicUsize::new(0),
             items,
             cold,
+            fronts,
+            moved_fronts,
+            same_shape: Default::default(),
         }
     }
 
@@ -412,7 +432,7 @@ impl Cache {
                 Diagnostic::dedup(&mut diags);
                 let earlier = self.saved_reads(rel)?;
                 let both = Reads { groups: vec![Arc::new(earlier), Arc::new(reads)], ..Default::default() };
-                self.store(rel, text, &diags, Arc::new(both));
+                self.store(linter, rel, text, &diags, Arc::new(both));
                 Some(diags)
             }
         }
@@ -422,7 +442,7 @@ impl Cache {
         let entry = self.saved.entries.get(rel)?;
         let content = hash_bytes(text.as_bytes());
         self.texts.write().expect("cache texts").insert(self.root.join(rel), content);
-        if entry.content != content {
+        if entry.content != content || !self.parses_as_saved(linter, &self.root.join(rel), Some(text)) {
             return None;
         }
         if !self.holds(linter, &entry.refs) {
@@ -537,14 +557,32 @@ impl Cache {
             // A text read that found nothing still finds nothing while no
             // file is there: its directory's listing answers that.
             Dep::Text(path, super::reads::MISSING) => !self.listed_file(path),
-            Dep::Text(path, hash) => self.text_hash(path) == *hash,
+            Dep::Text(path, hash) => self.text_hash(path) == *hash && self.parses_as_saved(linter, path, None),
             // A part or the outside of an unchanged file holds; a changed one
             // needs a look.
-            dep @ Dep::Part(parts, _) => self.text_hash(&parts.path) == parts.hash || linter.holds(dep),
-            dep @ Dep::Outside(path, bodies) => self.text_hash(path) == bodies.hash || linter.holds(dep),
+            dep @ Dep::Part(parts, _) => self.text_hash(&parts.path) == parts.hash && self.parses_as_saved(linter, &parts.path, None) || linter.holds(dep),
+            dep @ Dep::Outside(path, bodies) => self.text_hash(path) == bodies.hash && self.parses_as_saved(linter, path, None) || linter.holds(dep),
             Dep::Requested(request, hash) => super::reads::request_holds(request, *hash, &|path| self.path_kind(path)),
             dep => linter.holds(dep),
         })
+    }
+
+    /// Whether `path` (with `text`, else its current one) parses as when
+    /// saved: yes unless a front item it matches changed since, and then
+    /// when its parse has the saved shape. Asked once per file and run.
+    fn parses_as_saved(&self, linter: &Linter, path: &Path, text: Option<&str>) -> bool {
+        if self.moved_fronts.is_empty() { return true }
+        let rel = linter.relative(path);
+        if !self.moved_fronts.iter().any(|globs| globs.matches(&rel)) { return true }
+        if let Some(&same) = self.same_shape.read().expect("cache shapes").get(path) { return same }
+        let saved = self.saved.entries.get(rel.to_string_lossy().replace('\\', "/").as_str()).map_or(0, |entry| entry.tree);
+        let shape = |text: &str| linter.tree_shape(path, text) == saved;
+        let same = saved != 0 && match text {
+            Some(text) => shape(text),
+            None => self.current_text(path).is_some_and(|text| shape(&text)),
+        };
+        self.same_shape.write().expect("cache shapes").insert(path.to_owned(), same);
+        same
     }
 
     /// What is at `path`, probed once however many saved requests ask: every
@@ -597,13 +635,16 @@ impl Cache {
         self.group_reads[i as usize].get_or_init(|| Arc::new(self.reads(&self.saved.groups[i as usize]))).clone()
     }
 
-    /// Remembers this run's result for `rel`.
-    pub fn store(&self, rel: &str, text: &str, diags: &[Diagnostic], reads: Arc<Reads>) {
+    /// Remembers this run's result for `rel`, and the shape of its parse when
+    /// a front item shapes it ([`Entry::tree`]).
+    pub fn store(&self, linter: &Linter, rel: &str, text: &str, diags: &[Diagnostic], reads: Arc<Reads>) {
         let content = hash_bytes(text.as_bytes());
+        let path = self.root.join(rel);
+        let tree = if linter.front_state(&path) == 0 { 0 } else { linter.tree_shape(&path, text) };
         let fresh = if self.compact {
-            Fresh::Interned { content, refs: self.tables.lock().expect("cache tables").result(&reads), diags: diags.to_vec() }
+            Fresh::Interned { content, tree, refs: self.tables.lock().expect("cache tables").result(&reads), diags: diags.to_vec() }
         } else {
-            Fresh::New { content, reads, diags: diags.to_vec() }
+            Fresh::New { content, tree, reads, diags: diags.to_vec() }
         };
         self.fresh.lock().expect("cache lock").insert(rel.to_string(), fresh);
         self.changed.store(true, Ordering::Relaxed);
@@ -632,14 +673,14 @@ impl Cache {
             }
         };
         let mut known: Vec<RuleStates> = vec![self.rules_now.clone()];
-        let mut entries: Vec<(&str, u64, Refs, &[Diagnostic], u32)> = Vec::new();
+        let mut entries: Vec<(&str, u64, u64, Refs, &[Diagnostic], u32)> = Vec::new();
         for (rel, f) in &fresh {
             entries.push(match f {
-                Fresh::New { content, reads, diags } => (rel, *content, tables.reads(reads), diags, 0),
-                Fresh::Interned { content, refs, diags } => (rel, *content, refs.clone(), diags, 0),
+                Fresh::New { content, tree, reads, diags } => (rel, *content, *tree, tables.reads(reads), diags, 0),
+                Fresh::Interned { content, tree, refs, diags } => (rel, *content, *tree, refs.clone(), diags, 0),
                 Fresh::Kept => {
                     let e = &self.saved.entries[rel];
-                    (rel, e.content, tables.saved_refs(&self.saved, &e.refs), &e.diags, 0)
+                    (rel, e.content, e.tree, tables.saved_refs(&self.saved, &e.refs), &e.diags, 0)
                 }
             });
         }
@@ -648,7 +689,7 @@ impl Cache {
             tables.reading_another_save();
             for (rel, e) in others.entries.iter().filter(|(k, _)| !fresh.contains_key(*k)) {
                 let state = others.rule_states.get(e.state as usize).map_or(0, |states| state_id(states, &mut known));
-                entries.push((rel, e.content, tables.saved_refs(others, &e.refs), &e.diags, state));
+                entries.push((rel, e.content, e.tree, tables.saved_refs(others, &e.refs), &e.diags, state));
             }
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -676,9 +717,10 @@ impl Cache {
             w.scan(s);
         }
         w.var(entries.len() as u64);
-        for (rel, content, refs, diags, state) in entries {
+        for (rel, content, tree, refs, diags, state) in entries {
             w.str(rel);
             w.out.extend_from_slice(&content.to_le_bytes());
+            w.var(tree);
             w.var(u64::from(state));
             w.refs(&refs);
             w.var(diags.len() as u64);
@@ -689,7 +731,7 @@ impl Cache {
         // The newest mappings any writer saved.
         let mapped = std::fs::read(&self.path).ok().and_then(|bytes| sections(&bytes).map(|s| s.mapped.to_vec())).unwrap_or_default();
         let mut header = Vec::new();
-        let config = encode_config(&self.items.labelled(&self.root));
+        let config = encode_config(&self.items.labelled(&self.root), &self.fronts);
         w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), &mapped, &config);
         write_aside(&self.path, &header, &w.out)?;
         prune_other_builds(&self.root);
@@ -737,12 +779,15 @@ pub struct MappedCache {
     key: u64,
     /// The config's transforms now, by name.
     transforms: Vec<(String, TransformState)>,
+    fronts: super::fronts::Fronts,
     saved: HashMap<String, MappedEntry>,
     fresh: HashMap<String, MappedEntry>,
 }
 
 struct MappedEntry {
     content: u64,
+    /// The front items that shaped its parse ([`super::fronts::Fronts::state`]).
+    front: u64,
     /// The transforms that met a node of the file, with their states then.
     met: Vec<(String, u64)>,
     /// The other transforms' names and targets then.
@@ -752,23 +797,26 @@ struct MappedEntry {
 
 impl MappedCache {
     /// The mappings saved beside the config at `root`, read as `fingerprint`
-    /// (the config's) with `transforms` (its transforms' states) and this dxlint.
-    pub fn open(root: &Path, fingerprint: u64, transforms: HashMap<String, TransformState>) -> MappedCache {
+    /// (the config's) with `transforms` (its transforms' states), `fronts`
+    /// (its front items) and this dxlint.
+    pub fn open(root: &Path, fingerprint: u64, transforms: HashMap<String, TransformState>, fronts: super::fronts::Fronts) -> MappedCache {
         let path = path(root);
         let key = key(fingerprint);
         let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key)).unwrap_or_default();
         let mut transforms: Vec<_> = transforms.into_iter().collect();
         transforms.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        MappedCache { path, root: root.to_path_buf(), key, transforms, saved, fresh: HashMap::new() }
+        MappedCache { path, root: root.to_path_buf(), key, transforms, fronts, saved, fresh: HashMap::new() }
     }
 
     /// The saved mapping of `rel`, if `text` is what it mapped and no
-    /// transform that could shape it changed. With the same text and shared
-    /// config the file's tree is the same, so a transform that met none of
-    /// its nodes stays out of it until its targets change.
+    /// transform or front item that could shape it changed. With the same
+    /// text, shared config and front items the file's tree is the same, so a
+    /// transform that met none of its nodes stays out of it until its
+    /// targets change.
     pub fn get(&self, rel: &str, text: &str) -> Option<Mapped> {
         let entry = self.fresh.get(rel).or_else(|| self.saved.get(rel))?;
         let current = entry.content == hash_bytes(text.as_bytes())
+            && entry.front == self.fronts.state(Path::new(rel))
             && entry.met.iter().all(|(name, state)| self.state(name).is_some_and(|now| now.state == *state))
             && entry.rest == self.rest(&entry.met);
         current.then(|| entry.mapped.clone())
@@ -778,7 +826,8 @@ impl MappedCache {
     pub fn store(&mut self, rel: &str, text: &str, mapped: &Mapped, met: &[String]) {
         let met: Vec<(String, u64)> = met.iter().filter_map(|name| Some((name.clone(), self.state(name)?.state))).collect();
         let rest = self.rest(&met);
-        self.fresh.insert(rel.to_owned(), MappedEntry { content: hash_bytes(text.as_bytes()), met, rest, mapped: mapped.clone() });
+        let front = self.fronts.state(Path::new(rel));
+        self.fresh.insert(rel.to_owned(), MappedEntry { content: hash_bytes(text.as_bytes()), front, met, rest, mapped: mapped.clone() });
     }
 
     fn state(&self, name: &str) -> Option<TransformState> {
@@ -824,9 +873,10 @@ fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
     }
     let mut out = key.to_le_bytes().to_vec();
     write_var(&mut out, entries.len() as u64);
-    for (rel, MappedEntry { content, met, rest, mapped }) in entries {
+    for (rel, MappedEntry { content, front, met, rest, mapped }) in entries {
         text(&mut out, rel);
         out.extend_from_slice(&content.to_le_bytes());
+        write_var(&mut out, *front);
         write_var(&mut out, met.len() as u64);
         for (name, state) in met {
             text(&mut out, name);
@@ -862,6 +912,7 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>>
     (0..r.var()?).map(|_| {
         let rel = text(&mut r)?;
         let content = r.u64()?;
+        let front = r.var()?;
         let met = (0..r.var()?).map(|_| Some((text(&mut r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
         let rest = r.u64()?;
         let mapped_text = text(&mut r)?;
@@ -871,7 +922,7 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>>
             kind: *PIECE_KINDS.get(usize::from(r.u8()?))?,
         })).collect::<Option<Vec<_>>>()?;
         let problems = (0..r.var()?).map(|_| Some(Problem { message: text(&mut r)?, start: at(&mut r)?, end: at(&mut r)? })).collect::<Option<Vec<_>>>()?;
-        Some((rel, MappedEntry { content, met, rest, mapped: Mapped { text: mapped_text, pieces, problems } }))
+        Some((rel, MappedEntry { content, front, met, rest, mapped: Mapped { text: mapped_text, pieces, problems } }))
     }).collect()
 }
 
@@ -894,29 +945,44 @@ fn why_cold(bytes: &[u8], key: u64, items: &ConfigItems, root: &Path) -> Cold {
     let Some(parts) = sections(bytes) else { return Cold::Format };
     if parts.config.is_empty() { return Cold::Missing }
     let saved_key = parts.rest.get(..8).and_then(|head| head.try_into().ok()).map(u64::from_le_bytes);
-    let Some(then) = decode_config(parts.config).filter(|_| saved_key != Some(key)) else { return Cold::Format };
+    let Some((then, _)) = decode_config(parts.config).filter(|_| saved_key != Some(key)) else { return Cold::Format };
     config_changes(&then, &items.labelled(root))
 }
 
-/// The section naming what the key counts: each config item's label and hash.
-fn encode_config(items: &[(String, u64)]) -> Vec<u8> {
+/// The section naming what the key counts, each config item's label and
+/// hash, then the front items the key leaves out.
+fn encode_config(items: &[(String, u64)], fronts: &[FrontItem]) -> Vec<u8> {
+    fn text(out: &mut Vec<u8>, text: &str) {
+        write_var(out, text.len() as u64);
+        out.extend_from_slice(text.as_bytes());
+    }
     let mut out = Vec::new();
     write_var(&mut out, items.len() as u64);
     for (label, hash) in items {
-        write_var(&mut out, label.len() as u64);
-        out.extend_from_slice(label.as_bytes());
+        text(&mut out, label);
         out.extend_from_slice(&hash.to_le_bytes());
+    }
+    write_var(&mut out, fronts.len() as u64);
+    for front in fronts {
+        write_var(&mut out, front.globs.len() as u64);
+        for glob in &front.globs { text(&mut out, glob) }
+        out.extend_from_slice(&front.hash.to_le_bytes());
     }
     out
 }
 
-fn decode_config(bytes: &[u8]) -> Option<Vec<(String, u64)>> {
+fn decode_config(bytes: &[u8]) -> Option<(Vec<(String, u64)>, Vec<FrontItem>)> {
     let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
-    (0..r.var()?).map(|_| {
+    fn text(r: &mut Reader<'_>) -> Option<String> {
         let len = usize::try_from(r.var()?).ok()?;
-        let label = String::from_utf8(r.take(len)?.to_vec()).ok()?;
-        Some((label, r.u64()?))
-    }).collect()
+        String::from_utf8(r.take(len)?.to_vec()).ok()
+    }
+    let items = (0..r.var()?).map(|_| Some((text(&mut r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let fronts = (0..r.var()?).map(|_| Some(FrontItem {
+        globs: (0..r.var()?).map(|_| text(&mut r)).collect::<Option<Vec<_>>>()?,
+        hash: r.u64()?,
+    })).collect::<Option<Vec<_>>>()?;
+    Some((items, fronts))
 }
 
 /// The tables being written: deps, groups and scans interned, groups and
@@ -1456,10 +1522,11 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
     for _ in 0..r.var()? {
         let rel = r.str()?;
         let content = r.u64()?;
+        let tree = r.var()?;
         let state = u32::try_from(r.var()?).ok()?;
         let refs = r.refs(deps.len(), groups.len(), scans.len())?;
         let diags = (0..r.var()?).map(|_| r.diag()).collect::<Option<Vec<_>>>()?;
-        entries.insert(rel, Entry { content, refs, diags, state });
+        entries.insert(rel, Entry { content, tree, refs, diags, state });
     }
     Some(Saved { deps, groups, scans, rule_states, entries })
 }
@@ -1723,8 +1790,14 @@ mod tests {
         root
     }
 
+    /// A linter without front items, for storing results no parse shapes.
+    fn plain() -> &'static Linter {
+        static PLAIN: OnceLock<Linter> = OnceLock::new();
+        PLAIN.get_or_init(|| crate::engine::tests::linter_at(&std::env::temp_dir(), ""))
+    }
+
     fn store(cache: &Cache, rel: &str) {
-        cache.store(rel, rel, &[], Arc::default());
+        cache.store(plain(), rel, rel, &[], Arc::default());
     }
 
     #[test]
@@ -1778,7 +1851,7 @@ mod tests {
             pieces: vec![Piece { output: 0..1, source: 0..1, kind: PieceKind::Mirror }],
             problems: vec![Problem { message: "m".into(), start: 0, end: 1 }],
         };
-        let open = || MappedCache::open(&root, linter.fingerprint, HashMap::new());
+        let open = || MappedCache::open(&root, linter.fingerprint, HashMap::new(), Default::default());
         let mut mapped = open();
         mapped.store("a.t", "a", &mapping, &[]);
         mapped.save().expect("save");
@@ -1831,7 +1904,7 @@ mod tests {
         let lint = Cache::open(&linter);
         store(&lint, "a");
         lint.save(false).expect("save");
-        let mut mapped = MappedCache::open(&root, linter.fingerprint, HashMap::new());
+        let mut mapped = MappedCache::open(&root, linter.fingerprint, HashMap::new(), Default::default());
         mapped.store("a", "a", &Mapped { text: "b".into(), pieces: Vec::new(), problems: Vec::new() }, &[]);
         mapped.save().expect("save");
         assert_eq!(std::fs::read(&older).expect("older"), b"ZLCG an older build's cache");
@@ -1881,6 +1954,32 @@ mod tests {
     }
 
     #[test]
+    fn a_parser_extension_for_some_files_keeps_results_whose_parse_it_left_alone() {
+        let root = project("fronts");
+        let config = |opener: &str, extra: &str| format!(concat!(
+            "import .ts\nlang js \"*.ts\" \"*.wts\"\n",
+            "extend parser ts {{\n  files \"*.wts\"\n  node ts_implicit_member {{ property: property_name }}\n",
+            "  production primary_expression |= ts_implicit_member\n  production ts_implicit_member = \"{}\" property:property_name\n{}}}\n",
+        ), opener, extra);
+        let files = [("plain.ts", "f(x);\n"), ("same.wts", "f(x);\n"), ("uses.wts", "f(.x);\n")];
+        let open = |text: &str| {
+            let linter = crate::engine::tests::linter_at(&root, text);
+            let cache = Cache::open(&linter);
+            (linter, cache)
+        };
+        let (linter, first) = open(&config(".", ""));
+        for (rel, text) in files { first.store(&linter, rel, text, &[], Arc::default()) }
+        first.save(false).expect("save");
+        let kept = |linter: &Linter, cache: &Cache| files.map(|(rel, text)| cache.lookup(linter, rel, text).is_some());
+        let (linter, edited) = open(&config("?.", ""));
+        assert_eq!(edited.cold(), None);
+        assert_eq!(kept(&linter, &edited), [true, true, false]);
+        // A token change lexes every file: everyone's.
+        let (_, tokens) = open(&config(".", "  token punctuator |= \"|>\"\n"));
+        assert!(matches!(tokens.cold(), Some(Cold::Config { .. })), "{:?}", tokens.cold());
+    }
+
+    #[test]
     fn results_interned_as_they_come_save_what_they_read() {
         let root = project("interned");
         let linter = crate::engine::tests::linter_at(&root, "");
@@ -1889,7 +1988,7 @@ mod tests {
         // Groups die between results, and their addresses may come back.
         for rel in ["a", "b"] {
             let group = Arc::new(Reads { deps: vec![read(rel)], ..Default::default() });
-            compact.store(rel, rel, &[], Arc::new(Reads { groups: vec![group], ..Default::default() }));
+            compact.store(plain(), rel, rel, &[], Arc::new(Reads { groups: vec![group], ..Default::default() }));
         }
         compact.save(true).expect("save");
         let saved = Cache::open(&linter);
@@ -1914,7 +2013,7 @@ mod tests {
             test: ScanTest::Global { name: "g".into(), hints: Box::default() },
         });
         let first = Cache::open(&linter);
-        first.store("user.ts", "g();", &[], Arc::new(Reads { scans: vec![scan], ..Default::default() }));
+        first.store(plain(), "user.ts", "g();", &[], Arc::new(Reads { scans: vec![scan], ..Default::default() }));
         first.save(false).expect("save");
         assert!(Cache::open(&linter).lookup(&linter, "user.ts", "g();").is_some());
         std::fs::write(&added, "declare function g(): void;").expect("added");

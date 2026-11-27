@@ -147,6 +147,10 @@ pub trait Frontend: Send + Sync {
     /// `recover`, a file that does not parse is read as far as its grammar
     /// can recover, the rest left in [`Parsed::broken`].
     fn parse(&self, text: &str, path: &Path, options: &[(&str, &Value<'static>)], recover: bool) -> Result<Parsed, (u32, String)>;
+    /// A hash of what `parsed` holds, kinds and fields by name: equal for two
+    /// parses of one text exactly when they read it the same way, whatever
+    /// node kinds another grammar version added.
+    fn shape(&self, parsed: &Parsed) -> u64;
     /// Adds token nodes of the `wanted` kinds (by kind number).
     fn attach_tokens(&self, text: &str, parsed: &mut Parsed, wanted: &[bool]);
     /// The object of one parsed file.

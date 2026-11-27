@@ -406,7 +406,7 @@ fn publish_disk(linter: &Linter, run: &LintRun<'_>, cache: &Cache, shared: &Shar
         None => {
             let (diags, reads) = run.lint_tracked(path, &text);
             let reads = crate::engine::reads::kept(reads);
-            cache.store(&rel, &text, &diags, reads.clone());
+            cache.store(run.linter(), &rel, &text, &diags, reads.clone());
             shared.reads.lock().expect("lock").insert(path.to_path_buf(), reads);
             diags
         }

@@ -199,6 +199,33 @@ impl Frontend for DeclaredFrontend {
         Ok(Parsed { nodes: parsed.nodes, root: parsed.root, state: Some(state), broken })
     }
 
+    fn shape(&self, parsed: &Parsed) -> u64 {
+        use std::hash::Hasher;
+        let mut hash = dx_core::fx_hash::FxHasher::default();
+        fn name(names: &[String], at: usize) -> &str { names.get(at).map_or("", String::as_str) }
+        let mut stack = vec![parsed.root];
+        while let Some(id) = stack.pop() {
+            let node = &parsed.nodes[id as usize];
+            let kind = if node.matcher == TEXT { "" } else { name(&self.kinds, node.matcher as usize) };
+            hash.write(kind.as_bytes());
+            hash.write_u8(0xff);
+            hash.write_u32(node.start);
+            hash.write_u32(node.end);
+            hash.write_usize(node.children.len());
+            for edge in &node.children {
+                hash.write(name(&self.fields, usize::from(edge.label)).as_bytes());
+                hash.write_u8(0xff);
+            }
+            stack.extend(node.children.iter().rev().map(|edge| edge.node));
+        }
+        if let Some(spans) = parsed.state.as_ref().and_then(|state| state.downcast_ref::<Spans>()) {
+            for token in &spans.tokens { hash.write_u16(token.token); hash.write_u32(token.start); hash.write_u32(token.end) }
+            for trivia in &spans.trivia { hash.write_u32(trivia.start); hash.write_u32(trivia.end) }
+        }
+        for broken in &parsed.broken { hash.write_u32(broken.start); hash.write_u32(broken.end); hash.write_u32(broken.at) }
+        hash.finish()
+    }
+
     fn attach_tokens(&self, _text: &str, parsed: &mut Parsed, wanted: &[bool]) {
         let Some(spans) = parsed.state.as_ref().and_then(|state| state.downcast_ref::<Spans>()) else { return };
         let visible = |token: &TokenSpan| self.token_kinds.get(usize::from(token.token)).copied().flatten();

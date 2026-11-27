@@ -165,7 +165,8 @@ impl Server {
         let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
-        let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint, crate::engine::transform_states(&loaded.config)));
+        let cache = self.cache.then(|| MappedCache::open(&root, loaded.fingerprint, crate::engine::transform_states(&loaded.config),
+            crate::engine::fronts::Fronts::new(loaded.config.front_items.clone())));
         let mut read = Config { root, sources, cache, state: State::Read(loaded), profile: self.profile };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
@@ -261,7 +262,7 @@ impl crate::expr::protocol::Host for Server {
         let Some(config) = self.config_of(Path::new(path)) else { return Ok(Value::from("no config")) };
         self.configs.remove(&config);
         let project = self.project(Path::new(path))?;
-        Ok(Value::from(format!("{:x}", project.linter.fingerprint)))
+        Ok(Value::from(format!("{:x}", project.linter.identity)))
     }
 
     fn config_files(&mut self, path: &str) -> Result<Value<'static>, String> {
@@ -682,6 +683,30 @@ mod tests {
         // A transform's own text is no part of the config's fingerprint.
         std::fs::write(dir.join(".dx"), CONFIG.replace("// {str(key)}", "// edited {str(key)}")).unwrap();
         assert!(server(&dir, None, true).mapped(&file, TEXT).unwrap().text.contains("// edited"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A parser extension for some files is no part of the fingerprint, yet
+    /// a mapping it shaped maps afresh, and tools see a new config identity
+    /// for it as for a transform's edit.
+    #[test]
+    fn mappings_and_identity_follow_parser_extension_and_transform_edits() {
+        use crate::expr::protocol::Host;
+        let dir = dir("fronts", CONFIG, TEXT);
+        let file = dir.join("a.wts").to_string_lossy().into_owned();
+        let identity = |server: &mut Server| format!("{:?}", server.config_identity(&file).unwrap());
+        let mut first = server(&dir, None, true);
+        assert!(first.mapped(&file, TEXT).unwrap().text.contains("get x ()"));
+        let before = identity(&mut first);
+        drop(first);
+        std::fs::write(dir.join(".dx"), CONFIG.replace("/state/", "/stated/")).unwrap();
+        let mut extension = server(&dir, None, true);
+        assert!(!extension.mapped(&file, TEXT).unwrap().text.contains("get x ()"));
+        let after_extension = identity(&mut extension);
+        drop(extension);
+        std::fs::write(dir.join(".dx"), CONFIG.replace("// {str(key)}", "// edited {str(key)}")).unwrap();
+        let after_transform = identity(&mut server(&dir, None, true));
+        assert!(before != after_extension && before != after_transform && after_extension != after_transform);
         std::fs::remove_dir_all(dir).ok();
     }
 

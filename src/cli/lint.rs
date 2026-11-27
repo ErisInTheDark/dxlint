@@ -251,7 +251,7 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
         let diags = match cache {
             Some(cache) => {
                 let (diags, reads) = run.lint_tracked(path, &text);
-                cache.store(&rel, &text, &diags, reads.into());
+                cache.store(run.linter(), &rel, &text, &diags, reads.into());
                 diags
             }
             None => run.lint(path, &text),

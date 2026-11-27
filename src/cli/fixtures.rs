@@ -155,7 +155,7 @@ fn collect(linter: &Linter, files: &[PathBuf], cache: Option<&Cache>, warm: bool
             cache.and_then(|cache| cache.lookup(linter, &name, &text)).ok_or_else(|| format!("cache missed {name}"))?
         } else if let Some(cache) = cache {
             let (diagnostics, reads) = linter.lint_tracked(file, &text);
-            cache.store(&name, &text, &diagnostics, reads.into());
+            cache.store(linter, &name, &text, &diagnostics, reads.into());
             diagnostics
         } else {
             linter.lint(file, &text)

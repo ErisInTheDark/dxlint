@@ -88,7 +88,7 @@ impl Parser<'_> {
         let mut declaration = (*self.config.parsers[index]).clone();
         let known = declaration.definition.nodes.len();
         let before = self.errors.len();
-        self.syntax_items(&mut declaration, true);
+        let gated = self.syntax_items(&mut declaration, true);
         if self.errors.len() != before { return; }
         if let Err(message) = resolve::resolve(&mut declaration.definition) {
             self.errors.push(ConfigError::new(name.span, message));
@@ -106,9 +106,13 @@ impl Parser<'_> {
             }
         }
         self.config.parsers[index] = declaration.into();
+        self.front_globs = gated;
     }
 
-    fn syntax_items(&mut self, declaration: &mut ParserDecl, extending: bool) {
+    /// Reads a parser's items. For an extension whose `files` gate every one
+    /// of them, returns those globs: tokens, trivia, flags and goals hold in
+    /// every file, so an extension with any of them gates nothing.
+    fn syntax_items(&mut self, declaration: &mut ParserDecl, extending: bool) -> Option<Vec<String>> {
         let name = declaration.name.clone();
         let definition = &mut declaration.definition;
         let option_flags = &mut declaration.option_flags;
@@ -116,6 +120,7 @@ impl Parser<'_> {
         // An extension's `|=` and `override` edits, applied once its `files` are known.
         let mut edits: Vec<(Name, Edit)> = Vec::new();
         let mut files = Vec::new();
+        let mut gates_all = true;
         loop {
             let Some(token) = self.peek() else {
                 self.errors.push(ConfigError::new(name.span, "unclosed parser declaration"));
@@ -125,6 +130,7 @@ impl Parser<'_> {
                 self.bump();
                 break;
             }
+            gates_all &= matches!(&*token.text, "override" | "files" | "node" | "production") || self.ts.is_macro(&token.text);
             let item_errors = self.errors.len();
             match (token.kind, &*token.text) {
                 (Tk::Ident, "override") if extending => {
@@ -258,10 +264,12 @@ impl Parser<'_> {
         }
         // `files`: the edits hold only in matching files, through a flag
         // the front end sets by path; names with `:` are no user flag.
-        let flag = (!files.is_empty()).then(|| {
+        let globs: Vec<String> = files.into_iter().map(|(glob, _)| glob).collect();
+        let gated = (extending && gates_all && !globs.is_empty()).then(|| globs.clone());
+        let flag = (!globs.is_empty()).then(|| {
             let flag = format!("files:{}", declaration.file_flags.len());
             definition.flags.push(flag.clone());
-            declaration.file_flags.push((flag.clone(), files.into_iter().map(|(glob, _)| glob).collect()));
+            declaration.file_flags.push((flag.clone(), globs));
             flag
         });
         let scoped = |yes: Expr, no: Expr| match &flag {
@@ -298,6 +306,7 @@ impl Parser<'_> {
                 }
             }
         }
+        gated
     }
 
     /// After `production x |`: `= ...` adds an alternative to `own`,

@@ -88,6 +88,9 @@ pub struct Config {
     /// Every other item, each with its share of the fingerprint, so a cache
     /// made for another fingerprint can tell which items changed.
     pub shared_items: Vec<SharedItem>,
+    /// `extend parser x { files ... }` blocks that change parses only in the
+    /// files their globs match, which the fingerprint leaves out.
+    pub front_items: Vec<FrontItem>,
     /// Global `ignore "glob"` items: files never linted.
     pub ignores: Vec<(String, Span)>,
     /// `command name "program args"`: programs rules may run
@@ -773,6 +776,14 @@ pub struct RuleHelper {
 pub struct SharedItem {
     /// Its first token.
     pub at: Span,
+    pub hash: u64,
+}
+
+/// An `extend parser` block whose every edit holds only in the files its
+/// `files` globs (config-relative) match: elsewhere files parse as without it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrontItem {
+    pub globs: Vec<String>,
     pub hash: u64,
 }
 
