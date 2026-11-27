@@ -17,4 +17,11 @@ fn shapes(x: S, t: (u8, (u8, u8)), v: Vec<Vec<u8>>) -> Result<<T as A>::B, E> {
     let e = matches!(x, Some(_) | None);
     quote! { #x };
     sub! { let q = 1; q };
+    let doubled = v.map(const |x| x * 2);
+    let fixed = const { 1 };
+    super let kept = 2;
+}
+
+pub impl(self) trait Sealed {
+    final fn share(&self, f: impl for<'a> [const] FnOnce(&'a u8)) { f(const || 1) }
 }

@@ -13,7 +13,7 @@
 @macro rs_parser_open_block clear(no_struct, clear(condition, @rs_parser_block_body))
 @macro rs_parser_items items:emit(rs_item_list, "{" (inner:rs_inner_attribute)* item:recover(item, before("}"), rs_error) "}")
 @macro rs_parser_assoc_items items:emit(rs_item_list, "{" (inner:rs_inner_attribute)* item:recover(assoc_item, before("}"), rs_error) "}")
-@macro rs_parser_fn_qualifiers (qualifier:text("default") peek(/fn|const|async|unsafe|extern|safe/))? (qualifier:"const" peek(/fn|async|unsafe|extern|safe/))? (qualifier:"async" peek(/fn|unsafe|extern|safe/))? (qualifier:/unsafe|safe/ peek(/fn|extern/))? (qualifier:"extern" (abi:rs_string)?)?
+@macro rs_parser_fn_qualifiers (qualifier:text("default") peek(/fn|const|async|unsafe|extern|safe/))? (qualifier:"final" peek(/fn|const|async|unsafe|extern|safe/))? (qualifier:"const" peek(/fn|async|unsafe|extern|safe/))? (qualifier:"async" peek(/fn|unsafe|extern|safe/))? (qualifier:/unsafe|safe/ peek(/fn|extern/))? (qualifier:"extern" (abi:rs_string)?)?
 @macro rs_parser_attribute_content ("unsafe" "(" path:goal(types, simple_path) (argument:delimited_tree | "=" value:expression)? ")" | path:goal(types, simple_path) (argument:delimited_tree | "=" value:expression)?)
 @macro rs_parser_condition condition:set(no_struct, set(condition, expression))
 @macro rs_parser_for_header pattern:pattern "in" iterable:set(no_struct, clear(condition, expression))
@@ -143,7 +143,7 @@ parser rust in rust {
   node rs_infer_type {}
 
   node rs_block { label?: rs_lifetime, qualifier?: text*, inner?: rs_inner_attribute*, body?: statement | rs_error* }
-  node rs_let { attribute?: rs_attribute*, pattern: pattern, type?: type_expression, value?: expression, else?: rs_block }
+  node rs_let { attribute?: rs_attribute*, qualifier?: text, pattern: pattern, type?: type_expression, value?: expression, else?: rs_block }
   node rs_expression_statement { attribute?: rs_attribute*, expression: expression, semicolon?: text }
   node rs_empty_statement {}
 
@@ -274,7 +274,7 @@ parser rust in rust {
   production rs_tuple_field = @rs_parser_head type:goal(types, type_expression)
   production rs_variant_list = "{" (variant:rs_variant ("," variant:rs_variant)* ","?)? "}"
   production rs_variant = @rs_parser_head name:rs_name (fields:(rs_field_list | rs_tuple_field_list))? ("=" discriminant:expression)?
-  production rs_trait_body = emit(rs_trait, @rs_parser_head (qualifier:"const")? (qualifier:"unsafe")? (qualifier:text("auto"))? "trait" cut name:rs_name @rs_parser_generics (
+  production rs_trait_body = emit(rs_trait, @rs_parser_head (qualifier:text("impl" peek("(") delimited_tree))? (qualifier:"const")? (qualifier:"unsafe")? (qualifier:text("auto"))? "trait" cut name:rs_name @rs_parser_generics (
     "=" (alias:goal(types, type_bound) ("+" alias:goal(types, type_bound))*)? @rs_parser_where ";" |
     @rs_parser_bounds @rs_parser_where @rs_parser_assoc_items
   ))
@@ -297,7 +297,7 @@ parser rust in rust {
   production rs_where_predicate = ("for" for:rs_generic_params)? (lifetime:rs_lifetime ":" (bound:rs_lifetime ("+" bound:rs_lifetime)* "+"?)? | type:type_expression ":" (bound:type_bound ("+" bound:type_bound)* "+"?)?)
   production type_bound = rs_lifetime | rs_use_bound | "(" rs_trait_bound ")" | rs_trait_bound
   production rs_use_bound = "use" "<" (argument:(rs_lifetime | path_name) ("," argument:(rs_lifetime | path_name))* ","?)? ">"
-  production rs_trait_bound = (modifier:"?" | modifier:text("~" "const") | modifier:text("[" "const" "]") | modifier:"const" | modifier:"async")* ("for" for:rs_generic_params)? (modifier:"?")? type:emit(rs_path_type, path:type_path)
+  production rs_trait_bound = (modifier:"?" | modifier:text("~" "const") | modifier:text("[" "const" "]") | modifier:"const" | modifier:"async")* ("for" for:rs_generic_params)? (modifier:"?" | modifier:text("[" "const" "]") | modifier:"const" | modifier:"async")* type:emit(rs_path_type, path:type_path)
 
   # ---- paths --------------------------------------------------------------------------------
   # In types `<` starts generic arguments; in expressions only `::<` does.
@@ -345,7 +345,7 @@ parser rust in rust {
     try(emit(rs_expression_statement, @rs_parser_attributes expression:block_like not("." | "?") (semicolon:";")?)) |
     emit(rs_expression_statement, @rs_parser_attributes expression:expression (semicolon:";" | peek("}")))
   )
-  production rs_let = @rs_parser_attributes "let" cut pattern:pattern (":" type:goal(types, type_expression))? ("=" value:expression ("else" else:rs_block)?)? ";"
+  production rs_let = @rs_parser_attributes (qualifier:"super" peek("let"))? "let" cut pattern:pattern (":" type:goal(types, type_expression))? ("=" value:expression ("else" else:rs_block)?)? ";"
   production block_like = rs_if | rs_match | rs_loop_like | try(labeled_block) | rs_unsafe_block | rs_block_expression | try(emit(rs_macro_call, path:expression_path "!" peek("{") body:macro_brace_body))
 
   # ---- expressions ---------------------------------------------------------------------------
@@ -426,7 +426,7 @@ parser rust in rust {
     (field:rs_field_init ("," field:rs_field_init)*)? (","? ".." (rest:expression)?)? ","?
   ))) "}"
   production rs_field_init = @rs_parser_attributes name:(rs_name | emit(rs_number, /[0-9]+/)) (":" value:expression)?
-  production rs_closure = (qualifier:"static")? (qualifier:"async")? (qualifier:"move")? ("for" for:goal(types, rs_generic_params))? (
+  production rs_closure = (qualifier:"const" peek(/move|\|\|?|async/))? (qualifier:"static")? (qualifier:"async")? (qualifier:"move")? ("for" for:goal(types, rs_generic_params))? (
     "||" | "|" (parameter:rs_closure_parameter ("," parameter:rs_closure_parameter)* ","?)? "|"
   ) cut ("->" return_type:goal(types, type_no_bounds) body:rs_block | body:clear(no_struct, clear(condition, expression)))
   production rs_closure_parameter = @rs_parser_attributes pattern:pattern_no_alt (":" type:goal(types, type_expression))?
