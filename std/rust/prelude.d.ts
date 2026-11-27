@@ -44,73 +44,82 @@ interface Promise<T> { then<R>(done: (value: T) => R): Promise<R> }
 interface TemplateStringsArray extends Array<string> {}
 
 // ---- primitives ----
-type i8 = number; type i16 = number; type i32 = number; type i64 = number; type i128 = number; type isize = number;
-type u8 = number; type u16 = number; type u32 = number; type u64 = number; type u128 = number; type usize = number;
-type f16 = number; type f32 = number; type f64 = number; type f128 = number;
+// Numbers carry their Rust type as a brand, so hovers say `u64`, not
+// `number` (nothing is checked, so the brand never stands in the way).
+type $Rust<Name extends string> = number & { readonly $rust?: Name };
+type i8 = $Rust<"i8">; type i16 = $Rust<"i16">; type i32 = $Rust<"i32">; type i64 = $Rust<"i64">; type i128 = $Rust<"i128">; type isize = $Rust<"isize">;
+type u8 = $Rust<"u8">; type u16 = $Rust<"u16">; type u32 = $Rust<"u32">; type u64 = $Rust<"u64">; type u128 = $Rust<"u128">; type usize = $Rust<"usize">;
+type f16 = $Rust<"f16">; type f32 = $Rust<"f32">; type f64 = $Rust<"f64">; type f128 = $Rust<"f128">;
+type NonNullable<T> = T & {};
+// A number's own Rust type, or `number` for an unbranded one (a literal).
+type $Num<A> = A extends { readonly $rust?: infer K } ? ([NonNullable<K>] extends [string] ? A : number) : number;
 type bool = boolean;
 type char = string;
 type str = string;
 type $Ptr<T> = { readonly $pointer: T };
 
+// Methods keep their receiver's Rust type (`x.max(y)` on an `f32` is `f32`).
 interface Number {
-	abs(): this;
-	signum(): this;
-	pow(exp: u32): this;
-	powi(exp: i32): this;
-	powf(exp: this): this;
-	sqrt(): this;
-	cbrt(): this;
-	exp(): this;
-	ln(): this;
-	log(base: this): this;
-	log2(): this;
-	log10(): this;
-	floor(): this;
-	ceil(): this;
-	round(): this;
-	trunc(): this;
-	fract(): this;
-	sin(): this; cos(): this; tan(): this; asin(): this; acos(): this; atan(): this;
-	atan2(other: this): this;
-	sin_cos(): [this, this];
-	hypot(other: this): this;
-	to_radians(): this;
-	to_degrees(): this;
-	mul_add(a: this, b: this): this;
-	min(other: this): this;
-	max(other: this): this;
-	clamp(min: this, max: this): this;
+	abs<T>(this: T): T;
+	signum<T>(this: T): T;
+	pow<T>(this: T, exp: u32): T;
+	powi<T>(this: T, exp: i32): T;
+	powf<T>(this: T, exp: T): T;
+	sqrt<T>(this: T): T;
+	cbrt<T>(this: T): T;
+	exp<T>(this: T): T;
+	ln<T>(this: T): T;
+	log<T>(this: T, base: T): T;
+	log2<T>(this: T): T;
+	log10<T>(this: T): T;
+	floor<T>(this: T): T;
+	ceil<T>(this: T): T;
+	round<T>(this: T): T;
+	trunc<T>(this: T): T;
+	fract<T>(this: T): T;
+	sin<T>(this: T): T; cos<T>(this: T): T; tan<T>(this: T): T; asin<T>(this: T): T; acos<T>(this: T): T; atan<T>(this: T): T;
+	atan2<T>(this: T, other: T): T;
+	sin_cos<T>(this: T): [T, T];
+	hypot<T>(this: T, other: T): T;
+	to_radians<T>(this: T): T;
+	to_degrees<T>(this: T): T;
+	mul_add<T>(this: T, a: T, b: T): T;
+	min<T>(this: T, other: T): T;
+	max<T>(this: T, other: T): T;
+	clamp<T>(this: T, min: T, max: T): T;
 	is_nan(): bool;
 	is_finite(): bool;
 	is_sign_negative(): bool;
 	is_sign_positive(): bool;
-	rem_euclid(other: this): this;
-	div_euclid(other: this): this;
+	rem_euclid<T>(this: T, other: T): T;
+	div_euclid<T>(this: T, other: T): T;
 	count_ones(): u32;
 	leading_zeros(): u32;
 	trailing_zeros(): u32;
 	is_power_of_two(): bool;
-	next_power_of_two(): this;
-	saturating_add(other: this): this;
-	saturating_sub(other: this): this;
-	saturating_mul(other: this): this;
-	wrapping_add(other: this): this;
-	wrapping_sub(other: this): this;
-	wrapping_mul(other: this): this;
-	checked_add(other: this): Option<this>;
-	checked_sub(other: this): Option<this>;
-	checked_mul(other: this): Option<this>;
-	checked_div(other: this): Option<this>;
-	abs_diff(other: this): this;
+	next_power_of_two<T>(this: T): T;
+	saturating_add<T>(this: T, other: T): T;
+	saturating_sub<T>(this: T, other: T): T;
+	saturating_mul<T>(this: T, other: T): T;
+	wrapping_add<T>(this: T, other: T): T;
+	wrapping_sub<T>(this: T, other: T): T;
+	wrapping_mul<T>(this: T, other: T): T;
+	rotate_left<T>(this: T, n: u32): T;
+	rotate_right<T>(this: T, n: u32): T;
+	checked_add<T>(this: T, other: T): Option<T>;
+	checked_sub<T>(this: T, other: T): Option<T>;
+	checked_mul<T>(this: T, other: T): Option<T>;
+	checked_div<T>(this: T, other: T): Option<T>;
+	abs_diff<T>(this: T, other: T): T;
 	to_le_bytes(): u8[];
 	to_be_bytes(): u8[];
-	to_bits(): number;
+	to_bits(): u64;
 }
-interface $Int { readonly MIN: number; readonly MAX: number; readonly BITS: u32; from(value: any): number; try_from(value: any): Result<number, any>; from_str_radix(text: str, radix: u32): Result<number, any>; from_le_bytes(bytes: u8[]): number; from_be_bytes(bytes: u8[]): number }
-interface $Float { readonly MIN: number; readonly MAX: number; readonly EPSILON: number; readonly INFINITY: number; readonly NEG_INFINITY: number; readonly NAN: number; from(value: any): number; from_bits(bits: number): number; consts: any }
-declare const i8: $Int; declare const i16: $Int; declare const i32: $Int; declare const i64: $Int; declare const i128: $Int; declare const isize: $Int;
-declare const u8: $Int; declare const u16: $Int; declare const u32: $Int; declare const u64: $Int; declare const u128: $Int; declare const usize: $Int;
-declare const f32: $Float; declare const f64: $Float;
+interface $Int<T> { readonly MIN: T; readonly MAX: T; readonly BITS: u32; from(value: any): T; try_from(value: any): Result<T, any>; from_str_radix(text: str, radix: u32): Result<T, any>; from_le_bytes(bytes: u8[]): T; from_be_bytes(bytes: u8[]): T }
+interface $Float<T> { readonly MIN: T; readonly MAX: T; readonly EPSILON: T; readonly INFINITY: T; readonly NEG_INFINITY: T; readonly NAN: T; from(value: any): T; from_bits(bits: u64): T; consts: any }
+declare const i8: $Int<i8>; declare const i16: $Int<i16>; declare const i32: $Int<i32>; declare const i64: $Int<i64>; declare const i128: $Int<i128>; declare const isize: $Int<isize>;
+declare const u8: $Int<u8>; declare const u16: $Int<u16>; declare const u32: $Int<u32>; declare const u64: $Int<u64>; declare const u128: $Int<u128>; declare const usize: $Int<usize>;
+declare const f32: $Float<f32>; declare const f64: $Float<f64>;
 
 // ---- str and String (`String` is the apparent type of every string) ----
 interface String {
@@ -499,7 +508,7 @@ declare namespace Future { interface $Static<Self> {} }
 
 // ---- operators: `a + b` lowers to `$add(a, b)`; `impl Add for X` adds
 // `X: Output` to `$Add`, read by the left operand's `$type` ----
-type $Out<A, Table> = 0 extends (1 & A) ? any : A extends number ? number : A extends string ? String : A extends { readonly $type: infer N extends keyof Table } ? Table[N] : any;
+type $Out<A, Table> = 0 extends (1 & A) ? any : A extends number ? $Num<A> : A extends string ? String : A extends { readonly $type: infer N extends keyof Table } ? Table[N] : any;
 interface $Add {}
 interface $Sub {}
 interface $Mul {}
