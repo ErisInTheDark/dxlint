@@ -2224,14 +2224,15 @@ pub(super) fn describe_alone<'a>(world: &'a LintWorld<'a>, unit: &super::units::
 }
 
 /// What the world's file (`unit`) publishes, by name (`None`: names nobody
-/// can list), with the publishing node. A computed publication counts only
-/// where its condition may hold: every `export` statement carries the
-/// conditional `export *` one.
+/// can list), with the publishing node. A publication counts only where its
+/// condition may hold: every `export` statement carries the conditional
+/// `export *` and `export default` ones, and a statement publishing names
+/// it never exports would break every reader of them when it changes.
 pub(super) fn publications<'a>(world: &'a LintWorld<'a>, unit: &super::units::Unit) -> Vec<(Option<String>, u32)> {
     let files = Files(world);
     let Some(index) = World::module_index(&files, 0, &world.ctx.names) else { return Vec::new() };
     index.published(unit.parsed.tree.root).into_iter()
-        .filter(|(name, plan)| name.is_some() || any_holds(world, &[(plan.node, plan.item.when)]))
+        .filter(|(_, plan)| any_holds(world, &[(plan.node, plan.item.when)]))
         .map(|(name, plan)| (name.map(str::to_owned), plan.node)).collect()
 }
 

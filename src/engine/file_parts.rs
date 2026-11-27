@@ -328,6 +328,27 @@ mod tests {
     use super::*;
     use crate::parts::Read;
 
+    /// A new named export publishes its name only: a default import's
+    /// readers keep what they read.
+    #[test]
+    fn a_new_named_export_leaves_the_default_export_alone() {
+        let root = std::env::temp_dir().join("dxlint-parts-default");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("tmp dir");
+        let linter = crate::engine::tests::linter_at(&root, "import .ts\nlang js \"*.ts\"\n");
+        let path = root.join("a.ts");
+        let parts = |text: &str| {
+            std::fs::write(&path, text).expect("write");
+            linter.invalidate(std::slice::from_ref(&path));
+            linter.parts_now(&reads::dep_path(&path), reads::read_unrecorded(&path).1).expect("parses")
+        };
+        let before = parts("class A {}\nexport default A;\n");
+        let after = parts("class A {}\nexport default A;\nexport const x = 1;\n");
+        let diff = before.diff(&after);
+        assert!(before.holds_all(&diff, &PartReads::new([Read::Name(name_hash("default"))]), false), "{}", diff.summary());
+        assert!(!before.holds_all(&diff, &PartReads::new([Read::Name(name_hash("x"))]), false), "a lookup of the new export finds it now");
+    }
+
     /// A namespace that only gained a member is the same statement around
     /// other members: its readers keep what they read of the rest.
     #[test]

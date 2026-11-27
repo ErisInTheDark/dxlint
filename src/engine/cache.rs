@@ -506,11 +506,17 @@ impl Cache {
             let dep = &self.saved.deps[i as usize];
             return Some(match dep {
                 Dep::Part(parts, read) => {
+                    // A name as the file writes it, when one of its words hashes so.
+                    let text = self.current_text(&parts.path);
+                    let spelled = |name: crate::parts::Name| text.as_deref().and_then(|text| text
+                        .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).find(|word| crate::parts::name_hash(word) == name).map(str::to_owned))
+                        .map_or_else(|| format!("Name({name})"), |word| format!("Name({word})"));
                     let failing: Vec<String> = read.iter()
                         .filter(|&one| !linter.holds(&Dep::Part(parts.clone(), Arc::new(crate::parts::PartReads::new([one])))))
                         .map(|one| match one {
                             crate::parts::Read::Statement(at) => parts.statements.get(at as usize)
                                 .map_or_else(|| format!("statement {at}"), |part| format!("statement {at} at byte {} ({} members)", part.start, part.members.len())),
+                            crate::parts::Read::Name(name) => spelled(name),
                             one => format!("{one:?}"),
                         }).take(4).collect();
                     let now = linter.parts_now(&parts.path, self.text_hash(&parts.path));
