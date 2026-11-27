@@ -89,6 +89,13 @@ function uniqueHints(hints) {
   });
 }
 
+// `markdown` with its fenced code blocks in `language`: a server answering
+// for a file it reads through a mapping speaks its own language, but the
+// code it shows reads as the file's.
+function relabelFences(markdown, language) {
+  return markdown.replace(/^(\s*(?:```|~~~))[\w+-]+[ \t]*$/gm, `$1${language}`);
+}
+
 // Where a definition answer (a location, location links, or a list of
 // either) first points, as `{ uri, position }` in protocol terms; null for none.
 function firstLocation(definition) {
@@ -162,7 +169,16 @@ class HostedServers {
           const definition = await client.sendRequest("textDocument/definition", params, token).catch(() => null);
           const at = firstLocation(definition);
           const ours = at && this.describe ? await this.describe(at.uri, at.position).catch(() => null) : null;
-          return ours ? new vscode.Hover(new vscode.MarkdownString(ours), theirs?.range) : theirs;
+          if (ours) {
+            return new vscode.Hover(new vscode.MarkdownString(ours), theirs?.range);
+          }
+          if (!theirs) {
+            return theirs;
+          }
+          const contents = theirs.contents.map((part) => (part instanceof vscode.MarkdownString
+            ? new vscode.MarkdownString(relabelFences(part.value, document.languageId))
+            : part));
+          return new vscode.Hover(contents, theirs.range);
         },
         workspace: {
           configuration: async (params, token, next) => {
@@ -319,4 +335,4 @@ function showLocations(vscode, uri, position, locations) {
   return vscode.commands.executeCommand("editor.action.showReferences", vscode.Uri.parse(uri), at, found);
 }
 
-module.exports = { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation, HostedServers, runCommand, showLocations };
+module.exports = { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation, relabelFences, HostedServers, runCommand, showLocations };

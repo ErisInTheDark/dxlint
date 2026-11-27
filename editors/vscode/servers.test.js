@@ -1,7 +1,12 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
 const path = require("node:path");
-const { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation } = require("./servers");
+const { changes, settings, configured, uniqueHints, documentsToOpen, firstLocation, relabelFences } = require("./servers");
+
+test("a mapped file's hover code reads in the file's language, prose untouched", () => {
+  const hover = "```typescript\nlet a_lo: u64\n```\nsee ```typescript inline\n~~~ts\nx\n~~~";
+  assert.equal(relabelFences(hover, "rust"), "```rust\nlet a_lo: u64\n```\nsee ```typescript inline\n~~~rust\nx\n~~~");
+});
 
 test("a definition answer's first place, from a location, location links or a list", () => {
   const range = { start: { line: 1, character: 2 }, end: { line: 1, character: 5 } };
