@@ -515,7 +515,16 @@ impl Cache {
                         }).take(4).collect();
                     let now = linter.parts_now(&parts.path, self.text_hash(&parts.path));
                     let named = |parts: Option<&crate::parts::FileParts>| parts.map_or("unparsed", |parts| if parts.failed { "failed" } else if parts.precise { "named" } else { "unnamed" });
-                    format!("parts of {} ({}; was {}, now {})", parts.path.display(), failing.join(", "), named(Some(parts)), named(now.as_deref()))
+                    let diff = now.as_deref().map_or_else(String::new, |now| format!("; {}", parts.diff(now).summary()));
+                    format!("parts of {} ({}; was {}, now {}{diff})", parts.path.display(), failing.join(", "), named(Some(parts)), named(now.as_deref()))
+                }
+                Dep::Outside(path, bodies) => {
+                    let why = match bodies.edit(self.current_text(path).as_ref()) {
+                        None => "an edit outside the bodies it skipped",
+                        Some(Some(_)) => "a body edit the parse did not confirm",
+                        Some(None) => "unchanged",
+                    };
+                    format!("outside bodies of {} ({why}; it skipped {} bodies)", path.display(), bodies.len())
                 }
                 dep => format!("{} of {}", dep_kind(dep), dep.path().display()),
             });

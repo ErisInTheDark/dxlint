@@ -223,6 +223,16 @@ pub struct Diff {
 }
 
 impl Diff {
+    /// What changed, in brief, for explainers: the old statements gone or
+    /// changed (reshaped ones, changed only in members, marked `~`) and how
+    /// many names came or went with them.
+    pub fn summary(&self) -> String {
+        let mut removed: Vec<u32> = self.removed.iter().copied().collect();
+        removed.sort_unstable();
+        let removed: Vec<String> = removed.iter().map(|index| if self.reshaped.contains(index) { format!("~{index}") } else { index.to_string() }).collect();
+        format!("changed statements [{}], {} names declared{}", removed.join(" "), self.declared.len(), if self.any_declared { " (computed)" } else { "" })
+    }
+
     /// Statement `index` (`old`) became `new` around the same shell: its
     /// members that came, went or changed.
     fn members_changed(&mut self, index: u32, old: &Part, new: &Part) {
@@ -327,15 +337,21 @@ impl FileParts {
         }
         let mut left = old;
         // Changed statements with members, by what stays when only members
-        // change: they pair with a gone statement of the same shape.
-        let mut arrived: crate::fx_hash::FxHashMap<(u64, bool, &[Name]), std::collections::VecDeque<&Part>> = Default::default();
+        // change: they pair with a gone statement of the same shape. Names its
+        // members declare (a namespace's) come and go with them, so they are
+        // no part of the shape.
+        let shape = |part: &Part| {
+            let own: Vec<Name> = part.declares.iter().copied().filter(|name| !part.members.iter().any(|member| member.declares.contains(name))).collect();
+            (part.shell, part.computed, own)
+        };
+        let mut arrived: crate::fx_hash::FxHashMap<(u64, bool, Vec<Name>), std::collections::VecDeque<&Part>> = Default::default();
         for part in new.statements.iter() {
             match left.get_mut(&part.hash) {
                 Some(count) if *count > 0 => *count -= 1,
                 _ => {
                     diff.statements = true;
                     if part.members.is_empty() { note(&mut diff, part) } else {
-                        arrived.entry((part.shell, part.computed, &part.declares)).or_default().push_back(part);
+                        arrived.entry(shape(part)).or_default().push_back(part);
                     }
                 }
             }
@@ -345,7 +361,7 @@ impl FileParts {
             let part = &self.statements[index as usize];
             diff.removed.insert(index);
             let paired = if part.members.is_empty() { None } else {
-                arrived.get_mut(&(part.shell, part.computed, &*part.declares)).and_then(std::collections::VecDeque::pop_front)
+                arrived.get_mut(&shape(part)).and_then(std::collections::VecDeque::pop_front)
             };
             match paired {
                 Some(now) => {

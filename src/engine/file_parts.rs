@@ -272,16 +272,25 @@ impl Linter {
 /// the statement opens below the module scope, outermost only (a method's
 /// parameters belong to the method), each with the text since its previous
 /// sibling. A declaration holding its own scope's opener (a class naming
-/// itself inside) is the statement's, not a member.
+/// itself inside) is the statement's, not a member. A declaration inside a
+/// statement of the scope (`export const x = 1` in a namespace) counts as that
+/// whole statement, so the statement's other text stays out of the shell.
 fn members(tree: &dx_tree::Tree, names: &Resolved, module_scopes: &[u32], statements: &[Part], key: impl Fn(u32) -> Name, syntax: impl Fn(u32) -> bool)
     -> Vec<Vec<(Member, Vec<Name>)>> {
     let mut by_node: FxHashMap<u32, Vec<Name>> = FxHashMap::default();
     for (&node, &(scope, declaring, ..)) in names.declared.iter() {
         if module_scopes.contains(&scope) { continue }
-        let Some(opener) = names.scopes.get(scope as usize).map(|info| tree.node(info.node)) else { continue };
+        let Some(opener_node) = names.scopes.get(scope as usize).map(|info| info.node) else { continue };
+        let opener = tree.node(opener_node);
         let span = tree.node(declaring);
         if span.start <= opener.start && opener.end <= span.end { continue }
-        by_node.entry(declaring).or_default().push(key(node));
+        // Up to the opener's child: the statement of the scope holding it.
+        let mut member = declaring;
+        while let Some(parent) = tree.parent(member).filter(|&parent| parent != opener_node) {
+            member = parent;
+        }
+        if tree.parent(member).is_none() { member = declaring }
+        by_node.entry(member).or_default().push(key(node));
     }
     let ends: Vec<u32> = statements.iter().map(|part| part.end).collect();
     let mut found: Vec<Vec<(u32, Member)>> = vec![Vec::new(); statements.len()];
@@ -312,4 +321,34 @@ fn members(tree: &dx_tree::Tree, names: &Resolved, module_scopes: &[u32], statem
         }
         kept
     }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parts::Read;
+
+    /// A namespace that only gained a member is the same statement around
+    /// other members: its readers keep what they read of the rest.
+    #[test]
+    fn a_member_added_to_a_namespace_reshapes_it() {
+        let root = std::env::temp_dir().join("dxlint-parts-namespace");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("tmp dir");
+        let linter = crate::engine::tests::linter_at(&root, "import .ts\nlang js \"*.ts\"\n");
+        let path = root.join("a.ts");
+        let parts = |text: &str| {
+            std::fs::write(&path, text).expect("write");
+            linter.invalidate(std::slice::from_ref(&path));
+            linter.parts_now(&reads::dep_path(&path), reads::read_unrecorded(&path).1).expect("parses")
+        };
+        let before = parts("export namespace N {\n\texport function f(a: number): number { return a; }\n}\nexport const g = N.f(1);\n");
+        // A reader of `g` reads statement 1 and, through it, `N`'s shell and `f`.
+        let reads = PartReads::new([Read::Statement(1), Read::Shell(0), Read::Member(0, 0)]);
+        for member in ["const z = 1;", "export const z = 1;"] {
+            let after = parts(&format!("export namespace N {{\n\texport function f(a: number): number {{ return a; }}\n\n\t{member}\n}}\nexport const g = N.f(1);\n"));
+            let diff = before.diff(&after);
+            assert!(before.holds_all(&diff, &reads, false), "{member}: {}", diff.summary());
+        }
+    }
 }
