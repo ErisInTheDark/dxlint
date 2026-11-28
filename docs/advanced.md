@@ -1550,7 +1550,13 @@ name, and every other message passes between the editor and the server as
 it is. There, methods call `forward(params)` (the same request, answered by
 the server), `ask(method, params)` (another request to the server) and
 `hover_at(uri, position)` (what the config's [hovers](#hovers) say there,
-or null).
+or null), `read_text(uri)` (the file as the editor has it). A
+`method "dxlint/progress" (step)` words the status bar while `dxlint host`
+works out the server's documents: `step` is `{ step, name, index, total,
+part, parts, elapsed, said }` (`step`: `command`, `listing`, `asking` or
+`document`; a document is `index` of its set's `total`, `part` of `parts`
+in; a command has run `elapsed` seconds and last printed `said`), and the
+method answers `{ message, percentage }`. Without one the host words it.
 
 ### Integrations
 

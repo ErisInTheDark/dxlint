@@ -37,9 +37,56 @@ enum Event {
     EditorClosed,
     ServerClosed,
     Documents(Computed),
-    /// What a pass is on (and how far along, in percent, when known).
-    Progress(String, Option<u32>),
+    /// What a pass is on.
+    Progress(Step),
 }
+
+/// A step of a pass working out documents, for the status bar: the
+/// protocol's `dxlint/progress` method words it (`{ message, percentage }`
+/// from the step as a record), else [`Step::plain`] does.
+#[derive(Clone, Default)]
+struct Step {
+    /// `command`, `listing`, `asking` or `document`.
+    kind: &'static str,
+    /// The command, folder, helper server or document.
+    name: String,
+    /// Which of `total` (the documents of a listed set; a running count
+    /// for listings and asks).
+    index: usize,
+    total: usize,
+    /// How far into the document: part `part` of `parts`.
+    part: usize,
+    parts: usize,
+    /// A command's seconds so far and the last line it printed on stderr.
+    elapsed: u64,
+    said: String,
+}
+
+impl Step {
+    fn value(&self) -> Value<'static> {
+        from_json(&json!({
+            "step": self.kind, "name": self.name, "index": self.index, "total": self.total,
+            "part": self.part, "parts": self.parts, "elapsed": self.elapsed, "said": self.said,
+        }))
+    }
+
+    /// The host's own wording (and percent, when known).
+    fn plain(&self) -> (String, Option<u32>) {
+        let name = &self.name;
+        match self.kind {
+            "command" => {
+                let said = if self.said.is_empty() { String::new() } else { format!(": {}", self.said) };
+                (format!("running `{name}` ({}){said}", elapsed_text(std::time::Duration::from_secs(self.elapsed))), fraction_percent(&self.said))
+            }
+            "listing" => (format!("listing {name} ({})", self.index), None),
+            "asking" => (format!("asking `{name}` ({})", self.index), None),
+            _ => (format!("preparing {name} ({} / {})", self.part, self.parts), (self.parts > 0).then(|| (self.part * 100 / self.parts) as u32)),
+        }
+    }
+}
+
+/// How a server's protocol words its steps: its `dxlint/progress` method.
+type Wording = Box<dyn Fn(&Step) -> Option<(String, Option<u32>)>>;
 
 /// What working out the computed documents gave: each one's path and text
 /// (or why it failed) and where the stretches of assembled ones came from.
@@ -154,7 +201,8 @@ type Sources = Rc<RefCell<HashMap<String, (String, Vec<Source>)>>>;
 
 /// A document `documents as` lists: `parts` joined, a `{ file }` part being
 /// that file as its transforms map it.
-fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, document: &Value<'_>, progress: &dyn Fn(String, Option<u32>)) -> Result<(String, String, Vec<Source>), String> {
+/// `progress` hears the document's path and how far it is (part, parts).
+fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, document: &Value<'_>, progress: &dyn Fn(&str, usize, usize)) -> Result<(String, String, Vec<Source>), String> {
     fn field<'v>(value: &'v Value<'_>, name: &str) -> Option<&'v Value<'v>> {
         match value {
             Value::Record(entries) => entries.iter().find(|(key, _)| key.to_string() == name).map(|(_, value)| value),
@@ -167,9 +215,7 @@ fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, docum
     let parts = field(document, "parts").map(|parts| parts.item_slice().to_vec()).unwrap_or_default();
     let total = parts.len();
     for (index, part) in parts.into_iter().enumerate() {
-        if index % 25 == 0 && total > 25 {
-            progress(format!("preparing {path} ({index} / {total})"), Some((index * 100 / total) as u32));
-        }
+        if index % 25 == 0 { progress(&path, index, total) }
         // `{ text, as, from }`: text mapped as if it were the file `as`, all
         // of it coming from `from` (`{ file, offset }`).
         if let (Some(written), Some(alias)) = (field(&part, "text"), field(&part, "as")) {
@@ -232,6 +278,8 @@ struct Line {
     /// Whether a pass working out every document is under way: its steps
     /// show in the status bar (a pass for an edit stays quiet).
     reporting: bool,
+    /// The protocol's wording of steps, when it has one.
+    wording: Option<Wording>,
 }
 
 impl Line {
@@ -252,8 +300,9 @@ impl Line {
 
     /// What the pass under way is on. Sent at once, even while a method
     /// waits on the server: a busy server must not freeze the status bar.
-    fn report(&mut self, message: String, percentage: Option<u32>) {
+    fn report(&mut self, step: &Step) {
         if !self.reporting { return }
+        let (message, percentage) = self.wording.as_ref().and_then(|wording| wording(step)).unwrap_or_else(|| step.plain());
         let mut value = json!({ "kind": "report", "message": message });
         if let Some(percentage) = percentage { value["percentage"] = json!(percentage.min(100)) }
         self.progress(value);
@@ -270,7 +319,7 @@ impl Line {
                     return Ok(message.get("result").cloned().unwrap_or(Json::Null));
                 }
                 Ok(Event::Server(message)) => { let _ = self.to_editor.send(message); }
-                Ok(Event::Progress(message, percentage)) => self.report(message, percentage),
+                Ok(Event::Progress(step)) => self.report(&step),
                 Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_))) => self.queued.push_back(event),
                 Ok(Event::ServerClosed) | Err(_) => return Err("the server is gone".to_owned()),
             }
@@ -378,28 +427,27 @@ impl crate::expr::protocol::Host for Computing {
     }
 
     fn command_text(&mut self, name: &str, args: Vec<String>) -> Result<Value<'static>, String> {
-        let _ = self.progress.send(Event::Progress(format!("running `{name}`"), None));
         // What the program last said on stderr (cargo's `Updating git
-        // repository ...`) names the step it is on, an `i/n` in it how far
-        // along; a tick every few seconds shows how long it has been going.
+        // repository ...`) names the step it is on; a tick every few seconds
+        // shows how long it has been going.
         let started = std::time::Instant::now();
-        let last: Arc<std::sync::Mutex<(String, Option<u32>)>> = Arc::default();
+        let last: Arc<std::sync::Mutex<String>> = Arc::default();
         let report = {
             let progress = std::sync::Mutex::new(self.progress.clone());
             let (name, last) = (name.to_owned(), last.clone());
             Arc::new(move || {
-                let (line, percent) = last.lock().expect("last line").clone();
-                let said = if line.is_empty() { String::new() } else { format!(": {line}") };
-                let _ = progress.lock().expect("progress").send(Event::Progress(format!("running `{name}` ({}){said}", elapsed_text(started.elapsed())), percent));
+                let step = Step { kind: "command", name: name.clone(), elapsed: started.elapsed().as_secs(), said: last.lock().expect("last line").clone(), ..Step::default() };
+                let _ = progress.lock().expect("progress").send(Event::Progress(step));
             })
         };
+        report();
         let news: crate::engine::commands::News = {
             let (last, report) = (last.clone(), report.clone());
             let name = name.to_owned();
             Arc::new(move |line: &str| {
                 // The server's output keeps every line, the status the last.
                 eprintln!("dxlint host: `{name}`: {line}");
-                *last.lock().expect("last line") = (line.to_owned(), fraction_percent(line));
+                *last.lock().expect("last line") = line.to_owned();
                 report();
             })
         };
@@ -435,7 +483,7 @@ impl crate::expr::protocol::Host for Computing {
             }
         }
         self.listed += 1;
-        let _ = self.progress.send(Event::Progress(format!("listing {dir} ({})", self.listed), None));
+        let _ = self.progress.send(Event::Progress(Step { kind: "listing", name: dir.to_owned(), index: self.listed, ..Step::default() }));
         let mut found = Vec::new();
         walk(Path::new(dir), &format!(".{extension}"), &mut found);
         found.sort();
@@ -451,7 +499,7 @@ impl crate::expr::protocol::Host for Computing {
 
     fn ask_server(&mut self, name: &str, method: &str, params: Value<'static>) -> Result<Value<'static>, String> {
         self.asked += 1;
-        let _ = self.progress.send(Event::Progress(format!("asking `{name}` ({})", self.asked), None));
+        let _ = self.progress.send(Event::Progress(Step { kind: "asking", name: name.to_owned(), index: self.asked, ..Step::default() }));
         self.helpers.lock().expect("helpers").ask(name, method, to_json(&params)).map(|answer| from_json(&answer))
     }
 }
@@ -495,7 +543,6 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
                 linter: linter.clone(), ran: ran.clone(), read: read.clone(), root: mappings.root.clone(), buffers: shared.buffers, helpers: shared.helpers,
                 progress: wake.clone(), asked: 0, listed: 0,
             }));
-            let progress = |message: String, percentage: Option<u32>| { let _ = wake.send(Event::Progress(message, percentage)); };
             let texts = documents.into_iter().map(|(path, function)| {
                 (path, crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned()))
             }).collect();
@@ -505,7 +552,12 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
                 read.borrow_mut().clear();
                 let (mut texts, mut sources) = (Vec::new(), Vec::new());
                 match crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()) {
-                    Ok(listed) => for document in listed.item_slice() {
+                    Ok(listed) => for (at, document) in listed.item_slice().iter().enumerate() {
+                        let total = listed.item_slice().len();
+                        let progress = |name: &str, part: usize, parts: usize| {
+                            let step = Step { kind: "document", name: name.to_owned(), index: at, total, part, parts, ..Step::default() };
+                            let _ = wake.send(Event::Progress(step));
+                        };
                         match assemble(&linter, &mut cache, &mappings.root, document, &progress) {
                             Ok((path, text, from)) => {
                                 sources.push((path.clone(), from));
@@ -714,6 +766,15 @@ const PROGRESS: &str = "dxlint-host-documents";
 /// `methods`: the protocol's (request method, `fn` answering it).
 fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String, String)], documents: &[ServerDocument], sets: &[(String, String)], root: &Path, line: Line) {
     let linter = Arc::new(linter);
+    let mut line = line;
+    line.wording = methods.iter().find(|(name, _)| name == "dxlint/progress").map(|(_, function)| {
+        let (linter, function) = (linter.clone(), function.clone());
+        Box::new(move |step: &Step| {
+            let answer = to_json(&crate::expr::Ctx::call_static(&linter.grammar, &function, vec![step.value()]).ok()?);
+            let message = answer["message"].as_str()?.to_owned();
+            Some((message, answer["percentage"].as_f64().map(|p| p.clamp(0.0, 100.0) as u32)))
+        }) as Wording
+    });
     let line = Rc::new(RefCell::new(line));
     let running = Rc::new(RefCell::new(String::new()));
     let sources: Sources = Rc::default();
@@ -752,8 +813,8 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
                 documents.computed(&mut line.borrow_mut(), &linter, computed);
                 continue;
             }
-            Event::Progress(message, percentage) => {
-                line.borrow_mut().report(message, percentage);
+            Event::Progress(step) => {
+                line.borrow_mut().report(&step);
                 continue;
             }
             Event::Editor(message) => message,
@@ -857,7 +918,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     };
     let to_server = write(Box::new(child.stdin.take().expect("piped")));
     let to_editor = write(Box::new(output));
-    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false });
+    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None });
     let _ = child.kill();
     0
 }
@@ -949,7 +1010,7 @@ mod tests {
             events_tx.send(Event::Editor(message)).expect("send");
         }
         let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::super::helpers::Helpers::new(root.to_path_buf(), &linter.servers))) };
-        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false });
+        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None });
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 

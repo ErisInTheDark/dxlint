@@ -10,6 +10,7 @@ protocol rust_editor {
   method "textDocument/definition" (params) = editor_sources(forward(params))
   method "textDocument/completion" (params) = rs_editor_completion(forward(params))
   method "textDocument/diagnostic" (params) = rs_editor_diagnostics(params, forward(params))
+  method "dxlint/progress" (step) = editor_progress(step)
 }
 
 define {
@@ -172,6 +173,27 @@ fn editor_relabel_contents(contents, language, rewrites) = when {
 }
 fn editor_relabel_markdown(text, language, rewrites) = editor_rewritten(re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, "${{1}}" language), rewrites)
 fn editor_rewritten(text, rewrites) = fold(rewrites, text, (done, r) => re_replace(done, r.pattern, r.text))
+
+# The status bar while `dxlint host` works out documents: which document of
+# its set and how far into it (`12/113 - tokio.d.ts 120/373`), the
+# percentage over both; a command with its time and last words.
+fn editor_progress(step) = when {
+  step.step == "document" then {
+    value file: re_replace(step.name, /^.*\//, "")
+    value within: if step.parts == 0 then 0 else step.part / step.parts
+    value {
+      message: "{step.index + 1}/{step.total} - {file}" (if step.parts == 0 then "" else " {step.part}/{step.parts}"),
+      percentage: if step.total == 0 then null else (step.index + within) * 100 / step.total
+    }
+  }
+  step.step == "command" then { message: "running `{step.name}` ({editor_elapsed(step.elapsed)})" (if step.said == "" then "" else ": {step.said}"), percentage: null }
+  step.step == "listing" then {
+    value folder: re_replace(step.name, /^.*\/([^\/]+)\/src$/, "$1")
+    value { message: "listing {folder} ({step.index})", percentage: null }
+  }
+  else then { message: "asking `{step.name}` ({step.index})", percentage: null }
+}
+fn editor_elapsed(seconds) = if seconds < 60 then "{seconds}s" else "{floor(seconds / 60)}m {seconds - floor(seconds / 60) * 60}s"
 
 # Inlay hints without repeats of one label at one place (TypeScript 7
 # answers a mapped file once per stretch of it that maps back).

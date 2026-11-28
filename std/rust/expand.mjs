@@ -101,15 +101,28 @@ function build(specs, label) {
 				if (library) found.push(library);
 			}
 		});
-		// Cargo's `Compiling ...` lines say what it is on, after the step.
+		// Cargo's steps (`Compiling serde v1.0.228`) say what it is on, after
+		// ours; its end (`Finished`) is no step, and the rest of what it says
+		// (a failure's details) waits for the build to end.
+		let said = "";
 		cargo.stderr.on("data", (chunk) => {
-			for (const line of String(chunk).split(/\r?\n/)) if (line.trim()) console.error(`${label}: ${line.trim()}`);
+			said += chunk;
+			for (const line of String(chunk).split(/\r?\n/)) {
+				if (/^\s*(Compiling|Updating|Downloading|Downloaded|Blocking|Locking|Adding|Fetching|Checking)\b/.test(line)) console.error(`${label}: ${line.trim()}`);
+			}
 		});
 		// One crate can take longer to build than dxlint waits without progress.
 		const alive = setInterval(() => input(path.join(root, "Cargo.lock")), 20000);
 		cargo.on("error", (error) => { clearInterval(alive); fail(error); });
-		// A failed build still built what it could.
-		cargo.on("close", () => { clearInterval(alive); done([...new Set(found)]); });
+		// A failed build still built what it could, and says why in one line.
+		cargo.on("close", (code) => {
+			clearInterval(alive);
+			if (code !== 0) {
+				const why = said.split(/\r?\n/).find((line) => /^\s*error\b|panicked/.test(line)) ?? `cargo exited with ${code}`;
+				console.error(`${label}: failed: ${why.trim()}`);
+			}
+			done([...new Set(found)]);
+		});
 	});
 }
 
