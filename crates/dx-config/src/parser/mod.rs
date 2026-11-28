@@ -3327,7 +3327,7 @@ impl<'a> Parser<'a> {
         self.skip(false, true);
         if self.expect(Tk::LBrace, "`{` after the server name").is_none() { return }
         let mut server = ServerDef {
-            name, argv: Vec::new(), files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
+            name, argv: Vec::new(), run_computed: None, lines: false, files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
             commands: Vec::new(), documents: Vec::new(), document_sets: Vec::new(), protocol: None, span: kw.span,
         };
         loop {
@@ -3349,8 +3349,12 @@ impl<'a> Parser<'a> {
                 .note("editors run a server's program, so the `.dx` linting starts from opts in to each file declaring one"));
             return;
         }
-        if server.argv.is_empty() {
-            self.errors.push(ConfigError::new(server.name.span, "a server needs `run \"program args\"`"));
+        if (server.run_computed.is_some() || server.lines) && !server.files.is_empty() {
+            self.errors.push(ConfigError::new(server.name.span, "`run as` and `framing lines` are for helper servers (no `files`): editors start their own servers"));
+            return;
+        }
+        if server.argv.is_empty() && server.run_computed.is_none() {
+            self.errors.push(ConfigError::new(server.name.span, "a server needs `run \"program args\"` (or `run as <expression>`)"));
             return;
         }
         if let Some(first) = self.config.servers.iter().find(|s| s.name.text == server.name.text) {
@@ -3369,6 +3373,14 @@ impl<'a> Parser<'a> {
         self.bump();
         match &*token.text {
             "run" => {
+                self.skip(false, true);
+                if self.ts.peek_raw(0).is_some_and(|t| t.is_ident("as")) {
+                    let how = self.ts.next_raw().expect("peeked");
+                    let function = ServerDocument::function_name(&server.name.text, "(run)");
+                    let Some(expression) = self.computed(function.clone(), how.span) else { return };
+                    server.run_computed = Some((function, expression));
+                    return;
+                }
                 let Some((line, span)) = self.string("the program and its arguments") else { return };
                 server.argv = split_command_line(&line);
                 if server.argv.is_empty() {
@@ -3415,6 +3427,12 @@ impl<'a> Parser<'a> {
                 }
             }
             "protocol" => server.protocol = self.ident("the protocol answering the editor's requests"),
+            "framing" => {
+                let Some(kind) = self.ident("`lines`") else { return };
+                if &*kind.text == "lines" { server.lines = true } else {
+                    self.errors.push(ConfigError::new(kind.span, "a server's framing is `framing lines` (one JSON value per line); without it, JSON-RPC with LSP's framing"));
+                }
+            }
             "document" => {
                 let Some((path, _)) = self.string("where it opens, relative to the root config's folder") else { return };
                 self.skip(false, true);
@@ -3491,7 +3509,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command`, `document`, `documents` or `protocol`";
+const SERVER_LINES: &str = "server lines are `run`, `files`, `options`, `settings`, `command`, `document`, `documents`, `protocol` or `framing`";
 
 /// Words of a command line: whitespace separates them, double quotes keep
 /// one together (no other expansion happens).

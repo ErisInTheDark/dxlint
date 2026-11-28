@@ -317,15 +317,21 @@ impl Commands {
 
     /// `name`'s output for `args`, recording what it depends on.
     pub fn answer(self: &Arc<Self>, name: &str, args: &[String]) -> Answer {
-        self.answer_telling(name, args, None)
+        self.answer_telling(name, args, &[], None)
     }
 
     /// [`Self::answer`], telling `news` each line a run it makes here prints
-    /// on stderr (what a slow program says it is on).
-    pub fn answer_telling(self: &Arc<Self>, name: &str, args: &[String], news: Option<News>) -> Answer {
+    /// on stderr (what a slow program says it is on). `reads`: more files a
+    /// command declaring `reads` reruns for, named where it is asked.
+    pub fn answer_telling(self: &Arc<Self>, name: &str, args: &[String], reads: &[String], news: Option<News>) -> Answer {
         let _timed = super::timing::enter(super::timing::Phase::Commands);
         let Some(declared) = self.declared.get(name) else {
             return Answer::Failed(format!("no command `{name}` in the root config").into());
+        };
+        let widened;
+        let declared = if reads.is_empty() || declared.reads.is_empty() { declared } else {
+            widened = Declared { argv: declared.argv.clone(), batch: declared.batch, reads: declared.reads.iter().chain(reads).cloned().collect() };
+            &widened
         };
         if !declared.batch { return self.run_answer(name, declared, args, news) }
         match self.run_answer(name, declared, &[], news) {
@@ -648,7 +654,7 @@ mod tests {
         let commands = Arc::new(Commands::new(dir.clone(), [("say".to_owned(), declared)]));
         let told = Arc::new(Mutex::new(Vec::new()));
         let news: News = { let told = told.clone(); Arc::new(move |line: &str| told.lock().expect("told").push(line.to_owned())) };
-        assert!(matches!(commands.answer_telling("say", &[], Some(news)), Answer::Ready(_)));
+        assert!(matches!(commands.answer_telling("say", &[], &[], Some(news)), Answer::Ready(_)));
         assert_eq!(*told.lock().expect("told"), ["Updating index", "building 2/3 serde"]);
         let _ = std::fs::remove_dir_all(&dir);
     }

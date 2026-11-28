@@ -536,7 +536,11 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         .map(|command| ConfigError::new(command.span, format!("runs `{}` when a rule asks for command `{}`{}", command.argv.join(" "), command.name.text,
             if command.batch { " (once for every argument list)" } else { "" })))
         .chain(config.servers.iter().map(|server| ConfigError::new(crate::config::source::Span { end: server.name.span.end, ..server.span },
-            format!("editors run `{}` for {}", server.argv.join(" "), server.files.join(" ")))))
+            match (&server.run_computed, server.files.is_empty()) {
+                (Some((_, expression)), _) => format!("`dxlint host` runs what `{expression}` says when `.dx` asks server `{}`", server.name.text),
+                (None, true) => format!("`dxlint host` runs `{}` when `.dx` asks server `{}`", server.argv.join(" "), server.name.text),
+                (None, false) => format!("editors run `{}` for {}", server.argv.join(" "), server.files.join(" ")),
+            })))
         .chain(config.command_imports.iter().map(|(span, path)| ConfigError::new(*span,
             format!("lets `{path}` declare commands and servers, which run programs"))))
         .collect();

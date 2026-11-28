@@ -41,6 +41,13 @@ pub struct ServerDef {
     pub name: Name,
     /// `run "program args"`, split like a command line.
     pub argv: Vec<String>,
+    /// `run as <expr>`: the `fn` working out `{ program, args, env }` (for a
+    /// helper `dxlint host` starts) and the expression's source.
+    pub run_computed: Option<(String, String)>,
+    /// `framing lines`: a helper speaking one JSON value per line (asked
+    /// `{ "Method": params }`, answering a line) instead of JSON-RPC with
+    /// LSP's framing.
+    pub lines: bool,
     /// `files "glob"...`: the files the editor attaches to it.
     pub files: Vec<String>,
     /// `options "json"`: its initialization options (a JSON value).

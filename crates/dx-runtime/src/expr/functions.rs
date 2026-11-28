@@ -320,11 +320,15 @@ pub static FUNCTIONS: &[Function] = &[
     },
     Function {
         name: "command_text",
-        signature: "command_text(name, args)",
-        doc: "in a `server`'s `document ... as` expression: what the root config's command `name` prints for `args` (a list of texts), run to the end; null when it fails (the server's output says why)",
+        signature: "command_text(name, args, reads?)",
+        doc: "in a `server`'s `document ... as` expression: what the root config's command `name` prints for `args` (a list of texts), run to the end; null when it fails (the server's output says why). `reads`: more files (paths) a command declaring `reads` runs again for when they change",
         min: 2,
-        max: 2,
-        call: |a| super::protocol::with("command_text", |host| host.command_text(&a[0].text(), a[1].item_slice().iter().map(|arg| arg.text().into_owned()).collect())),
+        max: 3,
+        call: |a| {
+            let texts = |list: &Value<'_>| list.item_slice().iter().map(|item| item.text().into_owned()).collect::<Vec<_>>();
+            let reads = a.get(2).map(|reads| texts(reads)).unwrap_or_default();
+            super::protocol::with("command_text", |host| host.command_text(&a[0].text(), texts(&a[1]), reads))
+        },
     },
     Function {
         name: "list_files",

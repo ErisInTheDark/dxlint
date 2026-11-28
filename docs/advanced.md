@@ -1581,10 +1581,11 @@ import .rs/typescript
 
 command cargo_metadata "cargo metadata --format-version 1" reads "Cargo.lock"
 command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
-command rust_proc_macros "node node_modules/@inthedark/dxlint/std/rust/expand.mjs libraries"
+command rust_proc_macro_build "cargo build --message-format=json" reads "Cargo.lock"
 
-server rust_macros {
-  run "node node_modules/@inthedark/dxlint/std/rust/expand.mjs serve"
+server rust_macro_srv {
+  run as rs_macro_server(command_text("rust_sysroot", []))
+  framing lines
 }
 
 server rust {
@@ -1593,7 +1594,7 @@ server rust {
   options "{ \"runExternalCode\": true }"
   document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
   documents as rs_bundles(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
-  documents as rs_expansions(command_text("cargo_metadata", []), command_text("rust_proc_macros", []), "rust_macros")
+  documents as rs_expansions(command_text("cargo_metadata", []), "rust_proc_macro_build", "rust_macro_srv")
   protocol rust_editor
 }
 ```
@@ -1621,14 +1622,16 @@ bare name, a `use`, a glob or its path), goes to its definition and hovers
 it, its arguments typed as expressions; its result has the type of what
 its arms expand to, where an arm reads as Rust code (`$x`s read as `any`;
 an arm calling its own macro, and everything else, reads as `any`).
-Proc macros are expanded for real, as you type: `expand.mjs libraries`
-builds only the proc-macro crates (`cargo check -p` on each, again when
+Proc macros are expanded for real, as you type, all in std's `.rs/macros`
+(plain `fn`s a config may override, so a toolchain changing the format is
+followed without a dxlint release): it builds only the proc-macro crates
+this machine's build reaches (`cargo build -p` on each, again when
 `Cargo.lock` or one of the workspace's own proc-macro crates changes; your
-other code is never checked), and the `rust_macros` server keeps the
-toolchain's `rust-analyzer-proc-macro-srv` (rustc's sysroot, `libexec`:
-`rustup component add rust-analyzer` if it is missing) running on every
-`#[derive(...)]`, attribute and item-level `name!(...)` naming one (by its
-last segment), in each file as the editor has it. What they add (impls,
+other code is never checked), and asks the toolchain's
+`rust-analyzer-proc-macro-srv` (rustc's sysroot, `libexec`: `rustup
+component add rust-analyzer` if it is missing), started by `rs_macro_server`,
+to expand every `#[derive(...)]`, attribute and item-level `name!(...)`
+naming one (by its last segment), in each file as the editor has it. What they add (impls,
 methods, items) lands in the modules they sit in, and going to its
 definition lands on the macro's site. A proc macro called inside an
 expression still answers `any`.
@@ -1820,7 +1823,11 @@ server typescript {
   for itself (TypeScript 7's content-mapped extensions) attach too. A server
   without `files` is no editor's: it is a helper `.dx` asks from `dxlint
   host` with `ask_server(name, method, params)` (JSON-RPC, LSP's framing),
-  started the first time it is asked and stopped with the host
+  started the first time it is asked and stopped with the host. A helper
+  may `run as <expression>`: `{ program, args, env }` worked out before the
+  documents (so it may use `command_text`), and speak `framing lines`: one
+  JSON value per line, `ask_server` sending `{ "method": params }` and
+  answering the line that comes back
 - `options`: its initialization options, as JSON
 - `settings`: editor settings sections it is sent (pushed on change, and
   answered when it asks); `merged` sends all of them merged under each name,
@@ -1834,8 +1841,9 @@ server typescript {
   library file or a path from the declaring `.dx`. A project config the
   server looks for, say, without one in the repository. `document "path" as
   <expression>` holds what the expression gives instead, where
-  `command_text(name, args)` is a [command](#commands)'s output (null when
-  it fails, the server's output saying why): it is worked
+  `command_text(name, args, reads?)` is a [command](#commands)'s output
+  (null when it fails, the server's output saying why; `reads`: more files
+  a command declaring `reads` runs again for): it is worked
   out after the server starts (the editor shows progress meanwhile), and
   again whenever a file those commands read changes
 - `documents as <expression>`: as many more as the expression lists, each

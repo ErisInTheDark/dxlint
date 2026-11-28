@@ -1,0 +1,422 @@
+# Proc-macro expansion for `.rs/typescript`, through the toolchain's
+# `rust-analyzer-proc-macro-srv` (rustc's sysroot, `libexec`): a helper
+# `server` with `framing lines`, asked one JSON line per request.
+#
+#   command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
+#   command rust_proc_macro_build "cargo build --message-format=json" reads "Cargo.lock"
+#   server rust_macro_srv { run as rs_macro_server(command_text("rust_sysroot", [])); framing lines }
+#   server rust { ... documents as rs_expansions(command_text("cargo_metadata", []), "rust_proc_macro_build", "rust_macro_srv") }
+#
+# Building touches only the proc-macro crates (never the workspace's own
+# code), each its own `cargo build -p`. Every piece is a plain `fn`: a
+# toolchain that changes the server's protocol is followed here.
+
+define {
+
+# ---- the server -------------------------------------------------------------
+
+# `{ program, args, env }` for the toolchain's proc-macro server: it links
+# rustc's own libraries (`bin` on the path) and asks for the internals flag.
+fn rs_macro_server(sysroot) = if sysroot == null || trim(sysroot) == "" then null else {
+  value root: re_replace(trim(sysroot), /\\/, "/")
+  value windows: re_test(root, /^[A-Za-z]:/)
+  value {
+    program: "{root}/libexec/rust-analyzer-proc-macro-srv" (if windows then ".exe" else ""),
+    args: [],
+    env: { PATH: "{root}/bin", LD_LIBRARY_PATH: "{root}/lib", DYLD_LIBRARY_PATH: "{root}/lib", RUST_ANALYZER_INTERNALS_DO_NOT_USE: "this is unstable" }
+  }
+}
+
+# ---- building the proc-macro crates --------------------------------------------
+
+# Each proc-macro library the workspace's packages can reach, built:
+# `{ library, macros }`, `macros` its `[name, kind]` (kind `CustomDerive`,
+# `Attr` or `FuncLike`). A workspace crate's own sources rebuild it.
+fn rs_proc_macro_libraries(parsed, build, server) = {
+  value members: parsed?.workspace_members ?? []
+  value graph: get(get(parsed, "resolve"), "nodes") ?? []
+  value reached: rs_unconditional(graph, members, members)
+  value crates: filter(parsed?.packages ?? [], p => p.id in reached && any(p.targets ?? [], t => "proc-macro" in t.kind))
+  value built: flat_map(crates, p => rs_proc_macro_build(p, p.id in members, build))
+  value flat_map(unique(built), library => {
+    value answer: ask_server(server, "ListMacros", { dylib_path: library })
+    value listed: get(get(answer, "ListMacros"), "Ok")
+    value if listed == null then [] else [{ library: library, macros: listed }]
+  })
+}
+# `seen` and the packages `frontier`'s dependencies lead to on every
+# platform (a dependency only some targets have is skipped: `cargo build -p`
+# of one this machine's build doesn't have fails, or panics).
+fn rs_unconditional(graph, frontier, seen) = if frontier == [] then seen else {
+  value next: { value graph; filter (n) n.id in frontier; flat_map (n) n.deps ?? []; filter (d) any(d.dep_kinds ?? [], k => k.target == null); map (d) d.pkg; unique; filter (id) !(id in seen) }
+  value rs_unconditional(graph, next, seen next)
+}
+# The dlls `cargo build -p` of package `p` gives.
+fn rs_proc_macro_build(p, own, build) = {
+  value sources: if own then { value p.targets ?? []; flat_map (t) list_files(rs_macro_folder(t.src_path), "rs") } else []
+  value said: command_text(build, ["-p", "{p.name}@{p.version}"], sources) ?? ""
+  value lines(said)
+  filter (line) starts_with(line, "{{")
+  map (line) json_parse(line)
+  filter (m) m?.reason == "compiler-artifact" && "proc-macro" in (m?.target?.kind ?? [])
+  flat_map (m) filter(m.filenames ?? [], f => re_test(f, /\.(dll|so|dylib)$/))
+}
+fn rs_macro_folder(path) = re_replace(re_replace(path, /\\/, "/"), /\/[^\/]*$/, "")
+
+# ---- expansions ----------------------------------------------------------------
+
+# What the workspace's proc macros expand to, as the editor has its files
+# (`documents as rs_expansions(metadata, build, server)`: `cargo metadata`'s
+# output, the build command and the proc-macro server's names): one
+# declarations file augmenting each expanded item's module, every position in
+# it going back to the item. Always there, so the project's `files` may name it.
+fn rs_expansions(metadata, build, server) = {
+  value parsed: if metadata == null then null else json_parse(metadata)
+  value libraries: if parsed == null then [] else rs_proc_macro_libraries(parsed, build, server)
+  value table: flat_map(libraries, l => map(l.macros, m => { name: first(m), kind: last(m), library: l.library }))
+  value names: unique(map(table, m => m.name))
+  value members: filter(parsed?.packages ?? [], p => p.id in (parsed?.workspace_members ?? []))
+  value files: if names == [] then [] else rs_workspace_files(metadata)
+  value found: flat_map(files, file => {
+    value text: read_text(file) ?? ""
+    value if !any(names, n => contains(text, n)) then [] else rs_expand_file(file, text, table, members, server)
+  })
+  # Each expansion reads as its file, under the root (the lowering names the
+  # module from that path).
+  value root: re_replace(parsed?.workspace_root ?? "", /\\/, "/") "/"
+  value parts: map(found, e => {
+    value relative: if starts_with(re_replace(e.file, /\\/, "/"), root) then slice(re_replace(e.file, /\\/, "/"), len(root)) else e.file
+    value { text: e.text, as: ".dxlint/expansion/" relative, from: { file: relative, offset: e.offset } }
+  })
+  value [{ path: @rs_expansions_path, parts: ["export {{}};\n"] parts }]
+}
+
+# Each macro site of `file` (with `text`) expanded: `{ file, offset, text }`.
+fn rs_expand_file(file, text, table, members, server) = {
+  value package: rs_owner(file, members)
+  value flat_map(rs_macro_sites(text, table), site => {
+    value macro: find(table, m => m.name == site.macro)
+    value answer: ask_server(server, "ExpandMacro", {
+      lib: macro.library,
+      env: [["CARGO_MANIFEST_DIR", package.dir], ["CARGO_PKG_NAME", package.name], ["CARGO_CRATE_NAME", replace(package.name, "-", "_")]],
+      current_dir: package.dir,
+      macro_body: rs_flat(rs_tokens(site.body)),
+      macro_name: site.macro,
+      attributes: if site.attributes == null then null else rs_flat(rs_tokens(site.attributes)),
+      has_global_spans: { def_site: 0, call_site: 0, mixed_site: 0 }
+    })
+    value result: get(answer, "ExpandMacro") ?? get(answer, "ExpandMacroExtended")
+    value tree: get(get(result, "Ok"), "tree") ?? get(result, "Ok")
+    value expanded: if tree == null then null else rs_unflat(tree)
+    # An attribute macro gives the item back: only what it adds is new.
+    value added: if expanded == null || site.item == null then expanded else rs_added_items(expanded, site.item)
+    value when {
+      added != null then [{ file: file, offset: site.offset, text: added }]
+      # What went wrong stays readable in the document.
+      else then [{ file: file, offset: site.offset, text: "/* `{site.macro}` gave no expansion: " re_replace(json_string(answer), /\*\//, "* /") " */" }]
+    }
+  })
+}
+# The workspace package holding `file`: `{ dir, name }`.
+fn rs_owner(file, members) = {
+  value path: re_replace(file, /\\/, "/")
+  value holders: filter(members, p => starts_with(path, rs_macro_folder(p.manifest_path) "/"))
+  value best: last(sort(map(holders, p => pad_start("{len(rs_macro_folder(p.manifest_path))}", 6, "0") "\t" p.name "\t" rs_macro_folder(p.manifest_path))))
+  value if best == null then { dir: rs_macro_folder(path), name: "" } else { dir: last(split(best, "\t")), name: get(split(best, "\t"), 1) }
+}
+
+# ---- macro sites -----------------------------------------------------------------
+
+# Where `text` uses one of `table`'s macros on an item: `{ offset, macro,
+# body, attributes, item }` (texts; `offset` the item's first byte). Derives
+# and attribute macros by their path's last name; `name! { ... }` /
+# `name!(...);` starting a line, as an item.
+fn rs_macro_sites(text, table) = {
+  value derives: { value re_matches(text, /#\s*\[\s*derive\s*\(([^()]*)\)\s*\]/); flat_map (m) rs_derive_sites(text, m, table) }
+  value attributes: { value re_matches(text, /#\s*\[\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*(\(|\]|=)/); flat_map (m) rs_attribute_sites(text, m, table) }
+  value bangs: { value re_matches(text, /(?m)^[ \t]*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*!\s*[({\[]/); flat_map (m) rs_bang_sites(text, m, table) }
+  value derives attributes bangs
+}
+fn rs_macro_kind(table, name) = find(table, m => m.name == name)?.kind
+fn rs_derive_sites(text, m, table) = {
+  value names: { value split(first(m.groups), ","); map (n) trim(last(split(trim(n), "::"))); filter (n) rs_macro_kind(table, n) == "CustomDerive" }
+  value if names == [] then [] else {
+    value item: rs_item_after(text, m.offset)
+    value body: rs_without_attributes(item.text, item.offset, m.offset, m.end_offset)
+    value map(names, n => { offset: item.offset, macro: n, body: body, attributes: null, item: null })
+  }
+}
+fn rs_attribute_sites(text, m, table) = {
+  value name: get(m.groups, 1)
+  value if name == "derive" || rs_macro_kind(table, name) != "Attr" then [] else {
+    value item: rs_item_after(text, m.offset)
+    value close: rs_group_end(text, m.offset + byte_len(first(re_matches(rs_bytes(text, m.offset, m.offset + 64), /^#\s*/)).text))
+    value inside: rs_bytes(text, m.offset, close)
+    value args: re_matches(inside, /^#\s*\[[^(\]]*\(([\s\S]*)\)\s*\]$/)
+    value rest: rs_without_attributes(item.text, item.offset, m.offset, close)
+    value [{ offset: item.offset, macro: name, body: rest, attributes: if args == [] then "" else first(first(args).groups), item: rest }]
+  }
+}
+fn rs_bang_sites(text, m, table) = {
+  value name: get(m.groups, 1)
+  value if rs_macro_kind(table, name) != "FuncLike" then [] else {
+    value open: m.end_offset - 1
+    value close: rs_group_end(text, open)
+    value [{ offset: m.offset, macro: name, body: rs_bytes(text, open + 1, close - 1), attributes: null, item: null }]
+  }
+}
+
+# Bytes `from` to `to` of `text`.
+fn rs_bytes(text, from, to) = byte_slice(text, from, to)
+# The item an attribute at `at` sits on: its attributes from the first one
+# before it, through its `;` or closing `}` at depth 0: `{ offset, text }`.
+fn rs_item_after(text, at) = {
+  value start: rs_attributes_start(text, at)
+  value end: rs_item_end(text, at)
+  value { offset: start, text: rs_bytes(text, start, end) }
+}
+# Where the run of attributes holding the one at `at` starts.
+fn rs_attributes_start(text, at) = {
+  value run: re_matches(rs_bytes(text, 0, at), /(?:#\s*\[[^\]]*\]\s*)+$/)
+  value if run == [] then at else first(run).offset
+}
+# The marks that open, close or end things, past strings and comments.
+@macro rs_marks /"(?:\\[\s\S]|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\\n])'|[(){}\[\];]/
+# The byte after the bracket closing the one at `open`.
+fn rs_group_end(text, open) = {
+  value marks: re_matches(rs_bytes(text, open, byte_len(text)), @rs_marks)
+  value found: fold(marks, { depth: 0, end: null }, (state, mark) => when {
+    state.end != null then state
+    mark.text in ["(", "{{", "["] then { depth: state.depth + 1, end: null }
+    mark.text in [")", "}}", "]"] && state.depth == 1 then { depth: 0, end: open + mark.end_offset }
+    mark.text in [")", "}}", "]"] then { depth: state.depth - 1, end: null }
+    else then state
+  })
+  value found.end ?? byte_len(text)
+}
+# The byte after the item starting with the attribute at `at`: its first
+# `;` at depth 0, or its first `{ ... }` group's end.
+fn rs_item_end(text, at) = {
+  value marks: re_matches(rs_bytes(text, at, byte_len(text)), @rs_marks)
+  value found: fold(marks, { depth: 0, end: null }, (state, mark) => when {
+    state.end != null then state
+    mark.text in ["(", "[", "{{"] then { depth: state.depth + 1, end: null }
+    mark.text == "}}" && state.depth == 1 then { depth: 0, end: at + mark.end_offset }
+    mark.text in [")", "]", "}}"] then { depth: state.depth - 1, end: null }
+    mark.text == ";" && state.depth == 0 then { depth: 0, end: at + mark.end_offset }
+    else then state
+  })
+  value found.end ?? byte_len(text)
+}
+# `item` (starting at byte `offset` of the file) without the attribute from
+# `from` to `to` (file bytes).
+fn rs_without_attributes(item, offset, from, to) = rs_bytes(item, 0, from - offset) rs_bytes(item, to - offset, byte_len(item))
+
+# An attribute macro's expansion without the item it was given back.
+fn rs_added_items(expanded, item) = {
+  value given: rs_token_key(item)
+  value join(filter(rs_top_items(expanded), part => rs_token_key(part) != given), "\n")
+}
+# Text as its tokens, spaced alike: two texts with the same tokens match.
+fn rs_token_key(text) = { value rs_lex(text); map (t) t.text; join " " }
+# The items of `text`, each its own text.
+fn rs_top_items(text) = {
+  value ends: fold(rs_lex(text), { depth: 0, start: 0, items: [] }, (state, t) => when {
+    t.text in ["(", "[", "{{"] then { depth: state.depth + 1, start: state.start, items: state.items }
+    t.text == "}}" && state.depth == 1 then { depth: 0, start: t.end, items: state.items [rs_bytes(text, state.start, t.end)] }
+    t.text in [")", "]", "}}"] then { depth: state.depth - 1, start: state.start, items: state.items }
+    t.text == ";" && state.depth == 0 then { depth: 0, start: t.end, items: state.items [rs_bytes(text, state.start, t.end)] }
+    else then state
+  })
+  value filter(map(ends.items, i => trim(i)), i => i != "")
+}
+
+# ---- Rust tokens ------------------------------------------------------------------
+
+@macro rs_punct /^[~!@#$%^&*\-+=|\\:;,.<>\/?]$/
+# `text`'s tokens, comments dropped: `{ kind, text, at, end, joint }` (kind
+# `ident`, `literal`, `punct`, `open`, `close`; bytes); a lifetime is `'`
+# (joint) then its name.
+fn rs_lex(text) = {
+  value found: re_matches(text, /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:b|c)?r#*"[\s\S]*?"#*|(?:b|c)?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'|'[\p{L}_][\p{L}\p{N}_]*|(?:r#)?[\p{L}_][\p{L}\p{N}_]*|(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128))?|[(){}\[\]]|[~!@#$%^&*\-+=|\\:;,.<>\/?]/)
+  value kept: filter(found, m => !starts_with(m.text, "//") && !starts_with(m.text, "/*"))
+  value flat_map(zip(kept, slice(kept, 1) [null]), pair => {
+    value m: first(pair)
+    value next: last(pair)
+    value joint: next != null && next.offset == m.end_offset && re_test(next.text, @rs_punct)
+    value when {
+      re_test(m.text, /^'[\p{L}_]/) then [{ kind: "punct", text: "'", at: m.offset, end: m.offset + 1, joint: true }, { kind: "ident", text: slice(m.text, 1), at: m.offset + 1, end: m.end_offset, joint: false }]
+      m.text in ["(", "{{", "["] then [{ kind: "open", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+      m.text in [")", "}}", "]"] then [{ kind: "close", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+      re_test(m.text, @rs_punct) then [{ kind: "punct", text: m.text, at: m.offset, end: m.end_offset, joint: joint }]
+      re_test(m.text, /^(?:r#)?[\p{L}_]/) && !re_test(m.text, /^(?:b|c)?r#*"/) && !re_test(m.text, /^(?:b|c)?["']/) then [{ kind: "ident", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+      else then [{ kind: "literal", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+    }
+  })
+}
+# `text`'s token tree: `{ delimiter, tokens }`, a token being a leaf or a
+# group of the same shape.
+fn rs_tokens(text) = rs_nest_from(rs_lex(text), 0, { delimiter: "", tokens: [] }).group
+# The group being filled from token `at` on: `{ group, next }` (`next`: the
+# token after its close).
+fn rs_nest_from(tokens, at, group) = {
+  value token: get(tokens, at)
+  value when {
+    token == null then { group: group, next: at }
+    token.kind == "close" then { group: group, next: at + 1 }
+    token.kind == "open" then {
+      value inner: rs_nest_from(tokens, at + 1, { delimiter: token.text, tokens: [] })
+      value rs_nest_from(tokens, inner.next, { delimiter: group.delimiter, tokens: group.tokens [inner.group] })
+    }
+    else then rs_nest_from(tokens, at + 1, { delimiter: group.delimiter, tokens: group.tokens [token] })
+  }
+}
+
+# ---- the server's flat token tree (API 6) -----------------------------------------
+#
+# `subtree` 5 numbers each (`0, 0, delimiter, first, past`: delimiter 0 none,
+# 1 `(`, 2 `{`, 3 `[`; `first`/`past` its children in `token_tree`), `literal`
+# 4 (`0, text, kind, suffix`), `punct` 3 (`0, char, joint`), `ident` 3 (`0,
+# text, raw`), `token_tree` each child as `index * 4 + tag` (0 subtree, 1
+# literal, 2 punct, 3 ident), `text` the strings they name. Subtrees in
+# preorder; a subtree's children sit together.
+
+fn rs_flat(group) = rs_flat_group({ subtree: [], literal: [], punct: [], ident: [], token_tree: [], text: [] }, group, 0)
+fn rs_flat_delimiter(d) = when {
+  d == "(" then 1
+  d == "{{" then 2
+  d == "[" then 3
+  else then 0
+}
+# Groups inside `group`, at any depth.
+fn rs_groups_in(group) = sum({ value group.tokens; filter (t) t.tokens != null; map (t) 1 + rs_groups_in(t) })
+fn rs_flat_tree(tree, changed) = {
+  subtree: get(changed, "subtree") ?? tree.subtree, literal: get(changed, "literal") ?? tree.literal, punct: get(changed, "punct") ?? tree.punct,
+  ident: get(changed, "ident") ?? tree.ident, token_tree: get(changed, "token_tree") ?? tree.token_tree, text: get(changed, "text") ?? tree.text
+}
+# `group` (subtree `index`) and the groups inside it, added to `tree`.
+fn rs_flat_group(tree, group, index) = {
+  value first: len(tree.token_tree)
+  value opened: rs_flat_tree(tree, { subtree: tree.subtree [0, 0, rs_flat_delimiter(group.delimiter), first, first + len(group.tokens)] })
+  value placed: fold(group.tokens, { tree: opened, next: index + 1, tags: [] }, (state, t) => rs_flat_child(state, t))
+  value listed: rs_flat_tree(placed.tree, { token_tree: placed.tree.token_tree placed.tags })
+  value fold(group.tokens, { tree: listed, next: index + 1 }, (state, t) => if t.tokens == null then state else { tree: rs_flat_group(state.tree, t, state.next), next: state.next + 1 + rs_groups_in(t) }).tree
+}
+# One child of a group: a leaf's numbers added, every child's tag.
+fn rs_flat_child(state, t) = {
+  value tree: state.tree
+  value when {
+    t.tokens != null then { tree: tree, next: state.next + 1 + rs_groups_in(t), tags: state.tags [state.next * 4] }
+    t.kind == "literal" then {
+      value parts: rs_literal(t.text)
+      value named: rs_intern(tree, get(parts, 0))
+      value suffixed: if get(parts, 2) == null then { tree: named.tree, at: 4294967295 } else rs_intern(named.tree, get(parts, 2))
+      value done: suffixed.tree
+      value { tree: rs_flat_tree(done, { literal: done.literal [0, named.at, get(parts, 1), suffixed.at] }), next: state.next, tags: state.tags [floor(len(done.literal) / 4) * 4 + 1] }
+    }
+    t.kind == "punct" then { tree: rs_flat_tree(tree, { punct: tree.punct [0, code_of(t.text), if t.joint then 1 else 0] }), next: state.next, tags: state.tags [floor(len(tree.punct) / 3) * 4 + 2] }
+    else then {
+      value raw: starts_with(t.text, "r#")
+      value named: rs_intern(tree, if raw then slice(t.text, 2) else t.text)
+      value done: named.tree
+      value { tree: rs_flat_tree(done, { ident: done.ident [0, named.at, if raw then 1 else 0] }), next: state.next, tags: state.tags [floor(len(done.ident) / 3) * 4 + 3] }
+    }
+  }
+}
+# `s` among the tree's texts: `{ tree, at }`.
+fn rs_intern(tree, s) = {
+  value at: index_of(tree.text, s)
+  value if at >= 0 then { tree: tree, at: at } else { tree: rs_flat_tree(tree, { text: tree.text [s] }), at: len(tree.text) }
+}
+# A literal as `[text, kind, suffix]` (rustc's literal kinds: 1 byte, 2 char,
+# 3 integer, 4 float, 5 string, 6 raw string, 7 byte string, 8 raw byte
+# string, 9 C string, 10 raw C string; a raw one adds its `#`s * 256).
+fn rs_literal(text) = {
+  value raw: re_matches(text, /^(b|c)?r(#*)"([\s\S]*)"#*$/)
+  value quoted: re_matches(text, /^(b|c)?"([\s\S]*)"$/)
+  value char: re_matches(text, /^(b)?'([\s\S]*)'$/)
+  value when {
+    raw != [] then {
+      value g: first(raw).groups
+      value base: when {
+        get(g, 0) == "b" then 8
+        get(g, 0) == "c" then 10
+        else then 6
+      }
+      value [get(g, 2), base + len(get(g, 1)) * 256, null]
+    }
+    quoted != [] then {
+      value g: first(quoted).groups
+      value kind: when {
+        get(g, 0) == "b" then 7
+        get(g, 0) == "c" then 9
+        else then 5
+      }
+      value [get(g, 1), kind, null]
+    }
+    char != [] then {
+      value g: first(char).groups
+      value [get(g, 1), if get(g, 0) == "b" then 1 else 2, null]
+    }
+    else then {
+      value found: first(re_matches(text, /(?:[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128))$/))?.text
+      # `0x1f32` is a hex number, not one with a suffix.
+      value suffix: if starts_with(text, "0x") && found != null && starts_with(found, "f") then null else found
+      value body: if suffix == null then text else slice(text, 0, len(text) - len(suffix))
+      value [body, if re_test(body, /^0[xob]/) || !re_test(body, /[.eE]/) then 3 else 4, suffix]
+    }
+  }
+}
+
+# The server's flat tree as Rust text.
+fn rs_unflat(tree) = re_replace(rs_unflat_group(tree, 0), /([;}]) /, "$1\n")
+fn rs_unflat_group(tree, index) = {
+  value kind: get(tree.subtree, index * 5 + 2)
+  value from: get(tree.subtree, index * 5 + 3)
+  value to: get(tree.subtree, index * 5 + 4)
+  value open: when {
+    kind == 1 then "( "
+    kind == 2 then "{{ "
+    kind == 3 then "[ "
+    else then ""
+  }
+  value close: when {
+    kind == 1 then ") "
+    kind == 2 then "}} "
+    kind == 3 then "] "
+    else then ""
+  }
+  value inner: { value slice(tree.token_tree, from, to); map (tagged) rs_unflat_child(tree, tagged); join "" }
+  value open inner close
+}
+fn rs_unflat_child(tree, tagged) = {
+  value at: floor(tagged / 4)
+  value tag: tagged - at * 4
+  value when {
+    tag == 0 then rs_unflat_group(tree, at)
+    tag == 1 then rs_unflat_literal(tree, at) " "
+    tag == 2 then text_from_units([{ value: get(tree.punct, at * 3 + 1), offset: 0, end_offset: 1 }]).text (if get(tree.punct, at * 3 + 2) == 1 then "" else " ")
+    else then (if get(tree.ident, at * 3 + 2) == 1 then "r#" else "") get(tree.text, get(tree.ident, at * 3 + 1)) " "
+  }
+}
+fn rs_unflat_literal(tree, at) = {
+  value body: get(tree.text, get(tree.literal, at * 4 + 1))
+  value code: get(tree.literal, at * 4 + 2)
+  value kind: code - floor(code / 256) * 256
+  value hashes: repeat("#", floor(code / 256))
+  value suffix: get(tree.literal, at * 4 + 3)
+  value quoted: when {
+    kind == 1 then "b'" body "'"
+    kind == 2 then "'" body "'"
+    kind == 5 then "\"" body "\""
+    kind == 7 then "b\"" body "\""
+    kind == 9 then "c\"" body "\""
+    kind == 6 then "r" hashes "\"" body "\"" hashes
+    kind == 8 then "br" hashes "\"" body "\"" hashes
+    kind == 10 then "cr" hashes "\"" body "\"" hashes
+    else then body
+  }
+  value quoted (if suffix == null || suffix == 4294967295 then "" else get(tree.text, suffix))
+}
+
+}

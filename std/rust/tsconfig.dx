@@ -64,24 +64,8 @@ fn rs_bundles(metadata, sysroot) = {
   })
 }
 
-# What the workspace's proc macros expand to, as the editor has its files
-# (`documents as rs_expansions(metadata, libraries, "server")`: `cargo
-# metadata`'s output, `.rs/expand.mjs libraries`' output, and the `server`
-# running `.rs/expand.mjs serve`): one declarations file augmenting each
-# expanded item's module, every position in it going back to the item.
-# Always there, so the project's `files` may name it.
+# Where the proc macros' expansions open (`.rs/macros`' `rs_expansions`).
 @macro rs_expansions_path ".dxlint/rust/expansions.d.ts"
-fn rs_expansions(metadata, libraries, server) = {
-  value listed: if libraries == null then null else json_parse(libraries)
-  value names: { value listed?.libraries ?? []; flat_map (l) l.macros; map (m) first(m); unique }
-  value files: if names == [] then [] else rs_workspace_files(metadata)
-  value found: flat_map(files, file => {
-    value text: read_text(file) ?? ""
-    value if !any(names, n => contains(text, n)) then [] else ask_server(server, "expand", { file: file, text: text, libraries: libraries })?.expansions ?? []
-  })
-  value parts: map(found, e => { text: e.text, as: ".dxlint/expansion/" e.file, from: { file: e.file, offset: e.offset } })
-  value [{ path: @rs_expansions_path, parts: ["export {{}};\n"] parts }]
-}
 # The `.rs` files of the workspace's own crates, from `cargo metadata`'s output.
 fn rs_workspace_files(metadata) = {
   value parsed: if metadata == null then null else json_parse(metadata)

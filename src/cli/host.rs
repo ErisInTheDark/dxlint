@@ -320,6 +320,12 @@ impl Line {
                 }
                 Ok(Event::Server(message)) => { let _ = self.to_editor.send(message); }
                 Ok(Event::Progress(step)) => self.report(&step),
+                // The editor answering the server's own request (TypeScript
+                // asks `workspace/configuration` before answering ours): it
+                // goes through now, or neither side ever answers.
+                Ok(Event::Editor(message)) if message.get("method").is_none() && message["id"].as_str().is_none_or(|id| !self.ours.contains(id)) => {
+                    let _ = self.to_server.send(message);
+                }
                 Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_))) => self.queued.push_back(event),
                 Ok(Event::ServerClosed) | Err(_) => return Err("the server is gone".to_owned()),
             }
@@ -426,7 +432,7 @@ impl crate::expr::protocol::Host for Computing {
         Err("`config_files` answers in `dxlint map --protocol`".to_owned())
     }
 
-    fn command_text(&mut self, name: &str, args: Vec<String>) -> Result<Value<'static>, String> {
+    fn command_text(&mut self, name: &str, args: Vec<String>, reads: Vec<String>) -> Result<Value<'static>, String> {
         // What the program last said on stderr (cargo's `Updating git
         // repository ...`) names the step it is on; a tick every few seconds
         // shows how long it has been going.
@@ -455,7 +461,7 @@ impl crate::expr::protocol::Host for Computing {
         let ticker = std::thread::spawn(move || {
             while stopped.recv_timeout(COMMAND_TICK) == Err(mpsc::RecvTimeoutError::Timeout) { report() }
         });
-        let answer = self.linter.commands.answer_telling(name, &args, Some(news));
+        let answer = self.linter.commands.answer_telling(name, &args, &reads, Some(news));
         drop(stop);
         let _ = ticker.join();
         self.ran.borrow_mut().push((name.to_owned(), args));
@@ -538,11 +544,19 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
         let ran = Rc::new(RefCell::new(Vec::new()));
         let read = Rc::new(RefCell::new(HashSet::new()));
         let post = |texts, sources, read| { let _ = wake.send(Event::Documents(Computed { texts, sources, read, finished: None })); };
+        let helpers = shared.helpers.clone();
         {
             let _host = crate::expr::protocol::install(Box::new(Computing {
                 linter: linter.clone(), ran: ran.clone(), read: read.clone(), root: mappings.root.clone(), buffers: shared.buffers, helpers: shared.helpers,
                 progress: wake.clone(), asked: 0, listed: 0,
             }));
+            // Helpers started `run as` an expression: worked out first, as
+            // documents may ask them.
+            let runs = helpers.lock().expect("helpers").runs();
+            let launches: Vec<(String, Result<Json, String>)> = runs.into_iter()
+                .map(|function| { let launch = crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| to_json(&value)); (function, launch) })
+                .collect();
+            helpers.lock().expect("helpers").launch(|function| launches.iter().find(|(f, _)| f == function).map_or_else(|| Err("not worked out".to_owned()), |(_, launch)| launch.clone()));
             let texts = documents.into_iter().map(|(path, function)| {
                 (path, crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned()))
             }).collect();
@@ -888,7 +902,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
             }
         },
     };
-    let mut child = match super::helpers::spawn(&server.argv, &root) {
+    let mut child = match super::helpers::spawn(&server.argv, &[], &root) {
         Ok(child) => child,
         Err(error) => {
             let _ = writeln!(err, "dxlint host: cannot run `{}`: {error}", server.argv[0]);

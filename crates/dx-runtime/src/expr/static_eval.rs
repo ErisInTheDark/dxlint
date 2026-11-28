@@ -12,17 +12,21 @@ pub(super) struct StaticEval<'a> {
     options: &'a [Value<'static>],
     functions: &'a [UserFn],
     remaining: Cell<usize>,
+    /// Whether a function may call itself (up to `MAX_CALL_DEPTH` deep):
+    /// a whole computation may, a constant folded at compile time never.
+    recursive: bool,
 }
 
 impl<'a> StaticEval<'a> {
     pub(super) fn new(options: &'a [Value<'static>], functions: &'a [UserFn]) -> Self {
-        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS) }
+        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false }
     }
 
-    /// For a whole computation without a node (a `protocol` method), not a
-    /// constant folded at compile time: `steps` expression visits.
+    /// For a whole computation without a node (a `protocol` method, a
+    /// server's document), not a constant folded at compile time: `steps`
+    /// expression visits.
     pub(super) fn with_budget(functions: &'a [UserFn], steps: usize) -> Self {
-        Self { options: &[], functions, remaining: Cell::new(steps) }
+        Self { options: &[], functions, remaining: Cell::new(steps), recursive: true }
     }
 
     pub(super) fn eval(&self, e: &CExpr) -> Result<Value<'static>, String> {
@@ -91,9 +95,12 @@ impl Frame<'_, '_> {
             }
             CExpr::UserCall(id, args) => {
                 // Do not unfold recursion or invent a compile-time failure for it.
-                if self.calls.contains(id) || self.calls.len() >= MAX_CALL_DEPTH as usize {
-                    let name = self.owner.functions.get(*id as usize).map_or("a function", |f| f.name.as_str());
-                    return Err(format!("{NEEDS_NODE}: `{name}` calls itself (only a rule's expression may recurse)"));
+                let name = || self.owner.functions.get(*id as usize).map_or("a function", |f| f.name.as_str()).to_owned();
+                if self.calls.len() >= MAX_CALL_DEPTH as usize {
+                    return Err(format!("stopped: `{}` nests calls more than {MAX_CALL_DEPTH} deep", name()));
+                }
+                if !self.owner.recursive && self.calls.contains(id) {
+                    return Err(format!("{NEEDS_NODE}: `{}` calls itself", name()));
                 }
                 let Some(body) = self.owner.functions.get(*id as usize).and_then(|f| f.body.get()) else {
                     return Err(NEEDS_NODE.into());

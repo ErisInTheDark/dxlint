@@ -32,7 +32,7 @@ pub trait Host {
     }
     /// What the root config's command `name` prints for `args`, run to the
     /// end.
-    fn command_text(&mut self, _name: &str, _args: Vec<String>) -> Result<Value<'static>, String> {
+    fn command_text(&mut self, _name: &str, _args: Vec<String>, _reads: Vec<String>) -> Result<Value<'static>, String> {
         Err(COMPUTING.to_owned())
     }
     /// Every file under `dir` whose name ends with `.extension`, sorted.

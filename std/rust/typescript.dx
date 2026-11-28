@@ -12,6 +12,7 @@ import .rs/typescript/bodies
 import .rs/hover
 import .rs/editor
 import .rs/tsconfig
+import .rs/macros
 
 # Editors hovering Rust through TypeScript show the Rust declaration.
 rule rs-hover-*
