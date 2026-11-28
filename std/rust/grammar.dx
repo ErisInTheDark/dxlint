@@ -18,6 +18,8 @@
 @macro rs_parser_condition condition:set(no_struct, set(condition, expression))
 @macro rs_parser_for_header pattern:pattern "in" iterable:set(no_struct, clear(condition, expression))
 @macro rs_parser_struct_shape (@rs_parser_where (fields:rs_field_list | ";") | fields:rs_tuple_field_list @rs_parser_where ";")
+@macro rs_parser_macro_arm_list (arm:rs_macro_rule (";" arm:rs_macro_rule)* ";"?)?
+@macro rs_parser_macro_arms ("{" @rs_parser_macro_arm_list "}" | "(" @rs_parser_macro_arm_list ")" | "[" @rs_parser_macro_arm_list "]")
 @macro rs_parser_field_patterns (field:rs_field_pattern ("," field:rs_field_pattern)* ("," rest:"..")? ","? | rest:".." ","?)
 parser rust in rust {
   trivia /[ \t\r\n\x0b\x0c\u{0085}\u{200e}\u{200f}\u{2028}\u{2029}]+/
@@ -63,6 +65,8 @@ parser rust in rust {
   flag no_struct
   # `let` may appear as an operand (`if let Some(x) = y && z {`).
   flag condition
+  # Inside a `macro_rules!` transcriber: `$x`, `$crate` and `$(...)*` read.
+  flag transcriber
 
   goal code {
     keyword word lifetime char number string raw_string comma semicolon colon path_separator dot
@@ -108,7 +112,13 @@ parser rust in rust {
   node rs_const { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, name: rs_name | text, generic?: rs_generic_params, type?: type_expression, value?: expression, where?: rs_where }
   node rs_static { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, mutable?: text, name: rs_name, type: type_expression, value?: expression }
   node rs_extern_block { attribute?: rs_attribute*, visibility?: rs_visibility, qualifier?: text, abi?: rs_string, items: rs_item_list }
-  node rs_macro_rules { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_token_tree }
+  node rs_macro_rules { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_macro_arms | rs_token_tree }
+  # `(matcher) => { transcriber }`: a transcriber reading as Rust statements
+  # is a block, in which `$name` and `$(...)*` are expressions or types.
+  node rs_macro_arms { arm?: rs_macro_rule* }
+  node rs_macro_rule { matcher: rs_token_tree, transcriber: rs_block | rs_token_tree }
+  node rs_metavariable {}
+  node rs_macro_repetition { tree: rs_token_tree }
   node rs_macro_definition { attribute?: rs_attribute*, visibility?: rs_visibility, name: rs_name, body: rs_token_tree+ }
   node rs_macro_call { attribute?: rs_attribute*, visibility?: rs_visibility, path: rs_path, body: rs_macro_arguments | rs_block | rs_token_tree }
   node rs_macro_arguments { argument?: expression*, length?: expression }
@@ -252,9 +262,13 @@ parser rust in rust {
     try(rs_type_alias_body) |
     try(rs_const_body) |
     try(rs_static_body) |
-    emit(rs_macro_rules, @rs_parser_head text("macro_rules") "!" cut name:rs_name body:delimited_tree ";"?) |
+    emit(rs_macro_rules, @rs_parser_head text("macro_rules") "!" cut name:rs_name body:(try(emit(rs_macro_arms, @rs_parser_macro_arms)) | delimited_tree) ";"?) |
     emit(rs_macro_definition, @rs_parser_head "macro" cut name:rs_name body:delimited_tree body:delimited_tree?)
   )
+  production rs_macro_rule = matcher:delimited_tree "=>" transcriber:(try(set(transcriber, transcriber_block)) | delimited_tree)
+  production transcriber_block = emit(rs_block, "{" (inner:rs_inner_attribute)* body:statement* "}" | "(" body:emit(rs_expression_statement, expression:expression) ")" | "[" body:emit(rs_expression_statement, expression:expression) "]")
+  production rs_metavariable = "$" not("crate" | "(") (word | keyword)
+  production rs_macro_repetition = "$" peek("(") tree:delimited_tree (not(/[*+?]/) /[^*+?()\[\]{}]/)? /[*+?]/
   production rs_use_tree = "::"? ("{" (list:use_list)? "}" | glob:"*") | path:goal(types, use_path) ("::" (glob:"*" | "{" (list:use_list)? "}") | "as" alias:(rs_name | text("_")))?
   production use_list = rs_use_tree ("," rs_use_tree)* ","?
   production use_path = emit(rs_path, (global:"::")? segment:emit(rs_path_segment, name:path_name) ("::" not("*" | "{") segment:emit(rs_path_segment, name:path_name))*)
@@ -302,9 +316,9 @@ parser rust in rust {
   # ---- paths --------------------------------------------------------------------------------
   # In types `<` starts generic arguments; in expressions only `::<` does.
   production type_path = emit(rs_path, (qualified:rs_qualified_self "::" | global:"::")? segment:type_segment ("::" segment:type_segment)*)
-  production type_segment = emit(rs_path_segment, name:path_name ("::"? peek("<") argument:rs_generic_args | try("::"? "(" (parameter:type_expression ("," parameter:type_expression)* ","?)? ")" ("->" return_type:type_no_bounds)?))?)
+  production type_segment = emit(rs_path_segment, (if(transcriber, discard("$") peek("crate"), fail))? name:path_name ("::"? peek("<") argument:rs_generic_args | try("::"? "(" (parameter:type_expression ("," parameter:type_expression)* ","?)? ")" ("->" return_type:type_no_bounds)?))?)
   production expression_path = emit(rs_path, (qualified:goal(types, rs_qualified_self) "::" | global:"::")? segment:expression_segment ("::" segment:expression_segment)*)
-  production expression_segment = emit(rs_path_segment, name:path_name ("::" argument:goal(types, rs_generic_args))?)
+  production expression_segment = emit(rs_path_segment, (if(transcriber, discard("$") peek("crate"), fail))? name:path_name ("::" argument:goal(types, rs_generic_args))?)
   production rs_qualified_self = "<" type:type_expression ("as" trait:type_expression)? ">"
   production rs_generic_args = "<" (argument:generic_argument ("," argument:generic_argument)* ","?)? ">"
   production generic_argument = rs_lifetime | try(rs_assoc_binding) | type_expression | const_argument
@@ -316,6 +330,7 @@ parser rust in rust {
   # `Trait + Send` without `dyn` (2015 trait objects).
   production bare_bounds = emit(rs_dyn_type, bound:type_bound "+" bound:type_bound ("+" bound:type_bound)*)
   production type_no_bounds = (
+    if(transcriber, rs_metavariable, fail) |
     emit(rs_parenthesized_type, "(" type:type_expression ")") |
     emit(rs_tuple_type, "(" (type:type_expression "," (type:type_expression ("," type:type_expression)* ","?)?)? ")") |
     emit(rs_never_type, "!") |
@@ -395,6 +410,7 @@ parser rust in rust {
   production list_expression = emit(rs_attributed_expression, attribute:rs_attribute+ expression:expression) | expression
 
   production primary_expression = (
+    if(transcriber, rs_metavariable | rs_macro_repetition, fail) |
     emit(rs_attributed_expression, attribute:rs_attribute+ expression:unary_expression) |
     literal_expression |
     rs_closure |

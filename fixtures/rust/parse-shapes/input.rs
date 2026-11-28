@@ -22,6 +22,11 @@ fn shapes(x: S, t: (u8, (u8, u8)), v: Vec<Vec<u8>>) -> Result<<T as A>::B, E> {
     super let kept = 2;
 }
 
+macro_rules! wrapped {
+    ($x:expr) => { $crate::wrap($x, $($rest),*) };
+    ($($t:tt)*) => { not rust @@ };
+}
+
 pub impl(self) trait Sealed {
     final fn share(&self, f: impl for<'a> [const] FnOnce(&'a u8)) { f(const || 1) }
 }

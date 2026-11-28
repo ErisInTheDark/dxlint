@@ -329,7 +329,7 @@ fn rs_ts_type_path(ctx, path) = {
 # `impl a::Trait for S`), read through one namespace import per module.
 fn rs_ts_namespace(spec) = "$p{fnv_hash(spec)}"
 fn rs_ts_namespace_imports(ctx, file) = {
-  value values: { value file.descendants(rs_path_expression); map (p) p.path } { value file.descendants(rs_struct_expression); map (p) p.path } { value file.descendants(rs_path_pattern); map (p) p.path } { value file.descendants(rs_tuple_struct_pattern); map (p) p.path }
+  value values: { value file.descendants(rs_path_expression); map (p) p.path } { value file.descendants(rs_struct_expression); map (p) p.path } { value file.descendants(rs_path_pattern); map (p) p.path } { value file.descendants(rs_tuple_struct_pattern); map (p) p.path } { value file.descendants(rs_macro_call); map (c) c.path }
   value traits: { value file.descendants(rs_impl); map (i) i.trait; filter (t) t is rs_path_type; map (t) t.path }
   value supers: { value file.descendants(rs_trait); flat_map (t) filter(t.bound.nodes ?? [], b => b is rs_trait_bound && b.type is rs_path_type); map (b) b.type.path }
   value specs: {
@@ -400,7 +400,13 @@ fn rs_ts_ambient(ctx, items, body, imports) = {
     value texts: { value added; filter (a) a.spec == spec; map (a) a.text }
     value "declare module " json_string(spec) " {{\n" seen join(texts, "\n") "\n}}\n"
   })
-  value "declare module " json_string(rs_ts_spec(ctx.crate, ctx.module)) " {{\n" body "\n}}\n" join(blocks, "")
+  value here: rs_ts_spec(ctx.crate, ctx.module)
+  # Paths name an inline `mod x { }` as if it were a file (`$crate::x`).
+  value inline: { value items; filter (i) i is rs_mod && i.items != null; map (i) {
+    value name: rs_ts_plain("{i.name}")
+    value "declare module " json_string(rs_ts_spec(ctx.crate, ctx.module [name])) " {{ import {{ {rs_ts_name_text(name)} as $inline }} from " json_string(here) "; export = $inline; }}\n"
+  } }
+  value "declare module " json_string(here) " {{\n" body "\n}}\n" join(blocks, "") join(inline, "")
 }
 
 fn rs_ts_items(ctx, items) = { value items; map (i) rs_ts_item(ctx, i); join "\n" }
@@ -463,6 +469,9 @@ fn rs_ts_item_own(ctx, item) = when item is {
     else then "export const " rs_ts_name(item.name) (if item.type == null then "" else ": " rs_ts_type(ctx, item.type)) " = " rs_ts_expr(rs_tb(ctx, false), item.value) ";"
   }
   rs_extern_block then rs_ts_items(ctx, item.items.item.nodes ?? [])
+  # `#[macro_use] extern crate log;`: the crate's macros, everywhere in this
+  # one, so its root passes them on (what else it passes, Rust rejects).
+  rs_extern_crate then if ctx.inline == 0 && find(item.attribute.nodes ?? [], a => "{a.path}" == "macro_use") != null then "export * from " json_string(rs_ts_spec(rs_ts_plain("{item.name}"), [])) ";" else ""
   rs_macro_rules then rs_ts_macro_rules(ctx, item)
   else then ""
 }
@@ -480,20 +489,36 @@ fn rs_ts_macro_rules(ctx, m) = {
 }
 fn rs_ts_macro_rules_parts(ctx, m) = {
   value root: rs_ts_spec(ctx.crate, [])
-  value exported: ctx.inline == 0 && find(m.attribute.nodes ?? [], a => "{a.path}" == "macro_export") != null && rs_ts_spec(ctx.crate, ctx.module) != root
-  value signature: "(...args: any[]): any;"
+  value here: rs_ts_spec(ctx.crate, ctx.module)
+  value exported: ctx.inline == 0 && find(m.attribute.nodes ?? [], a => "{a.path}" == "macro_export") != null && here != root
+  value body: rs_ts_macro_body(ctx, m)
+  value head: if body == null then "export declare function " else "export function "
+  value signature: "(...$args: any[])" (body ?? ": any;")
   value if exported
-    then { declaration: "export declare function " rs_ts_plain("{m.name}") "$" signature, augmentation: { spec: root, text: "export function " rs_ts_macro_name(m.name) signature } }
-    else { declaration: "export declare function " rs_ts_macro_name(m.name) signature, augmentation: null }
+    then { declaration: head rs_ts_plain("{m.name}") "$" signature, augmentation: { spec: root, text: "export const " rs_ts_macro_name(m.name) ": typeof import({json_string(here)})." rs_ts_plain("{m.name}") "$;" } }
+    else { declaration: head rs_ts_macro_name(m.name) signature, augmentation: null }
+}
+# What a macro gives, as a function body TypeScript infers the result of: one
+# `return` per arm whose transcriber reads as code (its `$x`s read as `any`).
+# Arms calling the macro itself are left out: TypeScript can't infer those.
+fn rs_ts_macro_body(ctx, m) = {
+  value own: rs_ts_plain("{m.name}")
+  value arms: filter(if m.body is rs_macro_arms then m.body.arm.nodes ?? [] else [], a => a.transcriber is rs_block && !any(a.transcriber.descendants(rs_macro_call), c => rs_ts_plain("{last(c.path.segment.nodes).name}") == own))
+  value returns: map(arms, a => "return (() => {{ " rs_ts_block_inner(rs_tb(ctx, false), a.transcriber, true) " }})();")
+  value guarded: map(take(returns, count(returns) - 1), r => "if ($args) " r " ")
+  value if returns == [] then null else " {{ " join(guarded, "") last(returns) " }}"
 }
 # The macros a file calls by a bare name and does not define, imported from
 # the `use` naming each, else from the crate root (where exported ones live,
 # and which sees every macro defined before its modules).
 fn rs_ts_macro_imports(ctx, file) = {
   value used: filter({ value rs_ts_all_leaves(file.descendants(rs_use)); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, i => i != null && i.path == [])
+  # Unnamed, a macro comes through another crate's glob (`use log::*;`).
+  value globbed: { value rs_ts_all_leaves(file.descendants(rs_use)); filter (l) l.glob; map (l) rs_ts_module_spec(ctx, l.segments); find (spec) spec != null && !rs_ts_own_crate(ctx, spec) }
+  value fallback: globbed ?? rs_ts_spec(ctx.crate, [])
   value { value rs_ts_called_macros(ctx.items); map (n) {
     value through: find(used, i => rs_ts_plain("{i.local}") == n)
-    value "import {{ " (through?.export ?? n) "$ as " n "$ }} from " json_string(through?.spec ?? rs_ts_spec(ctx.crate, [])) ";\n"
+    value "import {{ " (through?.export ?? n) "$ as " n "$ }} from " json_string(through?.spec ?? fallback) ";\n"
   }; join "" }
 }
 # The macros `items` call by a bare name, other than std's and their own.

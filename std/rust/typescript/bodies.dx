@@ -315,23 +315,32 @@ fn rs_ts_property(name) = if starts_with("{name}", "r#") then renamed(name, rs_t
 # Macros: std's take their arguments as a prelude function (`vec![a]` is
 # `$vec(a)`, the name copied so tools reach it); one named by a bare name is
 # its `macro_rules!` (`m!(a)` is `m$(a)`, see `rs_ts_macro_rules`).
-@macro rs_ts_std_macros ["vec", "format", "print", "println", "eprint", "eprintln", "write", "writeln", "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "unreachable", "todo", "unimplemented", "dbg", "matches", "info", "warn", "error", "debug", "trace", "anyhow", "bail", "ensure", "format_args", "concat", "stringify", "include_str", "include_bytes", "env", "line", "file", "column", "cfg"]
+@macro rs_ts_std_macros ["vec", "format", "print", "println", "eprint", "eprintln", "write", "writeln", "panic", "assert", "assert_eq", "assert_ne", "debug_assert", "debug_assert_eq", "debug_assert_ne", "unreachable", "todo", "unimplemented", "dbg", "matches", "format_args", "concat", "stringify", "include_str", "include_bytes", "env", "line", "file", "column", "cfg"]
 # std's other macros, which the prelude doesn't declare.
 @macro rs_ts_std_other_macros ["thread_local", "include", "compile_error", "module_path", "option_env", "concat_idents", "global_asm", "asm", "trace_macros", "log_syntax"]
 fn rs_ts_macro(b, e) = {
   value name: last(e.path.segment.nodes).name
+  value plain: rs_ts_plain("{name}")
   value arguments: if e.body is rs_macro_arguments then e.body.argument.nodes ?? [] else []
+  value passed: rs_ts_macro_arguments(b, arguments)
+  value own: when {
+    plain in @rs_ts_std_macros || plain in @rs_ts_std_other_macros then null
+    count(e.path.segment.nodes) == 1 then rs_ts_macro_name(name)
+    else then rs_ts_value_path(b, e.path) "$"
+  }
   value when {
-    e.body is rs_block then (if rs_ts_plain("{name}") in @rs_ts_std_macros || rs_ts_plain("{name}") in @rs_ts_std_other_macros || count(e.path.segment.nodes) > 1 then "$macro" else rs_ts_macro_name(name)) "(() => {{ " rs_ts_block_inner(rs_tb(b.t, false), e.body, true) " }})"
+    e.body is rs_block then (own ?? "$macro") "(() => {{ " rs_ts_block_inner(rs_tb(b.t, false), e.body, true) " }})"
     "{name}" == "vec" && e.body is rs_macro_arguments && e.body.length != null then "$repeat(" rs_ts_arguments(b, arguments) ", " rs_ts_expr(b, e.body.length) ")"
-    rs_ts_plain("{name}") in @rs_ts_std_macros then "$" copy(name) "(" { value arguments; map (x) rs_ts_macro_argument(b, x); join ", " } { value arguments; map (x) rs_ts_captures(x); join "" } ")"
-    count(e.path.segment.nodes) == 1 && !(rs_ts_plain("{name}") in @rs_ts_std_other_macros) then rs_ts_macro_name(name) "(" rs_ts_arguments(b, arguments) ")"
-    else then "$macro(" rs_ts_arguments(b, arguments) ")"
+    plain in @rs_ts_std_macros then "$" copy(name) "(" passed ")"
+    own != null then own "(" passed ")"
+    else then "$macro(" passed ")"
   }
 }
+# A macro's arguments, each format string's `{name}` captures after them.
+fn rs_ts_macro_arguments(b, arguments) = { value arguments; map (x) rs_ts_macro_argument(b, x); join ", " } { value arguments; map (x) rs_ts_captures(x); join "" }
 # A format string's `{name}` / `{name:?}` captures (not `{{`, `{}`, `{0}`).
 fn rs_ts_capture_matches(e) = if e not rs_string then [] else filter(re_matches(e.text, /\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_]*)(?::[^}]*)?\}/), m => first(m.groups) != null)
-# A std macro's argument; a format string with captures is made up, since
+# A macro's argument; a format string with captures is made up, since
 # its captures map to bytes inside it (copies must not overlap).
 fn rs_ts_macro_argument(b, e) = if rs_ts_capture_matches(e) == [] then rs_ts_expr(b, e) else unmarked(rs_ts_string(e))
 # Each capture as one more argument copying the name inside the string.

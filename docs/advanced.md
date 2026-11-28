@@ -1603,9 +1603,12 @@ going to a definition there lands on the Rust source. So are Rust's own
 component). Their `Option`, `Result`, `String`, `Vec`... are the prelude's,
 so an `impl` of another crate's trait for one (anyhow's `Context` for
 `Result`) adds its methods everywhere; `extern crate a as b;` makes `b::x`
-reach `a`. What they declare inside macros is missing. A call of the project's own `macro_rules!` macro (by its bare name)
-goes to its definition and hovers it, its arguments typed as expressions,
-but what it expands to reads as `any`, as do other std modules;
+reach `a`. What they declare inside macros is missing. A call of a
+`macro_rules!` macro, the project's or a dependency's (`anyhow!`, by its
+bare name, a `use`, a glob or its path), goes to its definition and hovers
+it, its arguments typed as expressions; its result has the type of what
+its arms expand to, where an arm reads as Rust code (`$x`s read as `any`;
+an arm calling its own macro, and everything else, reads as `any`).
 TypeScript checks nothing (`noCheck`), so its errors, shaped for
 TypeScript, stay out of Rust files.
 
