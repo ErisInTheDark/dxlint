@@ -37,6 +37,8 @@ enum Event {
     EditorClosed,
     ServerClosed,
     Documents(Computed),
+    /// What a pass is on (and how far along, in percent, when known).
+    Progress(String, Option<u32>),
 }
 
 /// What working out the computed documents gave: each one's path and text
@@ -129,7 +131,7 @@ type Sources = Rc<RefCell<HashMap<String, (String, Vec<Source>)>>>;
 
 /// A document `documents as` lists: `parts` joined, a `{ file }` part being
 /// that file as its transforms map it.
-fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, document: &Value<'_>) -> Result<(String, String, Vec<Source>), String> {
+fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, document: &Value<'_>, progress: &dyn Fn(String, Option<u32>)) -> Result<(String, String, Vec<Source>), String> {
     fn field<'v>(value: &'v Value<'_>, name: &str) -> Option<&'v Value<'v>> {
         match value {
             Value::Record(entries) => entries.iter().find(|(key, _)| key.to_string() == name).map(|(_, value)| value),
@@ -139,7 +141,12 @@ fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, docum
     let path = field(document, "path").map(|path| path.text().into_owned()).ok_or("a listed document needs a `path`")?;
     let mut text = String::new();
     let mut sources = Vec::new();
-    for part in field(document, "parts").map(|parts| parts.item_slice().to_vec()).unwrap_or_default() {
+    let parts = field(document, "parts").map(|parts| parts.item_slice().to_vec()).unwrap_or_default();
+    let total = parts.len();
+    for (index, part) in parts.into_iter().enumerate() {
+        if index % 25 == 0 && total > 25 {
+            progress(format!("preparing {path} ({index} / {total})"), Some((index * 100 / total) as u32));
+        }
         // `{ text, as, from }`: text mapped as if it were the file `as`, all
         // of it coming from `from` (`{ file, offset }`).
         if let (Some(written), Some(alias)) = (field(&part, "text"), field(&part, "as")) {
@@ -215,7 +222,7 @@ impl Line {
                     return Ok(message.get("result").cloned().unwrap_or(Json::Null));
                 }
                 Ok(Event::Server(message)) => { let _ = self.to_editor.send(message); }
-                Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_))) => self.queued.push_back(event),
+                Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_) | Event::Progress(..))) => self.queued.push_back(event),
                 Ok(Event::ServerClosed) | Err(_) => return Err("the server is gone".to_owned()),
             }
         }
@@ -296,6 +303,9 @@ struct Computing {
     root: PathBuf,
     buffers: Buffers,
     helpers: SharedHelpers,
+    /// Where it says what it is on, and how many helper asks it made.
+    progress: Sender<Event>,
+    asked: usize,
 }
 
 impl crate::expr::protocol::Host for Computing {
@@ -312,6 +322,7 @@ impl crate::expr::protocol::Host for Computing {
     }
 
     fn command_text(&mut self, name: &str, args: Vec<String>) -> Result<Value<'static>, String> {
+        let _ = self.progress.send(Event::Progress(format!("running `{name}`"), None));
         let answer = self.linter.commands.answer(name, &args);
         self.ran.borrow_mut().push((name.to_owned(), args));
         // A document still opens without the command's part (a project
@@ -351,6 +362,8 @@ impl crate::expr::protocol::Host for Computing {
     }
 
     fn ask_server(&mut self, name: &str, method: &str, params: Value<'static>) -> Result<Value<'static>, String> {
+        self.asked += 1;
+        let _ = self.progress.send(Event::Progress(format!("asking `{name}` ({})", self.asked), None));
         self.helpers.lock().expect("helpers").ask(name, method, to_json(&params)).map(|answer| from_json(&answer))
     }
 }
@@ -392,7 +405,9 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
         {
             let _host = crate::expr::protocol::install(Box::new(Computing {
                 linter: linter.clone(), ran: ran.clone(), read: read.clone(), root: mappings.root.clone(), buffers: shared.buffers, helpers: shared.helpers,
+                progress: wake.clone(), asked: 0,
             }));
+            let progress = |message: String, percentage: Option<u32>| { let _ = wake.send(Event::Progress(message, percentage)); };
             let texts = documents.into_iter().map(|(path, function)| {
                 (path, crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned()))
             }).collect();
@@ -403,7 +418,7 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
                 let (mut texts, mut sources) = (Vec::new(), Vec::new());
                 match crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()) {
                     Ok(listed) => for document in listed.item_slice() {
-                        match assemble(&linter, &mut cache, &mappings.root, document) {
+                        match assemble(&linter, &mut cache, &mappings.root, document, &progress) {
                             Ok((path, text, from)) => {
                                 sources.push((path.clone(), from));
                                 texts.push((path, Ok(text)));
@@ -437,6 +452,9 @@ struct Documents<'d> {
     opened: HashMap<String, (String, u64, String)>,
     watched: Vec<PathBuf>,
     computing: bool,
+    /// Whether the pass under way works out every document (else only lines
+    /// an edit touched).
+    whole: bool,
     again: bool,
     /// Whether a document of the pass under way failed.
     failed: bool,
@@ -454,7 +472,7 @@ struct Documents<'d> {
 impl<'d> Documents<'d> {
     fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, shared: Shared, root: &'d Path) -> Self {
         Documents {
-            documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, failed: false,
+            documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, whole: false, again: false, failed: false,
             shared, reads: HashMap::new(), dirty: HashSet::new(), due: None, ours: HashSet::new(),
         }
     }
@@ -474,6 +492,7 @@ impl<'d> Documents<'d> {
         self.due = None;
         if self.computing || self.dirty.is_empty() { return }
         self.computing = true;
+        self.whole = false;
         let sets = std::mem::take(&mut self.dirty).into_iter().filter_map(|index| Some((index, self.sets.get(index)?.0.clone()))).collect();
         compute(linter.clone(), self.mappings.clone(), self.shared.clone(), Vec::new(), sets, false, line.wake.clone());
     }
@@ -535,12 +554,22 @@ impl<'d> Documents<'d> {
             return;
         }
         self.computing = true;
+        self.whole = true;
         self.dirty.clear();
         let mut paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
         if !self.sets.is_empty() { paths.push("declarations") }
         self.progress(line, json!({ "kind": "begin", "title": "dxlint", "message": format!("preparing {}", paths.join(", ")) }));
         let sets = self.sets.iter().enumerate().map(|(index, (function, _))| (index, function.clone())).collect();
         compute(linter.clone(), self.mappings.clone(), self.shared.clone(), computed, sets, true, line.wake.clone());
+    }
+
+    /// What the pass under way is on, in the status bar (a pass for an edit
+    /// stays quiet).
+    fn report(&mut self, line: &mut Line, message: String, percentage: Option<u32>) {
+        if !self.computing || !self.whole { return }
+        let mut value = json!({ "kind": "report", "message": message });
+        if let Some(percentage) = percentage { value["percentage"] = json!(percentage.min(100)) }
+        self.progress(line, value);
     }
 
     /// Reports work on the documents in the editor's status bar.
@@ -653,6 +682,10 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
             Event::EditorClosed | Event::ServerClosed => return,
             Event::Documents(computed) => {
                 documents.computed(&mut line.borrow_mut(), &linter, computed);
+                continue;
+            }
+            Event::Progress(message, percentage) => {
+                documents.report(&mut line.borrow_mut(), message, percentage);
                 continue;
             }
             Event::Editor(message) => message,
