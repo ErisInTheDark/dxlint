@@ -9,16 +9,40 @@
 
 define {
 
-# Each dependency's library, from `cargo metadata`'s output (or null):
-# `{ name, folder }`, `folder` holding its root file.
+# The libraries of the dependencies the workspace's code can name, from
+# `cargo metadata`'s output (or null): `{ name, folder }`, `folder` holding
+# its root file. Those are its own crates' dependencies, and what they
+# re-export from theirs (`pub use dep::...`, `pub extern crate dep` in a
+# crate's root), followed through; a crate nothing re-exports is only seen
+# through the signatures of one that is (and reads as `any` there).
 fn rs_libraries(metadata) = {
   value parsed: if metadata == null then null else json_parse(metadata)
   value members: parsed?.workspace_members ?? []
-  value parsed?.packages ?? []
-  filter (p) !(p.id in members)
-  map (p) find(p.targets ?? [], t => "lib" in t.kind || "rlib" in t.kind)
+  value packages: parsed?.packages ?? []
+  value graph: get(get(parsed, "resolve"), "nodes") ?? []
+  value direct: { value graph; filter (n) n.id in members; flat_map (n) n.deps ?? []; map (d) d.pkg; filter (id) !(id in members); unique }
+  value reached: rs_reached(packages, graph, direct, direct)
+  value packages
+  filter (p) p.id in reached
+  map (p) rs_library_target(p)
   filter (t) t != null
-  map (t) { name: t.name, folder: re_replace(re_replace(t.src_path, /\\/, "/"), /\/[^\/]*$/, "") }
+  map (t) { name: t.name, folder: rs_target_folder(t) }
+}
+fn rs_library_target(p) = find(p?.targets ?? [], t => "lib" in t.kind || "rlib" in t.kind)
+fn rs_target_folder(t) = re_replace(re_replace(t.src_path, /\\/, "/"), /\/[^\/]*$/, "")
+# `seen` and every package what `frontier` re-exports leads to, a few
+# re-exports deep (a document's expression may not recurse).
+@macro rs_reexport_depths [1, 2, 3, 4, 5, 6, 7, 8]
+fn rs_reached(packages, graph, frontier, seen) = fold(@rs_reexport_depths, { frontier: frontier, seen: seen }, (state, depth) => {
+  value found: unique(flat_map(state.frontier, id => rs_reexported(packages, graph, id)))
+  value fresh: filter(found, id => !(id in state.seen))
+  value { frontier: fresh, seen: state.seen fresh }
+}).seen
+fn rs_reexported(packages, graph, id) = {
+  value target: rs_library_target(find(packages, p => p.id == id))
+  value resolved: find(graph, n => n.id == id)
+  value root: if target == null then "" else re_replace(read_text(re_replace(target.src_path, /\\/, "/")) ?? "", /\s+/, " ")
+  value if resolved == null || root == "" then [] else { value resolved.deps ?? []; filter (d) any(["pub use " d.name, "pub use ::" d.name, "pub extern crate " d.name], s => contains(root, s)); map (d) d.pkg }
 }
 fn rs_bundle_path(library) = ".dxlint/rust/{library.name}.d.ts"
 # Rust's own crates, from the toolchain's sources (`rustc --print sysroot`'s
@@ -65,7 +89,7 @@ fn rs_workspace_files(metadata) = {
   value parsed?.packages ?? []
   filter (p) p.id in members
   flat_map (p) p.targets
-  map (t) re_replace(re_replace(t.src_path, /\\/, "/"), /\/[^\/]*$/, "")
+  map (t) rs_target_folder(t)
   unique
   flat_map (folder) list_files(folder, "rs")
   unique

@@ -92,7 +92,8 @@ impl Frame<'_, '_> {
             CExpr::UserCall(id, args) => {
                 // Do not unfold recursion or invent a compile-time failure for it.
                 if self.calls.contains(id) || self.calls.len() >= MAX_CALL_DEPTH as usize {
-                    return Err(NEEDS_NODE.into());
+                    let name = self.owner.functions.get(*id as usize).map_or("a function", |f| f.name.as_str());
+                    return Err(format!("{NEEDS_NODE}: `{name}` calls itself (only a rule's expression may recurse)"));
                 }
                 let Some(body) = self.owner.functions.get(*id as usize).and_then(|f| f.body.get()) else {
                     return Err(NEEDS_NODE.into());

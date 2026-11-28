@@ -61,6 +61,15 @@ type SharedHelpers = Arc<std::sync::Mutex<super::helpers::Helpers>>;
 /// worked out again: edits in a burst redo it once.
 const EDIT_QUIET: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// How often a running command's status says how long it has been going.
+const COMMAND_TICK: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// `12s`, `2m 10s`.
+fn elapsed_text(elapsed: std::time::Duration) -> String {
+    let seconds = elapsed.as_secs();
+    if seconds < 60 { format!("{seconds}s") } else { format!("{}m {}s", seconds / 60, seconds % 60) }
+}
+
 /// How far along a line saying `i/n` (or `i / n`) is, in percent.
 fn fraction_percent(line: &str) -> Option<u32> {
     let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).collect();
@@ -322,9 +331,11 @@ struct Computing {
     root: PathBuf,
     buffers: Buffers,
     helpers: SharedHelpers,
-    /// Where it says what it is on, and how many helper asks it made.
+    /// Where it says what it is on, and how many helper asks and folder
+    /// listings it made.
     progress: Sender<Event>,
     asked: usize,
+    listed: usize,
 }
 
 impl crate::expr::protocol::Host for Computing {
@@ -342,16 +353,34 @@ impl crate::expr::protocol::Host for Computing {
 
     fn command_text(&mut self, name: &str, args: Vec<String>) -> Result<Value<'static>, String> {
         let _ = self.progress.send(Event::Progress(format!("running `{name}`"), None));
-        // What the program says on stderr (cargo's `Updating git repository
-        // ...`) names the step it is on; an `i/n` in it is how far along.
-        let news: crate::engine::commands::News = {
+        // What the program last said on stderr (cargo's `Updating git
+        // repository ...`) names the step it is on, an `i/n` in it how far
+        // along; a tick every few seconds shows how long it has been going.
+        let started = std::time::Instant::now();
+        let last: Arc<std::sync::Mutex<(String, Option<u32>)>> = Arc::default();
+        let report = {
             let progress = std::sync::Mutex::new(self.progress.clone());
-            let name = name.to_owned();
-            Arc::new(move |line: &str| {
-                let _ = progress.lock().expect("progress").send(Event::Progress(format!("running `{name}`: {line}"), fraction_percent(line)));
+            let (name, last) = (name.to_owned(), last.clone());
+            Arc::new(move || {
+                let (line, percent) = last.lock().expect("last line").clone();
+                let said = if line.is_empty() { String::new() } else { format!(": {line}") };
+                let _ = progress.lock().expect("progress").send(Event::Progress(format!("running `{name}` ({}){said}", elapsed_text(started.elapsed())), percent));
             })
         };
+        let news: crate::engine::commands::News = {
+            let (last, report) = (last.clone(), report.clone());
+            Arc::new(move |line: &str| {
+                *last.lock().expect("last line") = (line.to_owned(), fraction_percent(line));
+                report();
+            })
+        };
+        let (stop, stopped) = mpsc::channel::<()>();
+        let ticker = std::thread::spawn(move || {
+            while stopped.recv_timeout(COMMAND_TICK) == Err(mpsc::RecvTimeoutError::Timeout) { report() }
+        });
         let answer = self.linter.commands.answer_telling(name, &args, Some(news));
+        drop(stop);
+        let _ = ticker.join();
         self.ran.borrow_mut().push((name.to_owned(), args));
         // A document still opens without the command's part (a project
         // config without its dependencies, say); the output says why.
@@ -376,6 +405,8 @@ impl crate::expr::protocol::Host for Computing {
                 }
             }
         }
+        self.listed += 1;
+        let _ = self.progress.send(Event::Progress(format!("listing {dir} ({})", self.listed), None));
         let mut found = Vec::new();
         walk(Path::new(dir), &format!(".{extension}"), &mut found);
         found.sort();
@@ -433,7 +464,7 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
         {
             let _host = crate::expr::protocol::install(Box::new(Computing {
                 linter: linter.clone(), ran: ran.clone(), read: read.clone(), root: mappings.root.clone(), buffers: shared.buffers, helpers: shared.helpers,
-                progress: wake.clone(), asked: 0,
+                progress: wake.clone(), asked: 0, listed: 0,
             }));
             let progress = |message: String, percentage: Option<u32>| { let _ = wake.send(Event::Progress(message, percentage)); };
             let texts = documents.into_iter().map(|(path, function)| {
