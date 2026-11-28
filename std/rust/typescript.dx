@@ -59,10 +59,16 @@ fn rs_ts_name_list(names) = if names == [] then "" else "<" join(names, ", ") ">
 # `inline`: inline mod depth; `self_type`: what `Self` lowers to;
 # `extends`: lowering a heritage clause, which takes no `import(...)` type.
 # `self_value`: what `Self` lowers to in a value (set for bodies).
-fn rs_ts_ctx(base, inline, self_type, items, extends) = { crate: base.crate, module: base.module, signatures: base.signatures, inline: inline, self_type: self_type, items: items, extends: extends, mods: { value items; filter (i) i is rs_mod; map (m) rs_ts_plain("{m.name}") }, self_value: null }
+fn rs_ts_ctx(base, inline, self_type, items, extends) = { crate: base.crate, module: base.module, signatures: base.signatures, expansion: base.expansion, inline: inline, self_type: self_type, items: items, extends: extends, mods: { value items; filter (i) i is rs_mod; map (m) rs_ts_plain("{m.name}") }, self_value: null }
 # A file outside the project is a dependency's source: only its signatures
-# matter, so bodies go.
-fn rs_ts_context(file, items) = rs_ts_ctx({ crate: rs_ts_crate(file), module: rs_ts_module_path(file), signatures: rs_ts_outside(file) }, 0, null, items, false)
+# matter, so bodies go. `.dxlint/expansion/<file>` is what proc macros made of
+# `<file>` (`rs_expansions`): declarations added to its module.
+@macro rs_ts_expansion_prefix ".dxlint/expansion/"
+fn rs_ts_context(path, items) = {
+  value expansion: starts_with(path, @rs_ts_expansion_prefix)
+  value file: if expansion then slice(path, len(@rs_ts_expansion_prefix)) else path
+  value rs_ts_ctx({ crate: rs_ts_crate(file), module: rs_ts_module_path(file), signatures: rs_ts_outside(file) || expansion, expansion: expansion }, 0, null, items, false)
+}
 fn rs_ts_with(ctx, self_type) = rs_ts_ctx(ctx, ctx.inline, self_type, ctx.items, false)
 fn rs_ts_inside(ctx, items) = rs_ts_ctx(ctx, ctx.inline + 1, null, items, false)
 fn rs_ts_extending(ctx) = rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.items, true)
@@ -127,7 +133,13 @@ fn rs_ts_module_spec(ctx, segments) = {
 # `use crate::io::{self, Read};` give [crate, io]), or null.
 fn rs_ts_module_alias(ctx, name) = {
   value leaf: find(filter(rs_ts_all_leaves(ctx.items), l => !l.glob), l => rs_ts_plain("{l.alias ?? rs_ts_leaf_name(l)}") == name)
-  value path: if leaf == null then null else if last(leaf.segments) == "self" then take(leaf.segments, count(leaf.segments) - 1) else leaf.segments
+  # `extern crate serde as _serde;`: `_serde` is the crate `serde`.
+  value crate: find(ctx.items, i => i is rs_extern_crate && i.alias != null && rs_ts_plain("{i.alias}") == name)
+  value path: when {
+    leaf != null then if last(leaf.segments) == "self" then take(leaf.segments, count(leaf.segments) - 1) else leaf.segments
+    crate != null then [rs_ts_plain("{crate.name}")]
+    else then null
+  }
   value if path == null || first(path) == name then null else path
 }
 fn rs_ts_leaf_name(leaf) = if last(leaf.segments) == "self" then last(take(leaf.segments, count(leaf.segments) - 1)) else last(leaf.segments)
@@ -464,7 +476,7 @@ fn rs_ts_item_own(ctx, item) = when item is {
   rs_impl then rs_ts_impl(ctx, item)
   rs_type_alias then if item.type == null then "" else "export type " rs_ts_name(item.name) rs_ts_generics(ctx, item.generic) " = " rs_ts_type(ctx, item.type) ";"
   (rs_const, rs_static) then when {
-    "{item.name}" == "_" then ""
+    "{item.name}" == "_" then rs_ts_anonymous_items(ctx, item.value)
     item.value == null then "export declare const " rs_ts_name(item.name) ": " (if item.type == null then "any" else rs_ts_type(ctx, item.type)) ";"
     else then "export const " rs_ts_name(item.name) (if item.type == null then "" else ": " rs_ts_type(ctx, item.type)) " = " rs_ts_expr(rs_tb(ctx, false), item.value) ";"
   }
@@ -474,6 +486,14 @@ fn rs_ts_item_own(ctx, item) = when item is {
   rs_extern_crate then if ctx.inline == 0 && find(item.attribute.nodes ?? [], a => "{a.path}" == "macro_use") != null then "export * from " json_string(rs_ts_spec(rs_ts_plain("{item.name}"), [])) ";" else ""
   rs_macro_rules then rs_ts_macro_rules(ctx, item)
   else then ""
+}
+
+# `const _: () = { impl X for Y {} };` (how derives scope their helpers): the
+# block's items count as the scope's, its `extern crate`s and `use`s seen by
+# them alone.
+fn rs_ts_anonymous_items(ctx, value) = if value not rs_block then "" else {
+  value items: filter(value.body.nodes ?? [], s => s not (rs_let, rs_expression_statement, rs_empty_statement))
+  value rs_ts_items(rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.items items, false), items)
 }
 
 # ---- macros -------------------------------------------------------------------
@@ -692,6 +712,8 @@ fn rs_ts_impl_parts(ctx, i) = {
   value local: if count(segments) != 1 then null else find(ctx.items, it => it is (rs_struct, rs_enum) && rs_ts_plain("{it.name}") == first(texts))
   value target: if segments == [] || local != null then null else rs_ts_impl_target(ctx, texts)
   value prelude: if segments == [] || local != null || target != null then null else find(@rs_ts_prelude_methods, p => p.name == last(texts))
+  # An expansion's own type is the expanded file's (`impl Named for Point`).
+  value here: ctx.expansion && count(segments) == 1 && local == null && target == null && prelude == null
   value impl_names: rs_ts_parameter_names(i.generic)
   value arguments: filter(last(segments)?.argument?.argument.nodes ?? [], a => a not (rs_lifetime, rs_assoc_binding))
   value names: if local != null then rs_ts_parameter_names(local.generic) else map(arguments, (a, n) => if a is rs_path_type && count(a.path.segment.nodes) == 1 && rs_ts_plain("{a}") in impl_names then rs_ts_plain("{a}") else "$" n)
@@ -706,10 +728,10 @@ fn rs_ts_impl_parts(ctx, i) = {
   # `$Static` takes no type parameters, so a generic impl's statics stay off it.
   value static_heritage: if named_trait && impl_names == [] then " extends " rs_ts_static_heritage(inner, i.trait, rs_ts_type(ctx, i.self_type)) else ""
   value operator: if named_trait && segments != [] then rs_ts_operator_entry(inner, i, last(texts), impl_names == []) else ""
-  value body: "namespace {if local != null then first(texts) else target?.name} {{ interface $Methods" rs_ts_name_list(names) heritage " {{ " join(methods assoc, "") "}} interface $Static" static_heritage " {{ " join(statics consts, "") "}} }}"
+  value body: "namespace {if local != null || here then first(texts) else target?.name} {{ interface $Methods" rs_ts_name_list(names) heritage " {{ " join(methods assoc, "") "}} interface $Static" static_heritage " {{ " join(statics consts, "") "}} }}"
   value bodies: rs_ts_impl_bodies(inner, i, if count(segments) == 1 then first(texts) else null)
   value when {
-    local != null then { declaration: "export declare " body operator bodies, augmentation: null }
+    local != null || here then { declaration: "export declare " body operator bodies, augmentation: null }
     target != null then { declaration: operator bodies, augmentation: { spec: target.spec, text: body } }
     prelude != null && methods != [] then { declaration: "declare global {{ interface " prelude.holder heritage " {{ " join(methods, "") "}} }}" operator bodies, augmentation: null }
     else then { declaration: operator bodies, augmentation: null }

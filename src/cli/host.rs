@@ -40,11 +40,17 @@ enum Event {
 }
 
 /// What working out the computed documents gave: each one's path and text
-/// (or why it failed), where the stretches of assembled ones came from, and
-/// the files the commands they ran read.
+/// (or why it failed) and where the stretches of assembled ones came from.
+/// A pass posts one as each document or set is ready (a slow one doesn't
+/// hold back the rest), the last with `finished`.
 struct Computed {
     texts: Vec<(String, Result<String, String>)>,
     sources: Vec<(String, Vec<Source>)>,
+    finished: Option<Finished>,
+}
+
+/// The end of a pass: the files the commands it ran read, and how long it took.
+struct Finished {
     inputs: Vec<PathBuf>,
     took: std::time::Duration,
 }
@@ -77,6 +83,24 @@ fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, docum
     let mut text = String::new();
     let mut sources = Vec::new();
     for part in field(document, "parts").map(|parts| parts.item_slice().to_vec()).unwrap_or_default() {
+        // `{ text, as, from }`: text mapped as if it were the file `as`, all
+        // of it coming from `from` (`{ file, offset }`).
+        if let (Some(written), Some(alias)) = (field(&part, "text"), field(&part, "as")) {
+            let written = written.text().into_owned();
+            let mapped = linter.mapped(&root.join(alias.text().as_ref()), &written);
+            let from = field(&part, "from");
+            let source = from.and_then(|from| field(from, "file")).map(|file| Arc::<Path>::from(root.join(file.text().as_ref())));
+            let offset = match from.and_then(|from| field(from, "offset")) {
+                Some(Value::Num(offset)) => *offset as usize,
+                _ => 0,
+            };
+            let at = text.len();
+            text.push_str(&mapped.text);
+            if let Some(file) = source {
+                sources.push(Source { output: at..text.len(), file, source: offset..offset, aligned: false });
+            }
+            continue;
+        }
         let Some(file) = field(&part, "file") else {
             text.push_str(&part.text());
             continue;
@@ -279,16 +303,16 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, documents: Vec<(String,
         // A failed run reports no inputs to wait on: each attempt runs it again.
         linter.commands.forget_failures();
         let ran = Rc::new(RefCell::new(Vec::new()));
-        let mut texts = Vec::new();
-        let mut sources = Vec::new();
+        let post = |texts, sources| { let _ = wake.send(Event::Documents(Computed { texts, sources, finished: None })); };
         {
             let _host = crate::expr::protocol::install(Box::new(Computing { linter: linter.clone(), ran: ran.clone() }));
-            for (path, function) in documents {
-                let text = crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned());
-                texts.push((path, text));
-            }
+            let texts = documents.into_iter().map(|(path, function)| {
+                (path, crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned()))
+            }).collect();
+            post(texts, Vec::new());
             let mut cache = (!sets.is_empty()).then(|| mappings.open());
             for function in sets {
+                let (mut texts, mut sources) = (Vec::new(), Vec::new());
                 match crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()) {
                     Ok(listed) => for document in listed.item_slice() {
                         match assemble(&linter, &mut cache, &mappings.root, document) {
@@ -301,13 +325,14 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, documents: Vec<(String,
                     },
                     Err(why) => texts.push((String::from("(listed)"), Err(why))),
                 }
+                post(texts, sources);
             }
             if let Some(Err(why)) = cache.map(MappedCache::save) { eprintln!("dxlint host: cannot keep mappings: {why}") }
         }
         let mut inputs: Vec<PathBuf> = ran.borrow().iter().flat_map(|(name, args)| linter.commands.inputs(name, args)).collect();
         inputs.sort();
         inputs.dedup();
-        let _ = wake.send(Event::Documents(Computed { texts, sources, inputs, took: started.elapsed() }));
+        let _ = wake.send(Event::Documents(Computed { texts: Vec::new(), sources: Vec::new(), finished: Some(Finished { inputs, took: started.elapsed() }) }));
     });
 }
 
@@ -324,6 +349,8 @@ struct Documents<'d> {
     watched: Vec<PathBuf>,
     computing: bool,
     again: bool,
+    /// Whether a document of the pass under way failed.
+    failed: bool,
     /// The ids of requests this process sent the editor, whose answers it
     /// keeps from the server.
     ours: HashSet<String>,
@@ -331,7 +358,7 @@ struct Documents<'d> {
 
 impl<'d> Documents<'d> {
     fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, root: &'d Path) -> Self {
-        Documents { documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, ours: HashSet::new() }
+        Documents { documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, failed: false, ours: HashSet::new() }
     }
 
     /// Where `path` opens, unless a real file is there.
@@ -408,12 +435,13 @@ impl<'d> Documents<'d> {
     }
 
     fn computed(&mut self, line: &mut Line, linter: &Arc<Linter>, computed: Computed) {
-        self.computing = false;
-        let mut failed = Vec::new();
         for (path, text) in computed.texts {
             match text {
                 Ok(text) => self.send(line, &path, text),
-                Err(why) => failed.push(format!("{path}: {why}")),
+                Err(why) => {
+                    eprintln!("dxlint host: document {path}: {why}");
+                    self.failed = true;
+                }
             }
         }
         for (path, from) in computed.sources {
@@ -421,12 +449,13 @@ impl<'d> Documents<'d> {
                 self.sources.borrow_mut().insert(uri.clone(), (text.clone(), from));
             }
         }
-        for why in &failed { eprintln!("dxlint host: document {why}") }
-        eprintln!("dxlint host: documents worked out in {:.1} s", computed.took.as_secs_f64());
-        let message = if failed.is_empty() { "ready".to_owned() } else { "failed (see this server's output)".to_owned() };
+        let Some(finished) = computed.finished else { return };
+        self.computing = false;
+        eprintln!("dxlint host: documents worked out in {:.1} s", finished.took.as_secs_f64());
+        let message = if std::mem::take(&mut self.failed) { "failed (see this server's output)" } else { "ready" };
         self.progress(line, json!({ "kind": "end", "message": message }));
-        if computed.inputs != self.watched && !computed.inputs.is_empty() {
-            self.watched = computed.inputs;
+        if finished.inputs != self.watched && !finished.inputs.is_empty() {
+            self.watched = finished.inputs;
             let id = line.id();
             self.ours.insert(id.clone());
             let watchers: Vec<Json> = self.watched.iter().map(|path| json!({ "globPattern": path.to_string_lossy().replace('\\', "/") })).collect();
@@ -721,6 +750,30 @@ mod tests {
         assert_eq!(opened["params"]["textDocument"]["text"], "// head\nfirst\nsecond line\n");
         let answer = editor.iter().find(|m| m["id"] == 7).map(|m| m["result"].clone());
         assert_eq!(answer, Some(json!({ "uri": uri::from_path(&root.join("a.t")), "position": { "line": 1, "character": 3 } })), "{editor:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_listed_text_part_traces_back_to_where_it_came_from() {
+        let root = scratch("listed-text");
+        std::fs::write(root.join("a.t"), "first\nsecond line\n").expect("source");
+        let config = r#"
+            protocol editor {
+              method "x/source" (params) = document_source(params.uri, params.position)
+            }
+            server s {
+              run "x"
+              files "*"
+              documents as [{ path: "made.txt", parts: ["// head\n", { text: "made up\n", as: "b.t", from: { file: "a.t", offset: 6 } }] }]
+            }
+        "#;
+        let made = uri::from_path(&root.join("made.txt"));
+        let ask = json!({ "jsonrpc": "2.0", "id": 7, "method": "x/source", "params": { "uri": made, "position": { "line": 1, "character": 4 } } });
+        let (editor, server) = relayed_then(&root, config, vec![initialized()], None, Some(ask), |_| Json::Null);
+        let opened = server.iter().find(|m| m["method"] == "textDocument/didOpen").expect("opened");
+        assert_eq!(opened["params"]["textDocument"]["text"], "// head\nmade up\n");
+        let answer = editor.iter().find(|m| m["id"] == 7).map(|m| m["result"].clone());
+        assert_eq!(answer, Some(json!({ "uri": uri::from_path(&root.join("a.t")), "position": { "line": 1, "character": 0 } })), "{editor:#?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

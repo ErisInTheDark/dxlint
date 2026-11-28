@@ -40,6 +40,18 @@ fn rs_bundles(metadata, sysroot) = {
   })
 }
 
+# What the workspace's proc macros expand to (`documents as
+# rs_expansions(command_text(...))` on `.rs/expand.mjs`'s output, or null):
+# one declarations file augmenting each expanded item's module, every
+# position in it going back to the item. Always there, so the project's
+# `files` may name it.
+@macro rs_expansions_path ".dxlint/rust/expansions.d.ts"
+fn rs_expansions(output) = {
+  value parsed: if output == null then null else json_parse(output)
+  value parts: map(parsed?.expansions ?? [], e => { text: e.text, as: ".dxlint/expansion/" e.file, from: { file: e.file, offset: e.offset } })
+  value [{ path: @rs_expansions_path, parts: ["export {{}};\n"] parts }]
+}
+
 # `extern crate a as b;` in a crate's root names crate `a` `b` everywhere in
 # it: each of `a`'s modules also answers as `b`'s.
 fn rs_crate_aliases(library, libraries) = {
@@ -86,7 +98,7 @@ fn rs_tsconfig(metadata, sysroot) = {
     "    \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": [],\n"
     "    \"paths\": {{" paths "\n    }}\n"
     "  }},\n"
-    "  \"files\": [" join(["\"node_modules/@inthedark/dxlint/std/rust/prelude.d.ts\""] bundles, ", ") "],\n"
+    "  \"files\": [" join(["\"node_modules/@inthedark/dxlint/std/rust/prelude.d.ts\""] bundles [json_string(@rs_expansions_path)], ", ") "],\n"
     "  \"include\": [\"**/*.rs\"],\n"
     "  \"exclude\": [\"target\", \"node_modules\"]\n"
     "}}\n")

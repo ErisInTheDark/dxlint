@@ -1575,6 +1575,7 @@ import .rs/typescript
 
 command cargo_metadata "cargo metadata --format-version 1" reads "Cargo.lock"
 command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
+command rust_expansions "node node_modules/@inthedark/dxlint/std/rust/expand.mjs"
 
 server rust {
   run "node node_modules/typescript/bin/tsc --lsp --stdio"
@@ -1582,6 +1583,7 @@ server rust {
   options "{ \"runExternalCode\": true }"
   document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
   documents as rs_bundles(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
+  documents as rs_expansions(command_text("rust_expansions", []))
   protocol rust_editor
 }
 ```
@@ -1609,6 +1611,14 @@ bare name, a `use`, a glob or its path), goes to its definition and hovers
 it, its arguments typed as expressions; its result has the type of what
 its arms expand to, where an arm reads as Rust code (`$x`s read as `any`;
 an arm calling its own macro, and everything else, reads as `any`).
+Proc macros are expanded for real: `std/rust/expand.mjs` runs `cargo check`
+(which builds them), then the toolchain's `rust-analyzer-proc-macro-srv`
+(rustc's sysroot, `libexec`: `rustup component add rust-analyzer` if it is
+missing) on every `#[derive(...)]`, attribute and item-level `name!(...)` of
+the workspace that names one (by its last segment). What they add (impls,
+methods, items) lands in the modules they sit in, and going to its definition
+lands on the macro's site; it is worked out again when a `.rs` file is saved.
+A proc macro called inside an expression still answers `any`.
 TypeScript checks nothing (`noCheck`), so its errors, shaped for
 TypeScript, stay out of Rust files.
 
@@ -1800,9 +1810,11 @@ server typescript {
   out after the server starts (the editor shows progress meanwhile), and
   again whenever a file those commands read changes
 - `documents as <expression>`: as many more as the expression lists, each
-  `{ path, parts }`, a part being text or `{ file: "path" }`: that file as its
+  `{ path, parts }`, a part being text, `{ file: "path" }`: that file as its
   `transform`s map it (kept in `.dxcache`, so a later start maps only what
-  changed). `list_files(dir, extension)` lists a folder's files there,
+  changed), or `{ text, as, from: { file, offset } }`: `text` mapped as if it
+  were the file `as`, every position in it coming from `from`. A document is
+  opened as soon as its line is worked out, so a slow one holds back no other. `list_files(dir, extension)` lists a folder's files there,
   `read_text(path)` reads one (null when missing). A
   [protocol](#adapters-speaking-a-tools-own-protocol) method's
   `document_source(uri, position)` gives where a position in one came from
