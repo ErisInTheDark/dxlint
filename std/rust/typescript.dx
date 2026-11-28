@@ -457,7 +457,7 @@ fn rs_ts_prelude_alias(ctx, item) = {
 fn rs_ts_item_own(ctx, item) = when item is {
   rs_use then rs_ts_use(ctx, item)
   rs_mod then rs_ts_mod(ctx, item)
-  rs_fn then "export " (if item.body == null || ctx.signatures then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null && !ctx.signatures then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
+  rs_fn then if rs_ts_proc_macro(item) then rs_ts_proc_macro_fn(ctx, item) else "export " (if item.body == null || ctx.signatures then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null && !ctx.signatures then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
   rs_struct then rs_ts_struct(ctx, item)
   rs_enum then rs_ts_enum(ctx, item)
   rs_trait then rs_ts_trait(ctx, item)
@@ -483,6 +483,13 @@ fn rs_ts_item_own(ctx, item) = when item is {
 # mapping never reads. `#[macro_export]` puts one at its crate's root, as Rust
 # does. Calls: `rs_ts_macro`.
 fn rs_ts_macro_name(name) = renamed(name, rs_ts_plain("{name}") "$")
+# A `#[proc_macro]` fn is the macro `name!`, answering `any` (only running it
+# gives its expansion); its body stays code under a made-up name.
+fn rs_ts_proc_macro(f) = find(f.attribute.nodes ?? [], a => "{a.path}" == "proc_macro") != null
+fn rs_ts_proc_macro_fn(ctx, f) = {
+  value body: rs_ts_fn_body(ctx, f, null)
+  value "export declare function " rs_ts_macro_name(f.name) "(...$args: any[]): any;\n" (if "{body}" == ";" then "declare " else "") "function $proc_" rs_ts_plain("{f.name}") rs_ts_signature(ctx, f) body
+}
 fn rs_ts_macro_rules(ctx, m) = {
   value parts: rs_ts_macro_rules_parts(ctx, m)
   value parts.declaration (if parts.augmentation == null || ctx.signatures then "" else "\n" rs_ts_augmenting(parts.augmentation))
