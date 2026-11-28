@@ -146,10 +146,36 @@ fn rs_ts_match_statement(b, e, ret) = {
   value label: "$match{e.offset}"
   value arms: map(e.arm.nodes ?? [], arm => {
     value guard: if arm.guard == null then null else rs_ts_expr(b, arm.guard)
-    value body: rs_ts_tail(b, arm.body, ret) (if ret then "" else "break " label "; ")
+    # Every arm leaves (one whose value is `()` would fall through to the
+    # next), so past each one TypeScript has narrowed the subject.
+    value body: rs_ts_tail(b, arm.body, ret) "break " label "; "
     value "if (" rs_ts_pattern_test(b, arm.pattern, temp) ") {{ " join(rs_ts_pattern_binds(b, arm.pattern, temp), "") (if guard == null then body else "if (" guard ") {{ " body "}} ") "}} "
   })
-  value "{{ const " temp " = " rs_ts_expr(b, e.scrutinee) "; " label ": {{ " join(arms, "") "}} " (if ret then "return $never(); " else "") "}} "
+  # An arm matching anything ends the question (and TypeScript would read
+  # what follows it as unreachable, with the subject's whole type).
+  value open: !any(e.arm.nodes ?? [], arm => arm.guard == null && rs_ts_irrefutable(arm.pattern))
+  value check: if open && all(e.arm.nodes ?? [], arm => rs_ts_narrowing_pattern(arm.pattern)) then "$exhaustive(" mapped_text("renamed", e.offset, e.offset + 5, temp) "); " else ""
+  value "{{ const " temp " = " rs_ts_expr(b, e.scrutinee) "; " label ": {{ " join(arms, "") check "}} " (if ret then "return $never(); " else "") "}} "
+}
+# A pattern whose test narrows the subject exactly: past every arm, TypeScript
+# has left what no arm matches (`$exhaustive`: rustc's E0004). Tests on parts
+# of the subject (`Some(Ok(_))`, `(A, B)`) narrow nothing, so a `match` with
+# one gets no check.
+fn rs_ts_narrowing_pattern(p) = when p is {
+  rs_identifier_pattern then p.sub == null || rs_ts_narrowing_pattern(p.sub)
+  (rs_wildcard_pattern, rs_path_pattern, rs_literal_pattern) then true
+  rs_tuple_struct_pattern then all(p.element.nodes ?? [], x => rs_ts_irrefutable(x))
+  rs_struct_pattern then all(p.field.nodes ?? [], f => f.pattern == null || rs_ts_irrefutable(f.pattern))
+  rs_or_pattern then all(p.pattern.nodes, x => rs_ts_narrowing_pattern(x))
+  (rs_reference_pattern, rs_parenthesized_pattern) then rs_ts_narrowing_pattern(p.pattern)
+  else then false
+}
+fn rs_ts_irrefutable(p) = when p is {
+  rs_identifier_pattern then !rs_ts_variant_like(p) && (p.sub == null || rs_ts_irrefutable(p.sub))
+  (rs_wildcard_pattern, rs_rest_pattern) then true
+  rs_tuple_pattern then all(p.element.nodes ?? [], x => rs_ts_irrefutable(x))
+  (rs_reference_pattern, rs_parenthesized_pattern) then rs_ts_irrefutable(p.pattern)
+  else then false
 }
 
 # ---- patterns -----------------------------------------------------------------

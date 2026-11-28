@@ -40,26 +40,33 @@ fn rs_editor_completion(answer) = when {
 fn rs_editor_rust_items(items) = filter(items, item => get(item, "kind") != 14 && !starts_with(get(item, "label"), "$") && !(get(item, "label") in @rs_editor_not_rust))
 
 # Errors are TypeScript's only where the lowering makes one exact: each kept
-# one as rustc says it (`$name`: the name TypeScript's message quotes); every
-# other TypeScript error is about the lowering, not the Rust, and goes.
+# one (its TypeScript code, and text its message must hold) as rustc says it
+# (`$name`: the name TypeScript's message quotes; `$variants`: the variants it
+# says are left); every other TypeScript error is about the lowering, not the
+# Rust, and goes.
 @macro rs_editor_errors [
-  { ts: 2588, code: "E0384", message: "cannot assign twice to immutable variable `$name`" }
+  { ts: 2588, holds: "", code: "E0384", message: "cannot assign twice to immutable variable `$name`" },
+  { ts: 2345, holds: "error[E0004]", code: "E0004", message: "non-exhaustive patterns$variants" }
 ]
 fn rs_editor_diagnostics(report) = when {
   type_of(report) != "record" || get(report, "kind") != "full" then report
   get(report, "resultId") == null then { kind: "full", items: rs_editor_rust_errors(get(report, "items") ?? []) }
   else then { kind: "full", resultId: get(report, "resultId"), items: rs_editor_rust_errors(get(report, "items") ?? []) }
 }
+fn rs_editor_error_of(d) = find(@rs_editor_errors, e => e.ts == get(d, "code") && contains(get(d, "message") ?? "", e.holds))
 fn rs_editor_rust_errors(items) = {
   value items
-  filter (d) find(@rs_editor_errors, e => e.ts == get(d, "code")) != null
+  filter (d) rs_editor_error_of(d) != null
   map (d) {
-    value error: find(@rs_editor_errors, e => e.ts == get(d, "code"))
-    value name: first(first(re_matches(get(d, "message") ?? "", /'([^']*)'/))?.groups ?? []) ?? "_"
+    value error: rs_editor_error_of(d)
+    value said: get(d, "message") ?? ""
+    value name: first(first(re_matches(said, /'([^']*)'/))?.groups ?? []) ?? "_"
+    value left: { value re_matches(said, /\$variant: "([^"]+)"/); map (m) "`" first(m.groups) "`"; unique }
+    value variants: if left == [] then "" else ": " join(left, ", ") " not covered"
     value {
       range: get(d, "range"), severity: 1, source: "rustc", code: error.code,
       codeDescription: { href: "https://doc.rust-lang.org/error_codes/{error.code}.html" },
-      message: replace(error.message, "$name", name)
+      message: replace(replace(error.message, "$name", name), "$variants", variants)
     }
   }
 }

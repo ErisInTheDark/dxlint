@@ -528,6 +528,10 @@ type $Variant<T, V> = [Extract<T, { readonly $variant: V }>] extends [never] ? T
 declare function $is<T, V extends string>(value: T, variant: V, path?: unknown): value is $Variant<T, V>;
 // A jump (`break`, `continue`, `return`) out of a value: never a value.
 declare function $never(value?: unknown): never;
+// Past a `match`'s arms: what none matched, which must be nothing (an `any`
+// subject says nothing). TypeScript's error carries rustc's.
+// (An object, so `number & ...` doesn't collapse to `never` and lose it.)
+declare function $exhaustive<T>(rest: T & ([T] extends [never] ? unknown : 0 extends (1 & T) ? unknown : { readonly $error: "error[E0004]: non-exhaustive patterns" })): void;
 // `*target = value`: a write through a reference.
 declare function $set<T>(target: T, value: T): void;
 declare function $try<T>(value: ResultImpl<T, any>): T;
