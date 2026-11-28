@@ -14,8 +14,9 @@ protocol rust_editor {
 define {
 
 # Names the lowering makes up that TypeScript prints in types: a module's
-# namespace import (`$p1f55cbc07a4e1c57.Error` is `Error`).
-@macro rs_editor_hidden /\$p[0-9a-f]{16}\./
+# namespace import (`$p1f55cbc07a4e1c57.Error` is `Error`) and the interfaces
+# holding a type's methods (`Point.$Methods.shout` is `Point.shout`).
+@macro rs_editor_hidden /\$p[0-9a-f]{16}\.|\.\$(?:Methods|Static)\b/
 # TypeScript finds where the hovered thing is declared; a `hover` there
 # describes it.
 fn rs_editor_hover(params, theirs) = {
