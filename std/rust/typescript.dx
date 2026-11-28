@@ -55,12 +55,29 @@ fn rs_ts_name_list(names) = if names == [] then "" else "<" join(names, ", ") ">
 
 # ---- context ---------------------------------------------------------------
 
-# `items`: the items of the scope being lowered (a file's, an inline mod's);
-# `mods`: the modules they declare, so `use child::x` reads `child` as one;
-# `inline`: inline mod depth; `self_type`: what `Self` lowers to;
-# `extends`: lowering a heritage clause, which takes no `import(...)` type.
-# `self_value`: what `Self` lowers to in a value (set for bodies).
-fn rs_ts_ctx(base, inline, self_type, items, extends) = { crate: base.crate, module: base.module, signatures: base.signatures, expansion: base.expansion, inline: inline, self_type: self_type, items: items, extends: extends, mods: { value items; filter (i) i is rs_mod; map (m) rs_ts_plain("{m.name}") }, self_value: null }
+# `scope`: the scope being lowered (a file's, an inline mod's, a block's;
+# `rs_ts_scope`); `inline`: inline mod depth; `self_type`: what `Self`
+# lowers to; `extends`: lowering a heritage clause, which takes no
+# `import(...)` type; `self_value`: what `Self` lowers to in a value (set
+# for bodies).
+fn rs_ts_ctx(base, inline, self_type, scope, extends, self_value) = { crate: base.crate, module: base.module, signatures: base.signatures, expansion: base.expansion, inline: inline, self_type: self_type, scope: scope, extends: extends, self_value: self_value }
+# What a scope's paths ask of its items, worked out once where it starts:
+# its `items`; `mods`, the modules they declare (`use child::x` reads
+# `child` as one); its `use` `leaves`; `aliases`, the path each name a
+# non-glob `use` brings in stands for (`use crate::io;`: io -> [crate, io]);
+# `crates`, the `extern crate a as b` names; `macros`, the bare-named macros
+# it calls (`rs_ts_called_macros`).
+fn rs_ts_scope(items) = {
+  value leaves: rs_ts_all_leaves(items)
+  value {
+    items: items,
+    mods: { value items; filter (i) i is rs_mod; map (m) rs_ts_plain("{m.name}") },
+    leaves: leaves,
+    aliases: { value leaves; filter (l) !l.glob; map (l) { name: rs_ts_plain("{l.alias ?? rs_ts_leaf_name(l)}"), path: if last(l.segments) == "self" then take(l.segments, count(l.segments) - 1) else l.segments } },
+    crates: { value items; filter (i) i is rs_extern_crate && i.alias != null; map (i) { name: rs_ts_plain("{i.alias}"), path: [rs_ts_plain("{i.name}")] } },
+    macros: rs_ts_called_macros(items),
+  }
+}
 # A file outside the project is a dependency's source: only its signatures
 # matter, so bodies go. `.dxlint/expansion/<file>` is what proc macros made of
 # `<file>` (`rs_expansions`): declarations added to its module.
@@ -68,11 +85,11 @@ fn rs_ts_ctx(base, inline, self_type, items, extends) = { crate: base.crate, mod
 fn rs_ts_context(path, items) = {
   value expansion: starts_with(path, @rs_ts_expansion_prefix)
   value file: if expansion then slice(path, len(@rs_ts_expansion_prefix)) else path
-  value rs_ts_ctx({ crate: rs_ts_crate(file), module: rs_ts_module_path(file), signatures: rs_ts_outside(file) || expansion, expansion: expansion }, 0, null, items, false)
+  value rs_ts_ctx({ crate: rs_ts_crate(file), module: rs_ts_module_path(file), signatures: rs_ts_outside(file) || expansion, expansion: expansion }, 0, null, rs_ts_scope(items), false, null)
 }
-fn rs_ts_with(ctx, self_type) = rs_ts_ctx(ctx, ctx.inline, self_type, ctx.items, false)
-fn rs_ts_inside(ctx, items) = rs_ts_ctx(ctx, ctx.inline + 1, null, items, false)
-fn rs_ts_extending(ctx) = rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.items, true)
+fn rs_ts_with(ctx, self_type) = rs_ts_ctx(ctx, ctx.inline, self_type, ctx.scope, false, null)
+fn rs_ts_inside(ctx, items) = rs_ts_ctx(ctx, ctx.inline + 1, null, rs_ts_scope(items), false, null)
+fn rs_ts_extending(ctx) = rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.scope, true, null)
 fn rs_ts_plain_ctx(ctx) = if ctx.extends then rs_ts_with(ctx, ctx.self_type) else ctx
 
 # ---- module paths ----------------------------------------------------------
@@ -124,7 +141,7 @@ fn rs_ts_module_spec(ctx, segments) = {
     first(segments) == "crate" then rs_ts_spec(ctx.crate, drop(segments, 1))
     first(segments) == "self" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module drop(segments, 1))
     first(segments) == "super" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, rs_ts_up(ctx.module, segments) rs_ts_after_supers(segments))
-    first(segments) in ctx.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module segments)
+    first(segments) in ctx.scope.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ctx.module segments)
     first(segments) ~ /std|core|alloc/ then "@rust/" join(segments, "/")
     alias != null then rs_ts_module_spec(ctx, alias drop(segments, 1))
     else then rs_ts_spec(first(segments), drop(segments, 1))
@@ -133,14 +150,8 @@ fn rs_ts_module_spec(ctx, segments) = {
 # The path a module `name` was brought in by (`use crate::io;` and
 # `use crate::io::{self, Read};` give [crate, io]), or null.
 fn rs_ts_module_alias(ctx, name) = {
-  value leaf: find(filter(rs_ts_all_leaves(ctx.items), l => !l.glob), l => rs_ts_plain("{l.alias ?? rs_ts_leaf_name(l)}") == name)
   # `extern crate serde as _serde;`: `_serde` is the crate `serde`.
-  value crate: find(ctx.items, i => i is rs_extern_crate && i.alias != null && rs_ts_plain("{i.alias}") == name)
-  value path: when {
-    leaf != null then if last(leaf.segments) == "self" then take(leaf.segments, count(leaf.segments) - 1) else leaf.segments
-    crate != null then [rs_ts_plain("{crate.name}")]
-    else then null
-  }
+  value path: (find(ctx.scope.aliases, a => a.name == name) ?? find(ctx.scope.crates, c => c.name == name))?.path
   value if path == null || first(path) == name then null else path
 }
 fn rs_ts_leaf_name(leaf) = if last(leaf.segments) == "self" then last(take(leaf.segments, count(leaf.segments) - 1)) else last(leaf.segments)
@@ -222,13 +233,13 @@ fn rs_ts_imported(i) = if i.ancestral then rs_ts_scoped(i.spec, i.export) else i
 fn rs_ts_scope_exports(ctx, file) = {
   value here: rs_ts_scoped(rs_ts_spec(ctx.crate, ctx.module), "")
   value up: if ctx.module == [] then null else rs_ts_scoped(rs_ts_spec(ctx.crate, take(ctx.module, count(ctx.module) - 1)), "")
-  value items: filter(ctx.items, i => i not (rs_use, rs_impl, rs_macro_call, rs_macro_rules, rs_extern_block, rs_mod) && "{i.name}" != "_")
-  value mods: filter(ctx.items, i => i is rs_mod)
-  value leaves: filter({ value rs_ts_value_leaves(ctx, rs_ts_all_leaves(ctx.items)); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, u => u != null)
+  value items: filter(ctx.scope.items, i => i not (rs_use, rs_impl, rs_macro_call, rs_macro_rules, rs_extern_block, rs_mod) && "{i.name}" != "_")
+  value mods: filter(ctx.scope.items, i => i is rs_mod)
+  value leaves: filter({ value rs_ts_value_leaves(ctx, ctx.scope.leaves); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, u => u != null)
   value globbed: rs_ts_glob_names(ctx, file)
   value seen: map(items, i => rs_ts_name_text(i.name)) map(mods, m => "$mod_" rs_ts_plain("{m.name}") " as " here rs_ts_plain("{m.name}")) map(leaves, u => rs_ts_name_text(u.local)) globbed
   value own: { value items; filter (i) i.visibility != null; map (i) rs_ts_name_text(i.name) }
-  value public_uses: { value filter(ctx.items, u => u is rs_use && u.visibility != null); flat_map (u) filter({ value rs_ts_use_leaves(u.tree, [], []); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, x => x != null); map (u) rs_ts_name_text(u.local) }
+  value public_uses: { value filter(ctx.scope.items, u => u is rs_use && u.visibility != null); flat_map (u) filter({ value rs_ts_use_leaves(u.tree, [], []); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, x => x != null); map (u) rs_ts_name_text(u.local) }
   value scoped: map(unique(filter(seen, s => !contains(s, " as "))), s => s " as " here s) filter(seen, s => contains(s, " as "))
   value upward: if up == null then [] else map(unique(own public_uses), s => s " as " up s)
   value if scoped upward == [] then "" else "\nexport {{ " join(scoped upward, ", ") " }};"
@@ -238,8 +249,8 @@ fn rs_ts_hoisted_uses(ctx, file) = join({
   filter (m) m.items != null
   flat_map (m) {
     value items: m.items.item.nodes ?? []
-    value inner: rs_ts_ctx(ctx, 1, null, items, false)
-    value { value map(rs_ts_all_leaves(items), l => rs_ts_use_import(inner, l)); filter (i) i != null; map (i) "import {{ {i.export} as $use{i.at} }} from {json_string(i.spec)};\n" }
+    value inner: rs_ts_ctx(ctx, 1, null, rs_ts_scope(items), false, null)
+    value { value map(inner.scope.leaves, l => rs_ts_use_import(inner, l)); filter (i) i != null; map (i) "import {{ {i.export} as $use{i.at} }} from {json_string(i.spec)};\n" }
   }
 }, "")
 
@@ -250,9 +261,9 @@ fn rs_ts_hoisted_uses(ctx, file) = join({
 # exported: Rust never re-exports a private glob's names, and a parent's
 # `pub use child::*` would loop them back.
 @macro rs_ts_prelude_names ["Self", "self", "super", "crate", "Option", "Some", "None", "Result", "Ok", "Err", "Vec", "String", "Box", "Rc", "Arc", "HashMap", "HashSet", "Default", "Clone", "Copy", "Debug", "Display", "Send", "Sync", "Sized", "Iterator", "IntoIterator", "From", "Into", "ToString", "PartialEq", "Eq", "PartialOrd", "Ord", "Hash", "Drop", "Fn", "FnMut", "FnOnce", "AsRef", "AsMut", "Extend", "FromIterator"]
-fn rs_ts_declared(items) = {
-  value named: { value items; filter (i) i not (rs_use, rs_impl, rs_macro_call, rs_extern_block); map (i) rs_ts_plain("{i.name}") }
-  value imported: { value rs_ts_all_leaves(items); filter (l) !l.glob; map (l) rs_ts_plain("{l.alias ?? last(l.segments)}") }
+fn rs_ts_declared(scope) = {
+  value named: { value scope.items; filter (i) i not (rs_use, rs_impl, rs_macro_call, rs_extern_block); map (i) rs_ts_plain("{i.name}") }
+  value imported: { value scope.leaves; filter (l) !l.glob; map (l) rs_ts_plain("{l.alias ?? last(l.segments)}") }
   value named imported
 }
 fn rs_ts_free_names(file) = {
@@ -263,11 +274,11 @@ fn rs_ts_free_names(file) = {
   value unique(filter(heads, h => h ~ /[A-Z].*/) calls)
 }
 fn rs_ts_glob_source(ctx) = {
-  value globs: { value filter(rs_ts_all_leaves(ctx.items), l => l.glob); map (l) rs_ts_module_spec(ctx, l.segments); filter (spec) spec != null }
+  value globs: { value filter(ctx.scope.leaves, l => l.glob); map (l) rs_ts_module_spec(ctx, l.segments); filter (spec) spec != null }
   value find(globs, g => rs_ts_own_crate(ctx, g)) ?? first(globs)
 }
 fn rs_ts_glob_names(ctx, file) = if rs_ts_glob_source(ctx) == null then [] else {
-  value declared: rs_ts_declared(ctx.items)
+  value declared: rs_ts_declared(ctx.scope)
   value parameters: map(file.descendants(rs_type_parameter), p => rs_ts_plain("{p.name}"))
   value filter(rs_ts_free_names(file), n => !(n in declared) && !(n in parameters) && !(n in @rs_ts_prelude_names) && n != "")
 }
@@ -504,7 +515,7 @@ fn rs_ts_item_own(ctx, item) = when item is {
 # them alone.
 fn rs_ts_anonymous_items(ctx, value) = if value not rs_block then "" else {
   value items: filter(value.body.nodes ?? [], s => s not (rs_let, rs_expression_statement, rs_empty_statement))
-  value rs_ts_items(rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.items items, false), items)
+  value rs_ts_items(rs_ts_ctx(ctx, ctx.inline, ctx.self_type, rs_ts_scope(ctx.scope.items items), false, null), items)
 }
 
 # ---- macros -------------------------------------------------------------------
@@ -554,7 +565,7 @@ fn rs_ts_macro_imports(ctx, file) = {
   # Unnamed, a macro comes through another crate's glob (`use log::*;`).
   value globbed: { value rs_ts_all_leaves(file.descendants(rs_use)); filter (l) l.glob; map (l) rs_ts_module_spec(ctx, l.segments); find (spec) spec != null && !rs_ts_own_crate(ctx, spec) }
   value fallback: globbed ?? rs_ts_spec(ctx.crate, [])
-  value { value rs_ts_called_macros(ctx.items); map (n) {
+  value { value ctx.scope.macros; map (n) {
     value through: find(used, i => rs_ts_plain("{i.local}") == n)
     value "import {{ " (through?.export ?? n) "$ as " n "$ }} from " json_string(through?.spec ?? fallback) ";\n"
   }; join "" }
@@ -568,7 +579,7 @@ fn rs_ts_called_macros(items) = {
 # Use leaves other than those naming a macro the scope calls, which import
 # the macro instead (`rs_ts_macro_imports`).
 fn rs_ts_value_leaves(ctx, leaves) = {
-  value macros: rs_ts_called_macros(ctx.items)
+  value macros: ctx.scope.macros
   value if macros == [] then leaves else filter(leaves, l => l.glob || !(rs_ts_plain("{l.alias ?? last(l.segments)}") in macros))
 }
 # Only `pub` modules export: Rust reaches a private child by its path, which
@@ -720,7 +731,7 @@ fn rs_ts_bodied(ctx, f, signature) = if f.body != null && !ctx.signatures then u
 fn rs_ts_impl_parts(ctx, i) = {
   value segments: if i.self_type is rs_path_type && i.self_type.path.qualified == null then i.self_type.path.segment.nodes else []
   value texts: map(segments, s => rs_ts_plain("{s.name}"))
-  value local: if count(segments) != 1 then null else find(ctx.items, it => it is (rs_struct, rs_enum) && rs_ts_plain("{it.name}") == first(texts))
+  value local: if count(segments) != 1 then null else find(ctx.scope.items, it => it is (rs_struct, rs_enum) && rs_ts_plain("{it.name}") == first(texts))
   value target: if segments == [] || local != null then null else rs_ts_impl_target(ctx, texts)
   value prelude: if segments == [] || local != null || target != null then null else find(@rs_ts_prelude_methods, p => p.name == last(texts))
   # An expansion's own type is the expanded file's (`impl Named for Point`).
@@ -760,7 +771,7 @@ fn rs_ts_operator_entry(ctx, i, self_name, concrete) = {
 # module, through the path, this scope's imports or its glob, else null.
 fn rs_ts_impl_target(ctx, texts) = {
   value name: last(texts)
-  value imported: find(filter({ value rs_ts_all_leaves(ctx.items); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, u => u != null), u => rs_ts_plain("{u.local}") == name && u.path == [])
+  value imported: find(filter({ value ctx.scope.leaves; filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, u => u != null), u => rs_ts_plain("{u.local}") == name && u.path == [])
   value found: when {
     count(texts) > 1 then { spec: rs_ts_module_spec(ctx, rs_ts_module_part(take(texts, count(texts) - 1))), name: name }
     imported != null then { spec: imported.spec, name: imported.export }

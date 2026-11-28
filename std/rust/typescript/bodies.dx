@@ -593,7 +593,7 @@ fn rs_ts_captures(e) = { value rs_ts_capture_matches(e); map (m) {
 # A body: statements, the tail returned when the fn returns a value.
 fn rs_ts_fn_body(ctx, f, self_value) = if f.body == null || ctx.signatures then ";" else " {{ " rs_ts_block_inner(rs_tb_moving(rs_ts_with_value(ctx, self_value), "async" in (f.qualifier ?? []), f, []), f.body, f.return_type != null) " }}"
 # The context a body reads `Self` in: the impl's type and its value name.
-fn rs_ts_with_value(ctx, self_value) = { crate: ctx.crate, module: ctx.module, signatures: ctx.signatures, expansion: ctx.expansion, inline: ctx.inline, self_type: ctx.self_type, items: ctx.items, extends: false, mods: ctx.mods, self_value: self_value }
+fn rs_ts_with_value(ctx, self_value) = rs_ts_ctx(ctx, ctx.inline, ctx.self_type, ctx.scope, false, self_value)
 # An impl's fns with bodies, as functions beside the declarations: methods
 # take `this`, all declare the impl's type parameters with their own.
 fn rs_ts_impl_bodies(ctx, i, self_value) = if ctx.signatures then "" else { value filter(i.items.item.nodes ?? [], f => f is rs_fn && f.body != null); map (f) {
