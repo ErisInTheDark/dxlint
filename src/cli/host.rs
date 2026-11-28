@@ -226,12 +226,37 @@ struct Line {
     /// the server.
     queued: VecDeque<Event>,
     next: u64,
+    /// The ids of requests this process sent the editor, whose answers it
+    /// keeps from the server.
+    ours: HashSet<String>,
+    /// Whether a pass working out every document is under way: its steps
+    /// show in the status bar (a pass for an edit stays quiet).
+    reporting: bool,
 }
 
 impl Line {
     fn id(&mut self) -> String {
         self.next += 1;
         format!("dxlint-host-{}", self.next)
+    }
+
+    /// Reports work on the documents in the editor's status bar.
+    fn progress(&mut self, value: Json) {
+        if value["kind"] == "begin" {
+            let id = self.id();
+            self.ours.insert(id.clone());
+            let _ = self.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "window/workDoneProgress/create", "params": { "token": PROGRESS } }));
+        }
+        let _ = self.to_editor.send(json!({ "jsonrpc": "2.0", "method": "$/progress", "params": { "token": PROGRESS, "value": value } }));
+    }
+
+    /// What the pass under way is on. Sent at once, even while a method
+    /// waits on the server: a busy server must not freeze the status bar.
+    fn report(&mut self, message: String, percentage: Option<u32>) {
+        if !self.reporting { return }
+        let mut value = json!({ "kind": "report", "message": message });
+        if let Some(percentage) = percentage { value["percentage"] = json!(percentage.min(100)) }
+        self.progress(value);
     }
 
     /// Asks the server and waits for its answer (null when it answers with
@@ -245,7 +270,8 @@ impl Line {
                     return Ok(message.get("result").cloned().unwrap_or(Json::Null));
                 }
                 Ok(Event::Server(message)) => { let _ = self.to_editor.send(message); }
-                Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_) | Event::Progress(..))) => self.queued.push_back(event),
+                Ok(Event::Progress(message, percentage)) => self.report(message, percentage),
+                Ok(event @ (Event::Editor(_) | Event::EditorClosed | Event::Documents(_))) => self.queued.push_back(event),
                 Ok(Event::ServerClosed) | Err(_) => return Err("the server is gone".to_owned()),
             }
         }
@@ -369,7 +395,10 @@ impl crate::expr::protocol::Host for Computing {
         };
         let news: crate::engine::commands::News = {
             let (last, report) = (last.clone(), report.clone());
+            let name = name.to_owned();
             Arc::new(move |line: &str| {
+                // The server's output keeps every line, the status the last.
+                eprintln!("dxlint host: `{name}`: {line}");
                 *last.lock().expect("last line") = (line.to_owned(), fraction_percent(line));
                 report();
             })
@@ -523,16 +552,13 @@ struct Documents<'d> {
     /// Lines an edit touched, worked out again at `due`.
     dirty: HashSet<usize>,
     due: Option<std::time::Instant>,
-    /// The ids of requests this process sent the editor, whose answers it
-    /// keeps from the server.
-    ours: HashSet<String>,
 }
 
 impl<'d> Documents<'d> {
     fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, shared: Shared, root: &'d Path) -> Self {
         Documents {
             documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, whole: false, again: false, failed: false,
-            shared, reads: HashMap::new(), dirty: HashSet::new(), due: None, ours: HashSet::new(),
+            shared, reads: HashMap::new(), dirty: HashSet::new(), due: None,
         }
     }
 
@@ -617,28 +643,10 @@ impl<'d> Documents<'d> {
         self.dirty.clear();
         let mut paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
         if !self.sets.is_empty() { paths.push("declarations") }
-        self.progress(line, json!({ "kind": "begin", "title": "dxlint", "message": format!("preparing {}", paths.join(", ")) }));
+        line.reporting = true;
+        line.progress(json!({ "kind": "begin", "title": "dxlint", "message": format!("preparing {}", paths.join(", ")) }));
         let sets = self.sets.iter().enumerate().map(|(index, (function, _))| (index, function.clone())).collect();
         compute(linter.clone(), self.mappings.clone(), self.shared.clone(), computed, sets, true, line.wake.clone());
-    }
-
-    /// What the pass under way is on, in the status bar (a pass for an edit
-    /// stays quiet).
-    fn report(&mut self, line: &mut Line, message: String, percentage: Option<u32>) {
-        if !self.computing || !self.whole { return }
-        let mut value = json!({ "kind": "report", "message": message });
-        if let Some(percentage) = percentage { value["percentage"] = json!(percentage.min(100)) }
-        self.progress(line, value);
-    }
-
-    /// Reports work on the documents in the editor's status bar.
-    fn progress(&mut self, line: &mut Line, value: Json) {
-        if value["kind"] == "begin" {
-            let id = line.id();
-            self.ours.insert(id.clone());
-            let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "window/workDoneProgress/create", "params": { "token": PROGRESS } }));
-        }
-        let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "method": "$/progress", "params": { "token": PROGRESS, "value": value } }));
     }
 
     fn computed(&mut self, line: &mut Line, linter: &Arc<Linter>, computed: Computed) {
@@ -673,7 +681,8 @@ impl<'d> Documents<'d> {
         }
         eprintln!("dxlint host: documents worked out in {:.1} s", finished.took.as_secs_f64());
         let message = if std::mem::take(&mut self.failed) { "failed (see this server's output)" } else { "ready" };
-        self.progress(line, json!({ "kind": "end", "message": message }));
+        line.reporting = false;
+        line.progress(json!({ "kind": "end", "message": message }));
         if finished.inputs != self.watched && !finished.inputs.is_empty() {
             self.watched = finished.inputs;
             self.watch(line);
@@ -684,7 +693,7 @@ impl<'d> Documents<'d> {
     /// Asks the editor to tell when a file in `watched` changes.
     fn watch(&mut self, line: &mut Line) {
         let id = line.id();
-        self.ours.insert(id.clone());
+        line.ours.insert(id.clone());
         let watchers: Vec<Json> = self.watched.iter().map(|path| json!({ "globPattern": path.to_string_lossy().replace('\\', "/") })).collect();
         let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "client/registerCapability", "params": { "registrations": [{
             "id": format!("dxlint-host-inputs-{id}"), "method": "workspace/didChangeWatchedFiles", "registerOptions": { "watchers": watchers } }] } }));
@@ -744,13 +753,13 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
                 continue;
             }
             Event::Progress(message, percentage) => {
-                documents.report(&mut line.borrow_mut(), message, percentage);
+                line.borrow_mut().report(message, percentage);
                 continue;
             }
             Event::Editor(message) => message,
         };
         // The editor's answer to a request of ours.
-        if message.get("method").is_none() && message["id"].as_str().is_some_and(|id| documents.ours.remove(id)) {
+        if message.get("method").is_none() && message["id"].as_str().is_some_and(|id| line.borrow_mut().ours.remove(id)) {
             continue;
         }
         let asked = message["method"].as_str().map(str::to_owned);
@@ -848,7 +857,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     };
     let to_server = write(Box::new(child.stdin.take().expect("piped")));
     let to_editor = write(Box::new(output));
-    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
+    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false });
     let _ = child.kill();
     0
 }
@@ -940,7 +949,7 @@ mod tests {
             events_tx.send(Event::Editor(message)).expect("send");
         }
         let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::super::helpers::Helpers::new(root.to_path_buf(), &linter.servers))) };
-        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
+        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false });
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 
