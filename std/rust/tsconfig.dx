@@ -32,14 +32,44 @@ fn rs_std_libraries(sysroot) = if sysroot == null || trim(sysroot) == "" then []
 # (`documents as rs_bundles(...)`): each of its files, signatures only, as the
 # module its path names. TypeScript loads one file per crate instead of one
 # per module.
-fn rs_bundles(metadata, sysroot) = map(rs_std_libraries(sysroot) rs_libraries(metadata), library => {
-  path: rs_bundle_path(library),
-  parts: { value list_files(library.folder, "rs"); flat_map (file) [
-    "declare module " json_string(rs_ts_spec(library.name, rs_ts_module_path(file))) " {{\n",
-    { file: file },
-    "\n}}\n"
-  ] }
-})
+fn rs_bundles(metadata, sysroot) = {
+  value libraries: rs_std_libraries(sysroot) rs_libraries(metadata)
+  value map(libraries, library => {
+    path: rs_bundle_path(library),
+    parts: map(list_files(library.folder, "rs"), file => { file: file }) [rs_crate_aliases(library, libraries)] (if library.name == "std" then [rs_std_reexports(library.folder)] else [])
+  })
+}
+
+# `extern crate a as b;` in a crate's root names crate `a` `b` everywhere in
+# it: each of `a`'s modules also answers as `b`'s.
+fn rs_crate_aliases(library, libraries) = {
+  value root: read_text("{library.folder}/lib.rs") ?? read_text("{library.folder}/main.rs") ?? ""
+  value aliases: map(re_matches(root, /(?m)^[ \t]*(?:pub[ \t]+)?extern[ \t]+crate[ \t]+(\w+)[ \t]+as[ \t]+(\w+)[ \t]*;/), m => { crate: first(m.groups), alias: last(m.groups) })
+  value join(flat_map(aliases, a => {
+    value aliased: find(libraries, l => l.name == a.crate)
+    value if aliased == null then [] else map(list_files(aliased.folder, "rs"), file => {
+      value module: rs_ts_module_path(file)
+      value "declare module " json_string(rs_ts_spec(a.alias, module)) " {{ export * from " json_string(rs_ts_spec(a.crate, module)) "; }}\n"
+    })
+  }), "")
+}
+
+# `std` re-exports the modules of `core` and `alloc` it has none of its own
+# for (`std::result` is `core::result`): each as a module passing theirs on.
+fn rs_std_reexports(folder) = {
+  value base: re_replace(folder, /\/std\/src$/, "")
+  value own: rs_top_modules(folder)
+  value alloc: filter(rs_top_modules("{base}/alloc/src"), name => !(name in own))
+  value core: filter(rs_top_modules("{base}/core/src"), name => !(name in own) && !(name in alloc))
+  value join(map(alloc, name => rs_reexport("alloc", name)) map(core, name => rs_reexport("core", name)), "")
+}
+fn rs_reexport(crate, name) = "declare module " json_string(rs_ts_spec("std", [name])) " {{ export * from " json_string(rs_ts_spec(crate, [name])) "; }}\n"
+# The modules at the top of a crate's source folder (`a.rs`, `a/mod.rs`).
+fn rs_top_modules(folder) = {
+  value list_files(folder, "rs")
+  map (file) re_replace(re_replace(file, re_escape(folder "/"), ""), /\/mod\.rs$|\.rs$/, "")
+  filter (name) !contains(name, "/") && !(name in ["lib", "main"])
+}
 
 fn rs_tsconfig(metadata, sysroot) = {
   value bundles: map(rs_std_libraries(sysroot) rs_libraries(metadata), library => json_string(rs_bundle_path(library)))

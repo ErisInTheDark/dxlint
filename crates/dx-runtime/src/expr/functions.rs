@@ -335,6 +335,14 @@ pub static FUNCTIONS: &[Function] = &[
         call: |a| super::protocol::with("list_files", |host| host.list_files(&a[0].text(), &a[1].text())),
     },
     Function {
+        name: "read_text",
+        signature: "read_text(path)",
+        doc: "in a `server`'s `document(s) ... as` expression: the text of the file `path`, or null when there is none",
+        min: 1,
+        max: 1,
+        call: |a| super::protocol::with("read_text", |host| host.read_text(&a[0].text())),
+    },
+    Function {
         name: "document_source",
         signature: "document_source(uri, position)",
         doc: "in a `server`'s `protocol` method: where a position (`{ line, character }`) in a document `documents as` assembled came from, as `{ uri, position }`, or null",

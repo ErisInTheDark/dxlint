@@ -1600,7 +1600,10 @@ where Cargo keeps them (`cargo metadata`, which downloads what is missing on
 its first run, then again whenever `Cargo.lock` changes), signatures only;
 going to a definition there lands on the Rust source. So are Rust's own
 `core`, `alloc` and `std`, from the toolchain's sources (the `rust-src`
-component). What they declare inside macros is missing. A call of the project's own `macro_rules!` macro (by its bare name)
+component). Their `Option`, `Result`, `String`, `Vec`... are the prelude's,
+so an `impl` of another crate's trait for one (anyhow's `Context` for
+`Result`) adds its methods everywhere; `extern crate a as b;` makes `b::x`
+reach `a`. What they declare inside macros is missing. A call of the project's own `macro_rules!` macro (by its bare name)
 goes to its definition and hovers it, its arguments typed as expressions,
 but what it expands to reads as `any`, as do other std modules;
 TypeScript checks nothing (`noCheck`), so its errors, shaped for
@@ -1796,7 +1799,8 @@ server typescript {
 - `documents as <expression>`: as many more as the expression lists, each
   `{ path, parts }`, a part being text or `{ file: "path" }`: that file as its
   `transform`s map it (kept in `.dxcache`, so a later start maps only what
-  changed). `list_files(dir, extension)` lists a folder's files there. A
+  changed). `list_files(dir, extension)` lists a folder's files there,
+  `read_text(path)` reads one (null when missing). A
   [protocol](#adapters-speaking-a-tools-own-protocol) method's
   `document_source(uri, position)` gives where a position in one came from
   (`{ uri, position }` in that file), so answers pointing into it can point

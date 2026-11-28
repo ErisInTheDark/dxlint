@@ -39,6 +39,10 @@ pub trait Host {
     fn list_files(&mut self, _dir: &str, _extension: &str) -> Result<Value<'static>, String> {
         Err(COMPUTING.to_owned())
     }
+    /// The text of the file `path`, or null when there is none.
+    fn read_text(&mut self, _path: &str) -> Result<Value<'static>, String> {
+        Err(COMPUTING.to_owned())
+    }
     /// Where a position in a document `dxlint host` assembled came from:
     /// `{ uri, position }` in the source file, or null.
     fn document_source(&mut self, _uri: &str, _position: Value<'static>) -> Result<Value<'static>, String> {

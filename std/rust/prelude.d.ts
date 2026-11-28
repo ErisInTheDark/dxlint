@@ -319,8 +319,6 @@ interface ResultImpl<T, E> {
 	as_ref(): Result<T, E>;
 	as_mut(): Result<T, E>;
 	iter(): Iter<T>;
-	context(message: any): Result<T, any>;
-	with_context(message: () => any): Result<T, any>;
 }
 type Result<T, E = any> = ResultImpl<T, E> & ({ readonly $variant: "Ok"; 0: T } | { readonly $variant: "Err"; 0: E });
 declare function Ok<T>(value: T): Result<T, never>;

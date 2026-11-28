@@ -250,6 +250,10 @@ impl crate::expr::protocol::Host for Computing {
         found.sort();
         Ok(Value::list(found.into_iter().map(Value::from).collect()))
     }
+
+    fn read_text(&mut self, path: &str) -> Result<Value<'static>, String> {
+        Ok(crate::engine::reads::read_unrecorded(Path::new(path)).0.map_or(Value::Null, |text| Value::from(text.to_string())))
+    }
 }
 
 /// What opens the config's kept mappings ([`MappedCache`]), so assembled
@@ -337,8 +341,14 @@ impl<'d> Documents<'d> {
     }
 
     /// Sends the server `text` for `path`: opened first time, changed after.
+    /// `DXLINT_HOST_DOCUMENTS=<dir>` also writes each there, to read them.
     fn send(&mut self, line: &Line, path: &str, text: String) {
         let Some(full) = self.place(path) else { return };
+        if let Some(dir) = std::env::var_os("DXLINT_HOST_DOCUMENTS") {
+            let copy = PathBuf::from(dir).join(path);
+            let written = copy.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&copy, &text));
+            if let Err(why) = written { eprintln!("dxlint host: cannot write {}: {why}", copy.display()) }
+        }
         match self.opened.get_mut(path) {
             Some((_, _, same)) if *same == text => {}
             Some((uri, version, old)) => {
