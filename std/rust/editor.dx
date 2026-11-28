@@ -8,6 +8,7 @@ protocol rust_editor {
   method "textDocument/hover" (params) = rs_editor_hover(params, forward(params))
   method "textDocument/inlayHint" (params) = editor_unique_hints(forward(params))
   method "textDocument/definition" (params) = editor_sources(forward(params))
+  method "textDocument/completion" (params) = rs_editor_completion(forward(params))
 }
 
 define {
@@ -24,6 +25,17 @@ fn rs_editor_hover(params, theirs) = {
     then { contents: { kind: "markdown", value: ours }, range: get(theirs, "range") }
     else editor_relabel_hover(theirs, "rust", @rs_editor_hidden)
 }
+
+# Completion offers what Rust code can name: no TypeScript keywords (kind
+# 14), names the lowering makes up (`$type`, `$Data`) or the globals the
+# prelude declares only for TypeScript's sake.
+@macro rs_editor_not_rust ["globalThis", "undefined", "Object", "Function", "CallableFunction", "NewableFunction", "IArguments", "RegExp", "Boolean", "Number", "Array", "Symbol", "SymbolConstructor", "Iterable", "JsIterator", "IterableIterator", "PromiseLike", "Promise", "TemplateStringsArray", "NonNullable", "Extract"]
+fn rs_editor_completion(answer) = when {
+  type_of(answer) == "list" then rs_editor_rust_items(answer)
+  type_of(answer) == "record" then { isIncomplete: get(answer, "isIncomplete") ?? false, itemDefaults: get(answer, "itemDefaults"), items: rs_editor_rust_items(get(answer, "items") ?? []) }
+  else then answer
+}
+fn rs_editor_rust_items(items) = filter(items, item => get(item, "kind") != 14 && !starts_with(get(item, "label"), "$") && !(get(item, "label") in @rs_editor_not_rust))
 
 # Where a definition answer (a location, a location link, or a list of
 # either) first points: `{ uri, position }`, or null.
