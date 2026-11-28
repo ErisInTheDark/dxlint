@@ -675,6 +675,10 @@ fn rs_ts_augmentation(ctx, item) = when item is {
   { name: "HashMap", holder: "HashMap<K, V>" },
   { name: "HashSet", holder: "HashSet<T>" }
 ]
+# A method's signature in its type's interface: made up when its body's
+# function (`rs_ts_impl_bodies`) also declares it, so each parameter maps to
+# one place and renames and definitions find it.
+fn rs_ts_bodied(ctx, f, signature) = if f.body != null && !ctx.signatures then unmarked(signature) else signature
 fn rs_ts_impl_parts(ctx, i) = {
   value segments: if i.self_type is rs_path_type && i.self_type.path.qualified == null then i.self_type.path.segment.nodes else []
   value texts: map(segments, s => rs_ts_plain("{s.name}"))
@@ -686,9 +690,9 @@ fn rs_ts_impl_parts(ctx, i) = {
   value names: if local != null then rs_ts_parameter_names(local.generic) else map(arguments, (a, n) => if a is rs_path_type && count(a.path.segment.nodes) == 1 && rs_ts_plain("{a}") in impl_names then rs_ts_plain("{a}") else "$" n)
   value inner: rs_ts_with(ctx, rs_ts_type(ctx, i.self_type))
   value items: i.items.item.nodes ?? []
-  value methods: { value items; filter (f) f is rs_fn && rs_ts_self_parameter(f) != null; map (f) rs_ts_key(f.name) rs_ts_signature(inner, f) "; " }
+  value methods: { value items; filter (f) f is rs_fn && rs_ts_self_parameter(f) != null; map (f) rs_ts_key(f.name) rs_ts_bodied(inner, f, rs_ts_signature(inner, f)) "; " }
   value assoc: { value items; filter (t) t is rs_type_alias && t.type != null; map (t) "readonly " rs_ts_key(t.name) ": " rs_ts_type(inner, t.type) "; " }
-  value statics: { value items; filter (f) f is rs_fn && rs_ts_self_parameter(f) == null; map (f) rs_ts_key(f.name) rs_ts_signature_in(inner, i.generic?.parameter.nodes ?? [], f) "; " }
+  value statics: { value items; filter (f) f is rs_fn && rs_ts_self_parameter(f) == null; map (f) rs_ts_key(f.name) rs_ts_bodied(inner, f, rs_ts_signature_in(inner, i.generic?.parameter.nodes ?? [], f)) "; " }
   value consts: { value items; filter (c) c is rs_const; map (c) rs_ts_key(c.name) ": " (if c.type == null then "any" else rs_ts_type(inner, c.type)) "; " }
   value named_trait: i.trait != null && i.trait is rs_path_type && i.trait.path.qualified == null
   value heritage: if named_trait then " extends " rs_ts_type(rs_ts_extending(inner), i.trait) else ""

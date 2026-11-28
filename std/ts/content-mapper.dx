@@ -58,8 +58,8 @@ fn ts_mapper_tail(p, cuts) = { start: last(between(cuts, p.source.offset, p.sour
 fn ts_mapper_atom(start, end, at) = [start, end - start, at.start, at.end - at.start, 1, 0]
 
 # Renamed text maps as a whole; across a cut, only as an atom on its last stretch.
-fn ts_mapper_alias(p, cuts) = if count(between(cuts, p.source.offset, p.source.end_offset)) > 0 then [ts_mapper_atom(p.output.offset, p.output.end_offset, ts_mapper_tail(p, cuts))]
-  else [[p.output.offset, p.output.end_offset - p.output.offset, p.source.offset, p.source.end_offset - p.source.offset, 2]]
+fn ts_mapper_alias(p, cuts, aliases) = if count(between(cuts, p.source.offset, p.source.end_offset)) > 0 then [ts_mapper_atom(p.output.offset, p.output.end_offset, ts_mapper_tail(p, cuts))]
+  else [[p.output.offset, p.output.end_offset - p.output.offset, p.source.offset, p.source.end_offset - p.source.offset, 2] (if p.source.offset in aliases then [1044479] else [])]
 
 # Kind 0 is verbatim. A segment starting at a `hintless` place takes every
 # feature but inlay hints (TypeScript's feature bits: twenty, hints 1 << 12).
@@ -69,28 +69,35 @@ fn ts_mapper_tuple(p, segment, hintless) = when {
   else then segment [0]
 }
 
-fn ts_mapper_piece(p, cuts, hintless) = if p.kind == "renamed" then ts_mapper_alias(p, cuts) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s, hintless))
+fn ts_mapper_piece(p, cuts, hintless, aliases) = if p.kind == "renamed" then ts_mapper_alias(p, cuts, aliases) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s, hintless))
 
 # Arguments of made-up calls (`int.$into(` then `"1"`): TypeScript would hint
 # their parameter names, which name nothing written there. A verbatim piece
 # right after made-up text ending in `(` or `,` takes no inlay hints at its
-# first character past leading spaces, where TypeScript places them; cuts
-# around that character keep the rest of the piece as it was.
+# first word (else character) past leading spaces, where TypeScript places
+# them; cuts around it keep the rest of the piece as it was. A whole word, so
+# a name there stays in one segment: definitions and renames map only those.
 fn ts_mapper_hintless(text, out, pairs) = {
   value pairs
-  filter (pair) last(pair).kind != "mirror" && last(pair).kind != "renamed" && {
-    value from: if first(pair) == null then 0 else first(pair).output.end_offset
-    value last(pair).output.offset > from && re_test(byte_slice(out, from, last(pair).output.offset), /[(,]\s*$/)
-  }
+  filter (pair) last(pair).kind != "mirror" && last(pair).kind != "renamed" && ts_mapper_made_up_argument(out, pair)
   map (pair) ts_mapper_argument(text, last(pair))
   filter (at) at != null
+}
+# Renamed text (`self` as `this`) there: one segment, so it takes no hints as a whole.
+fn ts_mapper_hintless_aliases(out, pairs) = { value pairs; filter (pair) last(pair).kind == "renamed" && ts_mapper_made_up_argument(out, pair); map (pair) last(pair).source.offset }
+fn ts_mapper_made_up_argument(out, pair) = {
+  value from: if first(pair) == null then 0 else first(pair).output.end_offset
+  value last(pair).output.offset > from && re_test(byte_slice(out, from, last(pair).output.offset), /[(,]\s*$/)
 }
 fn ts_mapper_argument(text, p) = {
   value body: byte_slice(text, p.source.offset, p.source.end_offset)
   value spaces: byte_len(body) - byte_len(trim_start(body))
   value if spaces < byte_len(body) then p.source.offset + spaces else null
 }
-fn ts_mapper_after_first(text, offsets) = map(offsets, at => at + byte_len(byte_char(text, at, false)))
+fn ts_mapper_after_first(text, offsets) = map(offsets, at => {
+  value ahead: byte_slice(text, at, min(at + 256, byte_len(text)))
+  value at + byte_len(re_find(ahead, /^[A-Za-z0-9_$]+/) ?? byte_char(text, at, false))
+})
 
 # Made-up text from `start` to `end`, right after verbatim piece `before`: an
 # atom on the source before it. TypeScript reads a cursor at a segment's end
@@ -121,8 +128,9 @@ fn ts_mapper_end(text, last_piece, cuts, length) = when {
 fn ts_mapper_mappings(text, out, pieces, length) = {
   value pairs: zip([null] pieces, pieces)
   value hintless: ts_mapper_hintless(text, out, pairs)
+  value aliases: ts_mapper_hintless_aliases(out, pairs)
   value cuts: ts_mapper_cuts(pieces, ts_mapper_lines(text, pieces, pairs, length) hintless ts_mapper_after_first(text, hintless))
-  value { value pairs; flat_map (pair) ts_mapper_gap(text, first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts, hintless) } ts_mapper_end(text, last(pieces), cuts, length)
+  value { value pairs; flat_map (pair) ts_mapper_gap(text, first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts, hintless, aliases) } ts_mapper_end(text, last(pieces), cuts, length)
 }
 
 fn ts_content_mapping(mapped, content) = {
