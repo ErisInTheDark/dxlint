@@ -81,10 +81,11 @@ function rustFiles(dir, found = []) {
 
 // The proc-macro libraries `cargo build -p` on `specs` gives, built (only
 // them) if they need to be. A library takes a build: `check` gives no dll.
-function build(specs) {
+function build(specs, label) {
 	return new Promise((done, fail) => {
 		const found = [];
 		const cargo = spawn("cargo", ["build", "--message-format=json", ...specs.flatMap((spec) => ["-p", spec])], { stdio: ["ignore", "pipe", "pipe"] });
+		console.error(label);
 		let rest = "";
 		cargo.stdout.on("data", (chunk) => {
 			const lines = (rest + chunk).split("\n");
@@ -100,7 +101,10 @@ function build(specs) {
 				if (library) found.push(library);
 			}
 		});
-		cargo.stderr.on("data", () => {});
+		// Cargo's `Compiling ...` lines say what it is on, after the step.
+		cargo.stderr.on("data", (chunk) => {
+			for (const line of String(chunk).split(/\r?\n/)) if (line.trim()) console.error(`${label}: ${line.trim()}`);
+		});
 		// One crate can take longer to build than dxlint waits without progress.
 		const alive = setInterval(() => input(path.join(root, "Cargo.lock")), 20000);
 		cargo.on("error", (error) => { clearInterval(alive); fail(error); });
@@ -111,7 +115,7 @@ function build(specs) {
 
 async function libraries() {
 	input(path.join(root, "Cargo.lock"));
-	const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1"], { encoding: "utf8", maxBuffer: 1 << 28 }));
+	const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1"], { encoding: "utf8", maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "inherit"] }));
 	const members = new Set(metadata.workspace_members);
 	const crates = metadata.packages.filter((p) => p.targets.some((t) => t.kind.includes("proc-macro")));
 	for (const crate of crates.filter((p) => members.has(p.id))) {
@@ -121,9 +125,14 @@ async function libraries() {
 	// Cargo takes several `-p`s only among the workspace's own packages: a
 	// dependency is a build of its own.
 	const own = crates.filter((p) => members.has(p.id));
+	const others = crates.filter((p) => !members.has(p.id));
+	const steps = (own.length > 0 ? 1 : 0) + others.length;
 	const built = [];
-	if (own.length > 0) built.push(...await build(own.map((p) => `${p.name}@${p.version}`)));
-	for (const crate of crates.filter((p) => !members.has(p.id))) built.push(...await build([`${crate.name}@${crate.version}`]));
+	// What it is on, for dxlint's status (`i/n` reads as how far along).
+	let step = 0;
+	const label = (what) => `building proc macros ${++step}/${steps} ${what}`;
+	if (own.length > 0) built.push(...await build(own.map((p) => `${p.name}@${p.version}`), label(own.map((p) => p.name).join(", "))));
+	for (const crate of others) built.push(...await build([`${crate.name}@${crate.version}`], label(crate.name)));
 	const listed = [];
 	if (built.length > 0) {
 		const srv = server();

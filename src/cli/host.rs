@@ -61,6 +61,20 @@ type SharedHelpers = Arc<std::sync::Mutex<super::helpers::Helpers>>;
 /// worked out again: edits in a burst redo it once.
 const EDIT_QUIET: std::time::Duration = std::time::Duration::from_millis(300);
 
+/// How far along a line saying `i/n` (or `i / n`) is, in percent.
+fn fraction_percent(line: &str) -> Option<u32> {
+    let words: Vec<&str> = line.split(|c: char| c.is_whitespace() || c == '(' || c == ')').filter(|w| !w.is_empty()).collect();
+    let numbers = |w: &str| w.parse::<u64>().ok();
+    words.iter().enumerate().find_map(|(i, word)| {
+        let (done, total) = match word.split_once('/') {
+            Some((a, b)) if !a.is_empty() && !b.is_empty() => (numbers(a)?, numbers(b)?),
+            _ if *word == "/" && i > 0 => (numbers(words[i - 1])?, numbers(words.get(i + 1)?)?),
+            _ => return None,
+        };
+        (total > 0 && done <= total).then(|| u32::try_from(done * 100 / total).unwrap_or(100))
+    })
+}
+
 /// A file's text as `read_text` sees it: the editor's when it has it open.
 fn current_text(buffers: &Buffers, path: &Path) -> Option<String> {
     let path = normalize_path(path);
@@ -328,7 +342,16 @@ impl crate::expr::protocol::Host for Computing {
 
     fn command_text(&mut self, name: &str, args: Vec<String>) -> Result<Value<'static>, String> {
         let _ = self.progress.send(Event::Progress(format!("running `{name}`"), None));
-        let answer = self.linter.commands.answer(name, &args);
+        // What the program says on stderr (cargo's `Updating git repository
+        // ...`) names the step it is on; an `i/n` in it is how far along.
+        let news: crate::engine::commands::News = {
+            let progress = std::sync::Mutex::new(self.progress.clone());
+            let name = name.to_owned();
+            Arc::new(move |line: &str| {
+                let _ = progress.lock().expect("progress").send(Event::Progress(format!("running `{name}`: {line}"), fraction_percent(line)));
+            })
+        };
+        let answer = self.linter.commands.answer_telling(name, &args, Some(news));
         self.ran.borrow_mut().push((name.to_owned(), args));
         // A document still opens without the command's part (a project
         // config without its dependencies, say); the output says why.
@@ -903,6 +926,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("dir");
         root
+    }
+
+    #[test]
+    fn a_counted_line_says_how_far_along() {
+        assert_eq!(fraction_percent("building 3/12 serde_derive"), Some(25));
+        assert_eq!(fraction_percent("preparing bundle (312 / 1840)"), Some(16));
+        assert_eq!(fraction_percent("Updating git repository `https://github.com/a/b`"), None);
+        assert_eq!(fraction_percent("5/0 broken"), None);
     }
 
     #[test]

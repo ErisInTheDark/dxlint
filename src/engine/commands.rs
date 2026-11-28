@@ -288,7 +288,7 @@ impl Commands {
             let commands = self.clone();
             threads.push(std::thread::spawn(move || {
                 let claim = Claim { commands: &commands, key: &key };
-                let run = Arc::new(commands.run(&key.0, &commands.declared[&key.0], &key.1));
+                let run = Arc::new(commands.run(&key.0, &commands.declared[&key.0], &key.1, None));
                 commands.runs.lock().expect("command runs").insert(key.clone(), Slot::Done(run));
                 drop(claim);
             }));
@@ -317,12 +317,18 @@ impl Commands {
 
     /// `name`'s output for `args`, recording what it depends on.
     pub fn answer(self: &Arc<Self>, name: &str, args: &[String]) -> Answer {
+        self.answer_telling(name, args, None)
+    }
+
+    /// [`Self::answer`], telling `news` each line a run it makes here prints
+    /// on stderr (what a slow program says it is on).
+    pub fn answer_telling(self: &Arc<Self>, name: &str, args: &[String], news: Option<News>) -> Answer {
         let _timed = super::timing::enter(super::timing::Phase::Commands);
         let Some(declared) = self.declared.get(name) else {
             return Answer::Failed(format!("no command `{name}` in the root config").into());
         };
-        if !declared.batch { return self.run_answer(name, declared, args) }
-        match self.run_answer(name, declared, &[]) {
+        if !declared.batch { return self.run_answer(name, declared, args, news) }
+        match self.run_answer(name, declared, &[], news) {
             Answer::Ready(payload) => section(&payload, &args.join(" "))
                 .unwrap_or_else(|| Answer::Failed(format!("`{name}` printed no section for `{}`", args.join(" ")).into())),
             other => other,
@@ -331,7 +337,7 @@ impl Commands {
 
     /// The run of `declared` plus `args` (named `name`), recording what it
     /// depends on.
-    fn run_answer(self: &Arc<Self>, name: &str, declared: &Declared, args: &[String]) -> Answer {
+    fn run_answer(self: &Arc<Self>, name: &str, declared: &Declared, args: &[String], news: Option<News>) -> Answer {
         let key: Key = (name.to_owned(), args.to_vec());
         let marker = self.marker(&key);
         let mode = match &*self.mode.lock().expect("command mode") {
@@ -361,7 +367,7 @@ impl Commands {
                 let claim = Claim { commands: self, key: &key };
                 let run = {
                     let _blocked = self.lanes.block();
-                    Arc::new(self.run(name, declared, args))
+                    Arc::new(self.run(name, declared, args, news))
                 };
                 self.runs.lock().expect("command runs").insert(key.clone(), Slot::Done(run.clone()));
                 drop(claim);
@@ -375,7 +381,7 @@ impl Commands {
                     let commands = self.clone();
                     std::thread::spawn(move || {
                         let declared = &commands.declared[&key.0];
-                        let run = Arc::new(commands.run(&key.0, declared, &key.1));
+                        let run = Arc::new(commands.run(&key.0, declared, &key.1, None));
                         let done = format!("{:?}", run.result.as_ref().map(|payload| reads::hash_bytes(payload.as_bytes())));
                         commands.runs.lock().expect("command runs").insert(key, Slot::Done(run));
                         reads::set_buffer(&marker, &done);
@@ -411,9 +417,9 @@ impl Commands {
         }
     }
 
-    fn run(&self, name: &str, declared: &Declared, args: &[String]) -> Run {
+    fn run(&self, name: &str, declared: &Declared, args: &[String], news: Option<News>) -> Run {
         let started = Instant::now();
-        let output = execute(&self.root, &declared.argv, args, !declared.reads.is_empty());
+        let output = execute(&self.root, &declared.argv, args, !declared.reads.is_empty(), news);
         self.times.lock().expect("command times").push((name.to_owned(), started.elapsed()));
         match output {
             Ok(stdout) => {
@@ -463,22 +469,26 @@ fn split_output(stdout: &str) -> (Vec<&str>, &str) {
     (inputs, rest)
 }
 
+/// Told each stderr line of a run as it arrives.
+pub type News = Arc<dyn Fn(&str) + Send + Sync>;
+
 /// Whether a stdout line shows a run moving on: it names an input or starts
 /// a section.
 fn is_progress(line: &[u8]) -> bool {
     [INPUT_PREFIX, PAYLOAD_PREFIX, ERROR_PREFIX].iter().any(|prefix| line.starts_with(prefix.as_bytes()))
 }
 
-/// All of `stdout`, calling `progress` as each progress line arrives (every
-/// line, when `any_line`).
-fn read_output(stdout: impl std::io::Read, any_line: bool, mut progress: impl FnMut()) -> std::io::Result<Vec<u8>> {
+/// All of `stdout`, calling `each` with each line as it arrives and whether
+/// it counts as progress (every line does, when `any_line`).
+fn read_output(stdout: impl std::io::Read, any_line: bool, mut each: impl FnMut(&[u8], bool)) -> std::io::Result<Vec<u8>> {
     use std::io::BufRead;
     let mut stdout = std::io::BufReader::new(stdout);
     let mut bytes = Vec::new();
     loop {
         let start = bytes.len();
         if stdout.read_until(b'\n', &mut bytes)? == 0 { return Ok(bytes) }
-        if any_line || is_progress(&bytes[start..]) { progress() }
+        let line = &bytes[start..];
+        each(line, any_line || is_progress(line));
     }
 }
 
@@ -491,8 +501,9 @@ fn elapsed_ms(started: Instant) -> u64 {
 
 /// Runs `argv` plus `args` in `root` with no stdin, killed after
 /// [`QUIET_LIMIT`] without progress (any output line, stderr's too, when
-/// `any_output`); stdout, or why it failed.
-fn execute(root: &Path, argv: &[String], args: &[String], any_output: bool) -> Result<String, String> {
+/// `any_output`, each stderr one also told to `news`); stdout, or why it
+/// failed.
+fn execute(root: &Path, argv: &[String], args: &[String], any_output: bool, news: Option<News>) -> Result<String, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     let (program, fixed) = argv.split_first().ok_or_else(|| "empty command".to_owned())?;
     let mut command = std::process::Command::new(program);
@@ -509,12 +520,16 @@ fn execute(root: &Path, argv: &[String], args: &[String], any_output: bool) -> R
     let moved_ms = Arc::new(AtomicU64::new(0));
     let out = {
         let moved_ms = moved_ms.clone();
-        std::thread::spawn(move || read_output(stdout, any_output, || moved_ms.store(elapsed_ms(started), Ordering::Relaxed)))
+        std::thread::spawn(move || read_output(stdout, any_output, |_, counts| if counts { moved_ms.store(elapsed_ms(started), Ordering::Relaxed) }))
     };
     let err = {
         let moved_ms = moved_ms.clone();
         std::thread::spawn(move || {
-            let bytes = read_output(&mut stderr, any_output, || moved_ms.store(elapsed_ms(started), Ordering::Relaxed)).unwrap_or_default();
+            let bytes = read_output(&mut stderr, any_output, |line, counts| {
+                if counts { moved_ms.store(elapsed_ms(started), Ordering::Relaxed) }
+                let line = String::from_utf8_lossy(line);
+                if let (Some(news), false) = (&news, line.trim().is_empty()) { news(line.trim()) }
+            }).unwrap_or_default();
             String::from_utf8_lossy(&bytes).into_owned()
         })
     };
@@ -624,6 +639,21 @@ mod tests {
     }
 
     #[test]
+    fn a_run_tells_each_line_it_prints_on_stderr_and_never_its_stdout() {
+        let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-news-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        let script = "console.error('Updating index'); console.error(''); console.error('  building 2/3 serde  '); process.stdout.write('result')";
+        let declared = Declared { argv: vec!["node".to_owned(), "-e".to_owned(), script.to_owned()], batch: false, reads: Vec::new() };
+        let commands = Arc::new(Commands::new(dir.clone(), [("say".to_owned(), declared)]));
+        let told = Arc::new(Mutex::new(Vec::new()));
+        let news: News = { let told = told.clone(); Arc::new(move |line: &str| told.lock().expect("told").push(line.to_owned())) };
+        assert!(matches!(commands.answer_telling("say", &[], Some(news)), Answer::Ready(_)));
+        assert_eq!(*told.lock().expect("told"), ["Updating index", "building 2/3 serde"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_program_without_input_lines_answers_with_all_its_output_and_reruns_when_a_read_file_changes() {
         let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-reads-test"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -697,10 +727,10 @@ mod tests {
     fn inputs_and_sections_are_progress_and_output_stays_whole() {
         let stdout = "dxlint-input a.ts\r\ndxlint-payload 1\nline\ndxlint-error 2\nwhy\ndxlint-payload 3";
         let mut progress = 0;
-        let bytes = read_output(stdout.as_bytes(), false, || progress += 1).expect("read");
+        let bytes = read_output(stdout.as_bytes(), false, |_, counts| if counts { progress += 1 }).expect("read");
         assert_eq!((progress, bytes.as_slice()), (4, stdout.as_bytes()));
         let mut lines = 0;
-        read_output(stdout.as_bytes(), true, || lines += 1).expect("read");
+        read_output(stdout.as_bytes(), true, |_, counts| if counts { lines += 1 }).expect("read");
         assert_eq!(lines, 6, "a program declaring what it reads makes progress with any line");
     }
 }
