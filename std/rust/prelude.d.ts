@@ -104,6 +104,10 @@ declare function $lentIf<T, H>(slot: $Slot<T>, holder: H): [$HoldsRef<H>] extend
 type $Mutates<T, K> = K extends "&mut" ? true : K extends keyof T ? (T[K] extends (this: infer R, ...args: any) => any ? (typeof $mutating extends keyof R ? true : false) : false) : false;
 // A method's receiver, or a `&mut` borrow: like `$use`, and mutating a lent
 // slot is an error whose type says rustc's E0502.
+// A part of a slot (`v.items`, `v[i]`) used as `method`'s receiver or `&mut`
+// borrowed: mutating it while the slot is lent is E0502 too.
+// (`slot` is the place's first word, where rustc points; `value` the part.)
+declare function $recvAt<S, V, M extends string, K extends string, B extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? ([Extract<S, $Lent<any>>] extends [never] ? S : $Mutates<V, K> extends true ? { readonly $error: "error[E0502]"; readonly $said: B } : S) : { readonly $error: "error[E0382]"; readonly $said: M }, value: V, said: M, method: K, borrowed: B): V;
 declare function $recv<S, M extends string, K extends string, B extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? ([Extract<S, $Lent<any>>] extends [never] ? S : $Mutates<S extends $Slot<infer T> ? T : S, K> extends true ? { readonly $error: "error[E0502]"; readonly $said: B } : S) : { readonly $error: "error[E0382]"; readonly $said: M }, said: M, method: K, borrowed: B): S extends $Slot<infer T> ? T : S;
 // What a move leaves filled: `Copy` values, and what reads as one (`Option`,
 // `Result`, arrays and tuples of them). A type parameter is one when its

@@ -373,7 +373,12 @@ fn rs_ts_expr(b, e) = when e is {
   rs_attributed_expression then rs_ts_expr(b, e.expression)
   rs_struct_expression then rs_ts_struct_expression(b, e)
   rs_call then rs_ts_expr(b, e.function) "(" rs_ts_arguments(b, e.argument.nodes ?? []) ")"
-  rs_method_call then (if e.receiver is rs_number then "(" rs_ts_expr(b, e.receiver) ")" else if rs_ts_tracked(b, e.receiver) then rs_ts_recv(b, e.receiver, rs_ts_plain("{e.method}")) else rs_ts_expr(b, e.receiver)) "." rs_ts_property(e.method) rs_ts_generic_arguments(b.t, e.turbofish) "(" rs_ts_arguments(b, e.argument.nodes ?? []) ")"
+  rs_method_call then (when {
+    e.receiver is rs_number then "(" rs_ts_expr(b, e.receiver) ")"
+    rs_ts_tracked(b, e.receiver) then rs_ts_recv(b, e.receiver, rs_ts_plain("{e.method}"))
+    rs_ts_tracked_part(b, e.receiver) then rs_ts_recv_at(b, e.receiver, rs_ts_plain("{e.method}"))
+    else then rs_ts_expr(b, e.receiver)
+  }) "." rs_ts_property(e.method) rs_ts_generic_arguments(b.t, e.turbofish) "(" rs_ts_arguments(b, e.argument.nodes ?? []) ")"
   rs_field_access then rs_ts_expr(b, e.object) rs_ts_member(e.field)
   rs_index then "$index(" rs_ts_expr(b, e.object) ", " rs_ts_expr(b, e.index) ")"
   rs_try then "$try(" rs_ts_expr(b, e.expression) ")"
@@ -383,7 +388,7 @@ fn rs_ts_expr(b, e) = when e is {
     "{e.operator}" == "!" then "$not(" rs_ts_expr(b, e.argument) ")"
     else then rs_ts_expr(b, e.argument)
   }
-  rs_reference then "$ref(" (if e.mutable != null && rs_ts_tracked(b, e.argument) then rs_ts_recv(b, e.argument, "&mut") else rs_ts_expr(b, e.argument)) ")"
+  rs_reference then "$ref(" (if e.mutable != null && rs_ts_tracked(b, e.argument) then rs_ts_recv(b, e.argument, "&mut") else if e.mutable != null && rs_ts_tracked_part(b, e.argument) then rs_ts_recv_at(b, e.argument, "&mut") else rs_ts_expr(b, e.argument)) ")"
   rs_cast then "(" rs_ts_expr(b, e.expression) " as any as " rs_ts_type(b.t, e.type) ")"
   rs_binary then when {
     "{e.operator}" in @rs_ts_operator_functions then "$" rs_ts_operator_name("{e.operator}") "(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
@@ -422,6 +427,29 @@ fn rs_ts_shorthand(b, f) = {
 }
 # A slot this body tracks, named alone.
 fn rs_ts_tracked(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in b.moved
+# A part (`v.f`, `v[i]`) of a slot this body tracks.
+fn rs_ts_tracked_part(b, e) = e is (rs_field_access, rs_index) && (rs_ts_place_root(e) ?? "") in b.moved
+fn rs_ts_recv_at(b, e, method) = {
+  value root: rs_ts_place_path(e)
+  value name: rs_ts_plain("{first(root.path.segment.nodes).name}")
+  value "$recvAt(" rs_ts_value_path(b, root.path) ", " rs_ts_part(b, e) ", " json_string(rs_ts_moved_message(root, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(re_replace("{e}", /\s+/, ""))) ")"
+}
+# The path a place expression starts at.
+fn rs_ts_place_path(e) = when e is {
+  rs_path_expression then e
+  (rs_field_access, rs_index) then rs_ts_place_path(e.object)
+  rs_parenthesized then rs_ts_place_path(e.expression)
+  else then null
+}
+# A place read past its slot (`$peek(v).items`): its first word is the
+# `$recvAt` slot argument's.
+fn rs_ts_part(b, e) = when e is {
+  rs_path_expression then "$peek(" rs_ts_name_text(rs_ts_plain("{first(e.path.segment.nodes).name}")) ")"
+  rs_field_access then rs_ts_part(b, e.object) rs_ts_member(e.field)
+  rs_index then "$index(" rs_ts_part(b, e.object) ", " rs_ts_expr(b, e.index) ")"
+  rs_parenthesized then "(" rs_ts_part(b, e.expression) ")"
+  else then rs_ts_expr(b, e)
+}
 # A tracked slot used as `method`'s receiver (or `&mut` borrowed).
 fn rs_ts_recv(b, e, method) = {
   value name: rs_ts_plain("{first(e.path.segment.nodes).name}")

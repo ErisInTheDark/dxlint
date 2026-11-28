@@ -1633,7 +1633,8 @@ variant or value unmatched: E0004, checked where each arm's pattern tests
 the whole subject; a local read after some path moved it: E0382, for `let`
 locals moved whole by a call, `let`, field, assignment, `for`, `return` or
 tuple in the statement itself, references and `Copy` types never moving;
-a `&mut self` method or `&mut` borrow of a local while a `let` still holds a
+a `&mut self` method or `&mut` borrow of a local (or a part of it, `v.items`)
+while a `let` still holds a
 shared borrow of it (`let r = &v;`, `&v.f`, `&v[i]`, or what a method on it
 handed back holding a reference, `let r = v.first();`), up to that block's last
 statement naming `r`: E0502; and, as warnings, unused variables: a `let`, parameter or pattern binding
