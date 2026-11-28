@@ -12,17 +12,19 @@ pub(super) fn run<'a>(
     mut body: impl FnMut(&[Value<'a>]) -> Result<Value<'a>, String>,
 ) -> Result<Value<'a>, String> {
     let items = input.item_slice();
-    if matches!(kind, Each::Fold | Each::Reduce) {
-        let (mut state, rest) = if kind == Each::Fold {
-            (args[0].clone(), items)
-        } else {
+    if matches!(kind, Each::Fold | Each::Scan | Each::Reduce) {
+        let (mut state, rest) = if kind == Each::Reduce {
             let Some((first, rest)) = items.split_first() else { return Ok(Value::Null) };
             (first.clone(), rest)
+        } else {
+            (args[0].clone(), items)
         };
+        let mut states = Vec::new();
         for item in rest {
             state = body(&[state, item.clone()])?;
+            if kind == Each::Scan { states.push(state.clone()) }
         }
-        return Ok(state);
+        return Ok(if kind == Each::Scan { Value::list(states) } else { state });
     }
     if kind == Each::Zip {
         return Ok(Value::list(items.iter().zip(args[0].item_slice())
@@ -90,7 +92,7 @@ pub(super) fn run<'a>(
                 }
             }
             Each::Partition => if value.truthy() { out.push(item.clone()); } else { no.push(item.clone()); },
-            Each::FindLast | Each::Fold | Each::Reduce | Each::Zip => unreachable!("handled before item traversal"),
+            Each::FindLast | Each::Fold | Each::Scan | Each::Reduce | Each::Zip => unreachable!("handled before item traversal"),
         }
     }
     Ok(match kind {
@@ -172,6 +174,8 @@ mod tests {
         assert_eq!(run(Each::Fold, &input, &[Value::from(10usize)], 2, add).unwrap(), Value::from(16usize));
         assert_eq!(run(Each::Reduce, &Value::Null, &[], 2, |_| panic!("empty reduction")).unwrap(), Value::Null);
         assert_eq!(run(Each::Fold, &Value::Null, &[Value::from(10usize)], 2, |_| panic!("empty fold")).unwrap(), Value::from(10usize));
+        assert_eq!(run(Each::Scan, &input, &[Value::from(10usize)], 2, add).unwrap(), numbers(&[11, 13, 16]), "every state after the seed");
+        assert_eq!(run(Each::Scan, &Value::Null, &[Value::from(10usize)], 2, |_| panic!("empty scan")).unwrap(), numbers(&[]));
         let mut visited = 0;
         assert_eq!(run(Each::Zip, &input, &[numbers(&[10, 20])], 2, |args| {
             visited += 1;

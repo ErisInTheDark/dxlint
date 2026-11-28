@@ -600,7 +600,7 @@ fn rs_ts_impl_bodies(ctx, i, self_value) = if ctx.signatures then "" else { valu
   value receiver: rs_ts_self_parameter(f)
   value parameters: rs_ts_parameters(ctx, f.parameters)
   value this: if receiver == null then "" else "this: " unmarked(ctx.self_type ?? "any") (if parameters == "" then "" else ", ")
-  value "\n" (if "async" in (f.qualifier ?? []) then "async " else "") "function $impl{i.offset}_" mirror(f.name) rs_ts_generic_list(ctx, (i.generic?.parameter.nodes ?? []) (f.generic?.parameter.nodes ?? [])) "(" this parameters "): " rs_ts_return(ctx, f) rs_ts_fn_body(ctx, f, self_value)
+  value "\n" (if "async" in (f.qualifier ?? []) then "async " else "") "function $impl{i.offset}_" mirror(f.name) rs_ts_generic_list(ctx, (i.generic?.parameter.nodes ?? []) (f.generic?.parameter.nodes ?? []), (i.where?.predicate.nodes ?? []) (f.where?.predicate.nodes ?? [])) "(" this parameters "): " rs_ts_return(ctx, f) rs_ts_fn_body(ctx, f, self_value)
 }; join "" }
 
 }

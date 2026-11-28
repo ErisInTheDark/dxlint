@@ -269,6 +269,8 @@ pub enum Each {
     UniqueBy,
     Zip,
     Fold,
+    /// [`Each::Fold`] giving every state, in order.
+    Scan,
     Reduce,
 }
 
@@ -280,7 +282,7 @@ impl Each {
             ("take_while", Each::TakeWhile), ("skip_while", Each::SkipWhile),
             ("min_by", Each::MinBy), ("max_by", Each::MaxBy), ("sort_by", Each::SortBy),
             ("group_by", Each::GroupBy), ("partition", Each::Partition), ("unique_by", Each::UniqueBy),
-            ("zip", Each::Zip), ("fold", Each::Fold), ("reduce", Each::Reduce),
+            ("zip", Each::Zip), ("fold", Each::Fold), ("scan", Each::Scan), ("reduce", Each::Reduce),
         ];
 
     pub fn named(name: &str) -> Option<(&'static str, Each)> {

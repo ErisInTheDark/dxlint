@@ -313,8 +313,8 @@ fn lower_in<'a>(e: &'a CExpr, g: &Scope<'a, '_>, args: &[Lowered], bound: u16) -
             let bind = Binder { slot: bound, indexed: stage.arity == 2 };
             let of = boxed_seq(&stage.input)?;
             return Ok(match (stage.kind, stage.args.as_slice()) {
-                (Each::Fold, [init]) => Lowered::V(VExpr::Fold { of, init: Some(boxed(init)?), body: body()?, slot: bound }),
-                (Each::Reduce, []) => Lowered::V(VExpr::Fold { of, init: None, body: body()?, slot: bound }),
+                (Each::Fold | Each::Scan, [init]) => Lowered::V(VExpr::Fold { of, init: Some(boxed(init)?), body: body()?, slot: bound, states: stage.kind == Each::Scan }),
+                (Each::Reduce, []) => Lowered::V(VExpr::Fold { of, init: None, body: body()?, slot: bound, states: false }),
                 (Each::Zip, [other]) => Lowered::Seq(Seq::Zip(of, boxed_seq(other)?, body()?, bound)),
                 (Each::FlatMap, []) => Lowered::Seq(Seq::FlatMap(of, Box::new(seq(&stage.body, g, &inner, bound + arity)), bind)),
                 (Each::SortBy, []) => Lowered::Seq(Seq::SortBy(of, body()?, bind)),
@@ -1697,19 +1697,22 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
                 })
             }
         }
-        VExpr::Fold { of, init, body, slot } => {
+        VExpr::Fold { of, init, body, slot, states } => {
             let mut state = match init {
                 Some(init) => Some(eval!(node, init)?),
                 None => None,
             };
+            let mut seen = Vec::new();
             walk_seq(h, node, of, f, &mut |v, f| {
-                state = Some(match state {
+                let next = match state {
                     None => v,
                     Some(acc) => with_bound(f, *slot, &[acc, v], |f| ev(h, node, body, f))?,
-                });
+                };
+                if *states { seen.push(next) }
+                state = Some(next);
                 Some(true)
             })?;
-            state.unwrap_or(V::Null)
+            if *states { h.list(&seen)? } else { state.unwrap_or(V::Null) }
         }
         VExpr::Pick { max, of, key, bind } => {
             let mut best: Option<(V, V)> = None;

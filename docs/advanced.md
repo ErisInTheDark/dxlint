@@ -396,6 +396,7 @@ Write these inside any comment:
 | `x?.key` | the same, written where `x` may be null (null stays null); plain `.` still reads through null for now, `?.` marks the intended reads ahead of null checking |
 | `map(xs, x => ...)` | a lambda, for `map`, `filter`, `find`, `find_last`, `all` and `any` |
 | `fold(xs, init, (state, x) => ...)`, `reduce(xs, (state, x) => ...)` | accumulation with an explicit seed, or the first item as seed |
+| `scan(xs, init, (state, x) => ...)` | `fold`'s every state after the seed, one per item (running counts, positions) |
 | `matcher` / `matcher.x` | the closest enclosing node of `matcher`, or anything read on it (`ts_function.name`, `ts_class.offset`, `ts_function.my_attr`) |
 | `parent.x` | anything read on the layer the node sits in (`parent.offset`, `parent.depth`) |
 | `field.node`, `field.offset`, `field.attr`, `field.fact`, `field.link` | a builtin, attribute, fact or link read on the node in one of this node's fields (a list for several) |
@@ -664,6 +665,7 @@ Pipelines are expressions: use them in functions, attributes, rule lets, `when`,
 | `partition (item, i) test` | `{ yes, no }` lists, each in input order |
 | `reduce (acc, item) expr` | first item seeds the accumulator; `null` when empty |
 | `fold initial (acc, item) expr` | explicit initial accumulator; evaluates the input before the initial value |
+| `scan initial (acc, item) expr` | `fold`, giving every accumulator after `initial` as a list |
 | `zip other`, `zip other (a, b) expr` | pairs or paired transformation, stopping at the shorter input |
 | `take n`, `drop n` | first `n` items, or items after them |
 | `flat`, `concat other` | flatten one list level, or append another list |
@@ -1581,7 +1583,7 @@ import .rs/typescript
 
 command cargo_metadata "cargo metadata --format-version 1" reads "Cargo.lock"
 command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
-command rust_proc_macro_build "cargo build --message-format=json" reads "Cargo.lock"
+command rust_proc_macro_build "cargo build --message-format=json-render-diagnostics" reads "Cargo.lock"
 
 server rust_macro_srv {
   run as rs_macro_server(command_text("rust_sysroot", []))

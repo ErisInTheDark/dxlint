@@ -70,6 +70,7 @@ pub const SPECIAL_FORMS: &[(&str, &str)] = &[
     ("all(list, x => test)", "whether `test` is truthy for every item"),
     ("any(list, x => test)", "whether `test` is truthy for some item (`any(list)`: some item is truthy)"),
     ("fold(list, initial, (state, x) => next)", "folds the list in order from an explicit initial value"),
+    ("scan(list, initial, (state, x) => next)", "`fold`'s every state after `initial`, one per item: running counts and sums"),
     ("reduce(list, (state, x) => next)", "folds from the first item; null on an empty list"),
 ];
 
@@ -683,8 +684,8 @@ impl Scope<'_> {
                     return None;
                 };
                 self.note(name.span, Resolved::Function(fname));
-                let extra = usize::from(matches!(each, Each::Fold | Each::Zip));
-                let paired = matches!(each, Each::Fold | Each::Reduce | Each::Zip);
+                let extra = usize::from(matches!(each, Each::Fold | Each::Scan | Each::Zip));
+                let paired = matches!(each, Each::Fold | Each::Scan | Each::Reduce | Each::Zip);
                 let lambda = args.last().expect("matched lambda");
                 let ExprKind::Lambda(params, body) = &lambda.kind else { unreachable!("matched") };
                 if args.len() != 2 + extra || !(if paired { params.len() == 2 } else { (1..=2).contains(&params.len()) }) {

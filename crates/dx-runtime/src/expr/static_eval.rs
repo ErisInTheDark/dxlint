@@ -17,11 +17,29 @@ pub(super) struct StaticEval<'a> {
     recursive: bool,
     /// The functions it entered, by id.
     entered: std::cell::RefCell<Vec<u32>>,
+    /// For a whole computation: the steps spent in each function's own body,
+    /// by id, which running out of steps names.
+    spent: Vec<Cell<u64>>,
+    /// Why it stopped, once out of steps: every later step fails the same.
+    stopped: std::cell::OnceCell<String>,
 }
 
 impl<'a> StaticEval<'a> {
     pub(super) fn new(options: &'a [Value<'static>], functions: &'a [UserFn]) -> Self {
-        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false, entered: Default::default() }
+        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false, entered: Default::default(), spent: Vec::new(), stopped: Default::default() }
+    }
+
+    /// Out of steps, with the functions that spent most of them.
+    fn out_of_steps(&self) -> String {
+        self.stopped.get_or_init(|| self.heaviest()).clone()
+    }
+
+    fn heaviest(&self) -> String {
+        let mut heaviest: Vec<(u64, &str)> = self.spent.iter().zip(self.functions).map(|(steps, function)| (steps.get(), function.name.as_str())).filter(|(steps, _)| *steps > 0).collect();
+        heaviest.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let total: u64 = heaviest.iter().map(|(steps, _)| steps).sum::<u64>().max(1);
+        let named: Vec<String> = heaviest.iter().take(3).map(|(steps, name)| format!("`{name}` {}%", steps * 100 / total)).collect();
+        if named.is_empty() { OUT_OF_STEPS.to_owned() } else { format!("{OUT_OF_STEPS}; most in {}", named.join(", ")) }
     }
 
     /// The functions its evaluations entered: what a folded value depends on.
@@ -33,7 +51,7 @@ impl<'a> StaticEval<'a> {
     /// server's document), not a constant folded at compile time: `steps`
     /// expression visits.
     pub(super) fn with_budget(functions: &'a [UserFn], steps: usize) -> Self {
-        Self { options: &[], functions, remaining: Cell::new(steps), recursive: true, entered: Default::default() }
+        Self { options: &[], functions, remaining: Cell::new(steps), recursive: true, entered: Default::default(), spent: functions.iter().map(|_| Cell::new(0)).collect(), stopped: Default::default() }
     }
 
     pub(super) fn eval(&self, e: &CExpr) -> Result<Value<'static>, String> {
@@ -51,10 +69,11 @@ impl Frame<'_, '_> {
     fn eval(&self, e: &CExpr) -> Result<Value<'static>, String> {
         // Depth alone cannot bound acyclic functions that repeatedly call
         // shared bodies. All nested frames spend the same attempt's budget.
-        if !self.calls.is_empty() {
+        if let Some(&function) = self.calls.last() {
             let remaining = self.owner.remaining.get();
-            if remaining == 0 { return Err(OUT_OF_STEPS.into()); }
+            if remaining == 0 { return Err(self.owner.out_of_steps()); }
             self.owner.remaining.set(remaining - 1);
+            if let Some(spent) = self.owner.spent.get(function as usize) { spent.set(spent.get() + 1) }
         }
         let eval = |e: &CExpr| self.eval(e);
         Ok(match e {

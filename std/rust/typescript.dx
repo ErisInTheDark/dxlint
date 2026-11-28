@@ -158,9 +158,9 @@ fn rs_ts_leaf_name(leaf) = if last(leaf.segments) == "self" then last(take(leaf.
 fn rs_ts_supers(segments) = fold(segments, { n: 0, done: false }, (state, s) => if state.done || s != "super" then { n: state.n, done: true } else { n: state.n + 1, done: false }).n
 fn rs_ts_up(module, segments) = take(module, count(module) - rs_ts_supers(segments))
 fn rs_ts_after_supers(segments) = drop(segments, rs_ts_supers(segments))
-# A path splits where a type starts (`Enum::Variant`, `f32::consts`): the
-# module before it.
-fn rs_ts_module_part(segments) = fold(segments, { items: [], done: false }, (state, s) => if state.done || s ~ /[A-Z].*|[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128)|bool|char|str/ then { items: state.items, done: true } else { items: state.items [s], done: false }).items
+# A path splits where a type starts (`Enum::Variant`, `f32::consts`,
+# a derive's `__S::Ok`): the module before it.
+fn rs_ts_module_part(segments) = fold(segments, { items: [], done: false }, (state, s) => if state.done || s ~ /_*[A-Z].*|[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128)|bool|char|str/ then { items: state.items, done: true } else { items: state.items [s], done: false }).items
 
 # ---- use ------------------------------------------------------------------
 
@@ -271,7 +271,7 @@ fn rs_ts_free_names(file) = {
   # name; lower-case path heads are crates and modules.
   value heads: map(file.descendants(rs_path), p => rs_ts_plain("{first(p.segment.nodes).name}"))
   value calls: { value file.descendants(rs_call); filter (c) c.function is rs_path_expression && count(c.function.path.segment.nodes) == 1; map (c) rs_ts_plain("{first(c.function.path.segment.nodes).name}") }
-  value unique(filter(heads, h => h ~ /[A-Z].*/) calls)
+  value unique(filter(heads, h => h ~ /_*[A-Z].*/) calls)
 }
 fn rs_ts_glob_source(ctx) = {
   value globs: { value filter(ctx.scope.leaves, l => l.glob); map (l) rs_ts_module_spec(ctx, l.segments); filter (spec) spec != null }
@@ -338,6 +338,9 @@ fn rs_ts_type_path(ctx, path) = {
     count(segments) == 1 && !ctx.extends && rs_ts_bindings(inner_ctx, last_segment.argument) != "" then "(" rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument) rs_ts_bindings(inner_ctx, last_segment.argument) ")"
     count(segments) == 1 then rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
     head == "Self" then "any"
+    # `D::Error` with `D: Deserializer`: the associated type, a member of the
+    # trait's interface (`rs_ts_trait_member`).
+    rs_ts_module_part([head]) == [] then rs_ts_key(first(segments).name) rs_ts_generic_arguments(inner_ctx, first(segments).argument) { value drop(segments, 1); map (s) "[\"" (if starts_with("{s.name}", "r#") then renamed(s.name, rs_ts_plain("{s.name}")) else copy(s.name)) "\"]"; join "" }
     else then {
       value texts: map(segments, s => "{s.name}")
       value modules: rs_ts_module_part(take(texts, count(texts) - 1))
@@ -355,32 +358,46 @@ fn rs_ts_type_path(ctx, path) = {
 # A module a value or heritage clause names by path (`crate::a::f()`,
 # `impl a::Trait for S`), read through one namespace import per module.
 fn rs_ts_namespace(spec) = "$p{fnv_hash(spec)}"
+# Paths inside a `const _: () = { ... }` block read through its scope
+# (`rs_ts_anonymous_items`: a derive's `extern crate serde as _serde;`).
 fn rs_ts_namespace_imports(ctx, file) = {
-  value values: { value file.descendants(rs_path_expression); map (p) p.path } { value file.descendants(rs_struct_expression); map (p) p.path } { value file.descendants(rs_path_pattern); map (p) p.path } { value file.descendants(rs_tuple_struct_pattern); map (p) p.path } { value file.descendants(rs_macro_call); map (c) c.path }
-  value traits: { value file.descendants(rs_impl); map (i) i.trait; filter (t) t is rs_path_type; map (t) t.path }
-  value supers: { value file.descendants(rs_trait); flat_map (t) filter(t.bound.nodes ?? [], b => b is rs_trait_bound && b.type is rs_path_type); map (b) b.type.path }
-  value specs: {
-    value values traits supers
-    filter (p) p.qualified == null && count(p.segment.nodes) > 1
-    map (p) {
-      value texts: map(p.segment.nodes, s => "{s.name}")
-      value modules: rs_ts_module_part(take(texts, count(texts) - 1))
-      value if modules == [] || first(texts) == "Self" then null else rs_ts_module_spec(ctx, modules)
-    }
-    filter (spec) spec != null
+  value blocks: { value file.descendants(rs_const); filter (c) "{c.name}" == "_" && c.value is rs_block; map (c) c.value }
+  value inside: flat_map(blocks, b => {
+    value items: filter(b.body.nodes ?? [], s => s not (rs_let, rs_expression_statement, rs_empty_statement))
+    value rs_ts_namespace_specs(rs_ts_ctx(ctx, ctx.inline, ctx.self_type, rs_ts_scope(ctx.scope.items items), false, null), rs_ts_namespace_paths(b))
+  })
+  value outside: filter(rs_ts_namespace_paths(file), p => !any(blocks, b => p.offset >= b.offset && p.offset < b.end_offset))
+  value { value unique(rs_ts_namespace_specs(ctx, outside) inside); map (spec) "import * as " rs_ts_namespace(spec) " from {json_string(spec)};\n"; join "" }
+}
+fn rs_ts_namespace_paths(node) = {
+  value values: { value node.descendants(rs_path_expression); map (p) p.path } { value node.descendants(rs_struct_expression); map (p) p.path } { value node.descendants(rs_path_pattern); map (p) p.path } { value node.descendants(rs_tuple_struct_pattern); map (p) p.path } { value node.descendants(rs_macro_call); map (c) c.path }
+  value traits: { value node.descendants(rs_impl); map (i) i.trait; filter (t) t is rs_path_type; map (t) t.path }
+  value supers: { value node.descendants(rs_trait); flat_map (t) filter(t.bound.nodes ?? [], b => b is rs_trait_bound && b.type is rs_path_type); map (b) b.type.path }
+  value filter(values traits supers, p => p.qualified == null && count(p.segment.nodes) > 1)
+}
+fn rs_ts_namespace_specs(ctx, paths) = {
+  value paths
+  map (p) {
+    value texts: map(p.segment.nodes, s => "{s.name}")
+    value modules: rs_ts_module_part(take(texts, count(texts) - 1))
+    value if modules == [] || first(texts) == "Self" then null else rs_ts_module_spec(ctx, modules)
   }
-  value { value unique(specs); map (spec) "import * as " rs_ts_namespace(spec) " from {json_string(spec)};\n"; join "" }
+  filter (spec) spec != null
 }
 
 # ---- generics and signatures ------------------------------------------------------
 
-fn rs_ts_generics(ctx, params) = rs_ts_generic_list(ctx, params?.parameter.nodes ?? [])
-fn rs_ts_generic_list(ctx, params) = {
+fn rs_ts_generics(ctx, params) = rs_ts_generic_list(ctx, params?.parameter.nodes ?? [], [])
+# `predicates`: the `where` clauses' (`where D: Deserializer<'de>` bounds `D`
+# as an inline bound would).
+fn rs_ts_generic_list(ctx, params, predicates) = {
   value types: filter(params, p => p is rs_type_parameter)
-  value if types == [] then "" else "<" { value types; map (p) rs_ts_type_parameter(ctx, p); join ", " } ">"
+  value if types == [] then "" else "<" { value types; map (p) rs_ts_type_parameter(ctx, p, predicates); join ", " } ">"
 }
-fn rs_ts_type_parameter(ctx, p) = {
-  value bound: rs_ts_bounds(ctx, p.bound.nodes ?? [])
+fn rs_ts_type_parameter(ctx, p, predicates) = {
+  value name: rs_ts_plain("{p.name}")
+  value bounding: { value predicates; filter (w) w.type is rs_path_type && w.type.path.qualified == null && count(w.type.path.segment.nodes) == 1 && first(w.type.path.segment.nodes).argument == null && rs_ts_plain("{first(w.type.path.segment.nodes).name}") == name; flat_map (w) w.bound.nodes ?? [] }
+  value bound: rs_ts_bounds(ctx, (p.bound.nodes ?? []) bounding)
   value copy(p.name) (if bound == null then "" else " extends " bound) (if p.default == null then "" else " = " rs_ts_type(ctx, p.default))
 }
 fn rs_ts_parameter(ctx, p, i) = when p is {
@@ -408,7 +425,7 @@ fn rs_ts_signature_in(ctx, outer, f) = {
   # A `&mut self` method says so (`$Mut`), so mutating a lent local is E0502.
   value mutating: receiver != null && receiver.reference != null && receiver.mutable != null
   value marked: if !mutating then "" else "this: this & $Mut" (if parameters == "" then "" else ", ")
-  value rs_ts_generic_list(ctx, outer (f.generic?.parameter.nodes ?? [])) "(" marked parameters "): " rs_ts_return(ctx, f)
+  value rs_ts_generic_list(ctx, outer (f.generic?.parameter.nodes ?? []), f.where?.predicate.nodes ?? []) "(" marked parameters "): " rs_ts_return(ctx, f)
 }
 fn rs_ts_self_parameter(f) = find(f.parameters.parameter.nodes ?? [], p => p is rs_self_parameter)
 
@@ -507,7 +524,16 @@ fn rs_ts_item_own(ctx, item) = when item is {
   # one, so its root passes them on (what else it passes, Rust rejects).
   rs_extern_crate then if ctx.inline == 0 && find(item.attribute.nodes ?? [], a => "{a.path}" == "macro_use") != null then "export * from " json_string(rs_ts_spec(rs_ts_plain("{item.name}"), [])) ";" else ""
   rs_macro_rules then rs_ts_macro_rules(ctx, item)
+  rs_macro_call then rs_ts_thread_locals(ctx, item)
   else then ""
+}
+# `thread_local! { static X: T = v; }`: each `X` a `LocalKey<T>` (std's
+# `thread::local`), its value still lowered where bodies are.
+fn rs_ts_thread_locals(ctx, call) = if rs_ts_plain("{last(call.path.segment.nodes).name}") != "thread_local" || call.body not rs_block then "" else {
+  value call.body.body.nodes ?? []
+  filter (s) s is rs_static && s.type != null
+  map (s) "export declare const " rs_ts_name(s.name) ": import(\"@rust/std/thread/local\").LocalKey<" rs_ts_type(ctx, s.type) ">;" (if ctx.signatures || s.value == null then "" else " void (" rs_ts_expr(rs_tb(ctx, false), s.value) ");")
+  join "\n"
 }
 
 # `const _: () = { impl X for Y {} };` (how derives scope their helpers): the

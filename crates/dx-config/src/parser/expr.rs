@@ -868,7 +868,7 @@ impl Parser<'_> {
             let function = Name { text: name.text.to_string(), span: name.span };
             let mut args = Vec::new();
             if dx_ir::expr::Each::named(&name.text).is_some() || name.is_ident("walk") {
-                if dx_ir::expr::Each::named(&name.text).is_some_and(|(_, kind)| matches!(kind, dx_ir::expr::Each::Fold | dx_ir::expr::Each::Zip)) {
+                if dx_ir::expr::Each::named(&name.text).is_some_and(|(_, kind)| matches!(kind, dx_ir::expr::Each::Fold | dx_ir::expr::Each::Scan | dx_ir::expr::Each::Zip)) {
                     args.push(self.operand()?);
                 }
                 let paired_only = name.is_ident("zip") && self.step_ends();

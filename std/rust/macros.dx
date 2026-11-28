@@ -3,12 +3,13 @@
 # `server` with `framing lines`, asked one JSON line per request.
 #
 #   command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
-#   command rust_proc_macro_build "cargo build --message-format=json" reads "Cargo.lock"
+#   command rust_proc_macro_build "cargo build --message-format=json-render-diagnostics" reads "Cargo.lock"
 #   server rust_macro_srv { run as rs_macro_server(command_text("rust_sysroot", [])); framing lines }
 #   server rust { ... documents as rs_expansions(command_text("cargo_metadata", []), "rust_proc_macro_build", "rust_macro_srv") }
 #
-# Building touches only the proc-macro crates (never the workspace's own
-# code), each its own `cargo build -p`. Every piece is a plain `fn`: a
+# Building touches only the proc-macro crates (never the workspace's other
+# code): the workspace's own in one `cargo build -p`, each dependency's in
+# its own. Every piece is a plain `fn`: a
 # toolchain that changes the server's protocol is followed here.
 
 define {
@@ -37,7 +38,10 @@ fn rs_proc_macro_libraries(parsed, build, server) = {
   value graph: get(get(parsed, "resolve"), "nodes") ?? []
   value reached: rs_unconditional(graph, members, members)
   value crates: filter(parsed?.packages ?? [], p => p.id in reached && any(p.targets ?? [], t => "proc-macro" in t.kind))
-  value built: flat_map(crates, p => rs_proc_macro_build(p, p.id in members, build))
+  # The workspace's own build together, so Cargo merges their features as a
+  # workspace build does; each dependency apart.
+  value own: filter(crates, p => p.id in members)
+  value built: rs_proc_macro_build(own, true, build) flat_map(filter(crates, p => !(p.id in members)), p => rs_proc_macro_build([p], false, build))
   value flat_map(unique(built), library => {
     value answer: ask_server(server, "ListMacros", { dylib_path: library })
     value listed: get(get(answer, "ListMacros"), "Ok")
@@ -51,10 +55,11 @@ fn rs_unconditional(graph, frontier, seen) = if frontier == [] then seen else {
   value next: { value graph; filter (n) n.id in frontier; flat_map (n) n.deps ?? []; filter (d) any(d.dep_kinds ?? [], k => k.target == null); map (d) d.pkg; unique; filter (id) !(id in seen) }
   value rs_unconditional(graph, next, seen next)
 }
-# The dlls `cargo build -p` of package `p` gives.
-fn rs_proc_macro_build(p, own, build) = {
-  value sources: if own then { value p.targets ?? []; flat_map (t) list_files(rs_macro_folder(t.src_path), "rs") } else []
-  value said: command_text(build, ["-p", "{p.name}@{p.version}"], sources) ?? ""
+# The dlls one `cargo build -p a -p b ...` of `packages` gives; the
+# workspace's own (`own`) rebuild when their sources change.
+fn rs_proc_macro_build(packages, own, build) = if packages == [] then [] else {
+  value sources: if own then { value packages; flat_map (p) p.targets ?? []; flat_map (t) list_files(rs_macro_folder(t.src_path), "rs") } else []
+  value said: command_text(build, flat_map(packages, p => ["-p", "{p.name}@{p.version}"]), sources) ?? ""
   value lines(said)
   filter (line) starts_with(line, "{{")
   map (line) json_parse(line)
@@ -255,21 +260,30 @@ fn rs_lex(text) = {
   })
 }
 # `text`'s token tree: `{ delimiter, tokens }`, a token being a leaf or a
-# group of the same shape.
-fn rs_tokens(text) = rs_nest_from(rs_lex(text), 0, { delimiter: "", tokens: [] }).group
-# The group being filled from token `at` on: `{ group, next }` (`next`: the
-# token after its close).
-fn rs_nest_from(tokens, at, group) = {
-  value token: get(tokens, at)
-  value when {
-    token == null then { group: group, next: at }
-    token.kind == "close" then { group: group, next: at + 1 }
-    token.kind == "open" then {
-      value inner: rs_nest_from(tokens, at + 1, { delimiter: token.text, tokens: [] })
-      value rs_nest_from(tokens, inner.next, { delimiter: group.delimiter, tokens: group.tokens [inner.group] })
-    }
-    else then rs_nest_from(tokens, at + 1, { delimiter: group.delimiter, tokens: group.tokens [token] })
-  }
+# group of the same shape. Groups still open at the end close there; a
+# close with none open ends the tree. Linear: each token's bracket depth
+# comes from one `scan`, and each level splits its own items.
+fn rs_tokens(text) = {
+  value tokens: rs_lex(text)
+  value after: scan(tokens, 0, (depth, t) => depth + rs_depth_step(t))
+  value stray: index_of(map(after, depth => depth < 0), true)
+  value kept: if stray < 0 then tokens else take(tokens, stray)
+  value rs_token_group("", map(kept, (t, i) => { token: t, depth: get(after, i) - rs_depth_step(t) }), 0)
+}
+fn rs_depth_step(t) = when {
+  t.kind == "open" then 1
+  t.kind == "close" then -1
+  else then 0
+}
+# The group of `items` (`{ token, depth }`) whose own children sit at `depth`.
+fn rs_token_group(delimiter, items, depth) = {
+  value child: scan(items, -1, (n, i) => if i.depth == depth && i.token.kind != "close" then n + 1 else n)
+  value grouped: group_by(map(items, (i, at) => { item: i, child: get(child, at) }), x => x.child)
+  value { delimiter: delimiter, tokens: { value grouped; filter (g) g.key >= 0; map (g) {
+    value head: first(g.items).item
+    value inside: filter(map(drop(g.items, 1), x => x.item), i => !(i.depth == depth + 1 && i.token.kind == "close"))
+    value if head.token.kind == "open" then rs_token_group(head.token.text, inside, depth + 1) else head.token
+  } } }
 }
 
 # ---- the server's flat token tree (API 6) -----------------------------------------
@@ -281,52 +295,62 @@ fn rs_nest_from(tokens, at, group) = {
 # literal, 2 punct, 3 ident), `text` the strings they name. Subtrees in
 # preorder; a subtree's children sit together.
 
-fn rs_flat(group) = rs_flat_group({ subtree: [], literal: [], punct: [], ident: [], token_tree: [], text: [] }, group, 0)
+# Linear: every array is one pass over the groups in preorder (`rs_preorder`)
+# or over all their children, numbered by `scan`s. Texts are listed in use
+# order, repeats and all.
+fn rs_flat(group) = {
+  value groups: rs_preorder(group, 0)
+  value firsts: scan(groups, 0, (at, g) => at + len(g.group.tokens))
+  value children: flat_map(groups, g => map(g.group.tokens, (t, i) => { token: t, subtree: get(g.children, i) }))
+  value leaves: map(children, c => rs_flat_leaf(c.token))
+  value counts: scan(leaves, { literal: 0, punct: 0, ident: 0, text: 0 }, (n, l) => {
+    literal: n.literal + (if l.kind == 1 then 1 else 0), punct: n.punct + (if l.kind == 2 then 1 else 0),
+    ident: n.ident + (if l.kind == 3 then 1 else 0), text: n.text + len(l.texts),
+  })
+  value numbered: map(leaves, (l, i) => { leaf: l, n: get(counts, i), subtree: get(children, i).subtree })
+  value {
+    subtree: flat_map(groups, (g, i) => [0, 0, rs_flat_delimiter(g.group.delimiter), get(firsts, i) - len(g.group.tokens), get(firsts, i)]),
+    literal: { value numbered; filter (x) x.leaf.kind == 1; flat_map (x) [0, x.n.text - len(x.leaf.texts), x.leaf.literal_kind, if len(x.leaf.texts) == 2 then x.n.text - 1 else 4294967295] },
+    punct: { value numbered; filter (x) x.leaf.kind == 2; flat_map (x) [0, x.leaf.code, x.leaf.joint] },
+    ident: { value numbered; filter (x) x.leaf.kind == 3; flat_map (x) [0, x.n.text - 1, x.leaf.raw] },
+    token_tree: map(numbered, x => when {
+      x.leaf.kind == 0 then x.subtree * 4
+      x.leaf.kind == 1 then (x.n.literal - 1) * 4 + 1
+      x.leaf.kind == 2 then (x.n.punct - 1) * 4 + 2
+      else then (x.n.ident - 1) * 4 + 3
+    }),
+    text: flat_map(leaves, l => l.texts),
+  }
+}
 fn rs_flat_delimiter(d) = when {
   d == "(" then 1
   d == "{{" then 2
   d == "[" then 3
   else then 0
 }
-# Groups inside `group`, at any depth.
-fn rs_groups_in(group) = sum({ value group.tokens; filter (t) t.tokens != null; map (t) 1 + rs_groups_in(t) })
-fn rs_flat_tree(tree, changed) = {
-  subtree: get(changed, "subtree") ?? tree.subtree, literal: get(changed, "literal") ?? tree.literal, punct: get(changed, "punct") ?? tree.punct,
-  ident: get(changed, "ident") ?? tree.ident, token_tree: get(changed, "token_tree") ?? tree.token_tree, text: get(changed, "text") ?? tree.text
+# `group` (subtree `id`) and the groups inside it, in preorder: `{ group,
+# children }`, `children` each child's subtree id (null for a leaf).
+fn rs_preorder(group, id) = {
+  value sizes: map(group.tokens, t => if t.tokens == null then 0 else rs_group_count(t))
+  value ends: scan(sizes, id + 1, (at, size) => at + size)
+  value children: map(group.tokens, (t, i) => if t.tokens == null then null else get(ends, i) - get(sizes, i))
+  value [{ group: group, children: children }] flat_map(group.tokens, (t, i) => if t.tokens == null then [] else rs_preorder(t, get(children, i)))
 }
-# `group` (subtree `index`) and the groups inside it, added to `tree`.
-fn rs_flat_group(tree, group, index) = {
-  value first: len(tree.token_tree)
-  value opened: rs_flat_tree(tree, { subtree: tree.subtree [0, 0, rs_flat_delimiter(group.delimiter), first, first + len(group.tokens)] })
-  value placed: fold(group.tokens, { tree: opened, next: index + 1, tags: [] }, (state, t) => rs_flat_child(state, t))
-  value listed: rs_flat_tree(placed.tree, { token_tree: placed.tree.token_tree placed.tags })
-  value fold(group.tokens, { tree: listed, next: index + 1 }, (state, t) => if t.tokens == null then state else { tree: rs_flat_group(state.tree, t, state.next), next: state.next + 1 + rs_groups_in(t) }).tree
-}
-# One child of a group: a leaf's numbers added, every child's tag.
-fn rs_flat_child(state, t) = {
-  value tree: state.tree
-  value when {
-    t.tokens != null then { tree: tree, next: state.next + 1 + rs_groups_in(t), tags: state.tags [state.next * 4] }
-    t.kind == "literal" then {
-      value parts: rs_literal(t.text)
-      value named: rs_intern(tree, get(parts, 0))
-      value suffixed: if get(parts, 2) == null then { tree: named.tree, at: 4294967295 } else rs_intern(named.tree, get(parts, 2))
-      value done: suffixed.tree
-      value { tree: rs_flat_tree(done, { literal: done.literal [0, named.at, get(parts, 1), suffixed.at] }), next: state.next, tags: state.tags [floor(len(done.literal) / 4) * 4 + 1] }
-    }
-    t.kind == "punct" then { tree: rs_flat_tree(tree, { punct: tree.punct [0, code_of(t.text), if t.joint then 1 else 0] }), next: state.next, tags: state.tags [floor(len(tree.punct) / 3) * 4 + 2] }
-    else then {
-      value raw: starts_with(t.text, "r#")
-      value named: rs_intern(tree, if raw then slice(t.text, 2) else t.text)
-      value done: named.tree
-      value { tree: rs_flat_tree(done, { ident: done.ident [0, named.at, if raw then 1 else 0] }), next: state.next, tags: state.tags [floor(len(done.ident) / 3) * 4 + 3] }
-    }
+# How many groups `group` is, itself included.
+fn rs_group_count(group) = 1 + sum({ value group.tokens; filter (t) t.tokens != null; map (t) rs_group_count(t) })
+# A child as the flat tree holds it: `kind` 0 group, 1 literal, 2 punct, 3
+# ident, and the texts it names.
+fn rs_flat_leaf(t) = when {
+  t.tokens != null then { kind: 0, texts: [] }
+  t.kind == "literal" then {
+    value parts: rs_literal(t.text)
+    value { kind: 1, literal_kind: get(parts, 1), texts: if get(parts, 2) == null then [get(parts, 0)] else [get(parts, 0), get(parts, 2)] }
   }
-}
-# `s` among the tree's texts: `{ tree, at }`.
-fn rs_intern(tree, s) = {
-  value at: index_of(tree.text, s)
-  value if at >= 0 then { tree: tree, at: at } else { tree: rs_flat_tree(tree, { text: tree.text [s] }), at: len(tree.text) }
+  t.kind == "punct" then { kind: 2, code: code_of(t.text), joint: if t.joint then 1 else 0, texts: [] }
+  else then {
+    value raw: starts_with(t.text, "r#")
+    value { kind: 3, raw: if raw then 1 else 0, texts: [if raw then slice(t.text, 2) else t.text] }
+  }
 }
 # A literal as `[text, kind, suffix]` (rustc's literal kinds: 1 byte, 2 char,
 # 3 integer, 4 float, 5 string, 6 raw string, 7 byte string, 8 raw byte

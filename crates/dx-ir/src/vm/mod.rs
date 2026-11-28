@@ -293,8 +293,8 @@ pub enum VExpr {
     /// `find`/`find_last`/`all`/`any` over a sequence.
     Each(EachKind, Box<Seq>, Box<VExpr>, Binder),
     /// `fold` (from `init`) or `reduce` (from the first item): the state at
-    /// `slot`, the item after it.
-    Fold { of: Box<Seq>, init: Option<Box<VExpr>>, body: Box<VExpr>, slot: u16 },
+    /// `slot`, the item after it. `states`: `scan`, every state after `init`.
+    Fold { of: Box<Seq>, init: Option<Box<VExpr>>, body: Box<VExpr>, slot: u16, states: bool },
     /// `min_by`/`max_by`; the first item wins ties.
     Pick { max: bool, of: Box<Seq>, key: Box<VExpr>, bind: Binder },
     /// A value-only built-in function on its arguments.
