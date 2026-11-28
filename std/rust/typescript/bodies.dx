@@ -11,9 +11,73 @@ define {
 # async fn, `loops` loops entered since the nearest function boundary,
 # `arrow` inside an arrow standing for a value (a `return` there can't
 # return), `value_loop` lowering a loop whose `break v` is its value.
-fn rs_tb(ctx, async) = { t: ctx, async: async, loops: 0, arrow: false, value_loop: false }
-fn rs_tb_loop(b) = { t: b.t, async: b.async, loops: b.loops + 1, arrow: b.arrow, value_loop: b.value_loop }
-fn rs_tb_arrow(b, value_loop) = { t: b.t, async: b.async, loops: 0, arrow: true, value_loop: value_loop }
+# `moved`: the locals whose moves the body tracks (`rs_ts_moved_names`);
+# `peek`: an enclosing body's, which a closure reads without tracking.
+fn rs_tb(ctx, async) = { t: ctx, async: async, loops: 0, arrow: false, value_loop: false, moved: [], peek: [] }
+fn rs_tb_moving(ctx, async, root, peek) = {
+  value moved: rs_ts_moved_names(root)
+  value { t: ctx, async: async, loops: 0, arrow: false, value_loop: false, moved: moved, peek: filter(peek, n => !(n in moved)) }
+}
+fn rs_tb_loop(b) = { t: b.t, async: b.async, loops: b.loops + 1, arrow: b.arrow, value_loop: b.value_loop, moved: b.moved, peek: b.peek }
+fn rs_tb_arrow(b, value_loop) = { t: b.t, async: b.async, loops: 0, arrow: true, value_loop: value_loop, moved: b.moved, peek: b.peek }
+# A body run later (an async block, a macro's block): it reads the enclosing
+# slots without tracking them.
+fn rs_tb_later(b, async) = { t: b.t, async: async, loops: 0, arrow: false, value_loop: false, moved: [], peek: b.moved b.peek }
+
+# ---- moves ---------------------------------------------------------------------
+#
+# A `let` local the body uses by value (`take(a)`, `let b = a`, `S { f: a }`,
+# `x = a`, `for _ in a`, `return a`) is a slot: `let a = $slot(v); a =
+# $fill(a);`, `a = $moved(a);` right after each statement moving it (which
+# leaves a `Copy` value filled), every read `$use(a, "<rustc's message>")`.
+# TypeScript narrows the slot along the control flow, so reading it where a
+# path moved it is its error, which carries rustc's E0382. Only what a
+# statement does itself moves: moves inside its blocks or match arms are
+# those statements' own.
+#
+# A name is tracked only when every binding of it in `root` (a fn or
+# closure, parameters included) is such a `let`, so no other binding ever
+# meets the slot helpers.
+fn rs_ts_moved_names(root) = {
+  value patterns: filter(root.descendants(rs_identifier_pattern), p => !rs_ts_variant_like(p))
+  value slots: { value patterns; filter (p) rs_ts_slot_pattern(p); map (p) rs_ts_plain("{p.name}"); unique }
+  value others: { value patterns; filter (p) !rs_ts_slot_pattern(p); map (p) rs_ts_plain("{p.name}") }
+  value tracked: filter(slots, n => !(n in others))
+  value if tracked == [] then [] else filter(unique(rs_ts_by_value_names(root.descendants(rs_path_expression)) rs_ts_shorthand_names(root.descendants(rs_field_init))), n => n in tracked)
+}
+# `S { a }` moves `a`.
+fn rs_ts_shorthand_names(inits) = { value inits; filter (f) f.value == null && f.name is rs_name; map (f) rs_ts_plain("{f.name}") }
+# A name a `let` binds whole, with a value.
+fn rs_ts_slot_pattern(p) = p.sub == null && p.reference == null && p.parent.node is rs_let && p.parent.node.pattern == p && p.parent.node.value != null
+# The single names among `paths` that stand as a whole value where one moves.
+fn rs_ts_by_value_names(paths) = { value paths; filter (p) count(p.path.segment.nodes) == 1 && rs_ts_moves_from(p); map (p) rs_ts_plain("{first(p.path.segment.nodes).name}") }
+fn rs_ts_moves_from(p) = {
+  value up: p.parent.node
+  value when up is {
+    rs_call then up.function != p
+    rs_method_call then up.receiver != p
+    rs_let then up.value == p
+    rs_field_init then true
+    rs_assignment then up.right == p && "{up.operator}" == "="
+    rs_for then up.iterable == p
+    (rs_return, rs_tuple, rs_array) then true
+    else then false
+  }
+}
+# rustc's message for reading `name` (the path `p`) after a move.
+fn rs_ts_moved_message(p, name) = (if rs_ts_moves_from(p) || p.parent.node is rs_field_access then "use" else "borrow") " of moved value: `" name "`"
+# The nearest block or match arm around `n`: what lowers as its own statements.
+fn rs_ts_scope_of(n) = find(walk(n.parent.node, up => up.parent.node), up => up is (rs_block, rs_match_arm))
+# The slot names a statement itself moves (not inside its blocks or arms; a
+# `let` moving a name it binds again moves the old binding, gone with it).
+fn rs_ts_statement_moves(b, s) = if b.moved == [] then [] else {
+  value scope: rs_ts_scope_of(s)
+  value own: filter(s.descendants(rs_path_expression), p => rs_ts_scope_of(p) == scope)
+  value own_inits: filter(s.descendants(rs_field_init), f => f.value == null && rs_ts_scope_of(f) == scope)
+  value rebound: if s is rs_let then map(rs_ts_pattern_names(s.pattern), n => rs_ts_plain("{n}")) else []
+  value filter(unique(rs_ts_by_value_names(own) rs_ts_shorthand_names(own_inits)), n => n in b.moved && !(n in rebound))
+}
+fn rs_ts_after_moves(b, s) = { value rs_ts_statement_moves(b, s); map (n) n " = $moved(" n "); "; join "" }
 
 # `(() => { ... })()`, awaited inside async code so `.await` stays legal.
 fn rs_ts_arrow(b, body) = if b.async then "(await (async () => {{ " body " }})())" else "(() => {{ " body " }})()"
@@ -29,8 +93,11 @@ fn rs_ts_block_inner(b, block, ret) = {
     value is_tail: s == tail && s is rs_expression_statement && s.semicolon == null
     value when {
       is_tail then { text: state.text rs_ts_tail(b, s.expression, ret), closers: state.closers, names: state.names }
-      s is rs_let then rs_ts_let(b, s, state)
-      else then { text: state.text rs_ts_statement(b, s), closers: state.closers, names: state.names }
+      s is rs_let then {
+        value done: rs_ts_let(b, s, state)
+        value { text: done.text rs_ts_after_moves(b, s), closers: done.closers, names: done.names }
+      }
+      else then { text: state.text rs_ts_statement(b, s) rs_ts_after_moves(b, s), closers: state.closers, names: state.names }
     }
   })
   value done.text done.closers
@@ -60,8 +127,12 @@ fn rs_ts_let(b, s, state) = {
   value temp: "$v{s.offset}"
   value annotation: if s.type == null then "" else ": " rs_ts_type(b.t, s.type)
   value simple: s.else == null && rs_ts_pattern_simple(s.pattern)
+  value slot: if simple && s.value != null && s.pattern is rs_identifier_pattern && rs_ts_plain("{s.pattern.name}") in b.moved then rs_ts_plain("{s.pattern.name}") else null
+  value slotted: if slot == null || s.type == null then "" else ": $Slot<" rs_ts_type(b.t, s.type) ">"
   value when {
     s.value == null then { text: state.text "let " rs_ts_binding(s.pattern, 0) annotation "; ", closers: state.closers, names: state.names texts }
+    slot != null && !fresh then { text: state.text "let " rs_ts_binding(s.pattern, 0) slotted " = $slot(" rs_ts_expr(b, s.value) "); " slot " = $fill(" slot "); ", closers: state.closers, names: state.names texts }
+    slot != null then { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ let " rs_ts_binding(s.pattern, 0) " = $slot(" temp "); " slot " = $fill(" slot "); ", closers: state.closers " }}", names: texts }
     simple && !fresh then { text: state.text rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) annotation " = " rs_ts_expr(b, s.value) "; ", closers: state.closers, names: state.names texts }
     simple then { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ " rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) " = " temp "; ", closers: state.closers " }}", names: texts }
     else then {
@@ -92,7 +163,7 @@ fn rs_ts_statement_form(b, e, ret) = when e is {
   else then ""
 }
 fn rs_ts_block_statement(b, e, ret) = when {
-  "async" in (e.qualifier ?? []) then (if ret then "return " else "") "(async () => {{ " rs_ts_block_inner(rs_tb_arrow({ t: b.t, async: true, loops: 0, arrow: false, value_loop: false }, false), e, true) " }})(); "
+  "async" in (e.qualifier ?? []) then (if ret then "return " else "") "(async () => {{ " rs_ts_block_inner(rs_tb_arrow(rs_tb_later(b, true), false), e, true) " }})(); "
   e.label != null then rs_ts_label_name(e.label) ": {{ " rs_ts_block_inner(b, e, ret) " }} "
   else then "{{ " rs_ts_block_inner(b, e, ret) " }} "
 }
@@ -224,10 +295,18 @@ fn rs_ts_pattern_binds(b, p, subject) = when p is {
 @macro rs_ts_operator_functions ["+", "-", "*", "/", "%"]
 
 fn rs_ts_expr(b, e) = when e is {
-  rs_path_expression then rs_ts_value_path(b, e.path)
+  rs_path_expression then {
+    value name: if count(e.path.segment.nodes) == 1 && e.path.qualified == null then rs_ts_plain("{first(e.path.segment.nodes).name}") else null
+    value when {
+      name != null && name in b.moved then "$use(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ")"
+      name != null && name in b.peek then "$peek(" rs_ts_value_path(b, e.path) ")"
+      else then rs_ts_value_path(b, e.path)
+    }
+  }
   rs_bool then copy(e)
   rs_number then rs_ts_number(e)
-  rs_string then rs_ts_string(e)
+  # A string literal is a `&str`.
+  rs_string then if starts_with("{e}", "b") then rs_ts_string(e) else "$str(" rs_ts_string(e) ")"
   rs_char then if starts_with("{e}", "b") then renamed(e, "0") else copy(e)
   rs_tuple then if (e.element.nodes ?? []) == [] then "undefined" else "[" { value e.element.nodes; map (x) rs_ts_expr(b, x); join ", " } "]"
   rs_array then if e.length != null then "$repeat(" rs_ts_expr(b, first(e.element.nodes)) ", " rs_ts_expr(b, e.length) ")" else "[" { value e.element.nodes ?? []; map (x) rs_ts_expr(b, x); join ", " } "]"
@@ -256,6 +335,9 @@ fn rs_ts_expr(b, e) = when e is {
   rs_assignment then when {
     e.left is rs_underscore then "void " rs_ts_expr(b, e.right)
     e.left is rs_unary && e.left.operator == "*" then "$set(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
+    # A slot assigned again holds a value again; `a += x` changes it in place.
+    rs_ts_slot_target(b, e.left) && "{e.operator}" == "=" then rs_ts_value_path(b, e.left.path) " = $refill(" rs_ts_plain("{first(e.left.path.segment.nodes).name}") ", " rs_ts_expr(b, e.right) ")"
+    rs_ts_slot_target(b, e.left) then "void [$peek(" rs_ts_value_path(b, e.left.path) "), " rs_ts_expr(b, e.right) "]"
     else then rs_ts_expr(b, e.left) " " e.operator " " rs_ts_expr(b, e.right)
   }
   rs_closure then rs_ts_closure(b, e)
@@ -270,6 +352,16 @@ fn rs_ts_expr(b, e) = when e is {
   rs_underscore then "$_"
   else then "(undefined as any)"
 }
+# `S { a }`; a slot `a` is read (`a: $use(a, ..)`), its key the copy.
+fn rs_ts_shorthand(b, f) = {
+  value name: rs_ts_plain("{f.name}")
+  value when {
+    name in b.moved then rs_ts_key(f.name) ": $use(" rs_ts_name_text(name) ", " json_string("use of moved value: `" name "`") ")"
+    name in b.peek then rs_ts_key(f.name) ": $peek(" rs_ts_name_text(name) ")"
+    else then rs_ts_name(f.name)
+  }
+}
+fn rs_ts_slot_target(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in (b.moved b.peek)
 fn rs_ts_arguments(b, list) = { value list; map (x) rs_ts_expr(b, x); join ", " }
 fn rs_ts_operator_name(op) = when {
   op == "+" then "add"
@@ -298,7 +390,7 @@ fn rs_ts_string(e) = {
   }
 }
 fn rs_ts_closure(b, e) = {
-  value inner: rs_tb(b.t, "async" in (e.qualifier ?? []))
+  value inner: rs_tb_moving(b.t, "async" in (e.qualifier ?? []), e, b.moved b.peek)
   value parameters: map(e.parameter.nodes ?? [], (p, i) => rs_ts_binding(p.pattern, i) (if p.type == null then "" else ": " rs_ts_type(b.t, p.type)))
   value head: (if "async" in (e.qualifier ?? []) then "async " else "") "(" join(parameters, ", ") ")" (if e.return_type == null then "" else ": " rs_ts_type(b.t, e.return_type)) " => "
   value binds: join({ value e.parameter.nodes ?? []; filter (p) !rs_ts_pattern_simple(p.pattern); flat_map (p) rs_ts_pattern_binds(inner, p.pattern, "_{index_of(e.parameter.nodes, p)}") }, "")
@@ -312,7 +404,7 @@ fn rs_ts_closure(b, e) = {
 fn rs_ts_struct_expression(b, e) = {
   value segments: e.path.segment.nodes
   value variant: count(segments) >= 2 && "{last(take(segments, count(segments) - 1)).name}" ~ /[A-Z].*/
-  value fields: { value e.field.nodes ?? []; map (f) (if f.value == null then rs_ts_name(f.name) else (if f.name is rs_number then copy(f.name) else rs_ts_key(f.name)) ": " rs_ts_expr(b, f.value)); join ", " }
+  value fields: { value e.field.nodes ?? []; map (f) (if f.value == null then rs_ts_shorthand(b, f) else (if f.name is rs_number then copy(f.name) else rs_ts_key(f.name)) ": " rs_ts_expr(b, f.value)); join ", " }
   value object: "{{ " (if e.rest == null then "" else "..." rs_ts_expr(b, e.rest) ", ") fields " }}"
   value if variant then rs_ts_value_path(b, e.path) "(" object ")" else rs_ts_value_path(b, e.path) ".$new(" object ")"
 }
@@ -363,7 +455,7 @@ fn rs_ts_macro(b, e) = {
     else then rs_ts_value_path(b, e.path) "$"
   }
   value when {
-    e.body is rs_block then (own ?? "$macro") "(() => {{ " rs_ts_block_inner(rs_tb(b.t, false), e.body, true) " }})"
+    e.body is rs_block then (own ?? "$macro") "(() => {{ " rs_ts_block_inner(rs_tb_later(b, false), e.body, true) " }})"
     "{name}" == "vec" && e.body is rs_macro_arguments && e.body.length != null then "$repeat(" rs_ts_arguments(b, arguments) ", " rs_ts_expr(b, e.body.length) ")"
     plain in @rs_ts_std_macros then "$" copy(name) "(" passed ")"
     own != null then own "(" passed ")"
@@ -388,7 +480,7 @@ fn rs_ts_captures(e) = { value rs_ts_capture_matches(e); map (m) {
 # ---- function bodies ------------------------------------------------------------
 
 # A body: statements, the tail returned when the fn returns a value.
-fn rs_ts_fn_body(ctx, f, self_value) = if f.body == null || ctx.signatures then ";" else " {{ " rs_ts_block_inner(rs_tb(rs_ts_with_value(ctx, self_value), "async" in (f.qualifier ?? [])), f.body, f.return_type != null) " }}"
+fn rs_ts_fn_body(ctx, f, self_value) = if f.body == null || ctx.signatures then ";" else " {{ " rs_ts_block_inner(rs_tb_moving(rs_ts_with_value(ctx, self_value), "async" in (f.qualifier ?? []), f, []), f.body, f.return_type != null) " }}"
 # The context a body reads `Self` in: the impl's type and its value name.
 fn rs_ts_with_value(ctx, self_value) = { crate: ctx.crate, module: ctx.module, signatures: ctx.signatures, expansion: ctx.expansion, inline: ctx.inline, self_type: ctx.self_type, items: ctx.items, extends: false, mods: ctx.mods, self_value: self_value }
 # An impl's fns with bodies, as functions beside the declarations: methods

@@ -30,6 +30,7 @@ interface NewableFunction extends Function {}
 interface IArguments { readonly length: number }
 interface RegExp {}
 interface Boolean {
+	readonly $copy: true;
 	then<T>(f: () => T): Option<T>;
 	then_some<T>(value: T): Option<T>;
 }
@@ -56,15 +57,38 @@ type $Num<A> = A extends { readonly $rust?: infer K } ? ([NonNullable<K>] extend
 type bool = boolean;
 type char = string;
 type str = string;
-type $Ptr<T> = { readonly $pointer: T };
-// `&T` / `&mut T`: all of `T`, marked (`$ref` among its keys) as a reference,
-// which a move never consumes. `T` itself is one too, so passing a value
-// where Rust auto-references still reads.
-type $Ref<T> = T & { readonly $ref?: true };
+type $Ptr<T> = { readonly $pointer: T } & Copy;
+// `&T` / `&mut T`: all of `T`, and `Copy` (a move never consumes a shared
+// reference, and passing a `&mut` again reborrows it).
+type $Ref<T> = T & Copy;
 declare function $ref<T>(value: T): $Ref<T>;
+declare function $str(text: str): $Ref<str>;
+
+// ---- moves: a local the lowering tracks is a slot, filled or gone ----
+declare const $filled: unique symbol;
+declare const $emptied: unique symbol;
+interface $Live<T> { readonly [$filled]: T }
+interface $Gone<T> { readonly [$emptied]: T }
+type $Slot<T> = $Live<T> | $Gone<T>;
+// What a move leaves filled: `Copy` values, and what reads as one (`Option`,
+// `Result`, arrays and tuples of them). A type parameter is one when its
+// bounds say so.
+type $CopyLike = number | string | boolean | bigint | symbol | null | undefined | void | Copy | ((...args: any) => any) | OptionImpl<$CopyLike> | ResultImpl<$CopyLike, $CopyLike> | readonly $CopyLike[];
+declare function $slot<T>(value: T): $Slot<T>;
+declare function $fill<T>(slot: $Slot<T>): $Live<T>;
+// Assigning a slot fills it, whatever TypeScript made of its first value's
+// type (`let mut x = None;` is an `Option<never>` slot).
+declare function $refill<T>(slot: $Slot<T>, value: [T][T extends any ? 0 : never]): $Live<T>;
+declare function $moved<T extends $CopyLike>(slot: $Slot<T>): $Live<T>;
+// A value of a type nothing is known of (`unknown`) stays: no false error.
+declare function $moved<T>(slot: $Slot<T>): unknown extends T ? $Live<T> : $Gone<T>;
+// Reading a slot some path left gone is an error whose type says rustc's.
+declare function $use<S, M extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? S : { readonly $error: "error[E0382]"; readonly $said: M }, said: M): S extends $Slot<infer T> ? T : S;
+declare function $peek<S>(slot: S): S extends $Slot<infer T> ? T : S;
 
 // Methods keep their receiver's Rust type (`x.max(y)` on an `f32` is `f32`).
 interface Number {
+	readonly $copy: true;
 	abs<T>(this: T): T;
 	signum<T>(this: T): T;
 	pow<T>(this: T, exp: u32): T;
@@ -330,7 +354,7 @@ declare function Ok<T>(value: T): Result<T, never>;
 declare function Err<E>(error: E): Result<never, E>;
 
 // ---- Ordering ----
-type Ordering = { readonly $type: "Ordering"; readonly $variant: "Less" | "Equal" | "Greater"; reverse(): Ordering; then(other: Ordering): Ordering; then_with(f: () => Ordering): Ordering; is_eq(): bool; is_lt(): bool; is_gt(): bool };
+type Ordering = { readonly $copy: true; readonly $type: "Ordering"; readonly $variant: "Less" | "Equal" | "Greater"; reverse(): Ordering; then(other: Ordering): Ordering; then_with(f: () => Ordering): Ordering; is_eq(): bool; is_lt(): bool; is_gt(): bool };
 
 // ---- traits ----
 // `Iterator`'s item is a member (`Item`) its methods read through `this`, so
@@ -387,7 +411,7 @@ interface ExactSizeIterator extends Iterator { len(): usize }
 interface Extend<T> { extend(items: Iterable<T> | Iter<T>): void }
 interface FromIterator<T> {}
 interface Clone {}
-interface Copy {}
+interface Copy { readonly $copy: true }
 interface Default {}
 interface Debug {}
 interface Display {}

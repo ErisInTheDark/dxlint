@@ -1630,7 +1630,10 @@ Errors come from TypeScript's checker, live as you type, but only where the
 lowering makes one exact: `rust_editor` keeps those as rustc words them
 (a `let` without `mut` assigned again: E0384; a `match` whose arms leave a
 variant or value unmatched: E0004, checked where each arm's pattern tests
-the whole subject) and drops every other
+the whole subject; a local read after some path moved it: E0382, for `let`
+locals moved whole by a call, `let`, field, assignment, `for`, `return` or
+tuple in the statement itself, references and `Copy` types never moving)
+and drops every other
 TypeScript error, which is about the lowering rather than the Rust. Declaration
 files (the prelude, bundles, expansions) are never checked (`skipLibCheck`).
 
