@@ -275,6 +275,11 @@ impl crate::expr::protocol::Host for Hosted {
         Ok(self.linter.hover(&path, &text, offset).map_or(Value::Null, Value::from))
     }
 
+    fn read_text(&mut self, at: &str) -> Result<Value<'static>, String> {
+        let path = uri::to_path(at).unwrap_or_else(|| PathBuf::from(at));
+        Ok(current_text(&self.shared.buffers, &path).map_or(Value::Null, Value::from))
+    }
+
     fn document_source(&mut self, at: &str, position: Value<'static>) -> Result<Value<'static>, String> {
         let position = to_json(&position);
         let sources = self.sources.borrow();

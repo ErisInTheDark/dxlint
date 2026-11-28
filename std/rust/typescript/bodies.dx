@@ -122,7 +122,7 @@ fn rs_ts_tail(b, e, ret) = when {
 fn rs_ts_let(b, s, state) = {
   value names: rs_ts_pattern_names(s.pattern)
   value texts: map(names, n => "{n}")
-  value reads: if s.value == null then [] else { value s.value.descendants(rs_path_expression); filter (p) count(p.path.segment.nodes) == 1; map (p) "{first(p.path.segment.nodes).name}" }
+  value reads: if s.value == null then [] else { value (if s.value is rs_path_expression then [s.value] else []) s.value.descendants(rs_path_expression); filter (p) count(p.path.segment.nodes) == 1; map (p) "{first(p.path.segment.nodes).name}" }
   value fresh: any(texts, n => n in state.names || n in reads)
   value temp: "$v{s.offset}"
   value annotation: if s.type == null then "" else ": " rs_ts_type(b.t, s.type)
@@ -269,7 +269,9 @@ fn rs_ts_pattern_test(b, p, subject) = when p is {
   rs_slice_pattern then rs_ts_tests(b, p.element.nodes ?? [], subject)
   rs_path_pattern then "$is(" subject ", " rs_ts_tag(p.path) ", " rs_ts_value_path(b, p.path) ")"
   rs_tuple_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ", " rs_ts_value_path(b, p.path) ")" (when { (p.element.nodes ?? []) == [] then "" else then " && " rs_ts_tests(b, p.element.nodes, subject) })
-  rs_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ")" { value filter(p.field.nodes ?? [], f => f.pattern != null); map (f) " && (" rs_ts_pattern_test(b, f.pattern, subject rs_ts_member(f.name)) ")"; join "" }
+  # Tests that always hold go: TypeScript narrows past `a && true`, never
+  # past `a && (true)`.
+  rs_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ")" { value filter(p.field.nodes ?? [], f => f.pattern != null); map (f) rs_ts_pattern_test(b, f.pattern, subject rs_ts_member(f.name)); filter (t) "{t}" != "true"; map (t) " && (" t ")"; join "" }
   rs_or_pattern then "(" { value p.pattern.nodes; map (x) "(" rs_ts_pattern_test(b, x, subject) ")"; join " || " } ")"
   else then "true"
 }
@@ -406,7 +408,9 @@ fn rs_ts_struct_expression(b, e) = {
   value variant: count(segments) >= 2 && "{last(take(segments, count(segments) - 1)).name}" ~ /[A-Z].*/
   value fields: { value e.field.nodes ?? []; map (f) (if f.value == null then rs_ts_shorthand(b, f) else (if f.name is rs_number then copy(f.name) else rs_ts_key(f.name)) ": " rs_ts_expr(b, f.value)); join ", " }
   value object: "{{ " (if e.rest == null then "" else "..." rs_ts_expr(b, e.rest) ", ") fields " }}"
-  value if variant then rs_ts_value_path(b, e.path) "(" object ")" else rs_ts_value_path(b, e.path) ".$new(" object ")"
+  # `S::<T> { .. }`: TypeScript takes no member right after type arguments.
+  value maker: if last(segments).argument == null then rs_ts_value_path(b, e.path) else "(" rs_ts_value_path(b, e.path) ")"
+  value if variant then maker "(" object ")" else maker ".$new(" object ")"
 }
 
 # A path in a value: `self` is `this`, `Self` the impl's type value, a path
@@ -454,12 +458,27 @@ fn rs_ts_macro(b, e) = {
     count(e.path.segment.nodes) == 1 then rs_ts_macro_name(name)
     else then rs_ts_value_path(b, e.path) "$"
   }
-  value when {
+  value reads: if e.body is rs_token_tree then rs_ts_tree_reads(e, e.body) else []
+  value call: when {
     e.body is rs_block then (own ?? "$macro") "(() => {{ " rs_ts_block_inner(rs_tb_later(b, false), e.body, true) " }})"
     "{name}" == "vec" && e.body is rs_macro_arguments && e.body.length != null then "$repeat(" rs_ts_arguments(b, arguments) ", " rs_ts_expr(b, e.body.length) ")"
     plain in @rs_ts_std_macros then "$" copy(name) "(" passed ")"
     own != null then own "(" passed ")"
     else then "$macro(" passed ")"
+  }
+  value if reads == [] then call else "($read(" join(reads, ", ") "), " call ")"
+}
+# The enclosing fn's locals a token tree mentions (outside its strings), read
+# so a local used only inside such a macro (`quote! { #x }`) counts as used.
+fn rs_ts_tree_reads(call, tree) = {
+  value owner: find(walk(call.parent.node, up => up.parent.node), up => up is rs_fn)
+  value locals: if owner == null then [] else { value owner.descendants(rs_identifier_pattern); map (p) rs_ts_plain("{p.name}"); unique }
+  value if locals == [] then [] else {
+    value re_matches(re_replace("{tree}", /"(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)'/, ""), /\b[a-z_][a-z0-9_]*\b/)
+    map (m) m.text
+    filter (w) w in locals
+    unique
+    map (w) rs_ts_name_text(w)
   }
 }
 # A macro's arguments, each format string's `{name}` captures after them.

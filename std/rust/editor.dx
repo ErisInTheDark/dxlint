@@ -9,7 +9,7 @@ protocol rust_editor {
   method "textDocument/inlayHint" (params) = rs_editor_hints(editor_unique_hints(forward(params)))
   method "textDocument/definition" (params) = editor_sources(forward(params))
   method "textDocument/completion" (params) = rs_editor_completion(forward(params))
-  method "textDocument/diagnostic" (params) = rs_editor_diagnostics(forward(params))
+  method "textDocument/diagnostic" (params) = rs_editor_diagnostics(params, forward(params))
 }
 
 define {
@@ -61,35 +61,75 @@ fn rs_editor_rust_items(items) = filter(items, item => get(item, "kind") != 14 &
 # (`$name`: the name TypeScript's message quotes; `$variants`: the variants it
 # says are left; `$said`: the message the lowering's error type spells);
 # every other TypeScript error is about the lowering, not the Rust, and goes.
+# `binding`: kept only on a name the Rust binds there (TypeScript says the
+# same of imports and type parameters), a warning, as rustc's lint.
 @macro rs_editor_errors [
-  { ts: 2588, holds: "", code: "E0384", message: "cannot assign twice to immutable variable `$name`" },
-  { ts: 2345, holds: "error[E0004]", code: "E0004", message: "non-exhaustive patterns$variants" },
-  { ts: 2345, holds: "error[E0382]", code: "E0382", message: "$said" },
-  { ts: 2739, holds: "error[E0382]", code: "E0382", message: "$said" }
+  { ts: 2588, holds: "", code: "E0384", message: "cannot assign twice to immutable variable `$name`", binding: false, href: "https://doc.rust-lang.org/error_codes/E0384.html" },
+  { ts: 2345, holds: "error[E0004]", code: "E0004", message: "non-exhaustive patterns$variants", binding: false, href: "https://doc.rust-lang.org/error_codes/E0004.html" },
+  { ts: 2345, holds: "error[E0382]", code: "E0382", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0382.html" },
+  { ts: 2739, holds: "error[E0382]", code: "E0382", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0382.html" },
+  { ts: 6133, holds: "", code: "unused_variables", message: "unused variable: `$name`", binding: true, href: "https://doc.rust-lang.org/rustc/lints/listing/warn-by-default.html#unused-variables" }
 ]
-fn rs_editor_diagnostics(report) = when {
+fn rs_editor_diagnostics(params, report) = when {
   type_of(report) != "record" || get(report, "kind") != "full" then report
-  get(report, "resultId") == null then { kind: "full", items: rs_editor_rust_errors(get(report, "items") ?? []) }
-  else then { kind: "full", resultId: get(report, "resultId"), items: rs_editor_rust_errors(get(report, "items") ?? []) }
+  else then {
+    value items: rs_editor_rust_errors(get(report, "items") ?? [], get(get(params, "textDocument"), "uri"))
+    value if get(report, "resultId") == null then { kind: "full", items: items } else { kind: "full", resultId: get(report, "resultId"), items: items }
+  }
 }
 fn rs_editor_error_of(d) = find(@rs_editor_errors, e => e.ts == get(d, "code") && contains(get(d, "message") ?? "", e.holds))
-fn rs_editor_rust_errors(items) = {
-  value items
-  filter (d) rs_editor_error_of(d) != null
+fn rs_editor_rust_errors(items, uri) = {
+  value kept: filter(items, d => rs_editor_error_of(d) != null)
+  # The Rust's lines, and the ones no binding warning lands on.
+  value text: if any(kept, d => rs_editor_error_of(d).binding) then read_text(uri) ?? "" else ""
+  value lines: lines(text)
+  value quiet: rs_editor_quiet_lines(lines)
+  value kept
+  filter (d) !rs_editor_error_of(d).binding || rs_editor_binds(lines, quiet, d)
   map (d) {
     value error: rs_editor_error_of(d)
     value said: get(d, "message") ?? ""
-    value name: first(first(re_matches(said, /'([^']*)'/))?.groups ?? []) ?? "_"
+    value name: rs_editor_quoted(said)
     value left: { value re_matches(said, /\$variant: "([^"]+)"/); map (m) "`" first(m.groups) "`"; unique }
     value variants: if left == [] then "" else ": " join(left, ", ") " not covered"
     value spelled: first(first(re_matches(said, /\$said: "([^"]+)"/))?.groups ?? []) ?? ""
     value {
-      range: get(d, "range"), severity: 1, source: "rustc", code: error.code,
-      codeDescription: { href: "https://doc.rust-lang.org/error_codes/{error.code}.html" },
+      range: get(d, "range"), severity: if error.binding then 2 else 1, source: "rustc", code: error.code, tags: get(d, "tags") ?? [],
+      codeDescription: { href: error.href },
       message: replace(replace(replace(error.message, "$name", name), "$variants", variants), "$said", spelled)
     }
   }
 }
+fn rs_editor_quoted(said) = first(first(re_matches(said, /'([^']*)'/))?.groups ?? []) ?? "_"
+# A warned name the Rust binds: a snake-case name rustc would warn about
+# (`_x` it doesn't), after `let`, `mut`, `for`, `(`, `,` or `|`, or starting
+# a line before `:` (a parameter of a wrapped signature), outside `use`
+# statements and `macro_rules!` bodies.
+fn rs_editor_binds(lines, quiet, d) = {
+  value name: rs_editor_quoted(get(d, "message") ?? "")
+  value start: get(get(d, "range"), "start")
+  value row: get(start, "line")
+  value line: first(drop(lines, row)) ?? ""
+  value before: slice(line, 0, get(start, "character"))
+  value after: slice(line, get(start, "character") + len(name), len(line))
+  value re_test(name, /^[a-z][a-z0-9_]*$/) && !any(quiet, q => row >= q.from && row <= q.to)
+    && (re_test(before, /(?:\blet\s+|\bmut\s+|\bfor\s+|\bref\s+|[(,|]\s*)$/) || re_test(before, /^\s*$/) && re_test(after, /^\s*:/))
+}
+# The line spans of `use` statements and `macro_rules!` bodies (to the
+# closing line indented as the macro's first).
+fn rs_editor_quiet_lines(lines) = fold(lines, { at: 0, open: null, spans: [] }, (state, line) => {
+  value lead: re_replace(line, /^([ \t]*).*$/, "$1")
+  value next: state.at + 1
+  value when {
+    state.open != null && state.open.macro && trim_end(line) == state.open.indent "}}" then { at: next, open: null, spans: state.spans [{ from: state.open.from, to: state.at }] }
+    state.open != null && !state.open.macro && contains(line, ";") then { at: next, open: null, spans: state.spans [{ from: state.open.from, to: state.at }] }
+    state.open != null then { at: next, open: state.open, spans: state.spans }
+    re_test(line, /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b/) && contains(line, ";") then { at: next, open: null, spans: state.spans [{ from: state.at, to: state.at }] }
+    re_test(line, /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b/) then { at: next, open: { from: state.at, indent: lead, macro: false }, spans: state.spans }
+    re_test(line, /^[ \t]*macro_rules!/) && !re_test(line, /\}[ \t;]*$/) then { at: next, open: { from: state.at, indent: lead, macro: true }, spans: state.spans }
+    else then { at: next, open: null, spans: state.spans }
+  }
+}).spans
 
 # Where a definition answer (a location, a location link, or a list of
 # either) first points: `{ uri, position }`, or null.

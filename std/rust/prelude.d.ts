@@ -63,6 +63,8 @@ type $Ptr<T> = { readonly $pointer: T } & Copy;
 type $Ref<T> = T & Copy;
 declare function $ref<T>(value: T): $Ref<T>;
 declare function $str(text: str): $Ref<str>;
+// The locals a token-tree macro body names, read.
+declare function $read(...names: any[]): void;
 
 // ---- moves: a local the lowering tracks is a slot, filled or gone ----
 declare const $filled: unique symbol;

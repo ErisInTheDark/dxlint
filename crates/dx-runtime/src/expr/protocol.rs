@@ -39,8 +39,9 @@ pub trait Host {
     fn list_files(&mut self, _dir: &str, _extension: &str) -> Result<Value<'static>, String> {
         Err(COMPUTING.to_owned())
     }
-    /// The text of the file `path` (an editor's, unsaved, when it has the
-    /// file open), or null when there is none.
+    /// The text of the file `path` (a protocol method may name it by uri; an
+    /// editor's, unsaved, when it has the file open), or null when there is
+    /// none.
     fn read_text(&mut self, _path: &str) -> Result<Value<'static>, String> {
         Err(COMPUTING.to_owned())
     }

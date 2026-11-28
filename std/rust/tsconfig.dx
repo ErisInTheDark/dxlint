@@ -113,7 +113,7 @@ fn rs_tsconfig(metadata, sysroot) = {
   value ("{{\n"
     "  \"contentMappers\": [{{ \"package\": \"@inthedark/dxlint\", \"extensions\": [\".rs\"] }}],\n"
     "  \"compilerOptions\": {{\n"
-    "    \"strict\": true, \"noImplicitAny\": false, \"skipLibCheck\": true, \"noLib\": true, \"noEmit\": true,\n"
+    "    \"strict\": true, \"noImplicitAny\": false, \"skipLibCheck\": true, \"noLib\": true, \"noEmit\": true, \"noUnusedLocals\": true, \"noUnusedParameters\": true,\n"
     "    \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": [],\n"
     "    \"paths\": {{" paths "\n    }}\n"
     "  }},\n"
