@@ -282,7 +282,9 @@ fn rs_ts_glob_imports(ctx, file) = {
 
 fn rs_ts_type(ctx, t) = when t is {
   rs_path_type then rs_ts_type_path(ctx, t.path)
-  rs_reference_type then "$Ref<" rs_ts_type(ctx, t.type) ">"
+  # A named lifetime (`&'static str`, `&'a T`) may outlive what a method
+  # borrows: only an elided one surely ties the result to its receiver.
+  rs_reference_type then (if t.lifetime == null || "{t.lifetime}" == "'_" then "$Ref<" else "$Free<") rs_ts_type(ctx, t.type) ">"
   rs_parenthesized_type then rs_ts_type(ctx, t.type)
   rs_pointer_type then "$Ptr<{rs_ts_type(ctx, t.type)}>"
   (rs_slice_type, rs_array_type) then "Array<{rs_ts_type(ctx, t.type)}>"

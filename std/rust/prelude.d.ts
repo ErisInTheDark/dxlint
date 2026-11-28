@@ -8,8 +8,8 @@
 // ---- the globals TypeScript itself needs ----
 interface Object {
 	// Blanket trait methods every value has (`impl<T: Clone> ...`).
-	clone(): this;
-	to_owned(): this;
+	clone<S>(this: S): $Owned<S>;
+	to_owned<S>(this: S): $Owned<S>;
 	to_string(): String;
 	into<T>(): T;
 	try_into<T>(): Result<T, any>;
@@ -60,9 +60,13 @@ type str = string;
 type $Ptr<T> = { readonly $pointer: T } & Copy;
 // `&T` / `&mut T`: all of `T`, and `Copy` (a move never consumes a shared
 // reference, and passing a `&mut` again reborrows it).
-type $Ref<T> = T & Copy;
+type $Ref<T> = T & Copy & { readonly $ref?: true };
+// One with a named lifetime, which needn't borrow a method's receiver.
+type $Free<T> = T & Copy;
+// A referenced value cloned or copied: no reference any more.
+type $Owned<T> = T & { readonly $ref?: never };
 declare function $ref<T>(value: T): $Ref<T>;
-declare function $str(text: str): $Ref<str>;
+declare function $str(text: str): $Free<str>;
 // The locals a token-tree macro body names, read.
 declare function $read(...names: any[]): void;
 
@@ -79,8 +83,24 @@ type $Slot<T> = $Live<T> | $Gone<T> | $Lent<T>;
 // A `&mut self` method's receiver: `this: this & $Mut`.
 interface $Mut { readonly [$mutating]?: true }
 declare function $lent<T>(slot: $Slot<T>): $Lent<T>;
-declare function $unlent<S>(slot: S): S extends $Lent<infer T> ? $Live<T> : S;
-// Whether `T`'s `method` takes `&mut self` (`"&mut"`: a `&mut` borrow).
+declare function $unlent<T>(slot: $Slot<T>): $Live<T>;
+// Whether a value holds a reference (an elided `&` a method handed back,
+// inside an `Option`, `Result`, tuple, array or iterator).
+type $HoldsRef<X> = 0 extends (1 & X) ? false
+	: "$ref" extends keyof X ? ([X] extends [{ readonly $ref?: infer R }] ? (true extends R ? true : false) : false)
+	: [X] extends [OptionImpl<infer U>] ? $HoldsRef<U>
+	: [X] extends [ResultImpl<infer A, any>] ? $HoldsRef<A>
+	: [X] extends [{ readonly Item: infer I }] ? $HoldsRef<I>
+	: [X] extends [readonly (infer E)[]] ? $HoldsRef<E>
+	: false;
+// `let r = v.method(..)`: `v` lent while `r` lives when what it got holds a
+// reference (a union with `S`: an answer TypeScript can't work out stays
+// "maybe lent").
+// A holder TypeScript couldn't type (`any`, or an error, which turns every
+// conditional type it meets into `any`) takes the first overload: only those
+// are assignable to `never`. An answer that is still `any` reads as no borrow.
+declare function $lentIf<T>(slot: $Slot<T>, holder: never): $Live<T>;
+declare function $lentIf<T, H>(slot: $Slot<T>, holder: H): [$HoldsRef<H>] extends [false] ? $Live<T> : $Live<T> | $Lent<T>;// Whether `T`'s `method` takes `&mut self` (`"&mut"`: a `&mut` borrow).
 type $Mutates<T, K> = K extends "&mut" ? true : K extends keyof T ? (T[K] extends (this: infer R, ...args: any) => any ? (typeof $mutating extends keyof R ? true : false) : false) : false;
 // A method's receiver, or a `&mut` borrow: like `$use`, and mutating a lent
 // slot is an error whose type says rustc's E0502.
@@ -331,8 +351,8 @@ interface OptionImpl<T> {
 	get_or_insert(this: this & $Mut, value: T): T;
 	get_or_insert_with(this: this & $Mut, f: () => T): T;
 	zip<U>(other: Option<U>): Option<[T, U]>;
-	cloned(): Option<T>;
-	copied(): Option<T>;
+	cloned(): Option<$Owned<T>>;
+	copied(): Option<$Owned<T>>;
 	as_ref(): Option<$Ref<T>>;
 	as_mut(this: this & $Mut): Option<$Ref<T>>;
 	flatten(): T;
@@ -391,8 +411,8 @@ interface Iterator {
 	skip_while(test: (item: this["Item"]) => bool): Iter<this["Item"]>;
 	take_while(test: (item: this["Item"]) => bool): Iter<this["Item"]>;
 	step_by(n: usize): Iter<this["Item"]>;
-	cloned(): Iter<this["Item"]>;
-	copied(): Iter<this["Item"]>;
+	cloned(): Iter<$Owned<this["Item"]>>;
+	copied(): Iter<$Owned<this["Item"]>>;
 	peekable(): Peekable<this["Item"]>;
 	inspect(f: (item: this["Item"]) => void): Iter<this["Item"]>;
 	collect<C = this["Item"][]>(): C;

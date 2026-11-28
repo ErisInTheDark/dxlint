@@ -21,11 +21,13 @@ define {
 # references (`$Ref<Camera>` is `&Camera`, innermost first, a few deep).
 @macro rs_editor_rewrites [
   { pattern: /\$p[0-9a-f]{16}\.|\.\$(?:Methods|Static)\b/, text: "" },
-  { pattern: /\$(?:Slot|Live|Gone|Lent)<((?:[^<>]|<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)*)>/, text: "$1" },
+  { pattern: /\$(?:Slot|Live|Gone|Lent|Owned)<((?:[^<>]|<(?:[^<>]|<(?:[^<>]|<[^<>]*>)*>)*>)*)>/, text: "$1" },
   { pattern: /this: [^,()]*& \$Mut(?:, )?/, text: "" },
   { pattern: /\$Ref<([^<>]*)>/, text: "&$1" },
   { pattern: /\$Ref<([^<>]*)>/, text: "&$1" },
   { pattern: /\$Ref<([^<>]*)>/, text: "&$1" },
+  { pattern: /\$Free<([^<>]*)>/, text: "&$1" },
+  { pattern: /\$Free<([^<>]*)>/, text: "&$1" },
   { pattern: /&string\b/, text: "&str" }
 ]
 # TypeScript finds where the hovered thing is declared; a `hover` there
