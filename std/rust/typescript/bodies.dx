@@ -62,8 +62,8 @@ fn rs_ts_let(b, s, state) = {
   value simple: s.else == null && rs_ts_pattern_simple(s.pattern)
   value when {
     s.value == null then { text: state.text "let " rs_ts_binding(s.pattern, 0) annotation "; ", closers: state.closers, names: state.names texts }
-    simple && !fresh then { text: state.text "let " rs_ts_binding(s.pattern, 0) annotation " = " rs_ts_expr(b, s.value) "; ", closers: state.closers, names: state.names texts }
-    simple then { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ let " rs_ts_binding(s.pattern, 0) " = " temp "; ", closers: state.closers " }}", names: texts }
+    simple && !fresh then { text: state.text rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) annotation " = " rs_ts_expr(b, s.value) "; ", closers: state.closers, names: state.names texts }
+    simple then { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ " rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) " = " temp "; ", closers: state.closers " }}", names: texts }
     else then {
       value test: rs_ts_pattern_test(b, s.pattern, temp)
       value otherwise: if s.else == null then "" else "if (!(" test ")) {{ " rs_ts_block_inner(b, s.else, false) " }} "
@@ -71,6 +71,9 @@ fn rs_ts_let(b, s, state) = {
     }
   }
 }
+# A binding without `mut` is a `const`: assigning it again is TypeScript's
+# TS2588, which `rust_editor` shows as rustc's E0384.
+fn rs_ts_let_keyword(p) = if any((if p is rs_identifier_pattern then [p] else []) p.descendants(rs_identifier_pattern), n => n.mutable != null) then "let " else "const "
 fn rs_ts_pattern_simple(p) = p is rs_identifier_pattern && p.sub == null && !rs_ts_variant_like(p) || p is rs_tuple_pattern && !any(p.element.nodes ?? [], e => !(e is rs_identifier_pattern && e.sub == null && !rs_ts_variant_like(e) || e is rs_wildcard_pattern))
 fn rs_ts_pattern_names(p) = { value (if p is rs_identifier_pattern then [p] else []) p.descendants(rs_identifier_pattern); filter (n) !rs_ts_variant_like(n); map (n) n.name } { value p.descendants(rs_field_pattern); filter (f) f.pattern == null; map (f) f.name }
 fn rs_ts_local_fn(b, f) = "function " rs_ts_name(f.name) rs_ts_signature(b.t, f) rs_ts_fn_body(b.t, f, null)
@@ -223,7 +226,12 @@ fn rs_ts_expr(b, e) = when e is {
     else then "(" rs_ts_expr(b, e.left) " " e.operator " " rs_ts_expr(b, e.right) ")"
   }
   rs_range then "$range(" (if e.start == null then "undefined" else rs_ts_expr(b, e.start)) ", " (if e.end == null then "undefined" else rs_ts_expr(b, e.end)) ")"
-  rs_assignment then if e.left is rs_underscore then "void " rs_ts_expr(b, e.right) else rs_ts_expr(b, e.left) " " e.operator " " rs_ts_expr(b, e.right)
+  # Writing through a reference (`*x = v`) assigns no binding: never E0384.
+  rs_assignment then when {
+    e.left is rs_underscore then "void " rs_ts_expr(b, e.right)
+    e.left is rs_unary && e.left.operator == "*" then "$set(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
+    else then rs_ts_expr(b, e.left) " " e.operator " " rs_ts_expr(b, e.right)
+  }
   rs_closure then rs_ts_closure(b, e)
   rs_block then rs_ts_block_value(b, e)
   rs_if then if rs_ts_condition_parts(e.condition) == [e.condition] && e.condition not rs_let_condition && e.alternate != null then "(" rs_ts_expr(b, e.condition) " ? " rs_ts_block_value(b, e.consequent) " : " rs_ts_expr(b, e.alternate) ")" else rs_ts_arrow(b, rs_ts_if_statement(rs_tb_arrow(b, false), e, true))

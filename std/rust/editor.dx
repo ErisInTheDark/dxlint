@@ -9,6 +9,7 @@ protocol rust_editor {
   method "textDocument/inlayHint" (params) = editor_unique_hints(forward(params))
   method "textDocument/definition" (params) = editor_sources(forward(params))
   method "textDocument/completion" (params) = rs_editor_completion(forward(params))
+  method "textDocument/diagnostic" (params) = rs_editor_diagnostics(forward(params))
 }
 
 define {
@@ -37,6 +38,31 @@ fn rs_editor_completion(answer) = when {
   else then answer
 }
 fn rs_editor_rust_items(items) = filter(items, item => get(item, "kind") != 14 && !starts_with(get(item, "label"), "$") && !(get(item, "label") in @rs_editor_not_rust))
+
+# Errors are TypeScript's only where the lowering makes one exact: each kept
+# one as rustc says it (`$name`: the name TypeScript's message quotes); every
+# other TypeScript error is about the lowering, not the Rust, and goes.
+@macro rs_editor_errors [
+  { ts: 2588, code: "E0384", message: "cannot assign twice to immutable variable `$name`" }
+]
+fn rs_editor_diagnostics(report) = when {
+  type_of(report) != "record" || get(report, "kind") != "full" then report
+  get(report, "resultId") == null then { kind: "full", items: rs_editor_rust_errors(get(report, "items") ?? []) }
+  else then { kind: "full", resultId: get(report, "resultId"), items: rs_editor_rust_errors(get(report, "items") ?? []) }
+}
+fn rs_editor_rust_errors(items) = {
+  value items
+  filter (d) find(@rs_editor_errors, e => e.ts == get(d, "code")) != null
+  map (d) {
+    value error: find(@rs_editor_errors, e => e.ts == get(d, "code"))
+    value name: first(first(re_matches(get(d, "message") ?? "", /'([^']*)'/))?.groups ?? []) ?? "_"
+    value {
+      range: get(d, "range"), severity: 1, source: "rustc", code: error.code,
+      codeDescription: { href: "https://doc.rust-lang.org/error_codes/{error.code}.html" },
+      message: replace(error.message, "$name", name)
+    }
+  }
+}
 
 # Where a definition answer (a location, a location link, or a list of
 # either) first points: `{ uri, position }`, or null.

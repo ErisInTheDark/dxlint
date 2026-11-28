@@ -1626,8 +1626,11 @@ last segment), in each file as the editor has it. What they add (impls,
 methods, items) lands in the modules they sit in, and going to its
 definition lands on the macro's site. A proc macro called inside an
 expression still answers `any`.
-TypeScript checks nothing (`noCheck`), so its errors, shaped for
-TypeScript, stay out of Rust files.
+Errors come from TypeScript's checker, live as you type, but only where the
+lowering makes one exact: `rust_editor` keeps those as rustc words them
+(a `let` without `mut` assigned again: E0384) and drops every other
+TypeScript error, which is about the lowering rather than the Rust. Declaration
+files (the prelude, bundles, expansions) are never checked (`skipLibCheck`).
 
 **esbuild** gets the same output with a source map:
 

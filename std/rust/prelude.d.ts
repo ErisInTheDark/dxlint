@@ -528,6 +528,8 @@ type $Variant<T, V> = [Extract<T, { readonly $variant: V }>] extends [never] ? T
 declare function $is<T, V extends string>(value: T, variant: V, path?: unknown): value is $Variant<T, V>;
 // A jump (`break`, `continue`, `return`) out of a value: never a value.
 declare function $never(value?: unknown): never;
+// `*target = value`: a write through a reference.
+declare function $set<T>(target: T, value: T): void;
 declare function $try<T>(value: ResultImpl<T, any>): T;
 declare function $try<T>(value: OptionImpl<T>): T;
 declare function $try(value: any): any;
