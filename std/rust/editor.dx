@@ -14,10 +14,17 @@ protocol rust_editor {
 
 define {
 
-# Names the lowering makes up that TypeScript prints in types: a module's
-# namespace import (`$p1f55cbc07a4e1c57.Error` is `Error`) and the interfaces
-# holding a type's methods (`Point.$Methods.shout` is `Point.shout`).
-@macro rs_editor_hidden /\$p[0-9a-f]{16}\.|\.\$(?:Methods|Static)\b/
+# What the lowering makes up that TypeScript prints in types, as Rust says
+# it: a module's namespace import (`$p1f55cbc07a4e1c57.Error` is `Error`), the
+# interfaces holding a type's methods (`Point.$Methods.shout` is
+# `Point.shout`) and references (`$Ref<Camera>` is `&Camera`, innermost
+# first, a few deep).
+@macro rs_editor_rewrites [
+  { pattern: /\$p[0-9a-f]{16}\.|\.\$(?:Methods|Static)\b/, text: "" },
+  { pattern: /\$Ref<([^<>]*)>/, text: "&$1" },
+  { pattern: /\$Ref<([^<>]*)>/, text: "&$1" },
+  { pattern: /\$Ref<([^<>]*)>/, text: "&$1" }
+]
 # TypeScript finds where the hovered thing is declared; a `hover` there
 # describes it.
 fn rs_editor_hover(params, theirs) = {
@@ -25,7 +32,7 @@ fn rs_editor_hover(params, theirs) = {
   value ours: if place == null then null else hover_at(place.uri, place.position)
   value if ours != null
     then { contents: { kind: "markdown", value: ours }, range: get(theirs, "range") }
-    else editor_relabel_hover(theirs, "rust", @rs_editor_hidden)
+    else editor_relabel_hover(theirs, "rust", @rs_editor_rewrites)
 }
 
 # Completion offers what Rust code can name: no TypeScript keywords (kind
@@ -95,17 +102,18 @@ fn editor_source(place) = {
   value if from == null then place else { uri: from.uri, range: { start: from.position, end: from.position } }
 }
 
-# A hover whose code blocks read in `language`, without the text `hidden`
-# matches: the server speaks its own language, but shows code of a file it
-# reads through a mapping.
-fn editor_relabel_hover(hover, language, hidden) = if type_of(hover) != "record" then hover else { contents: editor_relabel_contents(get(hover, "contents"), language, hidden), range: get(hover, "range") }
-fn editor_relabel_contents(contents, language, hidden) = when {
-  type_of(contents) == "list" then map(contents, part => editor_relabel_contents(part, language, hidden))
-  type_of(contents) == "str" then editor_relabel_markdown(contents, language, hidden)
-  get(contents, "kind") != null then { kind: get(contents, "kind"), value: editor_relabel_markdown(get(contents, "value"), language, hidden) }
-  else then { language: language, value: re_replace(get(contents, "value"), hidden, "") }
+# A hover whose code blocks read in `language`, each of `rewrites` (`{
+# pattern, text }`) applied in turn: the server speaks its own language, but
+# shows code of a file it reads through a mapping.
+fn editor_relabel_hover(hover, language, rewrites) = if type_of(hover) != "record" then hover else { contents: editor_relabel_contents(get(hover, "contents"), language, rewrites), range: get(hover, "range") }
+fn editor_relabel_contents(contents, language, rewrites) = when {
+  type_of(contents) == "list" then map(contents, part => editor_relabel_contents(part, language, rewrites))
+  type_of(contents) == "str" then editor_relabel_markdown(contents, language, rewrites)
+  get(contents, "kind") != null then { kind: get(contents, "kind"), value: editor_relabel_markdown(get(contents, "value"), language, rewrites) }
+  else then { language: language, value: editor_rewritten(get(contents, "value"), rewrites) }
 }
-fn editor_relabel_markdown(text, language, hidden) = re_replace(re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, "${{1}}" language), hidden, "")
+fn editor_relabel_markdown(text, language, rewrites) = editor_rewritten(re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, "${{1}}" language), rewrites)
+fn editor_rewritten(text, rewrites) = fold(rewrites, text, (done, r) => re_replace(done, r.pattern, r.text))
 
 # Inlay hints without repeats of one label at one place (TypeScript 7
 # answers a mapped file once per stretch of it that maps back).

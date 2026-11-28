@@ -57,6 +57,11 @@ type bool = boolean;
 type char = string;
 type str = string;
 type $Ptr<T> = { readonly $pointer: T };
+// `&T` / `&mut T`: all of `T`, marked (`$ref` among its keys) as a reference,
+// which a move never consumes. `T` itself is one too, so passing a value
+// where Rust auto-references still reads.
+type $Ref<T> = T & { readonly $ref?: true };
+declare function $ref<T>(value: T): $Ref<T>;
 
 // Methods keep their receiver's Rust type (`x.max(y)` on an `f32` is `f32`).
 interface Number {

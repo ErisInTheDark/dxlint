@@ -245,7 +245,7 @@ fn rs_ts_expr(b, e) = when e is {
     "{e.operator}" == "!" then "$not(" rs_ts_expr(b, e.argument) ")"
     else then rs_ts_expr(b, e.argument)
   }
-  rs_reference then rs_ts_expr(b, e.argument)
+  rs_reference then "$ref(" rs_ts_expr(b, e.argument) ")"
   rs_cast then "(" rs_ts_expr(b, e.expression) " as any as " rs_ts_type(b.t, e.type) ")"
   rs_binary then when {
     "{e.operator}" in @rs_ts_operator_functions then "$" rs_ts_operator_name("{e.operator}") "(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
