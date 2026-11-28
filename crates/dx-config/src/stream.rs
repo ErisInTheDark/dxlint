@@ -42,9 +42,6 @@ pub struct Stream {
     /// The last token seen ended a line (or there was none): line ends in a
     /// row count once, and leading ones not at all.
     at_line_end: bool,
-    /// Hashes of the items being marked ([`Stream::mark`]), innermost last:
-    /// each counts what `seen` counts while it is open.
-    marks: Vec<dx_core::fx_hash::FxHasher>,
 }
 
 /// What the stream keeps beyond its frames ([`Stream::state`]).
@@ -70,7 +67,6 @@ pub fn word_hash(word: &str) -> u64 {
 pub struct Apart {
     seen: dx_core::fx_hash::FxHasher,
     words: dx_core::fx_hash::FxHashSet<u64>,
-    marks: Vec<dx_core::fx_hash::FxHasher>,
 }
 
 impl Stream {
@@ -126,7 +122,6 @@ impl Stream {
             seen: Default::default(),
             words: Default::default(),
             at_line_end: true,
-            marks: Vec::new(),
         }
     }
 
@@ -141,7 +136,7 @@ impl Stream {
     /// Tokens consumed from now on count apart from those before: returns
     /// what was seen so far, for [`Stream::rejoin`].
     pub fn apart(&mut self) -> Apart {
-        Apart { seen: std::mem::take(&mut self.seen), words: std::mem::take(&mut self.words), marks: std::mem::take(&mut self.marks) }
+        Apart { seen: std::mem::take(&mut self.seen), words: std::mem::take(&mut self.words) }
     }
 
     /// Ends [`Stream::apart`]: the hash and words of the tokens since, which
@@ -151,30 +146,14 @@ impl Stream {
         let hash = self.fingerprint();
         let words = std::mem::replace(&mut self.words, outer.words);
         self.seen = outer.seen;
-        self.marks = outer.marks;
         if absorb {
             self.seen.write_u64(hash);
-            if let Some(mark) = self.marks.last_mut() { mark.write_u64(hash) }
             self.words.extend(&words);
         } else {
             // As if the item were not there: adding one changes no line ends.
             self.at_line_end = true;
         }
         (hash, words)
-    }
-
-    /// Starts hashing one item's share of the fingerprint, nested marks
-    /// counting into the one around them.
-    pub fn mark(&mut self) {
-        self.marks.push(Default::default());
-    }
-
-    /// Ends the innermost [`Stream::mark`]: the hash of what it counted.
-    pub fn unmark(&mut self) -> u64 {
-        use std::hash::Hasher;
-        let hash = self.marks.pop().expect("an open mark").finish();
-        if let Some(outer) = self.marks.last_mut() { outer.write_u64(hash) }
-        hash
     }
 
     /// The words of everything counted so far.
@@ -225,18 +204,14 @@ impl Stream {
         // `;` and a line break mean the same.
         let line_end = tok.kind == Tk::Newline;
         if !(line_end && self.at_line_end) {
-            let count = |hash: &mut dx_core::fx_hash::FxHasher| {
-                std::mem::discriminant(&tok.kind).hash(hash);
-                if !line_end {
-                    // Fx pads its final word with zeros; the length distinguishes
-                    // token texts ending in NULs and keeps token boundaries intact.
-                    hash.write_usize(tok.text.len());
-                    hash.write(tok.text.as_bytes());
-                }
-                hash.write_u8(0xff);
-            };
-            count(&mut self.seen);
-            if let Some(mark) = self.marks.last_mut() { count(mark) }
+            std::mem::discriminant(&tok.kind).hash(&mut self.seen);
+            if !line_end {
+                // Fx pads its final word with zeros; the length distinguishes
+                // token texts ending in NULs and keeps token boundaries intact.
+                self.seen.write_usize(tok.text.len());
+                self.seen.write(tok.text.as_bytes());
+            }
+            self.seen.write_u8(0xff);
             if !line_end { self.note_words(&tok.text) }
         }
         self.at_line_end = line_end;

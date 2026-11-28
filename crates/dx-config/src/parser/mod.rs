@@ -472,13 +472,14 @@ impl<'a> Parser<'a> {
     /// a [`ScopedItem`] that only the files it matches depend on.
     fn extension_item(&mut self, ctx: Option<&Context>) {
         let at = self.item_start();
+        let parser = self.ts.peek_raw(2).map(|token| token.text.to_string()).unwrap_or_default();
         let outer = self.ts.apart();
         self.any_item(ctx);
         let globs = self.front_globs.take();
-        let (hash, _) = self.ts.rejoin(outer, globs.is_none());
+        let (hash, words) = self.ts.rejoin(outer, globs.is_none());
         match globs {
             Some(globs) => self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Parse, globs, hash }),
-            None => self.config.shared_items.push(SharedItem { at, hash }),
+            None => self.config.shared_items.push(SharedItem { at, hash, kind: SharedKind::Extends { parser }, words: words.into() }),
         }
     }
 
@@ -489,9 +490,9 @@ impl<'a> Parser<'a> {
         let outer = self.ts.apart();
         self.any_item(ctx);
         let globs: Vec<String> = self.config.ignores.get(held..).unwrap_or_default().iter().map(|(glob, _)| glob.clone()).collect();
-        let (hash, _) = self.ts.rejoin(outer, globs.is_empty());
+        let (hash, words) = self.ts.rejoin(outer, globs.is_empty());
         if globs.is_empty() {
-            self.config.shared_items.push(SharedItem { at, hash });
+            self.config.shared_items.push(SharedItem::plain(at, hash, words));
         } else {
             self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Ignore, globs, hash });
         }
@@ -520,7 +521,7 @@ impl<'a> Parser<'a> {
             .collect();
         let (hash, words) = self.ts.rejoin(outer, names.is_empty());
         if names.is_empty() {
-            self.config.shared_items.push(SharedItem { at, hash });
+            self.config.shared_items.push(SharedItem::plain(at, hash, words));
         } else {
             self.config.helpers.push(RuleHelper { names, hash, words: words.into(), at });
         }
@@ -534,10 +535,10 @@ impl<'a> Parser<'a> {
         let outer = self.ts.apart();
         self.any_item(ctx);
         let matcher = (self.config.matchers.len() == held + 1).then(|| self.config.matchers[held].name.text.clone());
-        let (hash, _) = self.ts.rejoin(outer, matcher.is_none());
+        let (hash, words) = self.ts.rejoin(outer, matcher.is_none());
         match matcher {
             Some(matcher) => self.config.layer_items.push(LayerItem { matcher, hash, at }),
-            None => self.config.shared_items.push(SharedItem { at, hash }),
+            None => self.config.shared_items.push(SharedItem::plain(at, hash, words)),
         }
     }
 
@@ -550,10 +551,10 @@ impl<'a> Parser<'a> {
         self.any_item(ctx);
         let globs: Option<Vec<String>> = (self.config.langs.len() == held + 1)
             .then(|| self.config.langs[held].globs.iter().map(|(glob, _)| glob.clone()).collect());
-        let (hash, _) = self.ts.rejoin(outer, globs.is_none());
+        let (hash, words) = self.ts.rejoin(outer, globs.is_none());
         match globs {
             Some(globs) => self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Layer, globs, hash }),
-            None => self.config.shared_items.push(SharedItem { at, hash }),
+            None => self.config.shared_items.push(SharedItem::plain(at, hash, words)),
         }
     }
 
@@ -642,7 +643,7 @@ impl<'a> Parser<'a> {
             .collect();
         let (mut hash, words) = self.ts.rejoin(outer, names.is_empty());
         if names.is_empty() {
-            self.config.shared_items.push(SharedItem { at, hash });
+            self.config.shared_items.push(SharedItem::plain(at, hash, words));
             return;
         }
         // A line in a `files` block holds there only: moved to another block,
@@ -672,10 +673,19 @@ impl<'a> Parser<'a> {
     fn shared_item(&mut self, ctx: Option<&Context>) {
         let at = self.item_start();
         let held = self.config.shared_items.len();
-        self.ts.mark();
+        let parsers = self.config.parsers.len();
+        let lead = self.override_lead();
+        let host = self.ts.peek_raw(lead).is_some_and(|token| ["protocol", "server", "command"].iter().any(|word| token.is_ident(word)));
+        let outer = self.ts.apart();
         self.any_item(ctx);
-        let hash = self.ts.unmark();
-        if self.config.shared_items.len() == held { self.config.shared_items.push(SharedItem { at, hash }) }
+        let (hash, words) = self.ts.rejoin(outer, true);
+        if self.config.shared_items.len() > held { return }
+        let kind = match self.config.parsers.get(parsers..) {
+            Some([parser]) => SharedKind::Parser { lang: parser.language.text.clone() },
+            _ if host => SharedKind::Host,
+            _ => SharedKind::Plain,
+        };
+        self.config.shared_items.push(SharedItem { at, hash, kind, words: words.into() });
     }
 
     /// The next item's first token.
@@ -715,7 +725,7 @@ impl<'a> Parser<'a> {
             for item in hashes { hash.write_u64(item) }
             for helper in shared {
                 reached.extend(helper.words.iter().copied());
-                self.config.shared_items.push(SharedItem { at: helper.at, hash: helper.hash });
+                self.config.shared_items.push(SharedItem { at: helper.at, hash: helper.hash, kind: SharedKind::Helper { names: helper.names.clone() }, words: helper.words.clone() });
             }
         }
         self.config.helpers = helpers;

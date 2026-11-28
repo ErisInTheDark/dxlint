@@ -29,10 +29,15 @@ impl Fronts {
     /// A hash of the parse items matching `rel` (config-relative), in order:
     /// what shapes its parse besides the shared config. 0 when none does.
     pub fn state(&self, rel: &Path) -> u64 {
+        self.state_of(rel, &[ScopedKind::Parse])
+    }
+
+    /// [`Self::state`] over the items of `kinds`.
+    pub fn state_of(&self, rel: &Path, kinds: &[ScopedKind]) -> u64 {
         use std::hash::Hasher;
         let mut hash = crate::fx_hash::FxHasher::default();
         let mut any = false;
-        for (item, _) in self.items.iter().zip(&self.globs).filter(|(item, globs)| item.kind == ScopedKind::Parse && globs.matches(rel)) {
+        for (item, _) in self.items.iter().zip(&self.globs).filter(|(item, globs)| kinds.contains(&item.kind) && globs.matches(rel)) {
             hash.write_u64(item.hash);
             any = true;
         }

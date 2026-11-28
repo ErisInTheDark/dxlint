@@ -61,10 +61,10 @@ impl IndentPlan {
         plan
     }
 
-    pub fn specialise(&mut self, options: &[Value<'static>], functions: &[crate::grammar::UserFn]) {
+    pub fn specialise(&mut self, options: &[Value<'static>], functions: &[crate::grammar::UserFn], folded: &mut Vec<u32>) {
         for rule in &mut self.rules {
             for expr in [&mut rule.by, &mut rule.from].into_iter().flatten() {
-                super::fold::specialise(expr, options, functions);
+                super::fold::specialise(expr, options, functions, folded);
             }
         }
     }

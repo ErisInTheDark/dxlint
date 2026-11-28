@@ -833,6 +833,7 @@ impl<'h, H: Host> Runtime<'h, H> {
 
     /// `fn` `i` on `args`, bounded by [`MAX_CALL_DEPTH`].
     fn call(&self, node: u32, i: u32, args: &[VExpr], f: &mut Vec<V>) -> Option<V> {
+        if let Some(vm) = self.host.file_vm() { vm.note_function(i) }
         let body = self.values().function(i)?;
         let mut frame = self.frames.borrow_mut().pop().unwrap_or_default();
         frame.clear();
@@ -1306,7 +1307,10 @@ fn ev_inner<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) -
             None => V::Null,
         },
         VExpr::Fact { fact, of } => h.fact(node, *fact, *of)?,
-        VExpr::Inlined(_, body, _) if h.calls.get() < MAX_CALL_DEPTH => ev(h, node, body, f)?,
+        VExpr::Inlined(i, body, _) if h.calls.get() < MAX_CALL_DEPTH => {
+            if let Some(vm) = h.host.file_vm() { vm.note_function(*i) }
+            ev(h, node, body, f)?
+        }
         VExpr::Inlined(i, _, args) => {
             for arg in args.iter() { ev(h, node, arg, f)?; }
             return h.fail(format!("`{}` calls itself too deeply", h.grammar().functions[*i as usize].name));

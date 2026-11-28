@@ -10,6 +10,7 @@ pub mod cache;
 pub mod diagnostic;
 mod fix;
 pub mod fronts;
+mod map_keys;
 pub use dx_grammar::frontend;
 mod inspect;
 pub(crate) use dx_runtime::language_options;
@@ -35,7 +36,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
-pub use build::{build, build_for, build_for_lint, transform_states, Built, Purpose, TransformState};
+pub use build::{build, build_for, build_for_lint, Built, Purpose};
+pub use map_keys::{MapKeys, TransformState};
 pub use diagnostic::{Diagnostic, Edit, Fix, Suggestion, ENGINE_RULE};
 pub use fix::{apply_fixes, placeholder, Fixed, Moves, Pass};
 use fix::{FixPlan, Region};
@@ -94,6 +96,9 @@ pub struct Rule {
     /// A `files` block copy whose options are read at runtime instead of
     /// folded in ([`scopes`]).
     pub(crate) unfolded: bool,
+    /// The `fn`s its option specialisation folded into constants, by id:
+    /// what those constants came from.
+    pub(crate) folded: Vec<u32>,
     options: Vec<OptionSlot>,
     files: PathGlobs,
     ignore: PathGlobs,
@@ -187,16 +192,20 @@ impl Rule {
     fn specialise_options(&mut self, functions: &[crate::grammar::UserFn]) {
         // No values: option reads stay runtime reads.
         let options = if self.unfolded { Vec::new() } else { self.option_values() };
-        let fold = |expr: &mut CExpr| crate::expr::fold::specialise(expr, &options, functions);
-        self.locals.iter_mut().chain(&mut self.node_when).chain(&mut self.when).for_each(fold);
+        let mut folded = Vec::new();
+        let mut fold = |expr: &mut CExpr| crate::expr::fold::specialise(expr, &options, functions, &mut folded);
+        self.locals.iter_mut().chain(&mut self.node_when).chain(&mut self.when).for_each(&mut fold);
         for expr in [&mut self.report_at, &mut self.each, &mut self.indent_reset].into_iter().flatten() {
             fold(expr);
         }
         for clause in self.fix.iter_mut().chain(&mut self.suggestions).flat_map(FixPlan::clauses_mut) {
             fold(&mut clause.expr);
         }
-        self.indents.specialise(&options, functions);
-        self.message_plan = self.message.as_mut().map(|expr| message::Plan::new(expr, &options, functions));
+        self.indents.specialise(&options, functions, &mut folded);
+        self.message_plan = self.message.as_mut().map(|expr| message::Plan::new(expr, &options, functions, &mut folded));
+        folded.sort_unstable();
+        folded.dedup();
+        self.folded = folded;
     }
 
     /// The message with current option values filled in; holes that need a
@@ -1454,6 +1463,7 @@ impl Linter {
         let no_reindent = RefCell::default();
         let tree_ctx = self.tree_ctx(run.lang, tree, (run.text, run.lines, run.file), &memo, &no_reindent, native);
         let world = world::LintWorld::in_run(self, run.path, tree_ctx, programs);
+        let _noting = Noting::start(memo.file_vm(), run.met);
         let editor = programs.editor.is_some() && tree.regions().is_some();
         memo.file_vm().set_firewall(editor.then_some(tree.root));
         let root_ctx = Ctx { node: tree.root, world: Some(&world), ..tree_ctx };
@@ -1843,11 +1853,37 @@ pub(crate) struct Meeting {
     /// Text gates (`requires`) turned off every rule that would have run:
     /// the file was never parsed.
     pub(crate) gated: AtomicBool,
+    /// The `fn`s called and `let` attributes read, by id.
+    pub(crate) noted: std::sync::Mutex<(crate::fx_hash::FxHashSet<u32>, crate::fx_hash::FxHashSet<u16>)>,
 }
 
 impl Meeting {
     pub(crate) fn new(rules: usize) -> Meeting {
-        Meeting { met: (0..rules).map(|_| AtomicBool::new(false)).collect(), gated: AtomicBool::new(false) }
+        Meeting { met: (0..rules).map(|_| AtomicBool::new(false)).collect(), gated: AtomicBool::new(false), noted: Default::default() }
+    }
+}
+
+/// While alive, `vm` notes what a mapping run evaluates; then hands it to
+/// the run's meeting.
+struct Noting<'m> {
+    vm: &'m crate::vm::FileVm,
+    meeting: &'m Meeting,
+}
+
+impl<'m> Noting<'m> {
+    fn start(vm: &'m crate::vm::FileVm, meeting: Option<&'m Meeting>) -> Option<Noting<'m>> {
+        let meeting = meeting?;
+        vm.note_evaluated();
+        Some(Noting { vm, meeting })
+    }
+}
+
+impl Drop for Noting<'_> {
+    fn drop(&mut self) {
+        let (functions, attrs) = self.vm.take_noted();
+        let mut noted = self.meeting.noted.lock().expect("noted");
+        noted.0.extend(functions);
+        noted.1.extend(attrs);
     }
 }
 

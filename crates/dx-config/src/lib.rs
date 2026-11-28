@@ -11,6 +11,7 @@ pub mod schema;
 pub mod source;
 pub mod std_lib;
 mod stream;
+pub use stream::word_hash;
 
 use std::path::{Path, PathBuf};
 
@@ -58,17 +59,6 @@ impl Loaded {
         for item in &self.config.rule_items { hash.write_u64(item.hash) }
         for helper in &self.config.helpers { hash.write_u64(helper.hash) }
         for item in &self.config.scoped_items { hash.write_u64(item.hash) }
-        for item in &self.config.layer_items { hash.write_u64(item.hash) }
-        hash.finish()
-    }
-
-    /// The fingerprint with the layers and languages it leaves out: what a
-    /// file's text maps to depends on all of them.
-    pub fn layout_fingerprint(&self) -> u64 {
-        use std::hash::Hasher;
-        let mut hash = dx_core::fx_hash::FxHasher::default();
-        hash.write_u64(self.fingerprint);
-        for item in self.config.scoped_items.iter().filter(|item| item.kind == ast::ScopedKind::Layer) { hash.write_u64(item.hash) }
         for item in &self.config.layer_items { hash.write_u64(item.hash) }
         hash.finish()
     }

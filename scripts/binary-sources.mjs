@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 export const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 export const stampPath = path.join(root, "package", "source.sha256");
 export const windowsProfile = path.join(root, "scripts", "dxlint-win32-x64.profdata");
-const inputs = ["src", "crates", "Cargo.toml", "Cargo.lock", ".cargo/config.toml", path.relative(root, windowsProfile)];
+const inputs = ["src", "crates", "build.rs", "Cargo.toml", "Cargo.lock", ".cargo/config.toml", path.relative(root, windowsProfile)];
 
 function files(entry) {
   const full = path.join(root, entry);

@@ -15,18 +15,25 @@ pub(super) struct StaticEval<'a> {
     /// Whether a function may call itself (up to `MAX_CALL_DEPTH` deep):
     /// a whole computation may, a constant folded at compile time never.
     recursive: bool,
+    /// The functions it entered, by id.
+    entered: std::cell::RefCell<Vec<u32>>,
 }
 
 impl<'a> StaticEval<'a> {
     pub(super) fn new(options: &'a [Value<'static>], functions: &'a [UserFn]) -> Self {
-        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false }
+        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false, entered: Default::default() }
+    }
+
+    /// The functions its evaluations entered: what a folded value depends on.
+    pub(super) fn entered(self) -> Vec<u32> {
+        self.entered.into_inner()
     }
 
     /// For a whole computation without a node (a `protocol` method, a
     /// server's document), not a constant folded at compile time: `steps`
     /// expression visits.
     pub(super) fn with_budget(functions: &'a [UserFn], steps: usize) -> Self {
-        Self { options: &[], functions, remaining: Cell::new(steps), recursive: true }
+        Self { options: &[], functions, remaining: Cell::new(steps), recursive: true, entered: Default::default() }
     }
 
     pub(super) fn eval(&self, e: &CExpr) -> Result<Value<'static>, String> {
@@ -105,6 +112,7 @@ impl Frame<'_, '_> {
                 let Some(body) = self.owner.functions.get(*id as usize).and_then(|f| f.body.get()) else {
                     return Err(NEEDS_NODE.into());
                 };
+                self.owner.entered.borrow_mut().push(*id);
                 let params = args.iter().map(|arg| match arg {
                     // These unknown values are safe to discard if the body never reads
                     // them. Other arguments must evaluate: calls are eager even when

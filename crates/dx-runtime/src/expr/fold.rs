@@ -42,8 +42,10 @@ pub fn bind(value: CExpr, depth: u16, mut body: CExpr) -> CExpr {
     }
 }
 
-pub fn specialise(expr: &mut CExpr, options: &[Value<'static>], functions: &[UserFn]) {
-    expr.for_each_child_mut(&mut |child| specialise(child, options, functions));
+/// Folds what `options` make constant in `expr`, adding to `folded` each
+/// function a folded value came from.
+pub fn specialise(expr: &mut CExpr, options: &[Value<'static>], functions: &[UserFn], folded: &mut Vec<u32>) {
+    expr.for_each_child_mut(&mut |child| specialise(child, options, functions, folded));
 
     // Only evaluate known value-only forms. A failed operation remains a
     // runtime expression, including in unvisited branches and dormant rules.
@@ -73,8 +75,10 @@ pub fn specialise(expr: &mut CExpr, options: &[Value<'static>], functions: &[Use
         _ => false,
     };
     if eligible {
-        if let Ok(value) = super::static_eval::StaticEval::new(options, functions).eval(expr) {
+        let evaluator = super::static_eval::StaticEval::new(options, functions);
+        if let Ok(value) = evaluator.eval(expr) {
             *expr = CExpr::Const(value);
+            folded.extend(evaluator.entered());
         }
     }
 }

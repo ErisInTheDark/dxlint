@@ -1669,12 +1669,19 @@ an inline source map) or `{ errors }` as esbuild messages, and
 closes; it holds only the configs' transforms, and an edited `.dx` applies
 from the next file it maps.
 
-`dxlint map` keeps its mappings in the config's `.dxcache` beside lint's
-results: a file whose text and dxlint are unchanged is answered from there,
-without building the config, while the config changed only in transforms that
-never met a node of that file (so editing one language's transforms keeps the
-others' mappings; a new transform, or a change outside transforms, maps
-everything again). `dxlint --no-cache map` maps everything afresh. `dxlint --stats map` prints where its time went (Workbench view,
+`dxlint map` (and `dxlint host`'s documents) keep mappings in the config's
+`.dxcache` beside lint's results, and answer a file from there, without
+building the config, while nothing that could shape its mapping changed:
+its text; the items its language parses with (its `lang` line, `parser`,
+layers, ungated `extend parser`s and other everyone's items, but not other
+languages' parsers, `protocol`s, `server`s, `command`s or rules); the
+transforms that met a node of it (their items, and which `fn`s and `let`s
+they reach by name); the bodies of the `fn`s and `let`s its run evaluated,
+or folded into constants; and dxlint's engine (a new dxlint build keeps
+them unless it changed code a mapping runs through). So editing a protocol,
+another language's transforms, or a helper the file's run never called keeps
+its mapping. Env `DXLINT_MAP_CHECK=1` maps every file answered from there
+afresh too, and reports any that differ. `dxlint --no-cache map` maps everything afresh. `dxlint --stats map` prints where its time went (Workbench view,
 config reads, builds, mapping, cache hits) when it exits, and `dxlint --profile map`
 maps everything afresh and lists, per config, its transforms, `let`s and `fn`s by time.
 

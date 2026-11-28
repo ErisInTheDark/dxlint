@@ -833,6 +833,33 @@ pub struct SharedItem {
     /// Its first token.
     pub at: Span,
     pub hash: u64,
+    pub kind: SharedKind,
+    /// [`crate::stream::word_hash`] of each word in it: the helpers it may reach.
+    pub words: std::sync::Arc<dx_core::fx_hash::FxHashSet<u64>>,
+}
+
+impl SharedItem {
+    pub fn plain(at: Span, hash: u64, words: dx_core::fx_hash::FxHashSet<u64>) -> SharedItem {
+        SharedItem { at, hash, kind: SharedKind::Plain, words: words.into() }
+    }
+}
+
+/// What a shared item can shape: a kept mapping depends on every item that
+/// can shape its file's parse or its transforms' run, and on no other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SharedKind {
+    /// Anything lint or mapping may read.
+    Plain,
+    /// `protocol`, `server` and `command` items: what editors and command
+    /// runs read, never a file's lint or mapping.
+    Host,
+    /// `parser name in lang`: only that language's files parse with it.
+    Parser { lang: String },
+    /// `extend parser name` (ungated): only the files of `name`'s language.
+    Extends { parser: String },
+    /// A helper something outside rules reaches ([`RuleHelper`]): it counts
+    /// where an item reaching one of its names does.
+    Helper { names: Box<[u64]> },
 }
 
 /// An item that touches only the files its globs (config-relative) match.

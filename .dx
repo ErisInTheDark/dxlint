@@ -48,6 +48,12 @@ in rs_path, rs_method_call rule native-reads-through-door error "native code rea
   ignore "crates/dx-core/src/reads.rs" "crates/dx-core/src/sampler.rs" "crates/dx-config/**" "src/engine/cache.rs" "tests.rs" "tests/**"
 }
 
+# Kept mappings outlive builds that change only the front ends (build.rs).
+in rs_path rule engine-reaches-no-front-end error "engine code never reaches `cli` or `lsp`: kept mappings outlive changes to them (build.rs)" {
+  files "src/engine/**"
+  when re_test(text, /\b(?:crate|super)::(?:cli|lsp)\b/)
+}
+
 # Foreign functions keep the name their library exports.
 in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as snake_case(text) {
   when containing(rs_extern_block) == null

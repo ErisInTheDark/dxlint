@@ -242,11 +242,14 @@ fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, docum
         let Some(source) = crate::engine::reads::read_unrecorded(&file).0 else { continue };
         let rel = file.strip_prefix(root).unwrap_or(&file).to_string_lossy().replace('\\', "/");
         let mapped = match cache.as_ref().and_then(|cache| cache.get(&rel, &source)) {
-            Some(hit) => hit,
+            Some(hit) => {
+                linter.check_kept(&file, &source, &hit);
+                hit
+            }
             None => {
-                let (mapped, met, _) = linter.mapped_meeting(&file, &source);
-                if let Some(cache) = cache { cache.store(&rel, &source, &mapped, &met) }
-                mapped
+                let made = linter.mapped_meeting(&file, &source);
+                if let Some(cache) = cache { cache.store(&rel, &source, &made.mapped, &made.met, &made.evaluated) }
+                made.mapped
             }
         };
         let at = text.len();
@@ -280,6 +283,22 @@ struct Line {
     reporting: bool,
     /// The protocol's wording of steps, when it has one.
     wording: Option<Wording>,
+    /// The editor's id of the request a method is answering.
+    answering: Option<Json>,
+    /// Where the running method's time went (`DXLINT_HOST_TIMES`).
+    spent: Spent,
+}
+
+/// Time a method spent outside its own expression.
+#[derive(Default)]
+struct Spent {
+    asks: u32,
+    server: std::time::Duration,
+    hover: std::time::Duration,
+}
+
+fn is_cancel_of(event: &Event, id: &Json) -> bool {
+    matches!(event, Event::Editor(message) if message["method"] == "$/cancelRequest" && message["params"]["id"] == *id)
 }
 
 impl Line {
@@ -313,10 +332,19 @@ impl Line {
     fn request(&mut self, method: &str, params: Json) -> Result<Json, String> {
         let id = self.id();
         let _ = self.to_server.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
+        let asked = std::time::Instant::now();
         loop {
-            match self.events.recv() {
+            let event = self.events.recv();
+            match event {
                 Ok(Event::Server(message)) if message.get("method").is_none() && message["id"] == id => {
+                    self.spent.asks += 1;
+                    self.spent.server += asked.elapsed();
                     return Ok(message.get("result").cloned().unwrap_or(Json::Null));
+                }
+                // The editor gave up on the request this answers: so does
+                // the server (its answer then comes back as an error).
+                Ok(ref cancel) if self.answering.as_ref().is_some_and(|answering| is_cancel_of(cancel, answering)) => {
+                    let _ = self.to_server.send(json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": id } }));
                 }
                 Ok(Event::Server(message)) => { let _ = self.to_editor.send(message); }
                 Ok(Event::Progress(step)) => self.report(&step),
@@ -376,7 +404,10 @@ impl crate::expr::protocol::Host for Hosted {
         let line = position["line"].as_u64().unwrap_or(0) as u32;
         let character = position["character"].as_u64().unwrap_or(0) as u32;
         let offset = LineIndex::new(&text).from_utf16(&text, line, character);
-        Ok(self.linter.hover(&path, &text, offset).map_or(Value::Null, Value::from))
+        let started = std::time::Instant::now();
+        let hover = self.linter.hover(&path, &text, offset);
+        self.line.borrow_mut().spent.hover += started.elapsed();
+        Ok(hover.map_or(Value::Null, Value::from))
     }
 
     fn read_text(&mut self, at: &str) -> Result<Value<'static>, String> {
@@ -514,14 +545,16 @@ impl crate::expr::protocol::Host for Computing {
 /// documents map only files that changed.
 struct Mappings {
     root: PathBuf,
-    fingerprint: u64,
-    transforms: HashMap<String, crate::engine::TransformState>,
-    scoped: Vec<crate::config::ast::ScopedItem>,
+    keys: Arc<crate::engine::MapKeys>,
 }
 
 impl Mappings {
+    fn new(root: PathBuf, config: &crate::config::ast::Config) -> Mappings {
+        Mappings { root, keys: Arc::new(crate::engine::MapKeys::new(config)) }
+    }
+
     fn open(&self) -> MappedCache {
-        MappedCache::open(&self.root, self.fingerprint, self.transforms.clone(), crate::engine::fronts::Fronts::new(self.scoped.clone()))
+        MappedCache::open(&self.root, self.keys.clone())
     }
 }
 
@@ -790,6 +823,7 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
         }) as Wording
     });
     let line = Rc::new(RefCell::new(line));
+    let times = std::env::var_os("DXLINT_HOST_TIMES").is_some();
     let running = Rc::new(RefCell::new(String::new()));
     let sources: Sources = Rc::default();
     let mut documents = Documents::new(documents, sets, sources.clone(), Arc::new(mappings), shared.clone(), root);
@@ -841,12 +875,35 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
         let answering = asked.as_deref().and_then(|asked| methods.iter().find(|(name, _)| name == asked));
         match (message.get("id"), answering) {
             (Some(id), Some((name, function))) => {
+                // Methods run one at a time: one the editor gave up on while
+                // it waited its turn never runs.
+                if line.borrow().queued.iter().any(|event| is_cancel_of(event, id)) {
+                    if times { eprintln!("dxlint host: {name}: cancelled before it ran") }
+                    let _ = line.borrow().to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32800, "message": "cancelled" } }));
+                    continue;
+                }
                 *running.borrow_mut() = name.clone();
+                {
+                    let mut line = line.borrow_mut();
+                    line.answering = Some(id.clone());
+                    line.spent = Spent::default();
+                }
+                let started = std::time::Instant::now();
                 let reply = match crate::expr::Ctx::call_static(&linter.grammar, function, vec![from_json(&message["params"])]) {
                     Ok(answer) => json!({ "jsonrpc": "2.0", "id": id, "result": to_json(&answer) }),
                     Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error } }),
                 };
-                let _ = line.borrow().to_editor.send(reply);
+                let mut line = line.borrow_mut();
+                line.answering = None;
+                if times {
+                    let Spent { asks, server, hover } = line.spent;
+                    let millis = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
+                    eprintln!(
+                        "dxlint host: {name} {:.0} ms: server {:.0} ms ({asks} asks), dxlint hover {:.0} ms, {} waiting behind",
+                        millis(started.elapsed()), millis(server), millis(hover), line.queued.len(),
+                    );
+                }
+                let _ = line.to_editor.send(reply);
             }
             _ => {
                 let touched = asked.as_deref() == Some("workspace/didChangeWatchedFiles") && documents.touched(&message["params"]);
@@ -875,10 +932,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     let root = path.parent().map(Path::to_path_buf).unwrap_or_else(|| cwd.to_path_buf());
     let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
     let protocols = loaded.config.protocols.clone();
-    let mappings = Mappings {
-        root: root.clone(), fingerprint: loaded.layout_fingerprint(), transforms: crate::engine::transform_states(&loaded.config),
-        scoped: loaded.config.scoped_items.clone(),
-    };
+    let mappings = Mappings::new(root.clone(), &loaded.config);
     let built = crate::engine::build_for_lint(loaded, root.clone());
     // What breaks the config breaks what the server's protocol can do.
     for error in &built.errors {
@@ -932,7 +986,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     };
     let to_server = write(Box::new(child.stdin.take().expect("piped")));
     let to_editor = write(Box::new(output));
-    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None });
+    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None, answering: None, spent: Spent::default() });
     let _ = child.kill();
     0
 }
@@ -965,10 +1019,7 @@ mod tests {
     fn relayed_change(root: &Path, config: &str, editor: Vec<Json>, change: Option<Change>, then: Option<Json>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
         let loaded = config::load_text("test.dx", config, &Disk);
         let protocols = loaded.config.protocols.clone();
-        let mappings = Mappings {
-            root: root.to_path_buf(), fingerprint: loaded.layout_fingerprint(), transforms: crate::engine::transform_states(&loaded.config),
-            scoped: loaded.config.scoped_items.clone(),
-        };
+        let mappings = Mappings::new(root.to_path_buf(), &loaded.config);
         let built = crate::engine::build_for_lint(loaded, root.to_path_buf());
         assert!(built.errors.is_empty(), "{:?}", built.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>());
         let linter = built.linter.expect("builds");
@@ -1024,7 +1075,7 @@ mod tests {
             events_tx.send(Event::Editor(message)).expect("send");
         }
         let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::super::helpers::Helpers::new(root.to_path_buf(), &linter.servers))) };
-        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None });
+        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None, answering: None, spent: Spent::default() });
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 
@@ -1072,6 +1123,28 @@ mod tests {
         let methods: Vec<&str> = server.iter().filter_map(|m| m["method"].as_str()).collect();
         assert_eq!(methods, ["a/twice", "b/other", "c/plain", "initialized", "textDocument/didOpen"], "the document opens after `initialized`");
         assert_eq!(server[4]["params"]["textDocument"]["text"], "[]");
+    }
+
+    #[test]
+    fn a_method_cancelled_while_it_waits_its_turn_never_runs() {
+        let root = scratch("cancelled");
+        let config = r#"
+            protocol editor {
+              method "a/once" (params) = forward(params)
+            }
+            server s {
+              run "x"
+              files "*"
+              document "virtual.json" as "[" "]"
+            }
+        "#;
+        let cancel = json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 2 } });
+        let (editor, server) = relayed(&root, config, vec![request(1, "a/once"), request(2, "a/once"), cancel, initialized()], None,
+            |message| json!(message["params"]["n"]));
+        let reply = |id: u64| editor.iter().find(|m| m["id"] == id).cloned();
+        assert_eq!(reply(1).map(|m| m["result"].clone()), Some(json!(1)), "{editor:#?}");
+        assert_eq!(reply(2).map(|m| m["error"]["code"].clone()), Some(json!(-32800)), "{editor:#?}");
+        assert_eq!(server.iter().filter(|m| m["method"] == "a/once").count(), 1, "the cancelled one never reaches the server");
     }
 
     #[test]

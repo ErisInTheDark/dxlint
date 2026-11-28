@@ -194,8 +194,7 @@ impl Attributes {
 /// attributes and `fn`s they read: one walk records each body's direct
 /// questions and reads, then askers spread to their readers.
 impl Attributes {
-    /// Attribute `attr`'s name, for the work census.
-    #[cfg(feature = "work")]
+    /// Attribute `attr`'s name.
     pub fn name_of(&self, attr: u16) -> &str {
         self.attrs.get(usize::from(attr)).map_or("?", |compiled| &compiled.name)
     }
@@ -538,7 +537,10 @@ impl vm::Host for Ctx<'_> {
                     self.memo.vm.pack(&Value::list(items), &self.attrs.values, self.source)
                 }
             },
-            Route::Defined(index, slot) => self.vm_attr(node, attr, index, slot),
+            Route::Defined(index, slot) => {
+                self.memo.vm.note_attr(attr);
+                self.vm_attr(node, attr, index, slot)
+            }
         }
     }
 

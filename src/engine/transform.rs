@@ -76,19 +76,54 @@ fn mark_call(e: &Expr) -> Expr {
 impl Linter {
     /// `text` of `path` as its transforms map it.
     pub fn mapped(&self, path: &Path, text: &str) -> Mapped {
-        self.mapped_meeting(path, text).0
+        self.mapped_meeting(path, text).mapped
     }
 
-    /// [`Self::mapped`], the transforms that met a node of the file (only
-    /// those can have shaped its mapping), and whether text gates skipped it.
-    pub fn mapped_meeting(&self, path: &Path, text: &str) -> (Mapped, Vec<String>, bool) {
+    /// [`Self::mapped`] with what made it.
+    pub fn mapped_meeting(&self, path: &Path, text: &str) -> Made {
         use std::sync::atomic::Ordering;
         let only: Vec<bool> = self.rules.iter().map(|rule| matches!(rule.kind, crate::config::ast::RuleKind::Transform)).collect();
         let meeting = super::Meeting::new(self.rules.len());
         let mapped = apply(text, self.run().lint_meeting(path, text, &only, &meeting));
-        let met = self.rules.iter().zip(&meeting.met).filter(|(_, met)| met.load(Ordering::Relaxed)).map(|(rule, _)| rule.name.clone()).collect();
-        (mapped, met, meeting.gated.load(Ordering::Relaxed))
+        let met: Vec<&super::Rule> = self.rules.iter().zip(&meeting.met).filter(|(_, met)| met.load(Ordering::Relaxed)).map(|(rule, _)| rule).collect();
+        let (mut functions, attrs) = meeting.noted.into_inner().expect("noted");
+        functions.extend(met.iter().flat_map(|rule| rule.folded.iter().copied()));
+        let mut evaluated: Vec<u64> = functions.into_iter().filter_map(|id| self.grammar.functions.get(id as usize)).map(|function| crate::config::word_hash(&function.name))
+            .chain(attrs.into_iter().map(|attr| crate::config::word_hash(self.attrs.name_of(attr))))
+            .collect();
+        evaluated.sort_unstable();
+        evaluated.dedup();
+        Made { mapped, met: met.iter().map(|rule| rule.name.clone()).collect(), evaluated, gated: meeting.gated.load(Ordering::Relaxed) }
     }
+
+    /// With `DXLINT_MAP_CHECK` set, maps `path` afresh and says so when
+    /// `kept` (its mapping from `.dxcache`) differs: a key that missed
+    /// something a mapping depends on.
+    pub fn check_kept(&self, path: &Path, text: &str, kept: &Mapped) {
+        if !map_check() { return }
+        let fresh = self.mapped(path, text);
+        if fresh == *kept { return }
+        let at = fresh.text.bytes().zip(kept.text.bytes()).position(|(a, b)| a != b).unwrap_or(fresh.text.len().min(kept.text.len()));
+        eprintln!("dxlint: kept mapping of {} differs from a fresh one (output byte {at})", path.display());
+    }
+}
+
+/// A file's mapping and what made it: only these can have shaped it.
+pub struct Made {
+    pub mapped: Mapped,
+    /// The transforms that met a node of the file.
+    pub met: Vec<String>,
+    /// The `fn`s and `let`s their run evaluated (or folded), by name
+    /// ([`crate::config::word_hash`]), sorted.
+    pub evaluated: Vec<u64>,
+    /// Text gates skipped the file.
+    pub gated: bool,
+}
+
+/// `DXLINT_MAP_CHECK`: check every kept mapping used against a fresh one.
+pub fn map_check() -> bool {
+    static CHECK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CHECK.get_or_init(|| std::env::var_os("DXLINT_MAP_CHECK").is_some_and(|value| !value.is_empty()))
 }
 
 fn apply(text: &str, diagnostics: Vec<Diagnostic>) -> Mapped {

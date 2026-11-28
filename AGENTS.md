@@ -18,6 +18,7 @@ Rust linter; rules in `.dx` (docs/advanced.md). Binary `dxlint`.
 - memory: env `DXLINT_HEAP_STATS=1` prints live heap by owner and where allocator pages sit (CLI end, LSP shutdown; LSP adds kept reads by dep kind); add `DXLINT_HEAP_SITES=1` (Windows, debug line tables) to list large blocks by call stack (`DXLINT_HEAP_SITE_FRAMES=<n>` frames each, default 5), `DXLINT_HEAP_FILES=1` to print each linted file's peak and final heap (stderr)
 - relint reasons: env `DXLINT_RELINT_WHY=1` prints, for each cached file a run relints, the first read that broke (`.dxcache`, `src/engine/cache.rs`); a run using no cached result notes why (dxlint changed, or the first shared config item changed; `--stats` too), and the env lists every changed item
 - hosted documents: env `DXLINT_HOST_DOCUMENTS=<dir>` makes `dxlint host` also write every document it opens (tsconfig, declaration bundles) under `<dir>`, to typecheck or read them
+- kept mappings (`src/engine/map_keys.rs`: text, the file language's parse items, met transforms' items + reached helper names, bodies of helpers the run evaluated or folded, `build.rs` engine stamp): env `DXLINT_MAP_CHECK=1` maps afresh every file a kept mapping answers (`dxlint map`, `dxlint host`) and reports any that differ
 - cross-file deps (`crates/dx-core/src/parts.rs`): env `DXLINT_RELINT_CHECK=1` makes the language server lint afresh every file an edit's dep check kept, and print any that differ (slow; replays: scratch/lsp-load/hub.mjs)
 
 ## Layout
@@ -61,6 +62,7 @@ Rust linter; rules in `.dx` (docs/advanced.md). Binary `dxlint`.
 - default `.dx` rules (`dx-*` in `std/dx/`, on in every config) each have a fix, so `dxlint --fix` cleans any project; a fix may skip shapes it can't rewrite safely (still reported), never a whole rule. std and rules pass every one (self-lint)
 - Rust reads the filesystem only through `crates/dx-core/src/reads.rs` (self-lint enforces); shared project answers keep their `Reads` (`Cached`); directory searches go through a registered `Discovery`. Else `.dxcache` replays stale results
 - lint output depends only on file text, config tokens and recorded reads
+- `src/engine` never reaches `src/cli` / `src/lsp` (self-lint): kept mappings outlive builds changing only those
 - units (other files' views) have no nodes inside `opaque` bodies (`engine/units.rs`): a language's `opaque` item promises no rule or fact needs them from another file
 
 ## Scratch

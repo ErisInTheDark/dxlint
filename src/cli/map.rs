@@ -167,8 +167,7 @@ impl Server {
         let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
             .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
             .collect();
-        let cache = self.cache.then(|| MappedCache::open(&root, loaded.layout_fingerprint(), crate::engine::transform_states(&loaded.config),
-            crate::engine::fronts::Fronts::new(loaded.config.scoped_items.clone())));
+        let cache = self.cache.then(|| MappedCache::open(&root, std::sync::Arc::new(crate::engine::MapKeys::new(&loaded.config))));
         let mut read = Config { root, sources, cache, state: State::Read(loaded), profile: self.profile };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
@@ -198,12 +197,13 @@ impl Server {
             let rel = config.rel(&path);
             if let Some(hit) = config.cache.as_ref().and_then(|cache| cache.get(&rel, text)) {
                 if let Some(stats) = stats { stats.hits += 1 }
+                if crate::engine::transform::map_check() { config.project(cwd, stats)?.linter.check_kept(&path, text, &hit) }
                 return Ok(hit);
             }
-            let (mapped, met, gated) = config.project(cwd, stats)?.linter.mapped_meeting(&path, text);
-            if let (true, Some(stats)) = (gated, stats.as_mut()) { stats.gated += 1 }
-            if let Some(cache) = &mut config.cache { cache.store(&rel, text, &mapped, &met) }
-            Ok(mapped)
+            let made = config.project(cwd, stats)?.linter.mapped_meeting(&path, text);
+            if let (true, Some(stats)) = (made.gated, stats.as_mut()) { stats.gated += 1 }
+            if let Some(cache) = &mut config.cache { cache.store(&rel, text, &made.mapped, &made.met, &made.evaluated) }
+            Ok(made.mapped)
         });
         if let Some(stats) = &mut self.stats { stats.files += 1; stats.mapping += started.elapsed() }
         mapped
@@ -769,6 +769,33 @@ mod tests {
         assert_eq!(q_edited.mapped(&wts, "f();\n").unwrap().text, "Uf();\n");
         assert!(!built(&q_edited));
         assert_eq!(q_edited.mapped(&q, "word\n").unwrap().text, "Rword\n");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A mapping waits only on the helpers its run evaluated, folded calls
+    /// included: editing one its transform reaches but never ran keeps it.
+    #[test]
+    fn a_mapping_outlives_edits_of_helpers_its_run_never_evaluated() {
+        let config = |used: &str, unused: &str, folded: &str| format!(concat!(
+            "import .ts\nlang js \"*.ts\" \"*.wts\"\n",
+            "fn used(n) = \"{}\"\nfn unused(n) = \"{}\"\nfn folded() = \"{}\"\n",
+            "in ts_call transform mark {{\n  rewrite {{\n",
+            "    at {{ start: offset, end: offset }} as if text == \"never()\" then unused(text) else used(text)\n",
+            "    at {{ start: end_offset, end: end_offset }} as folded()\n  }}\n}}\n",
+        ), used, unused, folded);
+        let dir = dir("evaluated", &config("U", "N", "F"), "f();\n");
+        let wts = dir.join("a.wts").to_string_lossy().into_owned();
+        let built = |server: &Server| server.configs.values().all(|config| matches!(config.state, State::Built(_)));
+        assert_eq!(server(&dir, None, true).mapped(&wts, "f();\n").unwrap().text, "Uf()F;\n");
+        std::fs::write(dir.join(".dx"), config("U", "M", "F")).unwrap();
+        let mut unused = server(&dir, None, true);
+        assert_eq!(unused.mapped(&wts, "f();\n").unwrap().text, "Uf()F;\n");
+        assert!(!built(&unused), "a helper the run never evaluated");
+        drop(unused);
+        std::fs::write(dir.join(".dx"), config("V", "M", "F")).unwrap();
+        assert_eq!(server(&dir, None, true).mapped(&wts, "f();\n").unwrap().text, "Vf()F;\n");
+        std::fs::write(dir.join(".dx"), config("V", "M", "G")).unwrap();
+        assert_eq!(server(&dir, None, true).mapped(&wts, "f();\n").unwrap().text, "Vf()G;\n", "a call folded at compile time");
         std::fs::remove_dir_all(dir).ok();
     }
 

@@ -44,6 +44,10 @@ pub struct FileVm {
     firewall: std::cell::Cell<Option<u32>>,
     /// Each wall's own reads, by attribute.
     walls: RefCell<crate::fx_hash::FxHashMap<u16, Footprint>>,
+    /// While noting ([`FileVm::note_evaluated`]): the `fn`s called and the
+    /// `let` attributes read, by id: the config a mapping ran.
+    noting: std::cell::Cell<bool>,
+    noted: RefCell<(crate::fx_hash::FxHashSet<u32>, crate::fx_hash::FxHashSet<u16>)>,
 }
 
 /// What reading wall `attr` reads.
@@ -255,6 +259,26 @@ impl FileVm {
     /// Makes `root`'s attributes walls (`None`: none, outside editors).
     pub fn set_firewall(&self, root: Option<u32>) {
         self.firewall.set(root);
+    }
+
+    /// From now on, notes each `fn` called and `let` attribute read.
+    pub fn note_evaluated(&self) {
+        self.noting.set(true);
+    }
+
+    #[inline]
+    pub(crate) fn note_function(&self, function: u32) {
+        if self.noting.get() { self.noted.borrow_mut().0.insert(function); }
+    }
+
+    #[inline]
+    pub fn note_attr(&self, attr: u16) {
+        if self.noting.get() { self.noted.borrow_mut().1.insert(attr); }
+    }
+
+    /// What was noted: `fn` ids and attribute ids.
+    pub fn take_noted(&self) -> (crate::fx_hash::FxHashSet<u32>, crate::fx_hash::FxHashSet<u16>) {
+        std::mem::take(&mut *self.noted.borrow_mut())
     }
 
     /// `attr` when (node, attribute) is a wall.

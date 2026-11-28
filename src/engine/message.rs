@@ -12,30 +12,32 @@ pub(super) enum Plan {
 }
 
 impl Plan {
-    pub(super) fn new(expr: &mut CExpr, options: &[Value<'static>], functions: &[UserFn]) -> Self {
-        fn build(expr: &mut CExpr, next: &mut usize, options: &[Value<'static>], functions: &[UserFn]) -> Plan {
-            let fold = |expr: &mut CExpr| crate::expr::fold::specialise(expr, options, functions);
+    pub(super) fn new(expr: &mut CExpr, options: &[Value<'static>], functions: &[UserFn], folded: &mut Vec<u32>) -> Self {
+        fn build(expr: &mut CExpr, next: &mut usize, options: &[Value<'static>], functions: &[UserFn], folded: &mut Vec<u32>) -> Plan {
             match expr {
                 CExpr::If(condition, yes, no) => {
-                    fold(condition);
-                    Plan::If(Box::new(build(yes, next, options, functions)), Box::new(build(no, next, options, functions)))
+                    crate::expr::fold::specialise(condition, options, functions, folded);
+                    let yes = build(yes, next, options, functions, folded);
+                    Plan::If(Box::new(yes), Box::new(build(no, next, options, functions, folded)))
                 }
-                CExpr::Nullish(left, right) => Plan::Nullish(
-                    Box::new(build(left, next, options, functions)), Box::new(build(right, next, options, functions))),
+                CExpr::Nullish(left, right) => {
+                    let left = build(left, next, options, functions, folded);
+                    Plan::Nullish(Box::new(left), Box::new(build(right, next, options, functions, folded)))
+                }
                 CExpr::Bind(value, _, body) => {
-                    fold(value);
-                    Plan::Bind(Box::new(build(body, next, options, functions)))
+                    crate::expr::fold::specialise(value, options, functions, folded);
+                    Plan::Bind(Box::new(build(body, next, options, functions, folded)))
                 }
-                CExpr::Hole(inner, _) => Plan::Hole(Box::new(build(inner, next, options, functions))),
+                CExpr::Hole(inner, _) => Plan::Hole(Box::new(build(inner, next, options, functions, folded))),
                 _ => {
-                    fold(expr);
+                    crate::expr::fold::specialise(expr, options, functions, folded);
                     let index = *next;
                     *next += 1;
                     Plan::Leaf(index)
                 }
             }
         }
-        build(expr, &mut 0, options, functions)
+        build(expr, &mut 0, options, functions, folded)
     }
 
     /// The message as one expression giving `[index, text]`, for the VM.

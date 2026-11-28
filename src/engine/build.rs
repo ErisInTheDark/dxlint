@@ -557,7 +557,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         for item in &unplaced { hash.write_u64(item.hash) }
         if unplaced.is_empty() { fingerprint } else { hash.finish() }
     };
-    shared_items.extend(unplaced.into_iter().map(|item| crate::config::ast::SharedItem { at: item.at, hash: item.hash }));
+    shared_items.extend(unplaced.into_iter().map(|item| crate::config::ast::SharedItem::plain(item.at, item.hash, Default::default())));
     let mut compiled = Compiled {
         identity,
         fronts: super::fronts::Fronts::new(scoped),
@@ -827,60 +827,73 @@ fn scope_layers(config: &Config, grammar: &crate::grammar::Grammar, occurs: &[Ve
     (scoped, unplaced)
 }
 
-/// Per transform, from the parsed config alone: its [`rule_state`] (the
-/// config's fingerprint leaves rule items out) and a hash of what it
-/// targets. A mapping kept in `.dxcache` holds while the transforms that
-/// met a node of its file keep their states and the others their targets.
-pub fn transform_states(config: &Config) -> HashMap<String, TransformState> {
-    config.rules.iter().filter(|rule| matches!(rule.kind, RuleKind::Transform)).map(|rule| {
-        let targets: Vec<String> = rule.targets.iter().map(|target| match target {
-            AstTarget::Matcher(name) => format!("m {}", name.text),
-            AstTarget::Field(owner, field) => format!("f {}.{}", owner.text, field.text),
-            AstTarget::Lang(name) => format!("l {}", name.text),
-        }).collect();
-        let state = TransformState { state: rule_state(&rule.name.text, config), targets: super::reads::hash_bytes(targets.join("\n").as_bytes()) };
-        (rule.name.text.clone(), state)
-    }).collect()
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct TransformState {
-    pub state: u64,
-    pub targets: u64,
-}
-
 /// A hash of the rule items (in order) that touch rule `name`, directly, by
-/// glob or family, or through the rule it extends.
+/// glob or family, or through the rule it extends, and of the helpers they
+/// reach.
 fn rule_state(name: &str, config: &crate::config::ast::Config) -> u64 {
+    use std::hash::Hasher;
+    let (mut hash, words) = rule_items_state(name, config);
+    let helpers: Vec<Helper<'_>> = config.helpers.iter().map(Helper::of).collect();
+    for helper in reached_helpers(words, &helpers) { hash.write_u64(helper) }
+    hash.finish()
+}
+
+/// The rule items touching rule `name`, hashed in order, and their words.
+pub(crate) fn rule_items_state(name: &str, config: &crate::config::ast::Config) -> (crate::fx_hash::FxHasher, crate::fx_hash::FxHashSet<u64>) {
     use std::hash::Hasher;
     let plain = name.split(':').next().unwrap_or(name);
     let base = config.extensions.iter().find(|(extended, _)| extended.text == plain).map(|(_, base)| base.text.as_str());
     let touches = |rule: &str, pattern: &str| wildcard(pattern, rule)
         || !pattern.contains(['*', ':']) && rule.strip_prefix(pattern).is_some_and(|rest| rest.starts_with(':'));
     let mut hash = crate::fx_hash::FxHasher::default();
-    let mut reached: crate::fx_hash::FxHashSet<u64> = Default::default();
+    let mut words: crate::fx_hash::FxHashSet<u64> = Default::default();
     for item in &config.rule_items {
         let of_base = |pattern: &String| base.is_some_and(|base| touches(base, pattern) || touches(&name.replacen(plain, base, 1), pattern));
         if item.names.iter().any(|pattern| touches(name, pattern) || of_base(pattern)) {
             hash.write_u64(item.hash);
-            reached.extend(item.words.iter());
+            words.extend(item.words.iter());
         }
     }
-    // The helpers its items reach, and theirs. Any word naming one counts.
-    let mut helpers: Vec<&crate::config::ast::RuleHelper> = config.helpers.iter().collect();
+    (hash, words)
+}
+
+/// A `fn` or `let` item as word reach sees it: the names it defines, the
+/// words it holds and its hash.
+#[derive(Clone, Copy)]
+pub(crate) struct Helper<'c> {
+    pub names: &'c [u64],
+    pub words: &'c crate::fx_hash::FxHashSet<u64>,
+    pub hash: u64,
+}
+
+impl<'c> Helper<'c> {
+    pub fn of(helper: &'c crate::config::ast::RuleHelper) -> Self {
+        Helper { names: &helper.names, words: &helper.words, hash: helper.hash }
+    }
+}
+
+/// The helpers `words` reach, and those theirs reach: any word naming one
+/// counts.
+pub(crate) fn reach<'c>(mut words: crate::fx_hash::FxHashSet<u64>, helpers: &[Helper<'c>]) -> Vec<Helper<'c>> {
+    let mut left: Vec<Helper<'c>> = helpers.to_vec();
     let mut found = Vec::new();
     loop {
-        let (now, rest): (Vec<_>, Vec<_>) = helpers.into_iter().partition(|helper| helper.names.iter().any(|name| reached.contains(name)));
-        helpers = rest;
+        let (now, rest): (Vec<_>, Vec<_>) = left.into_iter().partition(|helper| helper.names.iter().any(|name| words.contains(name)));
+        left = rest;
         if now.is_empty() { break }
         for helper in now {
-            found.push(helper.hash);
-            reached.extend(helper.words.iter());
+            words.extend(helper.words.iter());
+            found.push(helper);
         }
     }
-    found.sort_unstable();
-    for helper in found { hash.write_u64(helper) }
-    hash.finish()
+    found
+}
+
+/// The hashes (sorted) of the helpers [`reach`]es.
+pub(crate) fn reached_helpers(words: crate::fx_hash::FxHashSet<u64>, helpers: &[Helper<'_>]) -> Vec<u64> {
+    let mut hashes: Vec<u64> = reach(words, helpers).iter().map(|helper| helper.hash).collect();
+    hashes.sort_unstable();
+    hashes
 }
 
 /// Applies `rule name ...` lines to the definitions, in order: turning
@@ -1459,6 +1472,7 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
         default_severity: def.severity.unwrap_or(Severity::Warn),
         live: def.live(),
         unfolded: false,
+        folded: Vec::new(),
         options,
         files,
         ignore,
