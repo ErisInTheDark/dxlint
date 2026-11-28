@@ -61,7 +61,7 @@ fn editor_relabel_markdown(text, language) = re_replace(text, /(?m)^([ \t]*(?:``
 # answers a mapped file once per stretch of it that maps back).
 fn editor_unique_hints(hints) = if type_of(hints) != "list" then hints else fold(hints, { seen: [], kept: [] }, (state, hint) => {
   value label: get(hint, "label")
-  value text: if type_of(label) == "list" then join(map(label, part => get(part, "value")), "") else label
+  value text: if type_of(label) == "list" then { value label; map (part) get(part, "value"); join "" } else label
   value key: "{get(get(hint, 'position'), 'line')}:{get(get(hint, 'position'), 'character')}:{get(hint, 'kind')}:{text}"
   value if key in state.seen then state else { seen: state.seen [key], kept: state.kept [hint] }
 }).kept

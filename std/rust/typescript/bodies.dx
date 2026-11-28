@@ -55,7 +55,7 @@ fn rs_ts_tail(b, e, ret) = when {
 fn rs_ts_let(b, s, state) = {
   value names: rs_ts_pattern_names(s.pattern)
   value texts: map(names, n => "{n}")
-  value reads: if s.value == null then [] else map(filter(s.value.descendants(rs_path_expression), p => count(p.path.segment.nodes) == 1), p => "{first(p.path.segment.nodes).name}")
+  value reads: if s.value == null then [] else { value s.value.descendants(rs_path_expression); filter (p) count(p.path.segment.nodes) == 1; map (p) "{first(p.path.segment.nodes).name}" }
   value fresh: any(texts, n => n in state.names || n in reads)
   value temp: "$v{s.offset}"
   value annotation: if s.type == null then "" else ": " rs_ts_type(b.t, s.type)
@@ -72,7 +72,7 @@ fn rs_ts_let(b, s, state) = {
   }
 }
 fn rs_ts_pattern_simple(p) = p is rs_identifier_pattern && p.sub == null && !rs_ts_variant_like(p) || p is rs_tuple_pattern && !any(p.element.nodes ?? [], e => !(e is rs_identifier_pattern && e.sub == null && !rs_ts_variant_like(e) || e is rs_wildcard_pattern))
-fn rs_ts_pattern_names(p) = map(filter((if p is rs_identifier_pattern then [p] else []) p.descendants(rs_identifier_pattern), n => !rs_ts_variant_like(n)), n => n.name) map(filter(p.descendants(rs_field_pattern), f => f.pattern == null), f => f.name)
+fn rs_ts_pattern_names(p) = { value (if p is rs_identifier_pattern then [p] else []) p.descendants(rs_identifier_pattern); filter (n) !rs_ts_variant_like(n); map (n) n.name } { value p.descendants(rs_field_pattern); filter (f) f.pattern == null; map (f) f.name }
 fn rs_ts_local_fn(b, f) = "function " rs_ts_name(f.name) rs_ts_signature(b.t, f) rs_ts_fn_body(b.t, f, null)
 
 # Statement forms of block-like expressions; `ret`: their value is returned.
@@ -169,13 +169,13 @@ fn rs_ts_pattern_test(b, p, subject) = when p is {
   rs_slice_pattern then rs_ts_tests(b, p.element.nodes ?? [], subject)
   rs_path_pattern then "$is(" subject ", " rs_ts_tag(p.path) ", " rs_ts_value_path(b, p.path) ")"
   rs_tuple_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ", " rs_ts_value_path(b, p.path) ")" (when { (p.element.nodes ?? []) == [] then "" else then " && " rs_ts_tests(b, p.element.nodes, subject) })
-  rs_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ")" join(map(filter(p.field.nodes ?? [], f => f.pattern != null), f => " && (" rs_ts_pattern_test(b, f.pattern, subject rs_ts_member(f.name)) ")"), "")
-  rs_or_pattern then "(" join(map(p.pattern.nodes, x => "(" rs_ts_pattern_test(b, x, subject) ")"), " || ") ")"
+  rs_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ")" { value filter(p.field.nodes ?? [], f => f.pattern != null); map (f) " && (" rs_ts_pattern_test(b, f.pattern, subject rs_ts_member(f.name)) ")"; join "" }
+  rs_or_pattern then "(" { value p.pattern.nodes; map (x) "(" rs_ts_pattern_test(b, x, subject) ")"; join " || " } ")"
   else then "true"
 }
 fn rs_ts_tests(b, elements, subject) = {
   value tests: filter(map(elements, (x, i) => rs_ts_pattern_test(b, x, subject "[{i}]")), t => "{t}" != "true")
-  value if tests == [] then "true" else join(map(tests, t => "(" t ")"), " && ")
+  value if tests == [] then "true" else { value tests; map (t) "(" t ")"; join " && " }
 }
 fn rs_ts_member(name) = if name is rs_number then "[" copy(name) "]" else "." rs_ts_key(name)
 # A pattern's bindings: `let name = <subject path>; `.
@@ -200,8 +200,8 @@ fn rs_ts_expr(b, e) = when e is {
   rs_number then rs_ts_number(e)
   rs_string then rs_ts_string(e)
   rs_char then if starts_with("{e}", "b") then renamed(e, "0") else copy(e)
-  rs_tuple then if (e.element.nodes ?? []) == [] then "undefined" else "[" join(map(e.element.nodes, x => rs_ts_expr(b, x)), ", ") "]"
-  rs_array then if e.length != null then "$repeat(" rs_ts_expr(b, first(e.element.nodes)) ", " rs_ts_expr(b, e.length) ")" else "[" join(map(e.element.nodes ?? [], x => rs_ts_expr(b, x)), ", ") "]"
+  rs_tuple then if (e.element.nodes ?? []) == [] then "undefined" else "[" { value e.element.nodes; map (x) rs_ts_expr(b, x); join ", " } "]"
+  rs_array then if e.length != null then "$repeat(" rs_ts_expr(b, first(e.element.nodes)) ", " rs_ts_expr(b, e.length) ")" else "[" { value e.element.nodes ?? []; map (x) rs_ts_expr(b, x); join ", " } "]"
   rs_parenthesized then "(" rs_ts_expr(b, e.expression) ")"
   rs_attributed_expression then rs_ts_expr(b, e.expression)
   rs_struct_expression then rs_ts_struct_expression(b, e)
@@ -236,7 +236,7 @@ fn rs_ts_expr(b, e) = when e is {
   rs_underscore then "$_"
   else then "(undefined as any)"
 }
-fn rs_ts_arguments(b, list) = join(map(list, x => rs_ts_expr(b, x)), ", ")
+fn rs_ts_arguments(b, list) = { value list; map (x) rs_ts_expr(b, x); join ", " }
 fn rs_ts_operator_name(op) = when {
   op == "+" then "add"
   op == "-" then "sub"
@@ -265,8 +265,8 @@ fn rs_ts_string(e) = {
 }
 fn rs_ts_closure(b, e) = {
   value inner: rs_tb(b.t, "async" in (e.qualifier ?? []))
-  value parameters: join(map(e.parameter.nodes ?? [], (p, i) => rs_ts_binding(p.pattern, i) (if p.type == null then "" else ": " rs_ts_type(b.t, p.type))), ", ")
-  value head: (if "async" in (e.qualifier ?? []) then "async " else "") "(" parameters ")" (if e.return_type == null then "" else ": " rs_ts_type(b.t, e.return_type)) " => "
+  value parameters: map(e.parameter.nodes ?? [], (p, i) => rs_ts_binding(p.pattern, i) (if p.type == null then "" else ": " rs_ts_type(b.t, p.type)))
+  value head: (if "async" in (e.qualifier ?? []) then "async " else "") "(" join(parameters, ", ") ")" (if e.return_type == null then "" else ": " rs_ts_type(b.t, e.return_type)) " => "
   value binds: join({ value e.parameter.nodes ?? []; filter (p) !rs_ts_pattern_simple(p.pattern); flat_map (p) rs_ts_pattern_binds(inner, p.pattern, "_{index_of(e.parameter.nodes, p)}") }, "")
   value when {
     e.body is rs_block || binds != "" then "(" head "{{ " binds (if e.body is rs_block then rs_ts_block_inner(inner, e.body, true) else "return " rs_ts_expr(inner, e.body) "; ") " }})"
@@ -278,7 +278,7 @@ fn rs_ts_closure(b, e) = {
 fn rs_ts_struct_expression(b, e) = {
   value segments: e.path.segment.nodes
   value variant: count(segments) >= 2 && "{last(take(segments, count(segments) - 1)).name}" ~ /[A-Z].*/
-  value fields: join(map(e.field.nodes ?? [], f => if f.value == null then rs_ts_name(f.name) else (if f.name is rs_number then copy(f.name) else rs_ts_key(f.name)) ": " rs_ts_expr(b, f.value)), ", ")
+  value fields: { value e.field.nodes ?? []; map (f) (if f.value == null then rs_ts_name(f.name) else (if f.name is rs_number then copy(f.name) else rs_ts_key(f.name)) ": " rs_ts_expr(b, f.value)); join ", " }
   value object: "{{ " (if e.rest == null then "" else "..." rs_ts_expr(b, e.rest) ", ") fields " }}"
   value if variant then rs_ts_value_path(b, e.path) "(" object ")" else rs_ts_value_path(b, e.path) ".$new(" object ")"
 }
@@ -300,11 +300,11 @@ fn rs_ts_value_path(b, path) = {
     head == "self" && count(segments) == 1 then renamed(first(segments).name, "this")
     head == "Self" then renamed(first(segments).name, b.t.self_value ?? "$_")
     spec != null then rs_ts_namespace(spec) "." rs_ts_property(first(rest).name) (if alone then rs_ts_generic_arguments(b.t, first(rest).argument) else "")
-    modules != [] then join(map(modules, m => rs_ts_plain(m)), ".") "." rs_ts_property(first(rest).name) (if alone then rs_ts_generic_arguments(b.t, first(rest).argument) else "")
+    modules != [] then { value modules; map (m) rs_ts_plain(m); join "." } "." rs_ts_property(first(rest).name) (if alone then rs_ts_generic_arguments(b.t, first(rest).argument) else "")
     else then rs_ts_segment(b, first(segments), alone)
   }
   value tail: last(segments)
-  value start join(map(after, s => "." rs_ts_property(s.name) (if s == tail then rs_ts_generic_arguments(b.t, s.argument) else "")), "")
+  value start { value after; map (s) "." rs_ts_property(s.name) (if s == tail then rs_ts_generic_arguments(b.t, s.argument) else ""); join "" }
 }
 # Type arguments go only on a path's last segment (`Vec::<u8>::new` reads
 # `Vec.new`: TypeScript takes no member after an instantiation).
@@ -324,7 +324,7 @@ fn rs_ts_macro(b, e) = {
   value when {
     e.body is rs_block then (if rs_ts_plain("{name}") in @rs_ts_std_macros || rs_ts_plain("{name}") in @rs_ts_std_other_macros || count(e.path.segment.nodes) > 1 then "$macro" else rs_ts_macro_name(name)) "(() => {{ " rs_ts_block_inner(rs_tb(b.t, false), e.body, true) " }})"
     "{name}" == "vec" && e.body is rs_macro_arguments && e.body.length != null then "$repeat(" rs_ts_arguments(b, arguments) ", " rs_ts_expr(b, e.body.length) ")"
-    rs_ts_plain("{name}") in @rs_ts_std_macros then "$" copy(name) "(" join(map(arguments, x => rs_ts_macro_argument(b, x)), ", ") join(map(arguments, x => rs_ts_captures(x)), "") ")"
+    rs_ts_plain("{name}") in @rs_ts_std_macros then "$" copy(name) "(" { value arguments; map (x) rs_ts_macro_argument(b, x); join ", " } { value arguments; map (x) rs_ts_captures(x); join "" } ")"
     count(e.path.segment.nodes) == 1 && !(rs_ts_plain("{name}") in @rs_ts_std_other_macros) then rs_ts_macro_name(name) "(" rs_ts_arguments(b, arguments) ")"
     else then "$macro(" rs_ts_arguments(b, arguments) ")"
   }
@@ -335,12 +335,12 @@ fn rs_ts_capture_matches(e) = if e not rs_string then [] else filter(re_matches(
 # its captures map to bytes inside it (copies must not overlap).
 fn rs_ts_macro_argument(b, e) = if rs_ts_capture_matches(e) == [] then rs_ts_expr(b, e) else unmarked(rs_ts_string(e))
 # Each capture as one more argument copying the name inside the string.
-fn rs_ts_captures(e) = join(map(rs_ts_capture_matches(e), m => {
+fn rs_ts_captures(e) = { value rs_ts_capture_matches(e); map (m) {
   value name: first(m.groups)
   value start: e.offset + m.offset + 1
   value text: rs_ts_name_text(name)
   value ", " mapped_text(if text == name then "copy" else "renamed", start, start + len(name), text)
-}), "")
+}; join "" }
 
 # ---- function bodies ------------------------------------------------------------
 
@@ -350,11 +350,11 @@ fn rs_ts_fn_body(ctx, f, self_value) = if f.body == null || ctx.signatures then 
 fn rs_ts_with_value(ctx, self_value) = { crate: ctx.crate, module: ctx.module, signatures: ctx.signatures, inline: ctx.inline, self_type: ctx.self_type, items: ctx.items, extends: false, mods: ctx.mods, self_value: self_value }
 # An impl's fns with bodies, as functions beside the declarations: methods
 # take `this`, all declare the impl's type parameters with their own.
-fn rs_ts_impl_bodies(ctx, i, self_value) = if ctx.signatures then "" else join(map(filter(i.items.item.nodes ?? [], f => f is rs_fn && f.body != null), f => {
+fn rs_ts_impl_bodies(ctx, i, self_value) = if ctx.signatures then "" else { value filter(i.items.item.nodes ?? [], f => f is rs_fn && f.body != null); map (f) {
   value receiver: rs_ts_self_parameter(f)
   value parameters: rs_ts_parameters(ctx, f.parameters)
   value this: if receiver == null then "" else "this: " unmarked(ctx.self_type ?? "any") (if parameters == "" then "" else ", ")
   value "\n" (if "async" in (f.qualifier ?? []) then "async " else "") "function $impl{i.offset}_" mirror(f.name) rs_ts_generic_list(ctx, (i.generic?.parameter.nodes ?? []) (f.generic?.parameter.nodes ?? [])) "(" this parameters "): " rs_ts_return(ctx, f) rs_ts_fn_body(ctx, f, self_value)
-}), "")
+}; join "" }
 
 }

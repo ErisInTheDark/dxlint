@@ -61,7 +61,8 @@ fn rs_std_reexports(folder) = {
   value own: rs_top_modules(folder)
   value alloc: filter(rs_top_modules("{base}/alloc/src"), name => !(name in own))
   value core: filter(rs_top_modules("{base}/core/src"), name => !(name in own) && !(name in alloc))
-  value join(map(alloc, name => rs_reexport("alloc", name)) map(core, name => rs_reexport("core", name)), "")
+  value passed: map(alloc, name => rs_reexport("alloc", name)) map(core, name => rs_reexport("core", name))
+  value join(passed, "")
 }
 fn rs_reexport(crate, name) = "declare module " json_string(rs_ts_spec("std", [name])) " {{ export * from " json_string(rs_ts_spec(crate, [name])) "; }}\n"
 # The modules at the top of a crate's source folder (`a.rs`, `a/mod.rs`).
@@ -77,7 +78,7 @@ fn rs_tsconfig(metadata, sysroot) = {
     { key: "@rs-root/*", values: ["./*/main.rs", "./*/lib.rs"] },
     { key: "@rs/*", values: ["./*.rs", "./*/mod.rs"] }
   ]
-  value paths: join(map(own, p => "\n      " json_string(p.key) ": [" join(map(p.values, v => json_string(v)), ", ") "]"), ",")
+  value paths: { value own; map (p) "\n      " json_string(p.key) ": [" { value p.values; map (v) json_string(v); join ", " } "]"; join "," }
   value ("{{\n"
     "  \"contentMappers\": [{{ \"package\": \"@inthedark/dxlint\", \"extensions\": [\".rs\"] }}],\n"
     "  \"compilerOptions\": {{\n"
