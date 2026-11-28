@@ -337,10 +337,18 @@ pub static FUNCTIONS: &[Function] = &[
     Function {
         name: "read_text",
         signature: "read_text(path)",
-        doc: "in a `server`'s `document(s) ... as` expression: the text of the file `path`, or null when there is none",
+        doc: "in a `server`'s `document(s) ... as` expression: the text of the file `path` (the editor's, unsaved, when it has it open), or null when there is none",
         min: 1,
         max: 1,
         call: |a| super::protocol::with("read_text", |host| host.read_text(&a[0].text())),
+    },
+    Function {
+        name: "ask_server",
+        signature: "ask_server(name, method, params)",
+        doc: "in `dxlint host` (a `server`'s documents or protocol): `method` with `params` asked of the config's server `name`, one without `files`, which starts the first time it is asked; its JSON-RPC result",
+        min: 3,
+        max: 3,
+        call: |a| super::protocol::with("ask_server", |host| host.ask_server(&a[0].text(), &a[1].text(), a[2].clone().into_owned())),
     },
     Function {
         name: "document_source",

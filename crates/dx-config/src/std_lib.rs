@@ -41,15 +41,18 @@ pub fn use_root(dir: PathBuf) -> bool {
 /// (a checkout, or an installed package). `None` when there is none. Root,
 /// inventory and successfully read texts are cached for the process.
 pub fn root() -> Option<&'static Path> {
-    ROOT.get_or_init(|| {
-        if let Some(dir) = std::env::var_os("DXLINT_LIBRARY") {
-            return Some(PathBuf::from(dir));
-        }
-        let exe = std::env::current_exe().ok()?;
-        let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
-        exe.ancestors().skip(1).find(|dir| dir.join("std").is_dir() && dir.join("rules").is_dir()).map(Path::to_path_buf)
-    })
-    .as_deref()
+    ROOT.get_or_init(found).as_deref()
+}
+
+/// Where [`root`] finds the library when nothing named it, without settling
+/// it: what asks before [`use_root`] may run (`--version`) leaves it open.
+pub fn found() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("DXLINT_LIBRARY") {
+        return Some(PathBuf::from(dir));
+    }
+    let exe = std::env::current_exe().ok()?;
+    let exe = std::fs::canonicalize(&exe).unwrap_or(exe);
+    exe.ancestors().skip(1).find(|dir| dir.join("std").is_dir() && dir.join("rules").is_dir()).map(Path::to_path_buf)
 }
 
 fn from_disk(dir: &str, name: &str) -> Option<&'static str> {

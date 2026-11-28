@@ -40,16 +40,35 @@ fn rs_bundles(metadata, sysroot) = {
   })
 }
 
-# What the workspace's proc macros expand to (`documents as
-# rs_expansions(command_text(...))` on `.rs/expand.mjs`'s output, or null):
-# one declarations file augmenting each expanded item's module, every
-# position in it going back to the item. Always there, so the project's
-# `files` may name it.
+# What the workspace's proc macros expand to, as the editor has its files
+# (`documents as rs_expansions(metadata, libraries, "server")`: `cargo
+# metadata`'s output, `.rs/expand.mjs libraries`' output, and the `server`
+# running `.rs/expand.mjs serve`): one declarations file augmenting each
+# expanded item's module, every position in it going back to the item.
+# Always there, so the project's `files` may name it.
 @macro rs_expansions_path ".dxlint/rust/expansions.d.ts"
-fn rs_expansions(output) = {
-  value parsed: if output == null then null else json_parse(output)
-  value parts: map(parsed?.expansions ?? [], e => { text: e.text, as: ".dxlint/expansion/" e.file, from: { file: e.file, offset: e.offset } })
+fn rs_expansions(metadata, libraries, server) = {
+  value listed: if libraries == null then null else json_parse(libraries)
+  value names: { value listed?.libraries ?? []; flat_map (l) l.macros; map (m) first(m); unique }
+  value files: if names == [] then [] else rs_workspace_files(metadata)
+  value found: flat_map(files, file => {
+    value text: read_text(file) ?? ""
+    value if !any(names, n => contains(text, n)) then [] else ask_server(server, "expand", { file: file, text: text, libraries: libraries })?.expansions ?? []
+  })
+  value parts: map(found, e => { text: e.text, as: ".dxlint/expansion/" e.file, from: { file: e.file, offset: e.offset } })
   value [{ path: @rs_expansions_path, parts: ["export {{}};\n"] parts }]
+}
+# The `.rs` files of the workspace's own crates, from `cargo metadata`'s output.
+fn rs_workspace_files(metadata) = {
+  value parsed: if metadata == null then null else json_parse(metadata)
+  value members: parsed?.workspace_members ?? []
+  value parsed?.packages ?? []
+  filter (p) p.id in members
+  flat_map (p) p.targets
+  map (t) re_replace(re_replace(t.src_path, /\\/, "/"), /\/[^\/]*$/, "")
+  unique
+  flat_map (folder) list_files(folder, "rs")
+  unique
 }
 
 # `extern crate a as b;` in a crate's root names crate `a` `b` everywhere in

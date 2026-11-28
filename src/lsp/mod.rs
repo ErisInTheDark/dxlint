@@ -1056,7 +1056,8 @@ impl Server {
             return json!([]);
         }
         let exe = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_else(|_| "dxlint".to_owned());
-        let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().map(|server| {
+        // A server without `files` is no editor's: `.dx` asks it.
+        let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().filter(|server| !server.files.is_empty()).map(|server| {
             use crate::config::ast::{DocumentSource, ServerAction};
             let mut argv = vec![exe.clone(), "host".to_owned(), server.name.text.clone()];
             // The host reads the library this server reads, wherever its

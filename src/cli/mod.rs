@@ -3,6 +3,7 @@
 mod conformance;
 mod eval;
 mod fixtures;
+mod helpers;
 mod host;
 mod info;
 mod lint;
@@ -332,10 +333,12 @@ pub fn run_process(args: Vec<OsString>, color: anstream::ColorChoice) -> u8 {
 
 /// What `--version` names: the release of the package holding the library
 /// (npm sets it at publish, after the binaries are built), else the crate's.
+/// Looked up before the arguments are read, so it doesn't settle the library
+/// (`host --library` names it after).
 fn release_version() -> &'static str {
     static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     VERSION.get_or_init(|| {
-        let release = crate::config::std_lib::root()
+        let release = crate::config::std_lib::found()
             .and_then(|root| crate::engine::reads::read_unrecorded(&root.join("package.json")).0)
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|json| json.get("version")?.as_str().map(str::to_owned));
@@ -390,7 +393,9 @@ where
     }
     if let Some(Command::Host { server, library }) = &cli.command {
         if let Some(library) = library {
-            crate::config::std_lib::use_root(library.clone());
+            if !crate::config::std_lib::use_root(library.clone()) {
+                let _ = writeln!(stderr, "dxlint host: the library was settled before `--library` could name it");
+            }
         }
         return host::run(cwd, server, input, stdout, &mut stderr);
     }

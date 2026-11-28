@@ -1,11 +1,18 @@
-// Proc-macro expansions of a Cargo workspace, for `.rs/typescript`'s
-// `rs_expansions` (a `.dx` `command`, run from the workspace root; speaks
-// dxlint's command protocol: `dxlint-input` lines, then the payload).
+// Proc-macro expansion for `.rs/typescript` (`rs_expansions`), run from the
+// workspace root. Never checks the workspace's own code: cargo builds only
+// the proc-macro crates.
 //
-// `cargo check` builds the proc-macro libraries; the toolchain's
-// `rust-analyzer-proc-macro-srv` (rustc's sysroot, `libexec`) lists their
-// macros and expands each `#[derive(...)]`, attribute and item-level `name!`
-// of the workspace that names one (by its last path segment). Payload:
+// `expand.mjs libraries` (a `.dx` `command`: `dxlint-input` lines, then the
+// payload): builds the proc-macro crates (`cargo check -p` on each), and
+// lists their macros through the toolchain's `rust-analyzer-proc-macro-srv`
+// (rustc's sysroot, `libexec`). Payload
+// `{ libraries: [{ library, macros: [[name, kind]] }] }`. Read: `Cargo.lock`
+// and the workspace's own proc-macro crates' sources.
+//
+// `expand.mjs serve` (a `.dx` `server` without `files`, which
+// `ask_server` asks): `expand { file, text, libraries }` expands each
+// `#[derive(...)]`, attribute and item-level `name!` in `text` naming one of
+// those macros (by its last path segment):
 // `{ expansions: [{ file, offset, macro, text }], errors: [{ file, offset, macro, message }] }`,
 // `file` relative to the root, `offset` the item's byte offset, `text` Rust.
 
@@ -19,89 +26,117 @@ const relative = (file) => {
 	return (rel.startsWith("..") || path.isAbsolute(rel) ? file : rel).replaceAll("\\", "/");
 };
 const input = (file) => process.stdout.write(`dxlint-input ${relative(file)}\n`);
-
-// ---- the workspace and its proc-macro libraries ----------------------------
-
-input(path.join(root, "Cargo.lock"));
-const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1", "--no-deps"], { encoding: "utf8", maxBuffer: 1 << 28 }));
-const packages = metadata.packages.map((p) => ({ name: p.name, dir: path.dirname(p.manifest_path), roots: p.targets.map((t) => path.dirname(t.src_path)) }));
-
-const libraries = await new Promise((done, fail) => {
-	const found = [];
-	const cargo = spawn("cargo", ["check", "--workspace", "--all-targets", "--message-format=json"], { stdio: ["ignore", "pipe", "pipe"] });
-	let rest = "";
-	cargo.stdout.on("data", (chunk) => {
-		const lines = (rest + chunk).split("\n");
-		rest = lines.pop();
-		for (const line of lines) {
-			if (!line.startsWith("{")) continue;
-			const message = JSON.parse(line);
-			if (message.reason !== "compiler-artifact") continue;
-			// Each artifact is progress: a long first build stays alive.
-			input(path.join(root, "Cargo.lock"));
-			if (!message.target.kind.includes("proc-macro")) continue;
-			const library = message.filenames.find((f) => /\.(dll|so|dylib)$/.test(f));
-			if (library) found.push(library);
-		}
-	});
-	cargo.stderr.on("data", () => {});
-	// One crate can take longer to build than dxlint waits without progress.
-	const alive = setInterval(() => input(path.join(root, "Cargo.lock")), 20000);
-	cargo.on("error", (error) => { clearInterval(alive); fail(error); });
-	// A failed check still built what it could.
-	cargo.on("close", () => { clearInterval(alive); done([...new Set(found)]); });
-});
+const [mode, ...args] = process.argv.slice(2);
 
 // ---- the toolchain's proc-macro server ---------------------------------------
 
-const sysroot = execFileSync("rustc", ["--print", "sysroot"], { encoding: "utf8" }).trim();
-const server = path.join(sysroot, "libexec", process.platform === "win32" ? "rust-analyzer-proc-macro-srv.exe" : "rust-analyzer-proc-macro-srv");
-if (!existsSync(server)) {
-	console.error(`no proc-macro server at ${server} (rustup component add rust-analyzer)`);
-	process.exit(1);
-}
-const env = { ...process.env, RUST_ANALYZER_INTERNALS_DO_NOT_USE: "this is unstable" };
-// It links rustc's own libraries.
-for (const name of ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]) {
-	const dir = path.join(sysroot, name === "PATH" ? "bin" : "lib");
-	const key = Object.keys(env).find((k) => k.toUpperCase() === name) ?? name;
-	env[key] = env[key] ? `${dir}${path.delimiter}${env[key]}` : dir;
-}
-const srv = spawn(server, [], { env, stdio: ["pipe", "pipe", "pipe"] });
-let stderr = "";
-srv.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4000); });
-let pending = null, buffered = "";
-srv.stdout.on("data", (chunk) => {
-	buffered += chunk;
-	let newline;
-	while ((newline = buffered.indexOf("\n")) >= 0) {
-		const line = buffered.slice(0, newline);
-		buffered = buffered.slice(newline + 1);
-		const answer = pending;
-		pending = null;
-		answer?.(JSON.parse(line));
+function server() {
+	const sysroot = execFileSync("rustc", ["--print", "sysroot"], { encoding: "utf8" }).trim();
+	const program = path.join(sysroot, "libexec", process.platform === "win32" ? "rust-analyzer-proc-macro-srv.exe" : "rust-analyzer-proc-macro-srv");
+	if (!existsSync(program)) {
+		console.error(`no proc-macro server at ${program} (rustup component add rust-analyzer)`);
+		process.exit(1);
 	}
-});
-srv.on("exit", (code) => {
-	if (pending) { console.error(`proc-macro server exited (${code}): ${stderr}`); process.exit(1); }
-});
-const ask = (request) => new Promise((done) => {
-	pending = done;
-	srv.stdin.write(JSON.stringify(request) + "\n");
-});
-
-const version = (await ask({ ApiVersionCheck: {} })).ApiVersionCheck;
-if (version < 6) {
-	console.error(`proc-macro server API ${version}; this needs 6`);
-	process.exit(1);
+	const env = { ...process.env, RUST_ANALYZER_INTERNALS_DO_NOT_USE: "this is unstable" };
+	// It links rustc's own libraries.
+	for (const name of ["PATH", "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH"]) {
+		const dir = path.join(sysroot, name === "PATH" ? "bin" : "lib");
+		const key = Object.keys(env).find((k) => k.toUpperCase() === name) ?? name;
+		env[key] = env[key] ? `${dir}${path.delimiter}${env[key]}` : dir;
+	}
+	const srv = spawn(program, [], { env, stdio: ["pipe", "pipe", "pipe"] });
+	let stderr = "", pending = null, buffered = "";
+	srv.stderr.on("data", (chunk) => { stderr = (stderr + chunk).slice(-4000); });
+	srv.stdout.on("data", (chunk) => {
+		buffered += chunk;
+		let newline;
+		while ((newline = buffered.indexOf("\n")) >= 0) {
+			const line = buffered.slice(0, newline);
+			buffered = buffered.slice(newline + 1);
+			const answer = pending;
+			pending = null;
+			answer?.(JSON.parse(line));
+		}
+	});
+	srv.on("exit", (code) => {
+		if (pending) { console.error(`proc-macro server exited (${code}): ${stderr}`); process.exit(1); }
+	});
+	const ask = (request) => new Promise((done) => {
+		pending = done;
+		srv.stdin.write(JSON.stringify(request) + "\n");
+	});
+	return { ask, close: () => srv.stdin.end() };
 }
-// name -> { library, kind } ("CustomDerive", "Attr", "FuncLike"); the first library wins.
-const macros = new Map();
-for (const library of libraries) {
-	const listed = (await ask({ ListMacros: { dylib_path: library } })).ListMacros;
-	if (!listed.Ok) continue;
-	input(library);
-	for (const [name, kind] of listed.Ok) if (!macros.has(name)) macros.set(name, { library, kind });
+
+// ---- `libraries` -----------------------------------------------------------
+
+function rustFiles(dir, found = []) {
+	for (const name of readdirSync(dir)) {
+		const full = path.join(dir, name);
+		if (statSync(full).isDirectory()) { if (name !== "target") rustFiles(full, found); }
+		else if (name.endsWith(".rs")) found.push(full);
+	}
+	return found;
+}
+
+// The proc-macro libraries `cargo build -p` on `specs` gives, built (only
+// them) if they need to be. A library takes a build: `check` gives no dll.
+function build(specs) {
+	return new Promise((done, fail) => {
+		const found = [];
+		const cargo = spawn("cargo", ["build", "--message-format=json", ...specs.flatMap((spec) => ["-p", spec])], { stdio: ["ignore", "pipe", "pipe"] });
+		let rest = "";
+		cargo.stdout.on("data", (chunk) => {
+			const lines = (rest + chunk).split("\n");
+			rest = lines.pop();
+			for (const line of lines) {
+				if (!line.startsWith("{")) continue;
+				const message = JSON.parse(line);
+				if (message.reason !== "compiler-artifact") continue;
+				// Each artifact is progress: a long first build stays alive.
+				input(path.join(root, "Cargo.lock"));
+				if (!message.target.kind.includes("proc-macro")) continue;
+				const library = message.filenames.find((f) => /\.(dll|so|dylib)$/.test(f));
+				if (library) found.push(library);
+			}
+		});
+		cargo.stderr.on("data", () => {});
+		// One crate can take longer to build than dxlint waits without progress.
+		const alive = setInterval(() => input(path.join(root, "Cargo.lock")), 20000);
+		cargo.on("error", (error) => { clearInterval(alive); fail(error); });
+		// A failed build still built what it could.
+		cargo.on("close", () => { clearInterval(alive); done([...new Set(found)]); });
+	});
+}
+
+async function libraries() {
+	input(path.join(root, "Cargo.lock"));
+	const metadata = JSON.parse(execFileSync("cargo", ["metadata", "--format-version", "1"], { encoding: "utf8", maxBuffer: 1 << 28 }));
+	const members = new Set(metadata.workspace_members);
+	const crates = metadata.packages.filter((p) => p.targets.some((t) => t.kind.includes("proc-macro")));
+	for (const crate of crates.filter((p) => members.has(p.id))) {
+		input(crate.manifest_path);
+		for (const target of crate.targets) for (const file of rustFiles(path.dirname(target.src_path))) input(file);
+	}
+	// Cargo takes several `-p`s only among the workspace's own packages: a
+	// dependency is a build of its own.
+	const own = crates.filter((p) => members.has(p.id));
+	const built = [];
+	if (own.length > 0) built.push(...await build(own.map((p) => `${p.name}@${p.version}`)));
+	for (const crate of crates.filter((p) => !members.has(p.id))) built.push(...await build([`${crate.name}@${crate.version}`]));
+	const listed = [];
+	if (built.length > 0) {
+		const srv = server();
+		for (const library of built) {
+			const answer = (await srv.ask({ ListMacros: { dylib_path: library } })).ListMacros;
+			if (!answer.Ok) continue;
+			input(library);
+			// A rebuild keeps the path: its time tells the expansions apart.
+			listed.push({ library, built: statSync(library).mtimeMs, macros: answer.Ok });
+		}
+		srv.close();
+	}
+	process.stdout.write(JSON.stringify({ libraries: listed }));
 }
 
 // ---- Rust tokens -------------------------------------------------------------
@@ -268,7 +303,8 @@ function items(tokens) {
 }
 
 const attributeName = (attribute) => lastIdent(attribute.inside.filter((t) => t.kind !== "group"));
-function sites(tokens, out) {
+// Macro sites among `tokens` naming one of `macros` (name -> { library, kind }).
+function sites(tokens, macros, out) {
 	for (const item of items(tokens)) {
 		const body = tokens.slice(item.start, item.end);
 		const head = tokens.slice(item.start + item.attributes.length * 2, item.end);
@@ -297,59 +333,109 @@ function sites(tokens, out) {
 			out.push({ at, macro: head[bang - 1].text, body: head[bang + 1].tokens });
 		}
 		// Items of inline modules.
-		if (head.some((t) => t.kind === "ident" && t.text === "mod") && head.at(-1)?.kind === "group" && head.at(-1).delimiter === "{") sites(head.at(-1).tokens, out);
+		if (head.some((t) => t.kind === "ident" && t.text === "mod") && head.at(-1)?.kind === "group" && head.at(-1).delimiter === "{") sites(head.at(-1).tokens, macros, out);
 	}
 }
 
-function rustFiles(dir, found = []) {
-	for (const name of readdirSync(dir)) {
-		const full = path.join(dir, name);
-		if (statSync(full).isDirectory()) { if (name !== "target") rustFiles(full, found); }
-		else if (name.endsWith(".rs")) found.push(full);
+// ---- `expand` --------------------------------------------------------------------
+
+// The package a file belongs to: its folder and name, for the macros' env.
+function owner(file) {
+	for (let dir = path.dirname(file); ; dir = path.dirname(dir)) {
+		const manifest = path.join(dir, "Cargo.toml");
+		if (existsSync(manifest)) {
+			const name = /^\s*name\s*=\s*"([^"]+)"/m.exec(readFileSync(manifest, "utf8"))?.[1] ?? path.basename(dir);
+			return { dir, name };
+		}
+		if (path.dirname(dir) === dir) return { dir: root, name: path.basename(root) };
 	}
-	return found;
 }
 
-// ---- expand ---------------------------------------------------------------------
+// name -> { library, kind }, from a `libraries` payload; the first library wins.
+function macroTable(listing) {
+	const macros = new Map();
+	for (const { library, macros: listed } of JSON.parse(listing).libraries) {
+		for (const [name, kind] of listed) if (!macros.has(name)) macros.set(name, { library, kind });
+	}
+	return macros;
+}
 
-const expansions = [], errors = [];
-const seen = new Set();
-for (const pkg of packages) {
-	for (const dir of [...new Set(pkg.roots)]) {
-		for (const file of rustFiles(dir)) {
-			if (seen.has(file)) continue;
-			seen.add(file);
-			const text = readFileSync(file, "utf8");
-			input(file);
-			if (macros.size === 0) continue;
-			const found = [];
-			sites(lex(text).tokens, found);
-			for (const site of found) {
-				const { library } = macros.get(site.macro);
-				const answer = await ask({ ExpandMacro: {
-					lib: library,
-					env: [["CARGO_MANIFEST_DIR", pkg.dir], ["CARGO_PKG_NAME", pkg.name], ["CARGO_CRATE_NAME", pkg.name.replaceAll("-", "_")]],
-					current_dir: pkg.dir,
-					macro_body: flat(site.body),
-					macro_name: site.macro,
-					attributes: site.attributes ? flat(site.attributes) : null,
-					has_global_spans: { def_site: 0, call_site: 0, mixed_site: 0 },
-				} });
-				const result = answer.ExpandMacro ?? answer.ExpandMacroExtended;
-				const offset = Buffer.byteLength(text.slice(0, site.at));
-				if (result?.Ok) {
-					let expanded = unflat(result.Ok.tree ?? result.Ok);
-					// An attribute macro gives the item back: only what it adds is new.
-					if (site.item) {
-						const tokens = lex(expanded).tokens;
-						const added = items(tokens).map((item) => tokens.slice(item.start, item.end)).filter((item) => tokenText(item) !== site.item);
-						expanded = added.map(render).join("\n");
-					}
-					expansions.push({ file: relative(file), offset, macro: site.macro, text: expanded });
-				} else errors.push({ file: relative(file), offset, macro: site.macro, message: String(result?.Err ?? JSON.stringify(answer)).slice(0, 2000) });
-			}
+// `file`'s expansions with `text`: `{ expansions, errors }`; `srv()` gives the
+// proc-macro server, started only when a site needs it.
+async function expansionsOf(file, text, macros, srv) {
+	const full = path.resolve(root, file);
+	const found = [];
+	sites(lex(text).tokens, macros, found);
+	const expansions = [], errors = [];
+	if (found.length > 0) {
+		const pkg = owner(full);
+		for (const site of found) {
+			const answer = await srv().ask({ ExpandMacro: {
+				lib: macros.get(site.macro).library,
+				env: [["CARGO_MANIFEST_DIR", pkg.dir], ["CARGO_PKG_NAME", pkg.name], ["CARGO_CRATE_NAME", pkg.name.replaceAll("-", "_")]],
+				current_dir: pkg.dir,
+				macro_body: flat(site.body),
+				macro_name: site.macro,
+				attributes: site.attributes ? flat(site.attributes) : null,
+				has_global_spans: { def_site: 0, call_site: 0, mixed_site: 0 },
+			} });
+			const result = answer.ExpandMacro ?? answer.ExpandMacroExtended;
+			const offset = Buffer.byteLength(text.slice(0, site.at));
+			if (result?.Ok) {
+				let expanded = unflat(result.Ok.tree ?? result.Ok);
+				// An attribute macro gives the item back: only what it adds is new.
+				if (site.item) {
+					const tokens = lex(expanded).tokens;
+					const added = items(tokens).map((item) => tokens.slice(item.start, item.end)).filter((item) => tokenText(item) !== site.item);
+					expanded = added.map(render).join("\n");
+				}
+				expansions.push({ file: relative(full), offset, macro: site.macro, text: expanded });
+			} else errors.push({ file: relative(full), offset, macro: site.macro, message: String(result?.Err ?? JSON.stringify(answer)).slice(0, 2000) });
 		}
 	}
+	return { expansions, errors };
 }
-srv.stdin.end();
-process.stdout.write(JSON.stringify({ expansions, errors }));
+
+// `serve`: JSON-RPC with LSP's framing on stdio, one request at a time.
+// `expand { file, text, libraries }` answers `file`'s expansions with `text`
+// (the editor's, saved or not), remembered by text.
+async function serve() {
+	let running = null;
+	const srv = () => running ??= server();
+	const tables = new Map(), known = new Map();
+	const answer = async (message) => {
+		if (message.method !== "expand") throw new Error(`no method ${message.method}`);
+		const { file, text, libraries: listing } = message.params;
+		const key = `${listing}\u0000${file}\u0000${text}`;
+		if (known.has(key)) return known.get(key);
+		if (!tables.has(listing)) { tables.clear(); known.clear(); tables.set(listing, macroTable(listing)); }
+		const result = await expansionsOf(file, text, tables.get(listing), srv);
+		// Only each file's latest text is worth keeping.
+		for (const old of known.keys()) if (old.split("\u0000")[1] === file) known.delete(old);
+		known.set(key, result);
+		return result;
+	};
+	let buffer = Buffer.alloc(0), busy = Promise.resolve();
+	process.stdin.on("data", (chunk) => {
+		buffer = Buffer.concat([buffer, chunk]);
+		for (;;) {
+			const header = buffer.indexOf("\r\n\r\n");
+			if (header < 0) return;
+			const length = Number(/content-length:\s*(\d+)/i.exec(buffer.toString("latin1", 0, header))?.[1] ?? 0);
+			if (buffer.length < header + 4 + length) return;
+			const message = JSON.parse(buffer.toString("utf8", header + 4, header + 4 + length));
+			buffer = buffer.subarray(header + 4 + length);
+			busy = busy.then(async () => {
+				const reply = await answer(message).then((result) => ({ result }), (error) => ({ error: { code: -32000, message: String(error?.message ?? error) } }));
+				const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: message.id, ...reply }));
+				process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
+				process.stdout.write(body);
+			});
+		}
+	});
+	process.stdin.on("end", () => { busy.then(() => { running?.close(); process.exit(0); }); });
+}
+
+if (mode === "libraries") await libraries();
+else if (mode === "serve") await serve();
+else { console.error("usage: expand.mjs libraries | serve"); process.exit(2); }

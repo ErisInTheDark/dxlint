@@ -1575,7 +1575,11 @@ import .rs/typescript
 
 command cargo_metadata "cargo metadata --format-version 1" reads "Cargo.lock"
 command rust_sysroot "rustc --print sysroot" reads "rust-toolchain.toml"
-command rust_expansions "node node_modules/@inthedark/dxlint/std/rust/expand.mjs"
+command rust_proc_macros "node node_modules/@inthedark/dxlint/std/rust/expand.mjs libraries"
+
+server rust_macros {
+  run "node node_modules/@inthedark/dxlint/std/rust/expand.mjs serve"
+}
 
 server rust {
   run "node node_modules/typescript/bin/tsc --lsp --stdio"
@@ -1583,7 +1587,7 @@ server rust {
   options "{ \"runExternalCode\": true }"
   document "tsconfig.json" as rs_tsconfig(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
   documents as rs_bundles(command_text("cargo_metadata", []), command_text("rust_sysroot", []))
-  documents as rs_expansions(command_text("rust_expansions", []))
+  documents as rs_expansions(command_text("cargo_metadata", []), command_text("rust_proc_macros", []), "rust_macros")
   protocol rust_editor
 }
 ```
@@ -1611,14 +1615,17 @@ bare name, a `use`, a glob or its path), goes to its definition and hovers
 it, its arguments typed as expressions; its result has the type of what
 its arms expand to, where an arm reads as Rust code (`$x`s read as `any`;
 an arm calling its own macro, and everything else, reads as `any`).
-Proc macros are expanded for real: `std/rust/expand.mjs` runs `cargo check`
-(which builds them), then the toolchain's `rust-analyzer-proc-macro-srv`
-(rustc's sysroot, `libexec`: `rustup component add rust-analyzer` if it is
-missing) on every `#[derive(...)]`, attribute and item-level `name!(...)` of
-the workspace that names one (by its last segment). What they add (impls,
-methods, items) lands in the modules they sit in, and going to its definition
-lands on the macro's site; it is worked out again when a `.rs` file is saved.
-A proc macro called inside an expression still answers `any`.
+Proc macros are expanded for real, as you type: `expand.mjs libraries`
+builds only the proc-macro crates (`cargo check -p` on each, again when
+`Cargo.lock` or one of the workspace's own proc-macro crates changes; your
+other code is never checked), and the `rust_macros` server keeps the
+toolchain's `rust-analyzer-proc-macro-srv` (rustc's sysroot, `libexec`:
+`rustup component add rust-analyzer` if it is missing) running on every
+`#[derive(...)]`, attribute and item-level `name!(...)` naming one (by its
+last segment), in each file as the editor has it. What they add (impls,
+methods, items) lands in the modules they sit in, and going to its
+definition lands on the macro's site. A proc macro called inside an
+expression still answers `any`.
 TypeScript checks nothing (`noCheck`), so its errors, shaped for
 TypeScript, stay out of Rust files.
 
@@ -1791,7 +1798,10 @@ server typescript {
 - `run`: the program and its arguments (split like `command`'s); one written
   as a path runs from the root config's folder
 - `files`: the files the editor attaches to it; files the server registers
-  for itself (TypeScript 7's content-mapped extensions) attach too
+  for itself (TypeScript 7's content-mapped extensions) attach too. A server
+  without `files` is no editor's: it is a helper `.dx` asks from `dxlint
+  host` with `ask_server(name, method, params)` (JSON-RPC, LSP's framing),
+  started the first time it is asked and stopped with the host
 - `options`: its initialization options, as JSON
 - `settings`: editor settings sections it is sent (pushed on change, and
   answered when it asks); `merged` sends all of them merged under each name,
@@ -1814,8 +1824,11 @@ server typescript {
   `transform`s map it (kept in `.dxcache`, so a later start maps only what
   changed), or `{ text, as, from: { file, offset } }`: `text` mapped as if it
   were the file `as`, every position in it coming from `from`. A document is
-  opened as soon as its line is worked out, so a slow one holds back no other. `list_files(dir, extension)` lists a folder's files there,
-  `read_text(path)` reads one (null when missing). A
+  opened as soon as its line is worked out, so a slow one holds back no other.
+  `list_files(dir, extension)` lists a folder's files there, `read_text(path)`
+  reads one as the editor has it (unsaved edits included; null when
+  missing): an edit to a file a line read works that line out again once
+  typing pauses (300 ms), the other lines staying as they were. A
   [protocol](#adapters-speaking-a-tools-own-protocol) method's
   `document_source(uri, position)` gives where a position in one came from
   (`{ uri, position }` in that file), so answers pointing into it can point

@@ -46,12 +46,69 @@ enum Event {
 struct Computed {
     texts: Vec<(String, Result<String, String>)>,
     sources: Vec<(String, Vec<Source>)>,
+    /// For a `documents as` line (by index): the files it read.
+    read: Option<(usize, HashSet<PathBuf>)>,
     finished: Option<Finished>,
 }
 
-/// The end of a pass: the files the commands it ran read, and how long it took.
+/// The editor's open files, by path: the text it has, saved or not.
+type Buffers = Arc<std::sync::Mutex<HashMap<PathBuf, String>>>;
+type SharedHelpers = Arc<std::sync::Mutex<super::helpers::Helpers>>;
+
+/// How long after an edit to a file a `documents as` line read the line is
+/// worked out again: edits in a burst redo it once.
+const EDIT_QUIET: std::time::Duration = std::time::Duration::from_millis(300);
+
+/// A file's text as `read_text` sees it: the editor's when it has it open.
+fn current_text(buffers: &Buffers, path: &Path) -> Option<String> {
+    let path = normalize_path(path);
+    let open = buffers.lock().expect("buffers").get(&path).cloned();
+    open.or_else(|| crate::engine::reads::read_unrecorded(&path).0.map(|text| text.to_string()))
+}
+
+/// Keeps `buffers` at the editor's text for a document notification; the
+/// path whose text changed, if any.
+fn follow_buffer(buffers: &Buffers, method: &str, params: &Json) -> Option<PathBuf> {
+    let path = normalize_path(&uri::to_path(params["textDocument"]["uri"].as_str()?)?);
+    let mut buffers = buffers.lock().expect("buffers");
+    match method {
+        "textDocument/didOpen" => {
+            let text = params["textDocument"]["text"].as_str()?.to_owned();
+            let saved = crate::engine::reads::read_unrecorded(&path).0;
+            let differs = saved.as_deref() != Some(text.as_str());
+            buffers.insert(path.clone(), text);
+            differs.then_some(path)
+        }
+        "textDocument/didChange" => {
+            let text = buffers.get_mut(&path)?;
+            for change in params["contentChanges"].as_array()? {
+                let Some(new) = change["text"].as_str() else { continue };
+                match change.get("range") {
+                    None => *text = new.to_owned(),
+                    Some(range) => {
+                        let index = LineIndex::new(text);
+                        let at = |position: &Json| index.from_utf16(text, position["line"].as_u64().unwrap_or(0) as u32, position["character"].as_u64().unwrap_or(0) as u32);
+                        let (start, end) = (at(&range["start"]), at(&range["end"]));
+                        text.replace_range(start..end.max(start), new);
+                    }
+                }
+            }
+            Some(path)
+        }
+        "textDocument/didClose" => {
+            let text = buffers.remove(&path)?;
+            let saved = crate::engine::reads::read_unrecorded(&path).0;
+            (saved.as_deref() != Some(text.as_str())).then_some(path)
+        }
+        _ => None,
+    }
+}
+
+/// The end of a pass: the files the commands it ran read, whether it worked
+/// out every document (else only lines an edit touched), and how long it took.
 struct Finished {
     inputs: Vec<PathBuf>,
+    whole: bool,
     took: std::time::Duration,
 }
 
@@ -172,6 +229,7 @@ struct Hosted {
     /// The request the running method answers.
     method: Rc<RefCell<String>>,
     sources: Sources,
+    shared: Shared,
 }
 
 impl crate::expr::protocol::Host for Hosted {
@@ -196,10 +254,14 @@ impl crate::expr::protocol::Host for Hosted {
         self.line.borrow_mut().request(method, to_json(&params)).map(|answer| from_json(&answer))
     }
 
+    fn ask_server(&mut self, name: &str, method: &str, params: Value<'static>) -> Result<Value<'static>, String> {
+        self.shared.helpers.lock().expect("helpers").ask(name, method, to_json(&params)).map(|answer| from_json(&answer))
+    }
+
     fn hover_at(&mut self, at: &str, position: Value<'static>) -> Result<Value<'static>, String> {
         let position = to_json(&position);
         let Some(path) = uri::to_path(at) else { return Ok(Value::Null) };
-        let Some(text) = crate::engine::reads::read_unrecorded(&path).0.map(|text| text.to_string()) else { return Ok(Value::Null) };
+        let Some(text) = current_text(&self.shared.buffers, &path) else { return Ok(Value::Null) };
         let line = position["line"].as_u64().unwrap_or(0) as u32;
         let character = position["character"].as_u64().unwrap_or(0) as u32;
         let offset = LineIndex::new(&text).from_utf16(&text, line, character);
@@ -223,11 +285,17 @@ impl crate::expr::protocol::Host for Hosted {
 }
 
 /// What a computed document's expression reaches: the root config's
-/// commands, run to the end.
+/// commands (run to the end) and helper servers, and files as the editor has
+/// them.
 struct Computing {
     linter: Arc<Linter>,
     /// The commands it ran, by name and arguments.
     ran: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+    /// The files it read.
+    read: Rc<RefCell<HashSet<PathBuf>>>,
+    root: PathBuf,
+    buffers: Buffers,
+    helpers: SharedHelpers,
 }
 
 impl crate::expr::protocol::Host for Computing {
@@ -276,7 +344,14 @@ impl crate::expr::protocol::Host for Computing {
     }
 
     fn read_text(&mut self, path: &str) -> Result<Value<'static>, String> {
-        Ok(crate::engine::reads::read_unrecorded(Path::new(path)).0.map_or(Value::Null, |text| Value::from(text.to_string())))
+        let path = normalize_path(&self.root.join(path));
+        let text = current_text(&self.buffers, &path);
+        self.read.borrow_mut().insert(path);
+        Ok(text.map_or(Value::Null, Value::from))
+    }
+
+    fn ask_server(&mut self, name: &str, method: &str, params: Value<'static>) -> Result<Value<'static>, String> {
+        self.helpers.lock().expect("helpers").ask(name, method, to_json(&params)).map(|answer| from_json(&answer))
     }
 }
 
@@ -295,23 +370,36 @@ impl Mappings {
     }
 }
 
+/// What a pass reaches besides the config: the editor's buffers and the
+/// helper servers.
+#[derive(Clone)]
+struct Shared {
+    buffers: Buffers,
+    helpers: SharedHelpers,
+}
+
 /// Works out `documents` (the computed ones, by path and `fn`) and `sets`
-/// (the `fn`s listing more), and posts the outcome.
-fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, documents: Vec<(String, String)>, sets: Vec<String>, wake: Sender<Event>) {
+/// (the `fn`s listing more, by index), and posts the outcome; `whole`: every
+/// one of them, not just those an edit touched.
+fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documents: Vec<(String, String)>, sets: Vec<(usize, String)>, whole: bool, wake: Sender<Event>) {
     std::thread::spawn(move || {
         let started = std::time::Instant::now();
         // A failed run reports no inputs to wait on: each attempt runs it again.
         linter.commands.forget_failures();
         let ran = Rc::new(RefCell::new(Vec::new()));
-        let post = |texts, sources| { let _ = wake.send(Event::Documents(Computed { texts, sources, finished: None })); };
+        let read = Rc::new(RefCell::new(HashSet::new()));
+        let post = |texts, sources, read| { let _ = wake.send(Event::Documents(Computed { texts, sources, read, finished: None })); };
         {
-            let _host = crate::expr::protocol::install(Box::new(Computing { linter: linter.clone(), ran: ran.clone() }));
+            let _host = crate::expr::protocol::install(Box::new(Computing {
+                linter: linter.clone(), ran: ran.clone(), read: read.clone(), root: mappings.root.clone(), buffers: shared.buffers, helpers: shared.helpers,
+            }));
             let texts = documents.into_iter().map(|(path, function)| {
                 (path, crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()).map(|value| value.text().into_owned()))
             }).collect();
-            post(texts, Vec::new());
+            post(texts, Vec::new(), None);
             let mut cache = (!sets.is_empty()).then(|| mappings.open());
-            for function in sets {
+            for (index, function) in sets {
+                read.borrow_mut().clear();
                 let (mut texts, mut sources) = (Vec::new(), Vec::new());
                 match crate::expr::Ctx::call_static(&linter.grammar, &function, Vec::new()) {
                     Ok(listed) => for document in listed.item_slice() {
@@ -325,14 +413,15 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, documents: Vec<(String,
                     },
                     Err(why) => texts.push((String::from("(listed)"), Err(why))),
                 }
-                post(texts, sources);
+                post(texts, sources, Some((index, std::mem::take(&mut *read.borrow_mut()))));
             }
             if let Some(Err(why)) = cache.map(MappedCache::save) { eprintln!("dxlint host: cannot keep mappings: {why}") }
         }
         let mut inputs: Vec<PathBuf> = ran.borrow().iter().flat_map(|(name, args)| linter.commands.inputs(name, args)).collect();
         inputs.sort();
         inputs.dedup();
-        let _ = wake.send(Event::Documents(Computed { texts: Vec::new(), sources: Vec::new(), finished: Some(Finished { inputs, took: started.elapsed() }) }));
+        let finished = Finished { inputs, whole, took: started.elapsed() };
+        let _ = wake.send(Event::Documents(Computed { texts: Vec::new(), sources: Vec::new(), read: None, finished: Some(finished) }));
     });
 }
 
@@ -351,14 +440,42 @@ struct Documents<'d> {
     again: bool,
     /// Whether a document of the pass under way failed.
     failed: bool,
+    shared: Shared,
+    /// The files each `documents as` line (by index) read last time.
+    reads: HashMap<usize, HashSet<PathBuf>>,
+    /// Lines an edit touched, worked out again at `due`.
+    dirty: HashSet<usize>,
+    due: Option<std::time::Instant>,
     /// The ids of requests this process sent the editor, whose answers it
     /// keeps from the server.
     ours: HashSet<String>,
 }
 
 impl<'d> Documents<'d> {
-    fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, root: &'d Path) -> Self {
-        Documents { documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, failed: false, ours: HashSet::new() }
+    fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, shared: Shared, root: &'d Path) -> Self {
+        Documents {
+            documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, again: false, failed: false,
+            shared, reads: HashMap::new(), dirty: HashSet::new(), due: None, ours: HashSet::new(),
+        }
+    }
+
+    /// The editor's text of `path` changed: the lines that read it are worked
+    /// out again once edits pause.
+    fn edited(&mut self, path: &Path) {
+        let touched: Vec<usize> = self.reads.iter().filter(|(_, read)| read.contains(path)).map(|(index, _)| *index).collect();
+        if touched.is_empty() { return }
+        self.dirty.extend(touched);
+        self.due = Some(std::time::Instant::now() + EDIT_QUIET);
+    }
+
+    /// Works out the lines edits touched, unless a pass is under way (its
+    /// end does it).
+    fn flush(&mut self, line: &mut Line, linter: &Arc<Linter>) {
+        self.due = None;
+        if self.computing || self.dirty.is_empty() { return }
+        self.computing = true;
+        let sets = std::mem::take(&mut self.dirty).into_iter().filter_map(|index| Some((index, self.sets.get(index)?.0.clone()))).collect();
+        compute(linter.clone(), self.mappings.clone(), self.shared.clone(), Vec::new(), sets, false, line.wake.clone());
     }
 
     /// Where `path` opens, unless a real file is there.
@@ -418,10 +535,12 @@ impl<'d> Documents<'d> {
             return;
         }
         self.computing = true;
+        self.dirty.clear();
         let mut paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
         if !self.sets.is_empty() { paths.push("declarations") }
         self.progress(line, json!({ "kind": "begin", "title": "dxlint", "message": format!("preparing {}", paths.join(", ")) }));
-        compute(linter.clone(), self.mappings.clone(), computed, self.sets.iter().map(|(function, _)| function.clone()).collect(), line.wake.clone());
+        let sets = self.sets.iter().enumerate().map(|(index, (function, _))| (index, function.clone())).collect();
+        compute(linter.clone(), self.mappings.clone(), self.shared.clone(), computed, sets, true, line.wake.clone());
     }
 
     /// Reports work on the documents in the editor's status bar.
@@ -449,20 +568,38 @@ impl<'d> Documents<'d> {
                 self.sources.borrow_mut().insert(uri.clone(), (text.clone(), from));
             }
         }
+        if let Some((index, read)) = computed.read { self.reads.insert(index, read); }
         let Some(finished) = computed.finished else { return };
         self.computing = false;
+        if !self.dirty.is_empty() && self.due.is_none() { self.due = Some(std::time::Instant::now()) }
+        // A pass for an edit is quiet: it runs as you type.
+        if !finished.whole {
+            let mut inputs = finished.inputs;
+            inputs.retain(|input| !self.watched.contains(input));
+            if !inputs.is_empty() {
+                self.watched.extend(inputs);
+                self.watch(line);
+            }
+            if std::mem::take(&mut self.again) { self.recompute(line, linter) }
+            return;
+        }
         eprintln!("dxlint host: documents worked out in {:.1} s", finished.took.as_secs_f64());
         let message = if std::mem::take(&mut self.failed) { "failed (see this server's output)" } else { "ready" };
         self.progress(line, json!({ "kind": "end", "message": message }));
         if finished.inputs != self.watched && !finished.inputs.is_empty() {
             self.watched = finished.inputs;
-            let id = line.id();
-            self.ours.insert(id.clone());
-            let watchers: Vec<Json> = self.watched.iter().map(|path| json!({ "globPattern": path.to_string_lossy().replace('\\', "/") })).collect();
-            let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "client/registerCapability", "params": { "registrations": [{
-                "id": format!("dxlint-host-inputs-{id}"), "method": "workspace/didChangeWatchedFiles", "registerOptions": { "watchers": watchers } }] } }));
+            self.watch(line);
         }
         if std::mem::take(&mut self.again) { self.recompute(line, linter) }
+    }
+
+    /// Asks the editor to tell when a file in `watched` changes.
+    fn watch(&mut self, line: &mut Line) {
+        let id = line.id();
+        self.ours.insert(id.clone());
+        let watchers: Vec<Json> = self.watched.iter().map(|path| json!({ "globPattern": path.to_string_lossy().replace('\\', "/") })).collect();
+        let _ = line.to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "method": "client/registerCapability", "params": { "registrations": [{
+            "id": format!("dxlint-host-inputs-{id}"), "method": "workspace/didChangeWatchedFiles", "registerOptions": { "watchers": watchers } }] } }));
     }
 
     /// Whether an editor's file event names a file the computed documents
@@ -478,21 +615,35 @@ const PROGRESS: &str = "dxlint-host-documents";
 
 /// The relay itself: answers the editor's messages until a side ends.
 /// `methods`: the protocol's (request method, `fn` answering it).
-fn relay(linter: Linter, mappings: Mappings, methods: &[(String, String)], documents: &[ServerDocument], sets: &[(String, String)], root: &Path, line: Line) {
+fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String, String)], documents: &[ServerDocument], sets: &[(String, String)], root: &Path, line: Line) {
     let linter = Arc::new(linter);
     let line = Rc::new(RefCell::new(line));
     let running = Rc::new(RefCell::new(String::new()));
     let sources: Sources = Rc::default();
-    let mut documents = Documents::new(documents, sets, sources.clone(), Arc::new(mappings), root);
-    let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone(), sources }));
+    let mut documents = Documents::new(documents, sets, sources.clone(), Arc::new(mappings), shared.clone(), root);
+    let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone(), sources, shared: shared.clone() }));
     loop {
+        // Busy traffic doesn't hold back what edits made due.
+        if documents.due.is_some_and(|due| due <= std::time::Instant::now()) {
+            documents.flush(&mut line.borrow_mut(), &linter);
+        }
         let queued = line.borrow_mut().queued.pop_front();
         let event = match queued {
             Some(event) => event,
-            None => match line.borrow().events.recv() {
-                Ok(event) => event,
-                Err(_) => return,
-            },
+            None => {
+                let waited = match documents.due {
+                    Some(due) => line.borrow().events.recv_timeout(due.saturating_duration_since(std::time::Instant::now())),
+                    None => line.borrow().events.recv().map_err(|_| mpsc::RecvTimeoutError::Disconnected),
+                };
+                match waited {
+                    Ok(event) => event,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        documents.flush(&mut line.borrow_mut(), &linter);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
         };
         let message = match event {
             Event::Server(message) => {
@@ -523,6 +674,9 @@ fn relay(linter: Linter, mappings: Mappings, methods: &[(String, String)], docum
             }
             _ => {
                 let touched = asked.as_deref() == Some("workspace/didChangeWatchedFiles") && documents.touched(&message["params"]);
+                if let Some(edited) = asked.as_deref().and_then(|method| follow_buffer(&shared.buffers, method, &message["params"])) {
+                    documents.edited(&edited);
+                }
                 let _ = line.borrow().to_server.send(message);
                 match asked.as_deref() {
                     Some("initialized") => documents.start(&mut line.borrow_mut(), &linter),
@@ -533,9 +687,6 @@ fn relay(linter: Linter, mappings: Mappings, methods: &[(String, String)], docum
         }
     }
 }
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Runs server `name` of the config `cwd` lints with, relaying `input` and
 /// `output` (the editor's side) until either side ends.
@@ -575,24 +726,14 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
             }
         },
     };
-    let mut argv = server.argv.clone();
-    if argv[0].contains(['/', '\\']) {
-        argv[0] = normalize_path(&root.join(&argv[0])).to_string_lossy().into_owned();
-    }
-    let mut command = std::process::Command::new(&argv[0]);
-    command.args(&argv[1..]).current_dir(&root)
-        .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::inherit());
-    // An editor runs dxlint without a console: a console program it starts
-    // would open a window of its own.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut command, CREATE_NO_WINDOW);
-    let mut child = match command.spawn() {
+    let mut child = match super::helpers::spawn(&server.argv, &root) {
         Ok(child) => child,
         Err(error) => {
-            let _ = writeln!(err, "dxlint host: cannot run `{}`: {error}", argv[0]);
+            let _ = writeln!(err, "dxlint host: cannot run `{}`: {error}", server.argv[0]);
             return 2;
         }
     };
+    let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::helpers::Helpers::new(root.clone(), &linter.servers))) };
     let (events_tx, events) = mpsc::channel();
     let pump = |events_tx: Sender<Event>, read: Box<dyn Read + Send>, wrap: fn(Json) -> Event, closed: Event| std::thread::spawn(move || {
         let mut read = BufReader::new(read);
@@ -615,7 +756,7 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
     };
     let to_server = write(Box::new(child.stdin.take().expect("piped")));
     let to_editor = write(Box::new(output));
-    relay(linter, mappings, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
+    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
     let _ = child.kill();
     0
 }
@@ -623,6 +764,15 @@ pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, out
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What happens once the documents are open, before the line closes on
+    /// the server's next `didChange`.
+    enum Change {
+        /// A file on disk changes, and the editor says so.
+        File(PathBuf, String),
+        /// The editor sends this (an edit of an open file).
+        Edit(Json),
+    }
 
     /// A relay over channels, with a server answering as `answer` does; the
     /// editor sends `editor`, then, after the documents are worked out, a
@@ -633,6 +783,10 @@ mod tests {
 
     /// [`relayed`], the editor sending `then` once the documents are open.
     fn relayed_then(root: &Path, config: &str, editor: Vec<Json>, changed: Option<(&Path, &str)>, then: Option<Json>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
+        relayed_change(root, config, editor, changed.map(|(path, text)| Change::File(path.to_path_buf(), text.to_owned())), then, answer)
+    }
+
+    fn relayed_change(root: &Path, config: &str, editor: Vec<Json>, change: Option<Change>, then: Option<Json>, answer: fn(&Json) -> Json) -> (Vec<Json>, Vec<Json>) {
         let loaded = config::load_text("test.dx", config, &Disk);
         let protocols = loaded.config.protocols.clone();
         let mappings = Mappings {
@@ -650,11 +804,13 @@ mod tests {
         let (to_editor, editor_rx) = mpsc::channel::<Json>();
         let server_events = events_tx.clone();
         let editor_events = events_tx.clone();
-        let changed = changed.map(|(path, text)| (path.to_path_buf(), text.to_owned()));
+        let changed = change;
         // It answers each request; once the documents are all open (and
         // changed, when a change was asked for), the line closes.
-        // Each set lists one document here.
-        let opens = documents.len() + sets.len();
+        // Each set lists one document here; the editor's own didOpens aren't
+        // the documents'.
+        let editors: HashSet<String> = editor.iter().filter(|m| m["method"] == "textDocument/didOpen").filter_map(|m| m["params"]["textDocument"]["uri"].as_str().map(str::to_owned)).collect();
+        let opens = documents.len() + sets.len() + editors.len();
         let server = std::thread::spawn(move || {
             let mut then = then;
             let mut seen = Vec::new();
@@ -664,15 +820,20 @@ mod tests {
                     let _ = server_events.send(Event::Server(json!({ "jsonrpc": "2.0", "id": id, "result": answer(&message) })));
                 }
                 if message["method"] == "textDocument/didOpen" { opened += 1 }
-                if message["method"] == "textDocument/didChange" { changes += 1 }
+                // The editor's own edits reach the server too: only the host's count.
+                if message["method"] == "textDocument/didChange" && !message["params"]["textDocument"]["uri"].as_str().is_some_and(|uri| editors.contains(uri)) { changes += 1 }
                 seen.push(message);
                 if opened < opens { continue }
                 match &changed {
-                    Some((path, text)) if !announced => {
+                    Some(Change::File(path, text)) if !announced => {
                         announced = true;
                         std::fs::write(path, text).expect("change");
                         let _ = editor_events.send(Event::Editor(json!({ "jsonrpc": "2.0", "method": "workspace/didChangeWatchedFiles",
                             "params": { "changes": [{ "uri": uri::from_path(path), "type": 2 }] } })));
+                    }
+                    Some(Change::Edit(edit)) if !announced => {
+                        announced = true;
+                        let _ = editor_events.send(Event::Editor(edit.clone()));
                     }
                     Some(_) if changes == 0 => {}
                     _ => {
@@ -686,7 +847,8 @@ mod tests {
         for message in editor {
             events_tx.send(Event::Editor(message)).expect("send");
         }
-        relay(linter, mappings, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
+        let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::super::helpers::Helpers::new(root.to_path_buf(), &linter.servers))) };
+        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0 });
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 
@@ -774,6 +936,36 @@ mod tests {
         assert_eq!(opened["params"]["textDocument"]["text"], "// head\nmade up\n");
         let answer = editor.iter().find(|m| m["id"] == 7).map(|m| m["result"].clone());
         assert_eq!(answer, Some(json!({ "uri": uri::from_path(&root.join("a.t")), "position": { "line": 1, "character": 0 } })), "{editor:#?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_edit_reworks_only_the_documents_that_read_the_file_with_its_unsaved_text() {
+        let root = scratch("edited");
+        std::fs::write(root.join("a.t"), "saved").expect("source");
+        let config = r#"
+            server s {
+              run "x"
+              files "*"
+              documents as [{ path: "copy.txt", parts: [read_text("a.t") ?? ""] }]
+              documents as [{ path: "other.txt", parts: ["fixed"] }]
+            }
+        "#;
+        let a = uri::from_path(&root.join("a.t"));
+        let open = json!({ "jsonrpc": "2.0", "method": "textDocument/didOpen", "params": { "textDocument": { "uri": a, "languageId": "t", "version": 1, "text": "draft" } } });
+        let edit = json!({ "jsonrpc": "2.0", "method": "textDocument/didChange", "params": { "textDocument": { "uri": a, "version": 2 },
+            "contentChanges": [{ "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 5 } }, "text": "edited" }] } });
+        let (_, server) = relayed_change(&root, config, vec![open, initialized()], Some(Change::Edit(edit)), None, |_| Json::Null);
+        let texts: Vec<(String, String)> = server.iter().filter_map(|m| {
+            let uri = m["params"]["textDocument"]["uri"].as_str()?;
+            let text = match m["method"].as_str()? {
+                "textDocument/didOpen" => m["params"]["textDocument"]["text"].as_str()?,
+                "textDocument/didChange" => m["params"]["contentChanges"][0]["text"].as_str()?,
+                _ => return None,
+            };
+            (uri != a).then(|| (uri.rsplit('/').next().unwrap_or(uri).to_owned(), text.to_owned()))
+        }).collect();
+        assert_eq!(texts, [("copy.txt".to_owned(), "draft".to_owned()), ("other.txt".to_owned(), "fixed".to_owned()), ("copy.txt".to_owned(), "edited".to_owned())], "{server:#?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 

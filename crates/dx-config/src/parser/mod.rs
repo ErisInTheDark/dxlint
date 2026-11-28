@@ -3317,9 +3317,10 @@ impl<'a> Parser<'a> {
         self.end_of_item();
     }
 
-    /// `server name { run "..." files "glob"... [options "json"]
+    /// `server name { run "..." [files "glob"...] [options "json"]
     /// [settings "section", ... [merged]] [command "Title" source_action|locations "x"] }`.
-    /// Where [`Self::may_run`], like `command`: editors run the program.
+    /// Where [`Self::may_run`], like `command`: editors run the program. One
+    /// without `files` no editor attaches to: `.dx` asks it (`ask_server`).
     fn server(&mut self) {
         let kw = self.bump().expect("peeked");
         let Some(name) = self.ident("a server name") else { return };
@@ -3350,10 +3351,6 @@ impl<'a> Parser<'a> {
         }
         if server.argv.is_empty() {
             self.errors.push(ConfigError::new(server.name.span, "a server needs `run \"program args\"`"));
-            return;
-        }
-        if server.files.is_empty() {
-            self.errors.push(ConfigError::new(server.name.span, "a server needs `files \"glob\"`: the files editors attach to it"));
             return;
         }
         if let Some(first) = self.config.servers.iter().find(|s| s.name.text == server.name.text) {
