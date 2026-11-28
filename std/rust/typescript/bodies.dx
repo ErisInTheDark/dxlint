@@ -43,8 +43,53 @@ fn rs_ts_moved_names(root) = {
   value slots: { value patterns; filter (p) rs_ts_slot_pattern(p); map (p) rs_ts_plain("{p.name}"); unique }
   value others: { value patterns; filter (p) !rs_ts_slot_pattern(p); map (p) rs_ts_plain("{p.name}") }
   value tracked: filter(slots, n => !(n in others))
-  value if tracked == [] then [] else filter(unique(rs_ts_by_value_names(root.descendants(rs_path_expression)) rs_ts_shorthand_names(root.descendants(rs_field_init))), n => n in tracked)
+  value lent: { value root.descendants(rs_let); map (s) rs_ts_lent_of(s); filter (n) n != null }
+  value if tracked == [] then [] else filter(unique(rs_ts_by_value_names(root.descendants(rs_path_expression)) rs_ts_shorthand_names(root.descendants(rs_field_init)) lent), n => n in tracked)
 }
+
+# ---- borrows ---------------------------------------------------------------------
+#
+# `let r = &v;` (or `&v.f`, `&v[i]`) keeps a shared borrow of the slot `v` in
+# a local: `v = $lent(v);` after it, `v = $unlent(v);` after the last
+# statement of that block still naming `r` (before the block's value when that
+# is the last), so the borrow ends where rustc's would or sooner. A method
+# call on a lent slot is `$recv`, which reads the method's `&mut self` mark.
+fn rs_ts_lent_of(s) = {
+  value simple: s.pattern is rs_identifier_pattern && s.pattern.sub == null && s.pattern.reference == null
+  value root: if simple && s.value is rs_reference && s.value.mutable == null then rs_ts_place_root(s.value.argument) else null
+  value root
+}
+# The local a place expression (`v`, `v.f`, `v[i]`) is part of.
+fn rs_ts_place_root(e) = when e is {
+  rs_path_expression then if e.path.qualified == null && count(e.path.segment.nodes) == 1 then rs_ts_plain("{first(e.path.segment.nodes).name}") else null
+  rs_field_access then rs_ts_place_root(e.object)
+  rs_index then rs_ts_place_root(e.object)
+  rs_parenthesized then rs_ts_place_root(e.expression)
+  else then null
+}
+# Whether `s` names `name` (a path, a shorthand field, a format capture).
+fn rs_ts_names(s, name) = any(s.descendants(rs_path_expression), p => count(p.path.segment.nodes) == 1 && rs_ts_plain("{first(p.path.segment.nodes).name}") == name)
+  || any(s.descendants(rs_field_init), f => f.value == null && rs_ts_plain("{f.name}") == name)
+  || any(s.descendants(rs_string), t => any(rs_ts_capture_matches(t), m => first(m.groups) == name))
+# The borrows a block's statements keep: per lending `let`, its slot and the
+# statement after which the borrow ends (its own when nothing later names it).
+fn rs_ts_block_loans(b, statements) = if b.moved == [] then [] else filter(map(statements, (s, i) => {
+  value lender: if s is rs_let then rs_ts_lent_of(s) else null
+  value when {
+    lender == null || !(lender in b.moved) then null
+    else then {
+      value holder: rs_ts_plain("{s.pattern.name}")
+      value later: drop(statements, i + 1)
+      value rebinding: find(later, x => x is rs_let && holder in map(rs_ts_pattern_names(x.pattern), n => rs_ts_plain("{n}")))
+      value seen: if rebinding == null then later else take(later, index_of(later, rebinding) + 1)
+      value naming: filter(seen, x => rs_ts_names(x, holder))
+      value { slot: lender, from: s, until: if naming == [] then s else last(naming) }
+    }
+  }
+}), l => l != null)
+fn rs_ts_lends(loans, s) = { value loans; filter (l) l.from == s; map (l) l.slot " = $lent(" l.slot "); "; join "" }
+fn rs_ts_returns(loans, s) = { value loans; filter (l) l.until == s; map (l) l.slot " = $unlent(" l.slot "); "; join "" }
+fn rs_ts_borrowed_message(name) = "cannot borrow `" name "` as mutable because it is also borrowed as immutable"
 # `S { a }` moves `a`.
 fn rs_ts_shorthand_names(inits) = { value inits; filter (f) f.value == null && f.name is rs_name; map (f) rs_ts_plain("{f.name}") }
 # A name a `let` binds whole, with a value.
@@ -89,15 +134,21 @@ fn rs_ts_arrow(b, body) = if b.async then "(await (async () => {{ " body " }})()
 fn rs_ts_block_inner(b, block, ret) = {
   value statements: filter(block.body.nodes ?? [], s => s not rs_empty_statement)
   value tail: last(statements)
+  value loans: rs_ts_block_loans(b, statements)
   value done: fold(statements, { text: "", closers: "", names: [] }, (state, s) => {
     value is_tail: s == tail && s is rs_expression_statement && s.semicolon == null
+    value after: rs_ts_after_moves(b, s) rs_ts_lends(loans, s) rs_ts_returns(loans, s)
     value when {
-      is_tail then { text: state.text rs_ts_tail(b, s.expression, ret), closers: state.closers, names: state.names }
+      # A value the block returns comes after its borrows end (past a return
+      # nothing could end them); a statement form ending it (a loop naming the
+      # holder) before.
+      is_tail && !ret && s.expression is (rs_block, rs_if, rs_match, rs_loop, rs_while, rs_for) then { text: state.text rs_ts_tail(b, s.expression, ret) rs_ts_returns(loans, s), closers: state.closers, names: state.names }
+      is_tail then { text: state.text rs_ts_returns(loans, s) rs_ts_tail(b, s.expression, ret), closers: state.closers, names: state.names }
       s is rs_let then {
         value done: rs_ts_let(b, s, state)
-        value { text: done.text rs_ts_after_moves(b, s), closers: done.closers, names: done.names }
+        value { text: done.text after, closers: done.closers, names: done.names }
       }
-      else then { text: state.text rs_ts_statement(b, s) rs_ts_after_moves(b, s), closers: state.closers, names: state.names }
+      else then { text: state.text rs_ts_statement(b, s) after, closers: state.closers, names: state.names }
     }
   })
   value done.text done.closers
@@ -316,7 +367,7 @@ fn rs_ts_expr(b, e) = when e is {
   rs_attributed_expression then rs_ts_expr(b, e.expression)
   rs_struct_expression then rs_ts_struct_expression(b, e)
   rs_call then rs_ts_expr(b, e.function) "(" rs_ts_arguments(b, e.argument.nodes ?? []) ")"
-  rs_method_call then (if e.receiver is rs_number then "(" rs_ts_expr(b, e.receiver) ")" else rs_ts_expr(b, e.receiver)) "." rs_ts_property(e.method) rs_ts_generic_arguments(b.t, e.turbofish) "(" rs_ts_arguments(b, e.argument.nodes ?? []) ")"
+  rs_method_call then (if e.receiver is rs_number then "(" rs_ts_expr(b, e.receiver) ")" else if rs_ts_tracked(b, e.receiver) then rs_ts_recv(b, e.receiver, rs_ts_plain("{e.method}")) else rs_ts_expr(b, e.receiver)) "." rs_ts_property(e.method) rs_ts_generic_arguments(b.t, e.turbofish) "(" rs_ts_arguments(b, e.argument.nodes ?? []) ")"
   rs_field_access then rs_ts_expr(b, e.object) rs_ts_member(e.field)
   rs_index then "$index(" rs_ts_expr(b, e.object) ", " rs_ts_expr(b, e.index) ")"
   rs_try then "$try(" rs_ts_expr(b, e.expression) ")"
@@ -326,7 +377,7 @@ fn rs_ts_expr(b, e) = when e is {
     "{e.operator}" == "!" then "$not(" rs_ts_expr(b, e.argument) ")"
     else then rs_ts_expr(b, e.argument)
   }
-  rs_reference then "$ref(" rs_ts_expr(b, e.argument) ")"
+  rs_reference then "$ref(" (if e.mutable != null && rs_ts_tracked(b, e.argument) then rs_ts_recv(b, e.argument, "&mut") else rs_ts_expr(b, e.argument)) ")"
   rs_cast then "(" rs_ts_expr(b, e.expression) " as any as " rs_ts_type(b.t, e.type) ")"
   rs_binary then when {
     "{e.operator}" in @rs_ts_operator_functions then "$" rs_ts_operator_name("{e.operator}") "(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
@@ -362,6 +413,13 @@ fn rs_ts_shorthand(b, f) = {
     name in b.peek then rs_ts_key(f.name) ": $peek(" rs_ts_name_text(name) ")"
     else then rs_ts_name(f.name)
   }
+}
+# A slot this body tracks, named alone.
+fn rs_ts_tracked(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in b.moved
+# A tracked slot used as `method`'s receiver (or `&mut` borrowed).
+fn rs_ts_recv(b, e, method) = {
+  value name: rs_ts_plain("{first(e.path.segment.nodes).name}")
+  value "$recv(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(name)) ")"
 }
 fn rs_ts_slot_target(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in (b.moved b.peek)
 fn rs_ts_arguments(b, list) = { value list; map (x) rs_ts_expr(b, x); join ", " }

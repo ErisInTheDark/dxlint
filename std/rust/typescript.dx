@@ -388,7 +388,14 @@ fn rs_ts_return(ctx, f) = {
 fn rs_ts_signature(ctx, f) = rs_ts_signature_in(ctx, [], f)
 # `outer`: the impl's own type parameters, which a static member must declare
 # itself (one list: TypeScript takes no second).
-fn rs_ts_signature_in(ctx, outer, f) = rs_ts_generic_list(ctx, outer (f.generic?.parameter.nodes ?? [])) "(" rs_ts_parameters(ctx, f.parameters) "): " rs_ts_return(ctx, f)
+fn rs_ts_signature_in(ctx, outer, f) = {
+  value parameters: rs_ts_parameters(ctx, f.parameters)
+  value receiver: rs_ts_self_parameter(f)
+  # A `&mut self` method says so (`$Mut`), so mutating a lent local is E0502.
+  value mutating: receiver != null && receiver.reference != null && receiver.mutable != null
+  value marked: if !mutating then "" else "this: this & $Mut" (if parameters == "" then "" else ", ")
+  value rs_ts_generic_list(ctx, outer (f.generic?.parameter.nodes ?? [])) "(" marked parameters "): " rs_ts_return(ctx, f)
+}
 fn rs_ts_self_parameter(f) = find(f.parameters.parameter.nodes ?? [], p => p is rs_self_parameter)
 
 # ---- items ------------------------------------------------------------------

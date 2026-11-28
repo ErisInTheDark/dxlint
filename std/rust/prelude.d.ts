@@ -69,9 +69,22 @@ declare function $read(...names: any[]): void;
 // ---- moves: a local the lowering tracks is a slot, filled or gone ----
 declare const $filled: unique symbol;
 declare const $emptied: unique symbol;
+declare const $lending: unique symbol;
+declare const $mutating: unique symbol;
 interface $Live<T> { readonly [$filled]: T }
 interface $Gone<T> { readonly [$emptied]: T }
-type $Slot<T> = $Live<T> | $Gone<T>;
+// Lent: a reference to it kept in a local is still used later.
+interface $Lent<T> { readonly [$lending]: T }
+type $Slot<T> = $Live<T> | $Gone<T> | $Lent<T>;
+// A `&mut self` method's receiver: `this: this & $Mut`.
+interface $Mut { readonly [$mutating]?: true }
+declare function $lent<T>(slot: $Slot<T>): $Lent<T>;
+declare function $unlent<S>(slot: S): S extends $Lent<infer T> ? $Live<T> : S;
+// Whether `T`'s `method` takes `&mut self` (`"&mut"`: a `&mut` borrow).
+type $Mutates<T, K> = K extends "&mut" ? true : K extends keyof T ? (T[K] extends (this: infer R, ...args: any) => any ? (typeof $mutating extends keyof R ? true : false) : false) : false;
+// A method's receiver, or a `&mut` borrow: like `$use`, and mutating a lent
+// slot is an error whose type says rustc's E0502.
+declare function $recv<S, M extends string, K extends string, B extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? ([Extract<S, $Lent<any>>] extends [never] ? S : $Mutates<S extends $Slot<infer T> ? T : S, K> extends true ? { readonly $error: "error[E0502]"; readonly $said: B } : S) : { readonly $error: "error[E0382]"; readonly $said: M }, said: M, method: K, borrowed: B): S extends $Slot<infer T> ? T : S;
 // What a move leaves filled: `Copy` values, and what reads as one (`Option`,
 // `Result`, arrays and tuples of them). A type parameter is one when its
 // bounds say so.
@@ -156,8 +169,8 @@ declare const f32: $Float<f32>; declare const f64: $Float<f64>;
 interface String {
 	len(): usize;
 	is_empty(): bool;
-	push(c: char): void;
-	push_str(s: str): void;
+	push(this: this & $Mut, c: char): void;
+	push_str(this: this & $Mut, s: str): void;
 	as_str(): str;
 	trim(): str;
 	trim_start(): str;
@@ -187,14 +200,14 @@ interface String {
 	into_bytes(): u8[];
 	into_boxed_str(): str;
 	capacity(): usize;
-	clear(): void;
-	truncate(n: usize): void;
-	pop(): Option<char>;
-	insert(index: usize, c: char): void;
+	clear(this: this & $Mut): void;
+	truncate(this: this & $Mut, n: usize): void;
+	pop(this: this & $Mut): Option<char>;
+	insert(this: this & $Mut, index: usize, c: char): void;
 	insert_str(index: usize, s: str): void;
-	remove(index: usize): char;
-	retain(keep: (c: char) => bool): void;
-	drain(range: any): Iter<char>;
+	remove(this: this & $Mut, index: usize): char;
+	retain(this: this & $Mut, keep: (c: char) => bool): void;
+	drain(this: this & $Mut, range: any): Iter<char>;
 	find(pattern: str | char): Option<usize>;
 	replace(from: str | char, to: str): String;
 	to_lowercase(): String;
@@ -226,40 +239,40 @@ interface Array<T> {
 	[Symbol.iterator](): JsIterator<T>;
 	len(): usize;
 	is_empty(): bool;
-	push(item: T): void;
-	pop(): Option<T>;
+	push(this: this & $Mut, item: T): void;
+	pop(this: this & $Mut): Option<T>;
 	iter(): Iter<$Ref<T>>;
-	iter_mut(): Iter<$Ref<T>>;
+	iter_mut(this: this & $Mut): Iter<$Ref<T>>;
 	into_iter(): Iter<T>;
 	first(): Option<$Ref<T>>;
 	last(): Option<$Ref<T>>;
-	first_mut(): Option<$Ref<T>>;
-	last_mut(): Option<$Ref<T>>;
+	first_mut(this: this & $Mut): Option<$Ref<T>>;
+	last_mut(this: this & $Mut): Option<$Ref<T>>;
 	get(index: usize): Option<$Ref<T>>;
-	get_mut(index: usize): Option<$Ref<T>>;
-	insert(index: usize, item: T): void;
-	remove(index: usize): T;
-	swap_remove(index: usize): T;
-	clear(): void;
-	extend(items: Iterable<T> | Iter<T>): void;
+	get_mut(this: this & $Mut, index: usize): Option<$Ref<T>>;
+	insert(this: this & $Mut, index: usize, item: T): void;
+	remove(this: this & $Mut, index: usize): T;
+	swap_remove(this: this & $Mut, index: usize): T;
+	clear(this: this & $Mut): void;
+	extend(this: this & $Mut, items: Iterable<T> | Iter<T>): void;
 	extend_from_slice(items: T[]): void;
 	contains(item: $Ref<T>): bool;
-	retain(keep: (item: $Ref<T>) => bool): void;
-	sort(): void;
-	sort_unstable(): void;
-	sort_by(compare: (a: $Ref<T>, b: $Ref<T>) => Ordering): void;
-	sort_by_key<K>(key: (item: $Ref<T>) => K): void;
-	sort_unstable_by_key<K>(key: (item: $Ref<T>) => K): void;
+	retain(this: this & $Mut, keep: (item: $Ref<T>) => bool): void;
+	sort(this: this & $Mut): void;
+	sort_unstable(this: this & $Mut): void;
+	sort_by(this: this & $Mut, compare: (a: $Ref<T>, b: $Ref<T>) => Ordering): void;
+	sort_by_key<K>(this: this & $Mut, key: (item: $Ref<T>) => K): void;
+	sort_unstable_by_key<K>(this: this & $Mut, key: (item: $Ref<T>) => K): void;
 	binary_search(item: $Ref<T>): Result<usize, usize>;
-	dedup(): void;
-	reverse(): void;
-	truncate(n: usize): void;
-	resize(n: usize, value: T): void;
-	drain(range?: any): Iter<T>;
+	dedup(this: this & $Mut): void;
+	reverse(this: this & $Mut): void;
+	truncate(this: this & $Mut, n: usize): void;
+	resize(this: this & $Mut, n: usize, value: T): void;
+	drain(this: this & $Mut, range?: any): Iter<T>;
 	to_vec(): T[];
 	as_slice(): T[];
 	as_mut_slice(): T[];
-	swap(a: usize, b: usize): void;
+	swap(this: this & $Mut, a: usize, b: usize): void;
 	split_at(n: usize): [T[], T[]];
 	split_first(): Option<[$Ref<T>, $Ref<T[]>]>;
 	split_last(): Option<[$Ref<T>, $Ref<T[]>]>;
@@ -271,7 +284,7 @@ interface Array<T> {
 	fill(value: T): void;
 	copy_from_slice(items: T[]): void;
 	capacity(): usize;
-	reserve(n: usize): void;
+	reserve(this: this & $Mut, n: usize): void;
 	// fixed-size arrays (`[T; N]`)
 	map<U>(f: (item: T) => U): U[];
 	each_ref(): T[];
@@ -283,8 +296,8 @@ interface Array<T> {
 	rotate_left(n: usize): void;
 	rotate_right(n: usize): void;
 	splice(range: any, items: Iterable<T> | Iter<T>): Iter<T>;
-	split_off(at: usize): T[];
-	append(other: T[]): void;
+	split_off(this: this & $Mut, at: usize): T[];
+	append(this: this & $Mut, other: T[]): void;
 	dedup_by_key<K>(key: (item: T) => K): void;
 }
 declare const Vec: {
@@ -312,16 +325,16 @@ interface OptionImpl<T> {
 	ok_or<E>(error: E): Result<T, E>;
 	ok_or_else<E>(error: () => E): Result<T, E>;
 	filter(keep: (value: T) => bool): Option<T>;
-	take(): Option<T>;
-	replace(value: T): Option<T>;
-	insert(value: T): T;
-	get_or_insert(value: T): T;
-	get_or_insert_with(f: () => T): T;
+	take(this: this & $Mut): Option<T>;
+	replace(this: this & $Mut, value: T): Option<T>;
+	insert(this: this & $Mut, value: T): T;
+	get_or_insert(this: this & $Mut, value: T): T;
+	get_or_insert_with(this: this & $Mut, f: () => T): T;
 	zip<U>(other: Option<U>): Option<[T, U]>;
 	cloned(): Option<T>;
 	copied(): Option<T>;
 	as_ref(): Option<$Ref<T>>;
-	as_mut(): Option<$Ref<T>>;
+	as_mut(this: this & $Mut): Option<$Ref<T>>;
 	flatten(): T;
 	iter(): Iter<$Ref<T>>;
 	as_deref(): Option<$Ref<T>>;
@@ -348,7 +361,7 @@ interface ResultImpl<T, E> {
 	ok(): Option<T>;
 	err(): Option<E>;
 	as_ref(): Result<T, E>;
-	as_mut(): Result<T, E>;
+	as_mut(this: this & $Mut): Result<T, E>;
 	iter(): Iter<T>;
 }
 type Result<T, E = any> = ResultImpl<T, E> & ({ readonly $variant: "Ok"; 0: T } | { readonly $variant: "Err"; 0: E });
@@ -363,7 +376,7 @@ type Ordering = { readonly $copy: true; readonly $type: "Ordering"; readonly $va
 // an impl's `type Item = T;` types every adapter; `Iter<T>` names one.
 interface Iterator {
 	readonly Item: unknown;
-	next(): Option<this["Item"]>;
+	next(this: this & $Mut): Option<this["Item"]>;
 	map<U>(f: (item: this["Item"]) => U): Iter<U>;
 	filter(keep: (item: this["Item"]) => bool): Iter<this["Item"]>;
 	filter_map<U>(f: (item: this["Item"]) => Option<U>): Iter<U>;
@@ -468,37 +481,37 @@ declare const Arc: $Pointer;
 // ---- maps and sets ----
 interface HashMap<K, V> {
 	get(key: $Ref<K>): Option<$Ref<V>>;
-	get_mut(key: $Ref<K>): Option<$Ref<V>>;
-	insert(key: K, value: V): Option<V>;
-	remove(key: $Ref<K>): Option<V>;
+	get_mut(this: this & $Mut, key: $Ref<K>): Option<$Ref<V>>;
+	insert(this: this & $Mut, key: K, value: V): Option<V>;
+	remove(this: this & $Mut, key: $Ref<K>): Option<V>;
 	contains_key(key: $Ref<K>): bool;
-	entry(key: K): any;
+	entry(this: this & $Mut, key: K): any;
 	keys(): Iter<$Ref<K>>;
 	values(): Iter<$Ref<V>>;
-	values_mut(): Iter<$Ref<V>>;
+	values_mut(this: this & $Mut): Iter<$Ref<V>>;
 	iter(): Iter<[$Ref<K>, $Ref<V>]>;
-	iter_mut(): Iter<[$Ref<K>, $Ref<V>]>;
+	iter_mut(this: this & $Mut): Iter<[$Ref<K>, $Ref<V>]>;
 	into_iter(): Iter<[K, V]>;
 	into_keys(): Iter<K>;
 	into_values(): Iter<V>;
-	drain(): Iter<[K, V]>;
-	extend(items: Iterable<[K, V]> | Iter<[K, V]>): void;
-	retain(keep: (key: $Ref<K>, value: $Ref<V>) => bool): void;
+	drain(this: this & $Mut): Iter<[K, V]>;
+	extend(this: this & $Mut, items: Iterable<[K, V]> | Iter<[K, V]>): void;
+	retain(this: this & $Mut, keep: (key: $Ref<K>, value: $Ref<V>) => bool): void;
 	len(): usize;
 	is_empty(): bool;
-	clear(): void;
+	clear(this: this & $Mut): void;
 }
 interface HashSet<T> {
-	insert(value: T): bool;
-	remove(value: $Ref<T>): bool;
+	insert(this: this & $Mut, value: T): bool;
+	remove(this: this & $Mut, value: $Ref<T>): bool;
 	contains(value: $Ref<T>): bool;
 	iter(): Iter<$Ref<T>>;
 	into_iter(): Iter<T>;
-	extend(items: Iterable<T> | Iter<T>): void;
+	extend(this: this & $Mut, items: Iterable<T> | Iter<T>): void;
 	len(): usize;
 	is_empty(): bool;
-	clear(): void;
-	retain(keep: (value: T) => bool): void;
+	clear(this: this & $Mut): void;
+	retain(this: this & $Mut, keep: (value: T) => bool): void;
 }
 
 // ---- trait fns without `self`: `Trait.$Static<Self, ...>`, which an

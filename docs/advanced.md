@@ -1633,7 +1633,9 @@ variant or value unmatched: E0004, checked where each arm's pattern tests
 the whole subject; a local read after some path moved it: E0382, for `let`
 locals moved whole by a call, `let`, field, assignment, `for`, `return` or
 tuple in the statement itself, references and `Copy` types never moving;
-and, as warnings, unused variables: a `let`, parameter or pattern binding
+a `&mut self` method or `&mut` borrow of a local while a `let` still holds a
+shared borrow of it (`let r = &v;`, `&v.f`, `&v[i]`), up to that block's last
+statement naming `r`: E0502; and, as warnings, unused variables: a `let`, parameter or pattern binding
 never read, `_`-prefixed names excepted) and drops every other
 TypeScript error, which is about the lowering rather than the Rust. Declaration
 files (the prelude, bundles, expansions) are never checked (`skipLibCheck`).
