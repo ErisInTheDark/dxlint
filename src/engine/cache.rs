@@ -38,9 +38,14 @@ use super::reads::{hash_bytes, Dep, Reads, Scan, ScanTest};
 /// hold to replay through the cache.
 pub const FILE_NAME: &str = ".dxcache";
 
-/// The cache file beside the config at `root`.
+/// The cache file for the config at `root`: beside it, or, with env
+/// `DXLINT_CACHE_DIR=<dir>`, in a folder of `<dir>` named for `root` (for
+/// tools that may not write into the project).
 pub fn path(root: &Path) -> PathBuf {
-    root.join(FILE_NAME)
+    match std::env::var_os("DXLINT_CACHE_DIR") {
+        Some(dir) => PathBuf::from(dir).join(format!("{:016x}", super::reads::hash_bytes(root.to_string_lossy().as_bytes()))).join(FILE_NAME),
+        None => root.join(FILE_NAME),
+    }
 }
 
 /// The dxlint build that wrote a cache file: its executable's hash, and when
@@ -791,6 +796,7 @@ impl Cache {
 /// Written aside and renamed over, so a reader never sees half a file.
 fn write_aside(path: &Path, head: &[u8], body: &[u8]) -> io::Result<()> {
     use std::io::Write;
+    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)? }
     let tmp = path.with_extension(format!("tmp{}", std::process::id()));
     let written = std::fs::File::create(&tmp).and_then(|mut file| { file.write_all(head)?; file.write_all(body) });
     written.and_then(|()| std::fs::rename(&tmp, path)).inspect_err(|_| {
