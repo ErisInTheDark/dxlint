@@ -14,7 +14,7 @@ fn expression_fix_edits(source, start, edits) = {
   sort_by (edit) edit.start
   result: fold ({ end: start, text: "" }) (state, edit) {
     end: edit.end,
-    text: state.text byte_slice(source, state.end - start, edit.start - start) edit.text
+    text: (state.text byte_slice(source, state.end - start, edit.start - start) edit.text)
   }
   value result.text byte_slice(source, result.end - start)
 }

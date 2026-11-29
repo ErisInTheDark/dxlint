@@ -480,6 +480,9 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
         // into this one, which is then built once with them. `--config` is
         // that one config alone.
         let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
+        if args.fix {
+            super::fix_config(output, &path, &base);
+        }
         let mut walked = None;
         let nested = |ignores: &crate::path_globs::PathGlobs| {
             let mut found = walk(&roots, jobs, &base, ignores);

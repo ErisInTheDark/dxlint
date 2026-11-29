@@ -22,7 +22,7 @@ fn rs_tb_loop(b) = { t: b.t, async: b.async, loops: b.loops + 1, arrow: b.arrow,
 fn rs_tb_arrow(b, value_loop) = { t: b.t, async: b.async, loops: 0, arrow: true, value_loop: value_loop, moved: b.moved, peek: b.peek }
 # A body run later (an async block, a macro's block): it reads the enclosing
 # slots without tracking them.
-fn rs_tb_later(b, async) = { t: b.t, async: async, loops: 0, arrow: false, value_loop: false, moved: [], peek: b.moved b.peek }
+fn rs_tb_later(b, async) = { t: b.t, async: async, loops: 0, arrow: false, value_loop: false, moved: [], peek: ([...b.moved, ...b.peek]) }
 
 # ---- moves ---------------------------------------------------------------------
 #
@@ -44,7 +44,7 @@ fn rs_ts_moved_names(root) = {
   value others: { value patterns; filter (p) !rs_ts_slot_pattern(p); map (p) rs_ts_plain("{p.name}") }
   value tracked: filter(slots, n => !(n in others))
   value lent: { value root.descendants(rs_let); map (s) rs_ts_lent_of(s) ?? rs_ts_chain_lent_of(s); filter (n) n != null }
-  value if tracked == [] then [] else filter(unique(rs_ts_by_value_names(root.descendants(rs_path_expression)) rs_ts_shorthand_names(root.descendants(rs_field_init)) lent), n => n in tracked)
+  value if tracked == [] then [] else filter(unique([...rs_ts_by_value_names(root.descendants(rs_path_expression)), ...rs_ts_shorthand_names(root.descendants(rs_field_init)), ...lent]), n => n in tracked)
 }
 
 # ---- borrows ---------------------------------------------------------------------
@@ -126,7 +126,7 @@ fn rs_ts_statement_moves(b, s) = if b.moved == [] then [] else {
   value own: filter(s.descendants(rs_path_expression), p => rs_ts_scope_of(p) == scope)
   value own_inits: filter(s.descendants(rs_field_init), f => f.value == null && rs_ts_scope_of(f) == scope)
   value rebound: if s is rs_let then map(rs_ts_pattern_names(s.pattern), n => rs_ts_plain("{n}")) else []
-  value filter(unique(rs_ts_by_value_names(own) rs_ts_shorthand_names(own_inits)), n => n in b.moved && !(n in rebound))
+  value filter(unique([...rs_ts_by_value_names(own), ...rs_ts_shorthand_names(own_inits)]), n => n in b.moved && !(n in rebound))
 }
 fn rs_ts_after_moves(b, s) = { value rs_ts_statement_moves(b, s); map (n) n " = $moved(" n "); "; join "" }
 
@@ -148,13 +148,13 @@ fn rs_ts_block_inner(b, block, ret) = {
       # A value the block returns comes after its borrows end (past a return
       # nothing could end them); a statement form ending it (a loop naming the
       # holder) before.
-      is_tail && !ret && s.expression is (rs_block, rs_if, rs_match, rs_loop, rs_while, rs_for) then { text: state.text rs_ts_tail(b, s.expression, ret) rs_ts_returns(loans, s), closers: state.closers, names: state.names }
-      is_tail then { text: state.text rs_ts_returns(loans, s) rs_ts_tail(b, s.expression, ret), closers: state.closers, names: state.names }
+      is_tail && !ret && s.expression is (rs_block, rs_if, rs_match, rs_loop, rs_while, rs_for) then { text: (state.text rs_ts_tail(b, s.expression, ret) rs_ts_returns(loans, s)), closers: state.closers, names: state.names }
+      is_tail then { text: (state.text rs_ts_returns(loans, s) rs_ts_tail(b, s.expression, ret)), closers: state.closers, names: state.names }
       s is rs_let then {
         value done: rs_ts_let(b, s, state)
-        value { text: done.text after, closers: done.closers, names: done.names }
+        value { text: (done.text after), closers: done.closers, names: done.names }
       }
-      else then { text: state.text rs_ts_statement(b, s) after, closers: state.closers, names: state.names }
+      else then { text: (state.text rs_ts_statement(b, s) after), closers: state.closers, names: state.names }
     }
   })
   value done.text done.closers
@@ -179,7 +179,7 @@ fn rs_ts_tail(b, e, ret) = when {
 fn rs_ts_let(b, s, state) = {
   value names: rs_ts_pattern_names(s.pattern)
   value texts: map(names, n => "{n}")
-  value reads: if s.value == null then [] else { value (if s.value is rs_path_expression then [s.value] else []) s.value.descendants(rs_path_expression); filter (p) count(p.path.segment.nodes) == 1; map (p) "{first(p.path.segment.nodes).name}" }
+  value reads: if s.value == null then [] else { value [...(if s.value is rs_path_expression then [s.value] else []), ...s.value.descendants(rs_path_expression)]; filter (p) count(p.path.segment.nodes) == 1; map (p) "{first(p.path.segment.nodes).name}" }
   value fresh: any(texts, n => n in state.names || n in reads)
   value temp: "$v{s.offset}"
   value annotation: if s.type == null then "" else ": " rs_ts_type(b.t, s.type)
@@ -187,23 +187,23 @@ fn rs_ts_let(b, s, state) = {
   value slot: if simple && s.value != null && s.pattern is rs_identifier_pattern && rs_ts_plain("{s.pattern.name}") in b.moved then rs_ts_plain("{s.pattern.name}") else null
   value slotted: if slot == null || s.type == null then "" else ": $Slot<" rs_ts_type(b.t, s.type) ">"
   value when {
-    s.value == null then { text: state.text "let " rs_ts_binding(s.pattern, 0) annotation "; ", closers: state.closers, names: state.names texts }
-    slot != null && !fresh then { text: state.text "let " rs_ts_binding(s.pattern, 0) slotted " = $slot(" rs_ts_expr(b, s.value) "); " slot " = $fill(" slot "); ", closers: state.closers, names: state.names texts }
-    slot != null then { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ let " rs_ts_binding(s.pattern, 0) " = $slot(" temp "); " slot " = $fill(" slot "); ", closers: state.closers " }}", names: texts }
-    simple && !fresh then { text: state.text rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) annotation " = " rs_ts_expr(b, s.value) "; ", closers: state.closers, names: state.names texts }
-    simple then { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ " rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) " = " temp "; ", closers: state.closers " }}", names: texts }
+    s.value == null then { text: (state.text "let " rs_ts_binding(s.pattern, 0) annotation "; "), closers: state.closers, names: ([...state.names, ...texts]) }
+    slot != null && !fresh then { text: (state.text "let " rs_ts_binding(s.pattern, 0) slotted " = $slot(" rs_ts_expr(b, s.value) "); " slot " = $fill(" slot "); "), closers: state.closers, names: ([...state.names, ...texts]) }
+    slot != null then { text: (state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ let " rs_ts_binding(s.pattern, 0) " = $slot(" temp "); " slot " = $fill(" slot "); "), closers: (state.closers " }}"), names: texts }
+    simple && !fresh then { text: (state.text rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) annotation " = " rs_ts_expr(b, s.value) "; "), closers: state.closers, names: ([...state.names, ...texts]) }
+    simple then { text: (state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; {{ " rs_ts_let_keyword(s.pattern) rs_ts_binding(s.pattern, 0) " = " temp "; "), closers: (state.closers " }}"), names: texts }
     else then {
       value test: rs_ts_pattern_test(b, s.pattern, temp)
       value otherwise: if s.else == null then "" else "if (!(" test ")) {{ " rs_ts_block_inner(b, s.else, false) " }} "
-      value { text: state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; " otherwise (if fresh then "{{ " else "") join(rs_ts_pattern_binds(b, s.pattern, temp), ""), closers: state.closers (if fresh then " }}" else ""), names: if fresh then texts else state.names texts }
+      value { text: (state.text "const " temp annotation " = " rs_ts_expr(b, s.value) "; " otherwise (if fresh then "{{ " else "") join(rs_ts_pattern_binds(b, s.pattern, temp), "")), closers: (state.closers (if fresh then " }}" else "")), names: if fresh then texts else ([...state.names, ...texts]) }
     }
   }
 }
 # A binding without `mut` is a `const`: assigning it again is TypeScript's
 # TS2588, which `rust_editor` shows as rustc's E0384.
-fn rs_ts_let_keyword(p) = if any((if p is rs_identifier_pattern then [p] else []) p.descendants(rs_identifier_pattern), n => n.mutable != null) then "let " else "const "
+fn rs_ts_let_keyword(p) = if any([...(if p is rs_identifier_pattern then [p] else []), ...p.descendants(rs_identifier_pattern)], n => n.mutable != null) then "let " else "const "
 fn rs_ts_pattern_simple(p) = p is rs_identifier_pattern && p.sub == null && !rs_ts_variant_like(p) || p is rs_tuple_pattern && !any(p.element.nodes ?? [], e => !(e is rs_identifier_pattern && e.sub == null && !rs_ts_variant_like(e) || e is rs_wildcard_pattern))
-fn rs_ts_pattern_names(p) = { value (if p is rs_identifier_pattern then [p] else []) p.descendants(rs_identifier_pattern); filter (n) !rs_ts_variant_like(n); map (n) n.name } { value p.descendants(rs_field_pattern); filter (f) f.pattern == null; map (f) f.name }
+fn rs_ts_pattern_names(p) = [...{ value [...(if p is rs_identifier_pattern then [p] else []), ...p.descendants(rs_identifier_pattern)]; filter (n) !rs_ts_variant_like(n); map (n) n.name }, ...{ value p.descendants(rs_field_pattern); filter (f) f.pattern == null; map (f) f.name }]
 fn rs_ts_local_fn(b, f) = "function " rs_ts_name(f.name) rs_ts_signature(b.t, f) rs_ts_fn_body(b.t, f, null)
 
 # Statement forms of block-like expressions; `ret`: their value is returned.
@@ -224,7 +224,7 @@ fn rs_ts_block_statement(b, e, ret) = when {
   e.label != null then rs_ts_label_name(e.label) ": {{ " rs_ts_block_inner(b, e, ret) " }} "
   else then "{{ " rs_ts_block_inner(b, e, ret) " }} "
 }
-fn rs_ts_label_name(label) = renamed(label, "$" re_replace("{label}", /^'/, ""))
+fn rs_ts_label_name(label) = renamed(label, ("$" re_replace("{label}", /^'/, "")))
 fn rs_ts_label(loop) = if loop.label == null then "" else rs_ts_label_name(loop.label) ": "
 fn rs_ts_break(b, e) = when {
   b.loops == 1 && b.value_loop && e.value != null then "return " rs_ts_expr(b, e.value) "; "
@@ -233,7 +233,7 @@ fn rs_ts_break(b, e) = when {
   else then "break" (if e.label == null then "" else " " rs_ts_label_name(e.label)) "; "
 }
 fn rs_ts_while(b, e) = if e.condition is rs_let_condition || rs_ts_condition_parts(e.condition) != [e.condition]
-  then rs_ts_label(e) "while (true) {{ " rs_ts_conditions(rs_tb_loop(b), rs_ts_condition_parts(e.condition), "{{ " rs_ts_block_inner(rs_tb_loop(b), e.body, false) " }}", " else {{ break; }}") " }} "
+  then rs_ts_label(e) "while (true) {{ " rs_ts_conditions(rs_tb_loop(b), rs_ts_condition_parts(e.condition), ("{{ " rs_ts_block_inner(rs_tb_loop(b), e.body, false) " }}"), " else {{ break; }}") " }} "
   else rs_ts_label(e) "while (" rs_ts_expr(b, e.condition) ") {{ " rs_ts_block_inner(rs_tb_loop(b), e.body, false) " }} "
 fn rs_ts_for_binding(p) = if rs_ts_pattern_simple(p) then rs_ts_binding(p, 0) else "$f{p.offset}"
 fn rs_ts_for_binds(b, e) = if rs_ts_pattern_simple(e.pattern) then "" else join(rs_ts_pattern_binds(b, e.pattern, "$f{e.pattern.offset}"), "")
@@ -247,10 +247,10 @@ fn rs_ts_if_statement(b, e, ret) = {
     rs_block then " else {{ " rs_ts_block_inner(b, e.alternate, ret) " }}"
     else then ""
   }
-  value rs_ts_conditions(b, rs_ts_condition_parts(e.condition), "{{ " rs_ts_block_inner(b, e.consequent, ret) " }}", otherwise) " "
+  value rs_ts_conditions(b, rs_ts_condition_parts(e.condition), ("{{ " rs_ts_block_inner(b, e.consequent, ret) " }}"), otherwise) " "
 }
 fn rs_ts_condition_parts(c) = when {
-  c is rs_binary && "{c.operator}" == "&&" && any(c.descendants(rs_let_condition), l => true) then rs_ts_condition_parts(c.left) rs_ts_condition_parts(c.right)
+  c is rs_binary && "{c.operator}" == "&&" && any(c.descendants(rs_let_condition), l => true) then [...rs_ts_condition_parts(c.left), ...rs_ts_condition_parts(c.right)]
   else then [c]
 }
 # Nested ifs over the parts; `otherwise` (` else { ... }`, or "") follows
@@ -328,21 +328,21 @@ fn rs_ts_pattern_test(b, p, subject) = when p is {
   rs_tuple_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ", " rs_ts_value_path(b, p.path) ")" (when { (p.element.nodes ?? []) == [] then "" else then " && " rs_ts_tests(b, p.element.nodes, subject) })
   # Tests that always hold go: TypeScript narrows past `a && true`, never
   # past `a && (true)`.
-  rs_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ")" { value filter(p.field.nodes ?? [], f => f.pattern != null); map (f) rs_ts_pattern_test(b, f.pattern, subject rs_ts_member(f.name)); filter (t) "{t}" != "true"; map (t) " && (" t ")"; join "" }
+  rs_struct_pattern then "$is(" subject ", " rs_ts_tag(p.path) ")" { value filter(p.field.nodes ?? [], f => f.pattern != null); map (f) rs_ts_pattern_test(b, f.pattern, (subject rs_ts_member(f.name))); filter (t) "{t}" != "true"; map (t) " && (" t ")"; join "" }
   rs_or_pattern then "(" { value p.pattern.nodes; map (x) "(" rs_ts_pattern_test(b, x, subject) ")"; join " || " } ")"
   else then "true"
 }
 fn rs_ts_tests(b, elements, subject) = {
-  value tests: filter(map(elements, (x, i) => rs_ts_pattern_test(b, x, subject "[{i}]")), t => "{t}" != "true")
+  value tests: filter(map(elements, (x, i) => rs_ts_pattern_test(b, x, (subject "[{i}]"))), t => "{t}" != "true")
   value if tests == [] then "true" else { value tests; map (t) "(" t ")"; join " && " }
 }
 fn rs_ts_member(name) = if name is rs_number then "[" copy(name) "]" else "." rs_ts_key(name)
 # A pattern's bindings: `let name = <subject path>; `.
 fn rs_ts_pattern_binds(b, p, subject) = when p is {
-  rs_identifier_pattern then if rs_ts_variant_like(p) then [] else ["let " rs_ts_name(p.name) " = " subject "; "] (if p.sub == null then [] else rs_ts_pattern_binds(b, p.sub, subject))
+  rs_identifier_pattern then if rs_ts_variant_like(p) then [] else [("let " rs_ts_name(p.name) " = " subject "; "), ...(if p.sub == null then [] else rs_ts_pattern_binds(b, p.sub, subject))]
   (rs_reference_pattern, rs_parenthesized_pattern) then rs_ts_pattern_binds(b, p.pattern, subject)
-  (rs_tuple_pattern, rs_slice_pattern, rs_tuple_struct_pattern) then { value p.element.nodes ?? []; flat_map (x) rs_ts_pattern_binds(b, x, subject "[{index_of(p.element.nodes, x)}]") }
-  rs_struct_pattern then { value p.field.nodes ?? []; flat_map (f) if f.pattern == null then ["let " rs_ts_name(f.name) " = " subject "." rs_ts_plain("{f.name}") "; "] else rs_ts_pattern_binds(b, f.pattern, subject rs_ts_member(f.name)) }
+  (rs_tuple_pattern, rs_slice_pattern, rs_tuple_struct_pattern) then { value p.element.nodes ?? []; flat_map (x) rs_ts_pattern_binds(b, x, (subject "[{index_of(p.element.nodes, x)}]")) }
+  rs_struct_pattern then { value p.field.nodes ?? []; flat_map (f) if f.pattern == null then [("let " rs_ts_name(f.name) " = " subject "." rs_ts_plain("{f.name}") "; ")] else rs_ts_pattern_binds(b, f.pattern, (subject rs_ts_member(f.name))) }
   rs_or_pattern then rs_ts_pattern_binds(b, first(p.pattern.nodes), subject)
   else then []
 }
@@ -420,7 +420,7 @@ fn rs_ts_expr(b, e) = when e is {
 fn rs_ts_shorthand(b, f) = {
   value name: rs_ts_plain("{f.name}")
   value when {
-    name in b.moved then rs_ts_key(f.name) ": $use(" rs_ts_name_text(name) ", " json_string("use of moved value: `" name "`") ")"
+    name in b.moved then rs_ts_key(f.name) ": $use(" rs_ts_name_text(name) ", " json_string(("use of moved value: `" name "`")) ")"
     name in b.peek then rs_ts_key(f.name) ": $peek(" rs_ts_name_text(name) ")"
     else then rs_ts_name(f.name)
   }
@@ -455,7 +455,7 @@ fn rs_ts_recv(b, e, method) = {
   value name: rs_ts_plain("{first(e.path.segment.nodes).name}")
   value "$recv(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(name)) ")"
 }
-fn rs_ts_slot_target(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in (b.moved b.peek)
+fn rs_ts_slot_target(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in ([...b.moved, ...b.peek])
 fn rs_ts_arguments(b, list) = { value list; map (x) rs_ts_expr(b, x); join ", " }
 fn rs_ts_operator_name(op) = when {
   op == "+" then "add"
@@ -484,7 +484,7 @@ fn rs_ts_string(e) = {
   }
 }
 fn rs_ts_closure(b, e) = {
-  value inner: rs_tb_moving(b.t, "async" in (e.qualifier ?? []), e, b.moved b.peek)
+  value inner: rs_tb_moving(b.t, "async" in (e.qualifier ?? []), e, ([...b.moved, ...b.peek]))
   value parameters: map(e.parameter.nodes ?? [], (p, i) => rs_ts_binding(p.pattern, i) (if p.type == null then "" else ": " rs_ts_type(b.t, p.type)))
   value head: (if "async" in (e.qualifier ?? []) then "async " else "") "(" join(parameters, ", ") ")" (if e.return_type == null then "" else ": " rs_ts_type(b.t, e.return_type)) " => "
   value binds: join({ value e.parameter.nodes ?? []; filter (p) !rs_ts_pattern_simple(p.pattern); flat_map (p) rs_ts_pattern_binds(inner, p.pattern, "_{index_of(e.parameter.nodes, p)}") }, "")
@@ -600,7 +600,7 @@ fn rs_ts_impl_bodies(ctx, i, self_value) = if ctx.signatures then "" else { valu
   value receiver: rs_ts_self_parameter(f)
   value parameters: rs_ts_parameters(ctx, f.parameters)
   value this: if receiver == null then "" else "this: " unmarked(ctx.self_type ?? "any") (if parameters == "" then "" else ", ")
-  value "\n" (if "async" in (f.qualifier ?? []) then "async " else "") "function $impl{i.offset}_" mirror(f.name) rs_ts_generic_list(ctx, (i.generic?.parameter.nodes ?? []) (f.generic?.parameter.nodes ?? []), (i.where?.predicate.nodes ?? []) (f.where?.predicate.nodes ?? [])) "(" this parameters "): " rs_ts_return(ctx, f) rs_ts_fn_body(ctx, f, self_value)
+  value "\n" (if "async" in (f.qualifier ?? []) then "async " else "") "function $impl{i.offset}_" mirror(f.name) rs_ts_generic_list(ctx, ([...(i.generic?.parameter.nodes ?? []), ...(f.generic?.parameter.nodes ?? [])]), ([...(i.where?.predicate.nodes ?? []), ...(f.where?.predicate.nodes ?? [])])) "(" this parameters "): " rs_ts_return(ctx, f) rs_ts_fn_body(ctx, f, self_value)
 }; join "" }
 
 }

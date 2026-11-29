@@ -22,7 +22,7 @@ fn rs_macro_server(sysroot) = if sysroot == null || trim(sysroot) == "" then nul
   value root: re_replace(trim(sysroot), /\\/, "/")
   value windows: re_test(root, /^[A-Za-z]:/)
   value {
-    program: "{root}/libexec/rust-analyzer-proc-macro-srv" (if windows then ".exe" else ""),
+    program: ("{root}/libexec/rust-analyzer-proc-macro-srv" (if windows then ".exe" else "")),
     args: [],
     env: { PATH: "{root}/bin", LD_LIBRARY_PATH: "{root}/lib", DYLD_LIBRARY_PATH: "{root}/lib", RUST_ANALYZER_INTERNALS_DO_NOT_USE: "this is unstable" }
   }
@@ -41,7 +41,7 @@ fn rs_proc_macro_libraries(parsed, build, server) = {
   # The workspace's own build together, so Cargo merges their features as a
   # workspace build does; each dependency apart.
   value own: filter(crates, p => p.id in members)
-  value built: rs_proc_macro_build(own, true, build) flat_map(filter(crates, p => !(p.id in members)), p => rs_proc_macro_build([p], false, build))
+  value built: [...rs_proc_macro_build(own, true, build), ...flat_map(filter(crates, p => !(p.id in members)), p => rs_proc_macro_build([p], false, build))]
   value flat_map(unique(built), library => {
     value answer: ask_server(server, "ListMacros", { dylib_path: library })
     value listed: get(get(answer, "ListMacros"), "Ok")
@@ -53,7 +53,7 @@ fn rs_proc_macro_libraries(parsed, build, server) = {
 # of one this machine's build doesn't have fails, or panics).
 fn rs_unconditional(graph, frontier, seen) = if frontier == [] then seen else {
   value next: { value graph; filter (n) n.id in frontier; flat_map (n) n.deps ?? []; filter (d) any(d.dep_kinds ?? [], k => k.target == null); map (d) d.pkg; unique; filter (id) !(id in seen) }
-  value rs_unconditional(graph, next, seen next)
+  value rs_unconditional(graph, next, ([...seen, ...next]))
 }
 # The dlls one `cargo build -p a -p b ...` of `packages` gives; the
 # workspace's own (`own`) rebuild when their sources change.
@@ -91,9 +91,9 @@ fn rs_expansions(metadata, build, server) = {
   value root: re_replace(parsed?.workspace_root ?? "", /\\/, "/") "/"
   value parts: map(found, e => {
     value relative: if starts_with(re_replace(e.file, /\\/, "/"), root) then slice(re_replace(e.file, /\\/, "/"), len(root)) else e.file
-    value { text: e.text, as: ".dxlint/expansion/" relative, from: { file: relative, offset: e.offset } }
+    value { text: e.text, as: (".dxlint/expansion/" relative), from: { file: relative, offset: e.offset } }
   })
-  value [{ path: @rs_expansions_path, parts: ["export {{}};\n"] parts }]
+  value [{ path: @rs_expansions_path, parts: (["export {{}};\n", ...parts]) }]
 }
 
 # Each macro site of `file` (with `text`) expanded: `{ file, offset, text }`.
@@ -118,14 +118,14 @@ fn rs_expand_file(file, text, table, members, server) = {
     value when {
       added != null then [{ file: file, offset: site.offset, text: added }]
       # What went wrong stays readable in the document.
-      else then [{ file: file, offset: site.offset, text: "/* `{site.macro}` gave no expansion: " re_replace(json_string(answer), /\*\//, "* /") " */" }]
+      else then [{ file: file, offset: site.offset, text: ("/* `{site.macro}` gave no expansion: " re_replace(json_string(answer), /\*\//, "* /") " */") }]
     }
   })
 }
 # The workspace package holding `file`: `{ dir, name }`.
 fn rs_owner(file, members) = {
   value path: re_replace(file, /\\/, "/")
-  value holders: filter(members, p => starts_with(path, rs_macro_folder(p.manifest_path) "/"))
+  value holders: filter(members, p => starts_with(path, (rs_macro_folder(p.manifest_path) "/")))
   value best: last(sort(map(holders, p => pad_start("{len(rs_macro_folder(p.manifest_path))}", 6, "0") "\t" p.name "\t" rs_macro_folder(p.manifest_path))))
   value if best == null then { dir: rs_macro_folder(path), name: "" } else { dir: last(split(best, "\t")), name: get(split(best, "\t"), 1) }
 }
@@ -140,7 +140,7 @@ fn rs_macro_sites(text, table) = {
   value derives: { value re_matches(text, /#\s*\[\s*derive\s*\(([^()]*)\)\s*\]/); flat_map (m) rs_derive_sites(text, m, table) }
   value attributes: { value re_matches(text, /#\s*\[\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*(\(|\]|=)/); flat_map (m) rs_attribute_sites(text, m, table) }
   value bangs: { value re_matches(text, /(?m)^[ \t]*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*!\s*[({\[]/); flat_map (m) rs_bang_sites(text, m, table) }
-  value derives attributes bangs
+  value [...derives, ...attributes, ...bangs]
 }
 fn rs_macro_kind(table, name) = find(table, m => m.name == name)?.kind
 fn rs_derive_sites(text, m, table) = {
@@ -228,9 +228,9 @@ fn rs_token_key(text) = { value rs_lex(text); map (t) t.text; join " " }
 fn rs_top_items(text) = {
   value ends: fold(rs_lex(text), { depth: 0, start: 0, items: [] }, (state, t) => when {
     t.text in ["(", "[", "{{"] then { depth: state.depth + 1, start: state.start, items: state.items }
-    t.text == "}}" && state.depth == 1 then { depth: 0, start: t.end, items: state.items [rs_bytes(text, state.start, t.end)] }
+    t.text == "}}" && state.depth == 1 then { depth: 0, start: t.end, items: ([...state.items, rs_bytes(text, state.start, t.end)]) }
     t.text in [")", "]", "}}"] then { depth: state.depth - 1, start: state.start, items: state.items }
-    t.text == ";" && state.depth == 0 then { depth: 0, start: t.end, items: state.items [rs_bytes(text, state.start, t.end)] }
+    t.text == ";" && state.depth == 0 then { depth: 0, start: t.end, items: ([...state.items, rs_bytes(text, state.start, t.end)]) }
     else then state
   })
   value filter(map(ends.items, i => trim(i)), i => i != "")
@@ -245,7 +245,7 @@ fn rs_top_items(text) = {
 fn rs_lex(text) = {
   value found: re_matches(text, /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:b|c)?r#*"[\s\S]*?"#*|(?:b|c)?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'|'[\p{L}_][\p{L}\p{N}_]*|(?:r#)?[\p{L}_][\p{L}\p{N}_]*|(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128))?|[(){}\[\]]|[~!@#$%^&*\-+=|\\:;,.<>\/?]/)
   value kept: filter(found, m => !starts_with(m.text, "//") && !starts_with(m.text, "/*"))
-  value flat_map(zip(kept, slice(kept, 1) [null]), pair => {
+  value flat_map(zip(kept, ([...slice(kept, 1), null])), pair => {
     value m: first(pair)
     value next: last(pair)
     value joint: next != null && next.offset == m.end_offset && re_test(next.text, @rs_punct)
@@ -334,7 +334,7 @@ fn rs_preorder(group, id) = {
   value sizes: map(group.tokens, t => if t.tokens == null then 0 else rs_group_count(t))
   value ends: scan(sizes, id + 1, (at, size) => at + size)
   value children: map(group.tokens, (t, i) => if t.tokens == null then null else get(ends, i) - get(sizes, i))
-  value [{ group: group, children: children }] flat_map(group.tokens, (t, i) => if t.tokens == null then [] else rs_preorder(t, get(children, i)))
+  value [{ group: group, children: children }, ...flat_map(group.tokens, (t, i) => if t.tokens == null then [] else rs_preorder(t, get(children, i)))]
 }
 # How many groups `group` is, itself included.
 fn rs_group_count(group) = 1 + sum({ value group.tokens; filter (t) t.tokens != null; map (t) rs_group_count(t) })

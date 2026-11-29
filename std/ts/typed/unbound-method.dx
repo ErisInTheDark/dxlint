@@ -18,8 +18,8 @@ fn unbound_type_only(n) = {
   value n
   walk (current) current.parent.node
   any (current) current is (ts_interface, ts_type_alias, ts_function_type, ts_method_signature, ts_call_signature)
-    || current is (ts_class, ts_function, ts_variable_declaration) && contains([] current.modifier, "declare")
-    || current is ts_method && contains([] current.modifier, "abstract")
+    || current is (ts_class, ts_function, ts_variable_declaration) && contains([...current.modifier], "declare")
+    || current is ts_method && contains([...current.modifier], "abstract")
 }
 
 fn unbound_source(n, path, bound) = if n == null then [] else [{node: n, path: path, bound: bound}]
@@ -38,14 +38,14 @@ fn unbound_pattern_sources(n) = {
   value {node: n, path: []}
   walk (current) if current.node is ts_assignment_pattern.left then {node: current.node.parent.node, path: current.path}
     else if current.node is ts_pattern_property.value then
-      {node: current.node.parent.parent.node, path: [current.node.parent.static_name] current.path}
+      {node: current.node.parent.parent.node, path: [current.node.parent.static_name, ...current.path]}
     else null
   flat_map (current) when {
     current.node is (ts_declarator.name, ts_parameter.name) then {
       value owner: current.node.parent
       value annotated: owner.type.node ?? owner.node
       value declared: unbound_source(owner.init.node, current.path, owner is ts_declarator)
-      value declared unbound_source(annotated, current.path, false)
+      value [...declared, ...unbound_source(annotated, current.path, false)]
     }
     current.node is ts_assignment.left then unbound_source(current.node.parent.right.node, current.path, true)
     current.node is ts_assignment_pattern.left then unbound_source(current.node.parent.right.node, current.path, false)

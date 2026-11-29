@@ -125,7 +125,7 @@ fn ts_compiler_option(n, name) = {
     then program_option(n, "strict") == true else null
 }
 
-fn ts_module_name(n) = js_string(n.text) ?? js_string('"' n.text '"')
+fn ts_module_name(n) = js_string(n.text) ?? js_string(('"' n.text '"'))
 fn ts_module_program(n) = {
   value walk([n], p => p.parent.node)
   find (p) p is ts_program

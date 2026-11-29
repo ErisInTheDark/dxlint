@@ -176,7 +176,7 @@ in ts_jsx_expression.expression rule es-no-misused-promises:void-attributes {
 
 fn promise_inherited_void_targets(n) = {
   value owner: n.parent.node
-  value declared: owner.implements.nodes (if owner is ts_interface then owner.extends.nodes else [])
+  value declared: [...owner.implements.nodes, ...(if owner is ts_interface then owner.extends.nodes else [])]
   value constructed: if owner is ts_class && owner.extends != null then {
     value headers: value_constructors(owner.extends.node)
     value map(flat_map(headers ?? [], arm => arm), header => {heritage: owner.extends.node, value: header.result})
@@ -187,7 +187,7 @@ fn promise_inherited_void_targets(n) = {
     value headers: value_constructors(heritage)
     value map(flat_map(headers ?? [], arm => arm), header => {heritage: heritage, value: header.result})
   }) else []
-  value targets: map(declared, heritage => {heritage: heritage, value: heritage}) constructed instances
+  value targets: [...map(declared, heritage => {heritage: heritage, value: heritage}), ...constructed, ...instances]
   value filter(targets, target => target.value != null && {
     value lookup: value_lookup(target.value, n.static_name)
     value lookup.member != null && any(lookup.alternatives, alternative => alternative.matched

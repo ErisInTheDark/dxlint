@@ -445,14 +445,22 @@ where
     match cli.command {
         Some(Command::Fixtures { paths, bless, jobs }) => fixtures::run(&mut output, &paths, bless, jobs.get()),
         None => lint::run(&mut output, cli.lint, config, sources.as_ref()),
-        Some(Command::Check) => match load(&mut output, config) {
-            Ok(Project { config_ok: true, .. }) => {
-                output.err(format_args!("config ok"));
-                0
+        Some(Command::Check) => {
+            // `check --fix`: only the config's own older forms, no lint.
+            if cli.lint.fix {
+                if let Some(path) = config_path(output.cwd, config) {
+                    fix_config(&mut output, &path, &path.parent().map(Path::to_path_buf).unwrap_or_default());
+                }
             }
-            Ok(_) => 2,
-            Err(code) => code,
-        },
+            match load(&mut output, config) {
+                Ok(Project { config_ok: true, .. }) => {
+                    output.err(format_args!("config ok"));
+                    0
+                }
+                Ok(_) => 2,
+                Err(code) => code,
+            }
+        }
         Some(Command::Rules { dependencies: true, configs }) if !configs.is_empty() => {
             let mut failed = false;
             for path in configs {
@@ -572,6 +580,94 @@ fn load_tree_with(
     let load_time = started.elapsed();
     let lex_time = config::lexer::take_lexing_time();
     build_project(output, loaded, root, purpose, load_time, lex_time).map(|project| (project, folded))
+}
+
+/// The config file `arg` names, else the nearest one above `cwd`.
+fn config_path(cwd: &Path, arg: &ConfigArg) -> Option<PathBuf> {
+    match &arg.config {
+        Some(p) => Some(normalize_path(&cwd.join(p))),
+        None => config::find(cwd).map(|nearest| config::loader(&nearest, &Disk).0),
+    }
+}
+
+/// `--fix` on a config written in an older form: writes the edits its
+/// errors carry ([`config::error::ConfigError::fix`]) into its `.dx` files
+/// (library ones too), reading it again after each pass, since fixing one
+/// form can reveal the next; a pass changing nothing ends it.
+fn fix_config(output: &mut Output<'_>, path: &Path, root: &Path) {
+    const PASSES: usize = 8;
+    for _ in 0..PASSES {
+        let (loaded, _) = config::load_tree(path, |_| Vec::new(), None, &Disk);
+        let macro_joins = loaded.config.macro_joins.clone();
+        let in_macro = |span: Option<config::source::Span>| span.is_some_and(|span| macro_joins.iter().any(|join| join.file == span.file
+            && (join.start >= span.start && join.end <= span.end || span.start >= join.start && span.end <= join.end)));
+        // Tooling builds every item, used or not: all of them migrate.
+        let built = build_for(loaded, root.to_path_buf(), Purpose::Tooling);
+        // Two fixes for the same text (a join both in a comma slot and of
+        // lists): the later stage's, which knows more, wins.
+        let mut fixes: Vec<&config::error::ConfigError> = Vec::new();
+        for error in built.errors.iter().filter(|error| !error.fix.is_empty() && !in_macro(error.span)) {
+            fixes.retain(|earlier| earlier.span != error.span);
+            fixes.push(error);
+        }
+        let mut by_file: std::collections::BTreeMap<u32, Vec<(u32, u32, String)>> = std::collections::BTreeMap::new();
+        for (span, text) in fixes.iter().flat_map(|error| &error.fix) {
+            let edits = by_file.entry(span.file.0).or_default();
+            let edit = (span.start, span.end, text.clone());
+            if !edits.contains(&edit) { edits.push(edit) }
+        }
+        // Library texts are read once per process: after editing one, the
+        // next pass needs a fresh run.
+        let mut library = false;
+        let changes: Vec<writes::Change> = by_file.into_iter().filter_map(|(file, edits)| {
+            let source = built.sources.get(config::source::FileId(file));
+            let path = match &source.path {
+                Some(path) => path.clone(),
+                None => {
+                    library = true;
+                    config::std_lib::path_of(&source.name)?
+                }
+            };
+            Some(writes::Change { path, moved: None, text: config_edited(&source.text, edits) })
+        }).collect();
+        if changes.is_empty() {
+            return;
+        }
+        match writes::commit(root, &changes) {
+            Ok(refused) if refused.is_empty() && library => {
+                render::note(output, &format!("fixed older `.dx` forms in {} file(s), library ones among them: run again for what they reveal", changes.len()));
+                return;
+            }
+            Ok(refused) if refused.is_empty() => render::note(output, &format!("fixed older `.dx` forms in {} file(s)", changes.len())),
+            Ok(refused) => {
+                for r in refused { render::error(output, &format!("{}: {}", r.path.display(), r.why)) }
+                return;
+            }
+            Err(why) => {
+                render::error(output, &why);
+                return;
+            }
+        }
+    }
+}
+
+/// `text` with `edits` (`start`, `end`, replacement) applied; an edit
+/// overlapping an earlier one waits for the next pass.
+fn config_edited(text: &str, mut edits: Vec<(u32, u32, String)>) -> String {
+    edits.sort_by_key(|&(start, end, _)| (start, end));
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0usize;
+    for (start, end, replacement) in edits {
+        let (start, end) = (start as usize, end as usize);
+        if start < at || end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+            continue;
+        }
+        out.push_str(&text[at..start]);
+        out.push_str(&replacement);
+        at = end;
+    }
+    out.push_str(&text[at..]);
+    out
 }
 
 /// Builds a read config, printing its errors.

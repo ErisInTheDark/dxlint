@@ -143,7 +143,7 @@ in ts_function, ts_method rule es-require-yield {
 in ts_node let problem_constructor_call_count =
   if is ts_method && node.key == "constructor" then 0
   else {
-    value count: { value [] children.problem_constructor_call_count; sum }
+    value count: { value [...children.problem_constructor_call_count]; sum }
     value count + (if is ts_call && node.callee is ts_super then 1 else 0)
   }
 fn problem_never_constructed(cls) = {
@@ -162,7 +162,7 @@ fn problem_unreachable_step(state, statement, dead) = {
     else if dead && adjacent then { range: { node: range.node, offset: range.offset, end_offset: max(range.end_offset, statement.end_offset) }, reports: state.reports }
     else {
       range: if dead then { node: statement, offset: statement.offset, end_offset: statement.end_offset } else null,
-      reports: state.reports (if range != null then [{ start: range.offset, end: range.end_offset }] else [])
+      reports: ([...state.reports, ...(if range != null then [{ start: range.offset, end: range.end_offset }] else [])])
     }
 }
 fn problem_unreachable_ranges(statements, always_dead) = {
@@ -174,7 +174,7 @@ fn problem_unreachable_ranges(statements, always_dead) = {
       value problem_unreachable_step(state, statement, dead)
     }
   }
-  value state.reports (if state.range != null then [{ start: state.range.offset, end: state.range.end_offset }] else [])
+  value [...state.reports, ...(if state.range != null then [{ start: state.range.offset, end: state.range.end_offset }] else [])]
 }
 in ts_program let problem_unreachable_runs = {
   value statements: { value descendants(code_path_statement); filter (statement) problem_unreachable_statement(statement) }
@@ -189,7 +189,7 @@ in ts_program rule es-no-unreachable {
 in ts_class rule es-no-unreachable:derived {
   when extends != null && problem_never_constructed(node)
   let statements = filter(member.nodes, property => {
-    value modifiers: [] property.modifier
+    value modifiers: [...property.modifier]
     value property is ts_class_property && !contains(modifiers, "static")
   })
   each statement in problem_unreachable_ranges(statements, true) {
@@ -214,8 +214,8 @@ in ts_return rule es-getter-return:bare {
 in ts_case let case_path = if reachable(node) == true then if flow_normal(node) == true then "falls_through" else if flow_normal(node) == false then "leaves" else null else null
 in ts_case let has_body = count(body) > 0
 in ts_switch {
-  let case_paths = [] case.case_path
-  let case_bodies = [] case.has_body
+  let case_paths = [...case.case_path]
+  let case_bodies = [...case.has_body]
 }
 # The last comment before this case, or before the closing brace of a case
 # whose only statement is a block.

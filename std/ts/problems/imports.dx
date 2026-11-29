@@ -23,7 +23,7 @@ in ts_call rule es-no-import-assign:call {
     re_replace /[\s()]/ ""
     re_test /^(?:Object\??\.(?:assign|defineProperty|defineProperties|freeze|setPrototypeOf)|Reflect\??\.(?:defineProperty|deleteProperty|set|setPrototypeOf))$/
   }
-  when first([] argument.imported_name) == "*"
+  when first([...argument.imported_name]) == "*"
   warn "The members of '{unparenthesised_node(first(argument))}' are read-only."
 }
 

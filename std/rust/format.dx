@@ -303,11 +303,11 @@ group rs_bracketed rs_block, rs_item_list, rs_parameters, rs_field_list, rs_tupl
 # Every indentation this line may have; the first is the preferred one.
 @macro acceptable (
   if @starts_operator && @previous_starts_operator || @starts_dot && @previous_starts_dot then [@previous_indent]
-  else if @starts_operator || @starts_dot && @hangs then [@block_level @indent_unit, @block_level, @statement_level @indent_unit, @statement_level]
-  else [@block_level @continuation, @statement_level @continuation]
+  else if @starts_operator || @starts_dot && @hangs then [(@block_level @indent_unit), @block_level, (@statement_level @indent_unit), @statement_level]
+  else [(@block_level @continuation), (@statement_level @continuation)]
 )
 # Comment lines may also follow the code line above or below them.
-@macro rs_allowed_indents (if @is_comment then @acceptable [@next_indent] (if @previous_line_code != "" then [@previous_indent] else []) else @acceptable)
+@macro rs_allowed_indents (if @is_comment then [...@acceptable, @next_indent, ...(if @previous_line_code != "" then [@previous_indent] else [])] else @acceptable)
 @macro expected_indent ({ value @acceptable; first })
 
 fn describe_indent(whitespace) = when {

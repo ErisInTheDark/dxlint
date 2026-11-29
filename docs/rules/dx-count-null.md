@@ -1,6 +1,6 @@
 # dx-count-null
 
-Report `count([] x)`: `count` already counts null as 0 and a single value as 1.
+Report `count([...x])`: `count` already counts null as 0 and a single value as 1.
 
 | | |
 | --- | --- |
@@ -17,7 +17,7 @@ On in every project, for its own `.dx` files (see [Imports](../advanced.md#impor
 Incorrect:
 
 ```dx
-let statements = count([] body)
+let statements = count([...body])
 ```
 
 Correct:

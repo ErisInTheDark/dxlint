@@ -38,7 +38,7 @@ fn constituent_collect(n, group, union, entries) = {
     value previous_syntax: find(state, entry => entry.complete && entry.tokens == tokens).node
     value previous_identity: if complete then find(state, entry => entry.complete
       && count(entry.keys) == count(keys) && all(keys, key => contains(entry.keys, key))).node else null
-    value state [{
+    value [...state, {
       node: bare, group: item.group, previous_syntax: previous_syntax, previous_identity: previous_identity,
       complete: complete, tokens: tokens, keys: keys, explicit_undefined: constituent_explicit_undefined(arms),
     }]
@@ -53,8 +53,8 @@ fn constituent_wrappers(source, n) = {
     value parent: current.parent
     value if parent not ts_parenthesized_type then state else {
       node: parent.node,
-      before: byte_slice(source, parent.first_token.end, current.offset) state.before,
-      after: state.after byte_slice(source, current.end_offset, parent.last_token.start),
+      before: (byte_slice(source, parent.first_token.end, current.offset) state.before),
+      after: (state.after byte_slice(source, current.end_offset, parent.last_token.start)),
     }
   })
 }
@@ -87,11 +87,11 @@ fn constituent_replacement(source, part, wrapped, parts, optional, emptied) = {
     !remains then null
     contains(["|", "&"], before.text) && before.start >= part.group.offset then {
       value gap: byte_slice(source, before.end, wrapped.node.offset)
-      value {start: before.start, end: wrapped.node.end_offset, text: gap wrapped.before wrapped.after}
+      value {start: before.start, end: wrapped.node.end_offset, text: (gap wrapped.before wrapped.after)}
     }
     contains(["|", "&"], after.text) && after.end <= part.group.end_offset then {
       value gap: byte_slice(source, wrapped.node.end_offset, after.start)
-      value {start: wrapped.node.offset, end: after.end, text: wrapped.before wrapped.after gap}
+      value {start: wrapped.node.offset, end: after.end, text: (wrapped.before wrapped.after gap)}
     }
     else then null
   }

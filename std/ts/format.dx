@@ -437,7 +437,7 @@ in ts_index_signature let format_key_label = byte_slice(text, 0, opener.ts_open_
 in ts_property, ts_pattern_property let format_key_computed = key is ts_computed_key
 in ts_property, ts_pattern_property, ts_property_signature, ts_index_signature, ts_class_property let format_key_colon = { value descendants(ts_colon); filter (c) c.parent.node == node; first }
 in ts_import_attribute let format_key_colon = colon.node
-in format_key_owner let format_key_comments = overlapping(ts_comment) overlapping(ts_import_attribute_comment)
+in format_key_owner let format_key_comments = [...overlapping(ts_comment), ...overlapping(ts_import_attribute_comment)]
 in format_key_owner let format_key_width = { value text; byte_slice 0 (format_key_colon.token_neighbours.before.end - offset); graphemes }
 in format_key_owner let format_key_column = {
   value js_line_start: position(format_key_colon.token_neighbours.before.end).js_line_start
@@ -467,7 +467,7 @@ in format_key_owner let format_key_site = if format_key_colon == null then null 
   before: format_key_before,
   after: format_key_after
 }
-in ts_object, ts_object_pattern let format_key_members = map(property.node, p => p) map(rest.node, p => p)
+in ts_object, ts_object_pattern let format_key_members = [...map(property.node, p => p), ...map(rest.node, p => p)]
 in ts_type_literal, ts_interface, ts_class let format_key_members = member.node
 in ts_import_attributes let format_key_members = descendants(ts_import_attribute)
 in key_spacing_containers let format_key_typed = is (ts_type_literal, ts_interface, ts_class)
@@ -481,7 +481,7 @@ in key_spacing_containers let format_key_anchors = map(format_key_members, m => 
   end_line: position(m.end_offset).js_line,
   site: m.format_key_site
 })
-in key_spacing_containers let format_key_group_comments = overlapping(ts_comment) overlapping(ts_import_attribute_comment)
+in key_spacing_containers let format_key_group_comments = [...overlapping(ts_comment), ...overlapping(ts_import_attribute_comment)]
 fn format_key_bridge(previous, current, comments, typed) = when {
   current == null || previous == null then false
   (if typed then current.site.owner.format_key_colon_line.nonempty ?? current.start_line else current.site.owner.format_key_value_line.nonempty ?? current.start_line) - previous.start_line <= 1 then true
@@ -501,27 +501,27 @@ fn format_key_comment_bridge(from, to, comments) = count(comments) > 0 && {
   }
   format_key_comment_end to
 }
-fn format_key_add_group(groups, item) = slice(groups, 0, -1) [last(groups) [item]]
+fn format_key_add_group(groups, item) = [...slice(groups, 0, -1), [...last(groups), item]]
 fn format_key_group_step(state, item, comments, typed) = when {
   state.previous == null then { previous: item, groups: [[item]], unaligned: [] }
   typed && item.start_line == state.previous.start_line then {
     previous: item,
-    groups: if { value state.groups; last; last }.node == state.previous.node then slice(state.groups, 0, -1) [{ value state.groups; last; slice 0 -1 }] else state.groups,
-    unaligned: state.unaligned [item] (if { value state.groups; last; last }.node == state.previous.node then [state.previous] else [])
+    groups: if { value state.groups; last; last }.node == state.previous.node then [...slice(state.groups, 0, -1), { value state.groups; last; slice 0 -1 }] else state.groups,
+    unaligned: [...state.unaligned, item, ...(if { value state.groups; last; last }.node == state.previous.node then [state.previous] else [])]
   }
   { value state.groups; last; last }.node == state.previous.node && format_key_bridge(state.previous, item, comments, typed) then {
     previous: item, groups: format_key_add_group(state.groups, item), unaligned: state.unaligned
   }
-  else then { previous: item, groups: state.groups [[item]], unaligned: state.unaligned }
+  else then { previous: item, groups: [...state.groups, [item]], unaligned: state.unaligned }
 }
 fn format_key_group_rows(state, typed) = {
-  value state.groups map(state.unaligned, item => [item])
+  value [...state.groups, ...map(state.unaligned, item => [item])]
   map (g) {
     rows: filter(g, a => a.site != null),
     multiline: { value g; filter (a) a.site != null; first }.start_line != { value g; filter (a) a.site != null; last }.end_line,
     aligned: if typed then count(g) > 1 else { value g; filter (a) a.site != null; count } > 1 && { value g; filter (a) a.site != null; first }.start_line != { value g; filter (a) a.site != null; last }.end_line,
-    width: if typed then 0 else { value [0] { value g; filter (a) a.site != null; map (a) a.site.owner.format_key_width }; max },
-    column: if typed then { value [0] { value g; filter (a) a.site != null; map (a) a.site.owner.format_key_column }; max } else 0
+    width: if typed then 0 else { value [0, ...{ value g; filter (a) a.site != null; map (a) a.site.owner.format_key_width }]; max },
+    column: if typed then { value [0, ...{ value g; filter (a) a.site != null; map (a) a.site.owner.format_key_column }]; max } else 0
   }
 }
 in key_spacing_containers let format_key_groups = {
@@ -538,7 +538,7 @@ fn format_key_alignment_policy(align, line) = if align == null then null else {
   after: if align.afterColon.nonempty ?? line.after == 1 then 1 else 0,
   mode: align.mode.nonempty ?? line.mode
 }
-fn format_key_rows(groups) = { value groups; fold ([]) (rows, group) rows map(group.rows, row => { site: row.site, group: group }) }
+fn format_key_rows(groups) = { value groups; fold ([]) (rows, group) [...rows, ...map(group.rows, row => { site: row.site, group: group })] }
 fn format_key_expected(site, group, policy, alignment, typed) = if alignment == null || !group.aligned then {
   before: policy.before, after: policy.after,
   before_mode: if alignment != null && !typed && group.multiline then alignment.mode else policy.mode,
@@ -559,7 +559,7 @@ fn format_key_fix(site, before, wanted) = when {
   before then { start: site.colon.offset - byte_len(site.before), end: site.colon.offset, text: format_key_fixed_gap(site.before, wanted, !site.typed, site.typed) }
   wanted < 0 then {
     start: site.colon.offset - byte_len(site.before), end: site.colon.end_offset + byte_len(site.after),
-    text: { value result: utf16_len(site.before) + wanted; value slice(site.before, 0, result) } ":"
+    text: ({ value result: utf16_len(site.before) + wanted; value slice(site.before, 0, result) } ":")
   }
   else then { start: site.colon.end_offset, end: site.colon.end_offset + byte_len(site.after), text: format_key_fixed_gap(site.after, wanted, site.typed, !site.typed) }
 }

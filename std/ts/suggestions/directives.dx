@@ -43,7 +43,7 @@ fn strict_missing(n, scope, mode) =
     n is ts_program && mode == "global" && count(n.body.node) > 0 then [{ report: { start: first(n.body.node).offset, end: last(n.body.node).end_offset }, message: "Use the global form of 'use strict'." }]
     n not ts_program && mode == "function" && !scope.parent_function && !scope.class_body then [{
       report: n.offset,
-      message: if scope.simple_parameters then "Use the function form of 'use strict'." else "Wrap " (n.function_name.nonempty ?? "function") " in a function with 'use strict' directive."
+      message: if scope.simple_parameters then "Use the function form of 'use strict'." else ("Wrap " (n.function_name.nonempty ?? "function") " in a function with 'use strict' directive.")
     }]
     else then []
   }
@@ -61,7 +61,7 @@ in ts_program, ts_function, ts_arrow, ts_method rule es-strict {
     value strict_scope.directives
     fold initial_findings (findings, directive) {
       value kind: strict_directive_kind(node, strict_scope, strict_mode, directive)
-      value findings [{
+      value [...findings, {
         report: directive.offset,
         directive: directive,
         kind: kind,

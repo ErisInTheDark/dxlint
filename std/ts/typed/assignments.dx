@@ -76,7 +76,7 @@ fn assignment_destructure_step(entry, source) = {
           value selected: filter(items, item => item not (ts_hole, ts_rest))
           value {finding: null, children: map(selected, item => {
             value position: index_of(items, item)
-            value {receiver: item, path: [] entry.path position, mode: "tuple"}
+            value {receiver: item, path: [...entry.path, ...position], mode: "tuple"}
           })}
         }
         else then {finding: null, children: []}
@@ -87,7 +87,7 @@ fn assignment_destructure_step(entry, source) = {
       value {finding: null, children: map(properties, property => {
         value key: ts_value_key(property.key.node)
         value target: property.value.node ?? property.key.node
-        value {receiver: target, path: [] entry.path key, mode: "object"}
+        value {receiver: target, path: [...entry.path, ...key], mode: "object"}
       })}
     } else {finding: null, children: []}
   }

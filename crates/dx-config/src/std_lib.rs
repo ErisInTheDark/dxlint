@@ -83,6 +83,12 @@ fn cached(relative: String) -> Option<&'static str> {
     Some(text)
 }
 
+/// Where a library source (named `std/<module>` or `rules/<name>`, as its
+/// import stores it) lives on disk.
+pub fn path_of(name: &str) -> Option<PathBuf> {
+    (name.starts_with("std/") || name.starts_with("rules/")).then(|| root().map(|root| root.join(format!("{name}.dx")))).flatten()
+}
+
 /// A file `std` ships besides its `.dx` ones, by its path under `std/`
 /// (`rust/prelude.d.ts`).
 pub fn file(path: &str) -> Option<&'static str> {

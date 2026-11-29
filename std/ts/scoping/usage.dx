@@ -11,7 +11,7 @@ in ts_program let ts_usage_jsx_present = count(descendants(ts_usage_jsx)) > 0
 in ts_program let ts_usage_jsx_bindings = if !ts_usage_jsx_present then [] else {
   value fragment: count(descendants(ts_jsx_fragment)) > 0
   value fragments: if fragment then [program_option(node, "jsxFragmentFactory") ?? "React.Fragment"] else []
-  value [program_option(node, "jsxFactory") ?? "React.createElement"] fragments
+  value [program_option(node, "jsxFactory") ?? "React.createElement", ...fragments]
   filter (factory) type_of(factory) == "str"
   map (factory) first(split(factory, "."))
   unique
@@ -155,7 +155,7 @@ fn ts_usage_own_nodes(sites, typed) = {
     }
   }
 }
-fn ts_usage_exports_override(body) = any([] body.body.nodes, statement => statement is ts_export_assignment
+fn ts_usage_exports_override(body) = any([...body.body.nodes], statement => statement is ts_export_assignment
   || statement is ts_export && (if statement.kind == "default"
     then unparenthesised_node(statement.expression.node) is ts_identifier else statement.declaration == null))
 fn ts_usage_ambient(n, declaration_file) = {
@@ -168,7 +168,7 @@ fn ts_usage_ambient(n, declaration_file) = {
     else if container is ts_program then declaration_file
     else namespace is ts_namespace && (declaration_file || {
       value walk(namespace, current => current.parent.node)
-      any (current) current is ts_namespace && contains([] current.modifier, "declare")
+      any (current) current is ts_namespace && contains([...current.modifier], "declare")
     })
 }
 fn ts_usage_marked(n, typed, declaration_file) = typed && {
@@ -190,7 +190,7 @@ fn ts_usage_before_parameter(n, typed, declaration_file) = {
   value if n not ts_parameter.name || parameter.init != null || count(parameter.modifier.nodes) > 0
       || function not (ts_function, ts_arrow, ts_method) then false else {
     value names: {
-      value [] function.parameter.nodes
+      value [...function.parameter.nodes]
       flat_map (parameter) {
         value name: parameter.name.node
         value if name is ts_identifier then [name] else {
@@ -279,7 +279,7 @@ fn ts_usage_summary(n) = if !n.scoping_lexical_declaration || n.parent is ts_qua
       filter (site) ts_usage_initialized(site)
       map (site) { node: site, read: false, write: true }
     }
-    value references: { value real initial; sort_by (reference) reference.node.offset }
+    value references: { value [...real, ...initial]; sort_by (reference) reference.node.offset }
     value classes: { value sites; filter (site) site is ts_class.name; map (site) site.parent.node }
     value own: filter(references, reference => !any(classes, owner => scoping_within(reference.node, owner)))
     value variable: any(sites, site => ts_usage_site(site) is ts_variable_declaration)
@@ -351,8 +351,8 @@ fn ts_usage_import_removal(source, n, pattern) = {
   value statement: item.parent.node
   value if statement not ts_import then null else {
     value named: statement.specifier.nodes
-    value bindings: compact([statement.default_import.node, statement.namespace.node]
-      map(named, specifier => ts_usage_import_name(specifier)))
+    value bindings: compact([statement.default_import.node, statement.namespace.node,
+      ...map(named, specifier => ts_usage_import_name(specifier))])
     value whole: all(bindings, binding => ts_usage_import_removable(binding, pattern))
     value all_named: count(named) > 0
       && all(named, specifier => ts_usage_import_removable(ts_usage_import_name(specifier), pattern))

@@ -51,8 +51,8 @@ fn curly_expectations(source, owner, body) = {
 in ts_node let curly_body_expectations = curly_expectations(source, parent.node, node)
 in ts_if let curly_chain_expectations = {
   value branches: walk([node], current => if current.alternate is ts_if then current.alternate.node else null)
-  value bodies: flat_map(branches, branch => branch.consequent.nodes
-    (if branch.alternate not ts_if then branch.alternate.nodes else []))
+  value bodies: flat_map(branches, branch => [...branch.consequent.nodes,
+    ...(if branch.alternate not ts_if then branch.alternate.nodes else [])])
   value map(bodies, body => body.curly_body_expectations)
 }
 fn curly_body_info(n, mode, consistent) = {

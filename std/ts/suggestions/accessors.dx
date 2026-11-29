@@ -17,7 +17,7 @@ fn accessor_display_name(n) = {
   # A TS method signature's message interpolates getStaticPropertyName, so a dynamic key prints 'null'.
   value if accessor_scope(n) == "type" && !contains(label, "'") then label " 'null'" else label
 }
-fn accessor_static(n) = any([] n.modifier.nodes, modifier => modifier.text == "static")
+fn accessor_static(n) = any([...n.modifier.nodes], modifier => modifier.text == "static")
 fn accessor_key(n) = {
   value key: n.key.node
   value unparenthesised_node(key.expression.node ?? key).token_texts

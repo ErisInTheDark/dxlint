@@ -254,7 +254,7 @@ fn ts_value_fresh_literal(n, part) = {
   value {node: unparenthesised_node(n), seen: []}
   walk (entry) if contains(entry.seen, entry.node) then [] else {
     value children: ts_value_fresh_step(entry.node, part).children
-    value map(children, child => {node: unparenthesised_node(child), seen: entry.seen [entry.node]})
+    value map(children, child => {node: unparenthesised_node(child), seen: [...entry.seen, entry.node]})
   }
   all (entry) !contains(entry.seen, entry.node) && ts_value_fresh_step(entry.node, part).valid
 }
@@ -959,11 +959,11 @@ in ts_property { flag readonly when ts_value_const_context(node) }
 # `{ old: 1, ...a }`: a later spread's member of the same key wins.
 in ts_property { flag yields when parent is ts_object && any(parent.property.nodes, item => item is ts_spread && item.offset > offset) }
 in ts_property_signature, ts_index_signature, ts_class_property, ts_parameter {
-  flag readonly when any([] modifier, modifier => modifier == "readonly")
+  flag readonly when any([...modifier], modifier => modifier == "readonly")
 }
 in ts_method, ts_method_signature, ts_property_signature, ts_class_property, ts_parameter {
-  flag private_access when any([] modifier, modifier => modifier == "private")
-  flag protected_access when any([] modifier, modifier => modifier == "protected")
+  flag private_access when any([...modifier], modifier => modifier == "private")
+  flag protected_access when any([...modifier], modifier => modifier == "protected")
 }
 in ts_method, ts_method_signature { let ts_value_receiver_function = node }
 in ts_property { let ts_value_receiver_function = value.node }
@@ -1228,7 +1228,7 @@ fn ts_value_intrinsic_text(name, text) = if name == "Uppercase" then upper(text)
 fn ts_value_template_piece(quasi) = {
   value raw: quasi.text
   value end: if ends_with(raw, "${{") then len(raw) - 2 else len(raw) - 1
-  value js_string_parts("`" slice(raw, 1, end) "`").text
+  value js_string_parts(("`" slice(raw, 1, end) "`")).text
 }
 fn ts_value_template_hole(n) = {
   value arms: value_parts(n)

@@ -116,6 +116,9 @@ pub enum ServerAction {
 
 #[derive(Clone, Default, Debug)]
 pub struct Config {
+    /// Joins read from a macro's expansion: their spans point into its
+    /// definition, so no edit (`ConfigError::fix`) may rewrite them there.
+    pub macro_joins: Vec<crate::source::Span>,
     pub langs: Vec<LangDef>,
     pub language_options: Vec<LanguageOptions>,
     pub matchers: Vec<MatcherDef>,
@@ -946,6 +949,9 @@ pub enum ExprKind {
     Lambda(Vec<Name>, Box<Expr>),
     /// `value.key` after a call or parentheses: a record's value.
     Key(Box<Expr>, Name),
+    /// `xs[i]`, `r["key"]`: a list's item or a record's value (null when
+    /// missing); `[` touches what it indexes.
+    Index(Box<Expr>, Box<Expr>),
     /// `name` or `layer.field`.
     Var(Vec<Name>),
     Call(Name, Vec<Expr>),

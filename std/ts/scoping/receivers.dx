@@ -31,7 +31,7 @@ fn scoping_receiver_uppercase(n) = n is ts_identifier && re_test(n.text, /^\p{Up
 fn scoping_receiver_callback(call, callback, array_factory) = {
   value callee: unparenthesised_node(call.callee.node)
   value object: unparenthesised_node(callee.object.node)
-  value arguments: [] call.argument.nodes
+  value arguments: [...call.argument.nodes]
   value index: when {
     object.text == "Reflect" && callee.static_name == "apply"
         && count(arguments) == 3 && first(arguments) == callback then 1
@@ -58,7 +58,7 @@ fn scoping_receiver_assigned(function, constructor) = {
       && current is (ts_declarator.init, ts_parameter.init) && scoping_receiver_uppercase(parent.name.node)
     parent is (ts_member, ts_index) && current is (ts_member.object, ts_index.object) then {
       value call: scoping_receiver_immediate(parent)
-      value receiver: first([] call.argument.nodes)
+      value receiver: first([...call.argument.nodes])
       value !constructor && contains(["bind", "call", "apply"], parent.static_name)
         && receiver != null && !scoping_receiver_nullish(receiver)
     }
@@ -80,7 +80,7 @@ in ts_node let scoping_receiver_documented =
   || parent not (ts_function_like, ts_block, ts_program, ts_call, ts_new)
     && parent.scoping_receiver_documented == true
 in ts_function let scoping_receiver_function_context = {
-  valid: scoping_strict_code != true || any([] parameter.nodes, parameter => parameter.name == "this")
+  valid: scoping_strict_code != true || any([...parameter.nodes], parameter => parameter.name == "this")
     || scoping_receiver_documented || scoping_receiver_assigned(node, false),
   constructor: scoping_receiver_assigned(node, true)
 }
@@ -100,9 +100,9 @@ in ts_program let scoping_receiver_context = {
 in ts_node let scoping_receiver_read = is (ts_this, ts_super) || any(children.nodes, child => child.scoping_receiver_read)
 in ts_function, ts_method, ts_static_block, ts_class_property let scoping_receiver_read = false
 in ts_class let scoping_receiver_read =
-  any([] decorator.nodes, item => item.scoping_receiver_read)
-  || any([] extends.nodes, item => item.scoping_receiver_read)
-  || any([] member.nodes, item => item.key is ts_computed_key && item.key.scoping_receiver_read)
+  any([...decorator.nodes], item => item.scoping_receiver_read)
+  || any([...extends.nodes], item => item.scoping_receiver_read)
+  || any([...member.nodes], item => item.key is ts_computed_key && item.key.scoping_receiver_read)
 in ts_method let scoping_receiver_used = body.scoping_receiver_read == true
 in ts_class_property let scoping_receiver_used = {
   value value: unparenthesised_node(init.node)

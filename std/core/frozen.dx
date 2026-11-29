@@ -24,7 +24,7 @@ define {
     # A command still running: the file is linted again when it finishes.
     when ran == null || ran.state != "pending"
     let sealed = when {
-      command == null then frozen_hash(byte_slice(source, 0, offset) byte_slice(source, end_offset))
+      command == null then frozen_hash((byte_slice(source, 0, offset) byte_slice(source, end_offset)))
       ran.state == "ready" then frozen_hash(ran.output)
       else then null
     }

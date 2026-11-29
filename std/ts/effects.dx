@@ -58,8 +58,8 @@ in ts_static_block {
   in body runs separately
 }
 in ts_class_property {
-  when contains([] modifier, "static") { runs decorator then key then init }
-  when !contains([] modifier, "static") { runs decorator then key }
+  when contains([...modifier], "static") { runs decorator then key then init }
+  when !contains([...modifier], "static") { runs decorator then key }
   in init runs separately
 }
 
@@ -225,7 +225,7 @@ in ts_node let flow_constructor_heritage =
       is ts_logical then (if node.operator == "&&" then right.flow_constructor_heritage
         else left.flow_constructor_heritage == true || right.flow_constructor_heritage == true)
       is ts_conditional then consequent.flow_constructor_heritage == true || alternate.flow_constructor_heritage == true
-      is ts_sequence then { value [] node.expression.nodes; tail: last; value tail.flow_constructor_heritage }
+      is ts_sequence then { value [...node.expression.nodes]; tail: last; value tail.flow_constructor_heritage }
       else then false
     }
   }

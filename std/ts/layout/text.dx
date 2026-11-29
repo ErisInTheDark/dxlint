@@ -54,7 +54,7 @@ in multiple_space_gap rule es-no-multi-spaces {
   when comment_body != "" && comment_body != "*" && !contains(markers, comment_body)
   when comment_block || !re_test(comment_body, /^\/\s*<(?:reference|amd-)/)
 }
-fn layout_comment_open_wrong(body, style, marker_pattern, exception_pattern) = if style == "always" then !re_test(body, "^" marker_pattern "?" exception_pattern) else re_test(body, "^" marker_pattern "?[ \\t]+")
+fn layout_comment_open_wrong(body, style, marker_pattern, exception_pattern) = if style == "always" then !re_test(body, ("^" marker_pattern "?" exception_pattern)) else re_test(body, ("^" marker_pattern "?[ \\t]+"))
 fn layout_comment_open_message(style, exceptions, marker, identifier) = when {
   style == "always" then if count(exceptions) > 0 then "Expected exception block, space or tab after '{identifier}{marker}' in comment." else "Expected space or tab after '{identifier}{marker}' in comment."
   marker != "" then "Unexpected space or tab after marker ({marker}) in comment."
@@ -81,7 +81,7 @@ in ts_block_comment rule es-spaced-comment:block {
   let closing_fix = { start: end_offset - 2 - byte_len(closing_spaces), end: end_offset - 2 }
   each comment_end in [false, true] {
     when !comment_end || balanced
-    when if comment_end then (if style == "always" then !re_test(comment_body, comment_exception_pattern "$") else re_test(comment_body, /[ \t]+$/)) else layout_comment_open_wrong(comment_body, style, comment_marker_pattern, comment_exception_pattern)
+    when if comment_end then (if style == "always" then !re_test(comment_body, (comment_exception_pattern "$")) else re_test(comment_body, /[ \t]+$/)) else layout_comment_open_wrong(comment_body, style, comment_marker_pattern, comment_exception_pattern)
     fix at (if comment_end then closing_fix else opening_fix) as if style == "always" then " " else ""
     warn when {
       !comment_end then layout_comment_open_message(style, exceptions, comment_marker, "/*")

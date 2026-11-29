@@ -81,7 +81,7 @@ fn member_usage_used(declaration) = {
   value name: ts_value_key(member_usage_key(declaration))
   value class: member_usage_class(declaration)
   value accessor: declaration is ts_method && contains(["get", "set"], declaration.kind)
-    || contains([] declaration.modifier, "accessor")
+    || contains([...declaration.modifier], "accessor")
   value named: find(class.member_usage_access_groups, group => group.key == name).items ?? []
   value any(named, access =>
     (accessor || access.member_usage_read)
@@ -94,7 +94,7 @@ fn member_usage_used(declaration) = {
 }
 
 in ts_method, ts_class_property, ts_parameter let member_usage_private =
-  modifier != null && contains([] modifier, "private")
+  modifier != null && contains([...modifier], "private")
 in ts_method.key, ts_class_property.key, ts_parameter.name rule es-no-unused-private-class-members {
   when is (ts_private_name, ts_identifier, ts_string, ts_number, ts_computed_key)
   when parent not ts_parameter || parent.member_usage_private

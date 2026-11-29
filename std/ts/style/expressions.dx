@@ -14,10 +14,10 @@ in ts_assignment rule es-no-multi-assign {
 
 in ts_member, ts_index let loop_collection_read = if object not ts_this && write_site == null then "{object}" else null
 in ts_identifier let loop_index_use = { start: offset, end: end_offset, array: if is (ts_node.property, ts_node.index) then parent.loop_collection_read else null }
-in ts_identifier let loop_index_uses = [] references.loop_index_use
+in ts_identifier let loop_index_uses = [...references.loop_index_use]
 in ts_number let loop_zero = literal_value.value == "0"
 in ts_declarator let counted_loop_binding = if name is ts_identifier && init.loop_zero == true then { name: "{name}", uses: name.loop_index_uses } else null
-in ts_variable_declaration let counted_loop_initialisation = if kind != "const" && count(declaration) == 1 then first([] declaration.counted_loop_binding) else null
+in ts_variable_declaration let counted_loop_initialisation = if kind != "const" && count(declaration) == 1 then first([...declaration.counted_loop_binding]) else null
 in ts_member let array_length_object = if property is ts_identifier && property == "length" then "{object}" else null
 in ts_index let array_length_object = if index is ts_identifier && index == "length" then "{object}" else null
 in ts_binary let counted_loop_test = if operator == "<" then { name: "{left}", array: right.array_length_object } else null
@@ -38,7 +38,7 @@ in style_tree_node let assignment_call_start = if parent is ts_parenthesized the
 in ts_parenthesized let assignment_inner_start = expression.assignment_value_start
 in style_tree_node let assignment_value_start = assignment_inner_start.nonempty ?? offset
 in ts_parameter let assignment_property_name = if is_parameter_property && name is ts_identifier then "{name}" else null
-in ts_method let assignment_constructor_properties = [] parameter.assignment_property_name
+in ts_method let assignment_constructor_properties = [...parameter.assignment_property_name]
 in ts_method let assignment_is_constructor = key == "constructor"
 in ts_method, ts_function, ts_arrow let assignment_function_node = { node: node, constructor: assignment_is_constructor == true, properties: assignment_constructor_properties.nonempty ?? [], call: if is ts_arrow then assignment_call_start else null, outer: parent.assignment_nearest_function }
 in style_tree_node let assignment_nearest_function = if is (ts_method, ts_function, ts_arrow) then assignment_function_node else parent.assignment_nearest_function
@@ -64,8 +64,8 @@ in ts_assignment let parameter_assignment_entry = {
   value left_parameter: if left is ts_identifier then left.assignment_parameter_value else null
   value parameter_assignment_entry(offset, owner, assignment_nearest_function, assignment_nearest_property, left.assignment_this_name, left_parameter, right.assignment_parameter_value, operator)
 }
-in style_tree_node let parameter_assignment_entries = if is ts_class then [] else [] parameter_assignment_entry { value [] children.parameter_assignment_entries; fold ([]) (entries, child) entries child }
-in ts_class let parameter_assignment_catalog = { value [] children.parameter_assignment_entries; fold ([]) (entries, child) entries child }
+in style_tree_node let parameter_assignment_entries = if is ts_class then [] else [...parameter_assignment_entry, ...{ value [...children.parameter_assignment_entries]; fold ([]) (entries, child) [...entries, ...child] }]
+in ts_class let parameter_assignment_catalog = { value [...children.parameter_assignment_entries]; fold ([]) (entries, child) [...entries, ...child] }
 in ts_assignment rule es-no-unnecessary-parameter-property-assignment {
   when ts_class.node != null
   let entry = parameter_assignment_entry
@@ -87,7 +87,7 @@ in ts_call rule es-no-require-imports {
   option allowAsImport boolean = false "allow `import x = require(...)`"
   when callee == "require" && (callee.resolved == "global" || parent is ts_import_equals)
   when !(allowAsImport && parent is ts_import_equals)
-  when !any(allow, p => { value { value first([] argument.literal_value).value; nonempty } ?? "\u{0}"; re_test p } && first([] argument.literal_value).type == "string")
+  when !any(allow, p => { value { value first([...argument.literal_value]).value; nonempty } ?? "\u{0}"; re_test p } && first([...argument.literal_value]).type == "string")
   warn "A `require()` style import is forbidden."
 }
 in ts_call rule es-no-var-requires {
@@ -99,7 +99,7 @@ in ts_array, ts_arrow, ts_binary, ts_class, ts_function, ts_identifier, ts_membe
 in ts_unary let statement_effect = contains(["delete", "void"], operator)
 in ts_logical let statement_effect = { kind: "logical", right: right.statement_effect }
 in ts_conditional let statement_effect = { kind: "conditional", left: consequent.statement_effect, right: alternate.statement_effect }
-in ts_sequence let statement_effect = { kind: "sequence", items: [] expression.statement_effect }
+in ts_sequence let statement_effect = { kind: "sequence", items: [...expression.statement_effect] }
 in ts_tagged_template let statement_effect = { kind: "tagged" }
 in ts_jsx_element, ts_jsx_fragment let statement_effect = { kind: "jsx" }
 in ts_parenthesized, ts_as, ts_type_assertion, ts_non_null, ts_instantiation forward statement_effect from expression

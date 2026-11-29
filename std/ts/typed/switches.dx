@@ -83,8 +83,8 @@ fn switch_arm_literals(n, arm) = {
     literal != null then [literal]
     any(arm, part => contains(part.traits, "boolean")) then map([false, true], value => {
       key: { identity: { kind: "value", value: value }, enum_file: null, enum_node: null },
-      label: "" value,
-      sort: "" value,
+      label: ("" value),
+      sort: ("" value),
     })
     else then [null]
   }
@@ -98,7 +98,7 @@ fn switch_case_literal(n, parts) = {
 fn switch_sort_literals(literals) = fold(literals, [], (sorted, literal) => {
   value before: filter(sorted, other => compare_text(other.sort, literal.sort, false, true) <= 0)
   value after: filter(sorted, other => compare_text(other.sort, literal.sort, false, true) > 0)
-  value before [literal] after
+  value [...before, literal, ...after]
 })
 in ts_switch {
   # Arms one by one: an enum type enumerates its members here.
@@ -131,7 +131,7 @@ in ts_switch rule es-switch-exhaustiveness-check {
   let switch_missing_labels = { value switch_sort_literals(switch_missing); map (literal) literal.label; join " | " }
   let switch_reports = {
     value [
-      { node: discriminant.node, message: "Switch is not exhaustive. Cases not matched: " switch_missing_labels,
+      { node: discriminant.node, message: ("Switch is not exhaustive. Cases not matched: " switch_missing_labels),
         enabled: count(switch_missing) > 0 && !(considerDefaultExhaustiveForUnions && switch_default != null) },
       { node: discriminant.node, message: "Switch is not exhaustive. Cases not matched: default",
         enabled: requireDefaultForNonUnion && switch_broad && switch_default == null },

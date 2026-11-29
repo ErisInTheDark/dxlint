@@ -30,6 +30,41 @@ fn span_edit(at: Expr, text: Expr) -> Expr {
     ]), span }
 }
 
+/// One comma slot's value; `spread`: written `...value`.
+struct Item {
+    spread: bool,
+    value: Expr,
+}
+
+/// `[a, ...b, c]`: runs of plain items as lists, spread values between
+/// them, concatenated (`BinOp::Concat`). `[...x]` alone is `[]` and `x`: a
+/// list view of `x`.
+fn spread_items(items: Vec<Item>, span: Span) -> Expr {
+    let list = |values: Vec<Expr>, span: Span| Expr { kind: ExprKind::List(values), span };
+    if !items.iter().any(|item| item.spread) {
+        return list(items.into_iter().map(|item| item.value).collect(), span);
+    }
+    let mut pieces = Vec::new();
+    let mut run: Vec<Expr> = Vec::new();
+    let flush = |run: &mut Vec<Expr>, pieces: &mut Vec<Expr>| {
+        if let (Some(first), Some(last)) = (run.first(), run.last()) {
+            let span = first.span.to(last.span);
+            pieces.push(list(std::mem::take(run), span));
+        }
+    };
+    for item in items {
+        if item.spread {
+            flush(&mut run, &mut pieces);
+            pieces.push(item.value);
+        } else {
+            run.push(item.value);
+        }
+    }
+    flush(&mut run, &mut pieces);
+    let first = if pieces.len() == 1 { list(Vec::new(), span) } else { pieces.remove(0) };
+    pieces.into_iter().fold(first, |a, b| Expr { kind: ExprKind::Binary(BinOp::Concat, Box::new(a), Box::new(b)), span })
+}
+
 impl Parser<'_> {
     pub(super) fn expr(&mut self) -> Option<Expr> {
         let t = self.operand_peek()?;
@@ -82,7 +117,7 @@ impl Parser<'_> {
         let start = first.span;
         let mut steps = vec![PipelineStep { label: None, stage: PipelineStage::Value(first), span: start }];
         let outer = self.pipe_step.replace(self.expr_depth);
-        let parsed = self.inline_steps(&mut steps);
+        let parsed = self.slotted(false, |p| p.inline_steps(&mut steps));
         self.pipe_step = outer;
         parsed?;
         let span = start.to(self.ts.last_span.unwrap_or(start));
@@ -148,7 +183,7 @@ impl Parser<'_> {
         let depth = std::mem::replace(&mut self.expr_depth, 0);
         let step = self.pipe_step.take();
         let in_arms = std::mem::replace(&mut self.in_arms, true);
-        let parsed = self.arm_list(start, form, condition);
+        let parsed = self.slotted(false, |p| p.arm_list(start, form, condition));
         self.expr_depth = depth;
         self.pipe_step = step;
         self.in_arms = in_arms;
@@ -482,15 +517,61 @@ impl Parser<'_> {
         Some(names)
     }
 
-    /// Values side by side are joined: `text "="`, `[a] [b]`.
+    /// Texts side by side are joined: `name "="`. A comma slot holds one
+    /// value, so a join there is written in parentheses (`f(("a" b))`): a
+    /// forgotten comma (`["a" "b"]`) can never join silently.
     pub(super) fn e_join(&mut self) -> Option<Expr> {
-        let mut lhs = self.e_add()?;
+        let (calls, in_macro) = (self.ts.calls.len(), self.ts.in_macro());
+        let (mut lhs, mut site) = self.e_join_operand()?;
+        let mut joined = false;
         while self.joins_next() {
-            let rhs = self.e_add()?;
+            let (rhs, rhs_site) = self.e_join_operand()?;
             let span = lhs.span.to(rhs.span);
             lhs = Expr { kind: ExprKind::Binary(BinOp::Join, Box::new(lhs), Box::new(rhs)), span };
+            site = site.zip(rhs_site).map(|(a, b)| a.to(b));
+            joined = true;
+        }
+        // Inside a macro's expansion its tokens point into its definition:
+        // nothing at the use to edit.
+        let site = site.filter(|_| !in_macro);
+        if joined && self.ts.calls.len() != calls && site.is_none() {
+            self.config.macro_joins.push(lhs.span);
+        }
+        if joined && self.in_slot {
+            let at = |span: Span, offset: u32| Span { start: offset, end: offset, ..span };
+            self.errors.push(
+                ConfigError::new(site.unwrap_or(lhs.span), "values side by side here need parentheses: `(a b)` (a comma slot holds one value)")
+                    .note("a forgotten comma reads the same way; write `a, b` for two values")
+                    .fix(site.map_or(Vec::new(), |site| vec![(at(site, site.start), "(".into()), (at(site, site.end), ")".into())])),
+            );
         }
         Some(lhs)
+    }
+
+    /// One joined value and where it is written: a macro call's own text
+    /// (`@newline`), not its definition's, so the join can be edited there.
+    fn e_join_operand(&mut self) -> Option<(Expr, Option<Span>)> {
+        let calls = self.ts.calls.len();
+        let start = self.ts.peek_raw(0).map(|token| token.span);
+        let value = self.e_add()?;
+        let site = start.and_then(|start| {
+            let end = if value.span.file == start.file && value.span.end >= start.end {
+                value.span.end
+            } else {
+                // It ends inside an expansion: at the last call written here.
+                self.ts.calls[calls..].iter().rev().map(|(_, call)| *call).find(|call| call.file == start.file && call.start >= start.start)?.end
+            };
+            Some(Span { end, ..start })
+        });
+        Some((value, site))
+    }
+
+    /// Runs `read` with the comma-slot state `slot`, restoring it after.
+    fn slotted<T>(&mut self, slot: bool, read: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = std::mem::replace(&mut self.in_slot, slot);
+        let value = read(self);
+        self.in_slot = outer;
+        value
     }
 
     /// Does another joined value follow? The words that may follow an
@@ -529,7 +610,7 @@ impl Parser<'_> {
                 p.ts.next_raw();
                 p.comma_list(Tk::RParen, "`)`")?
             } else {
-                vec![p.e_join()?]
+                vec![p.slotted(true, Self::e_join)?]
             };
             let equals = |value: Expr| {
                 let span = value.span;
@@ -556,7 +637,7 @@ impl Parser<'_> {
         let depth = std::mem::replace(&mut self.expr_depth, 0);
         let step = self.pipe_step.take();
         let in_arms = std::mem::replace(&mut self.in_arms, false);
-        let edits = self.edit_parts(&open);
+        let edits = self.slotted(false, |p| p.edit_parts(&open));
         self.expr_depth = depth;
         self.pipe_step = step;
         self.in_arms = in_arms;
@@ -689,6 +770,26 @@ impl Parser<'_> {
             if self.ts.last_span.zip(self.ts.peek_raw(0)).is_some_and(|(last, q)| last.end == q.span.start) {
                 self.safe_navigation();
             }
+            // `xs[0]`, `r["key"]`: a `[` touching the value indexes it (a
+            // spaced one starts the next value).
+            let last = self.ts.last_span;
+            if let Some(open) = self.ts.peek_raw(0).filter(|open| open.kind == Tk::LBrack && last.is_some_and(|last| last.end == open.span.start && last.file == open.span.file)).cloned() {
+                self.ts.next_raw();
+                self.expr_depth += 1;
+                let key = self.slotted(true, Self::expr);
+                self.skip(true, false);
+                let closed = self.ts.peek_raw(0).is_some_and(|c| c.kind == Tk::RBrack);
+                self.expr_depth -= 1;
+                let key = key?;
+                if !closed {
+                    self.error_here("expected `]`");
+                    return None;
+                }
+                self.ts.next_raw();
+                let span = e.span.to(self.ts.last_span.unwrap_or(open.span));
+                e = Expr { kind: ExprKind::Index(Box::new(e), Box::new(key)), span };
+                continue;
+            }
             let dot = self.ts.peek_raw(0).cloned();
             let key = self.ts.peek_raw(1).cloned();
             match (dot, key, self.ts.last_span) {
@@ -735,9 +836,9 @@ impl Parser<'_> {
             }
             Tk::LBrack => {
                 self.ts.next_raw();
-                let items = self.comma_list(Tk::RBrack, "`]`")?;
+                let items = self.spread_list(Tk::RBrack, "`]`")?;
                 let span = t.span.to(self.ts.last_span.unwrap_or(t.span));
-                Some(Expr { kind: ExprKind::List(items), span })
+                Some(spread_items(items, span))
             }
             Tk::LBrace => {
                 self.ts.next_raw();
@@ -752,7 +853,7 @@ impl Parser<'_> {
                 self.ts.next_raw();
                 let close = if t.kind == Tk::LParen { Tk::RParen } else { Tk::InvClose };
                 self.expr_depth += 1;
-                let inner = self.expr();
+                let inner = self.slotted(false, Self::expr);
                 self.skip(true, false);
                 let closed = self.ts.peek_raw(0).is_some_and(|c| c.kind == close);
                 self.expr_depth -= 1;
@@ -761,8 +862,13 @@ impl Parser<'_> {
                     self.error_here("expected `)`");
                     return None;
                 }
-                self.ts.next_raw();
-                Some(inner)
+                let close = self.ts.next_raw().map(|c| c.span);
+                // A written group spans its parentheses (edits around it keep
+                // them whole).
+                Some(match close.filter(|close| t.kind == Tk::LParen && close.file == t.span.file) {
+                    Some(close) => Expr { span: t.span.to(close), ..inner },
+                    None => inner,
+                })
             }
             Tk::Ident => match &*t.text {
                 "true" | "false" => {
@@ -805,7 +911,7 @@ impl Parser<'_> {
         let depth = std::mem::replace(&mut self.expr_depth, 0);
         let step = self.pipe_step.take();
         let in_arms = std::mem::replace(&mut self.in_arms, false);
-        let parsed = self.pipeline_steps(&open);
+        let parsed = self.slotted(false, |p| p.pipeline_steps(&open));
         self.expr_depth = depth;
         self.pipe_step = step;
         self.in_arms = in_arms;
@@ -946,12 +1052,33 @@ impl Parser<'_> {
         Some(steps)
     }
 
-    /// `{ key: value, ... }` after its `{`. Keys are names or strings.
+    /// `{ key: value, ...other, ... }` after its `{`. Keys are names or
+    /// strings; a spread's entries come in where it stands, later keys
+    /// winning (`BinOp::Merge`).
     pub(super) fn record(&mut self, open: Token) -> Option<Expr> {
         self.expr_depth += 1;
         let mut entries: Vec<(Name, Expr)> = Vec::new();
+        let mut pieces: Vec<Expr> = Vec::new();
         let result = loop {
             self.skip(true, false);
+            if self.spread_mark().is_some() {
+                let Some(value) = self.slotted(true, Self::expr) else { break None };
+                if !entries.is_empty() {
+                    let span = entries[0].0.span.to(entries[entries.len() - 1].1.span);
+                    pieces.push(Expr { kind: ExprKind::Record(std::mem::take(&mut entries)), span });
+                }
+                pieces.push(value);
+                self.skip(true, false);
+                match self.ts.peek_raw(0).map(|c| c.kind) {
+                    Some(Tk::Comma) => { self.ts.next_raw(); }
+                    Some(Tk::RBrace) => {}
+                    _ => {
+                        self.error_here("expected `,` or `}`");
+                        break None;
+                    }
+                }
+                continue;
+            }
             let key = match self.ts.next_raw() {
                 Some(t) if t.kind == Tk::RBrace => break Some(()),
                 Some(t) if t.kind == Tk::Ident => Name { text: t.text.to_string(), span: t.span },
@@ -978,7 +1105,7 @@ impl Parser<'_> {
                 break None;
             }
             self.ts.next_raw();
-            let Some(value) = self.expr() else { break None };
+            let Some(value) = self.slotted(true, Self::expr) else { break None };
             entries.push((key, value));
             self.skip(true, false);
             match self.ts.peek_raw(0).map(|c| c.kind) {
@@ -995,7 +1122,15 @@ impl Parser<'_> {
         self.expr_depth -= 1;
         result?;
         let span = open.span.to(self.ts.last_span.unwrap_or(open.span));
-        Some(Expr { kind: ExprKind::Record(entries), span })
+        if pieces.is_empty() {
+            return Some(Expr { kind: ExprKind::Record(entries), span });
+        }
+        if !entries.is_empty() {
+            let at = entries[0].0.span.to(entries[entries.len() - 1].1.span);
+            pieces.push(Expr { kind: ExprKind::Record(entries), span: at });
+        }
+        let first = if pieces.len() == 1 { Expr { kind: ExprKind::Record(Vec::new()), span } } else { pieces.remove(0) };
+        Some(pieces.into_iter().fold(first, |a, b| Expr { kind: ExprKind::Binary(BinOp::Merge, Box::new(a), Box::new(b)), span }))
     }
 
     /// The parameters of a lambda starting here, and how many tokens lead
@@ -1027,6 +1162,30 @@ impl Parser<'_> {
     }
 
     fn comma_list(&mut self, close: Tk, what: &str) -> Option<Vec<Expr>> {
+        let items = self.comma_items(close, what, false)?;
+        Some(items.into_iter().map(|item| item.value).collect())
+    }
+
+    /// A list literal's items after its `[`: values and `...x` spreads.
+    fn spread_list(&mut self, close: Tk, what: &str) -> Option<Vec<Item>> {
+        self.comma_items(close, what, true)
+    }
+
+    /// `...` starting an item (three dots touching each other and what
+    /// follows): consumed.
+    fn spread_mark(&mut self) -> Option<Span> {
+        let dots: Vec<Token> = (0..4).map_while(|i| self.ts.peek_raw(i).cloned()).collect();
+        let spread = dots.len() == 4 && dots[..3].iter().all(|d| d.kind == Tk::Dot) && dots.windows(2).all(|pair| pair[0].touches(&pair[1]));
+        if !spread {
+            return None;
+        }
+        for _ in 0..3 {
+            self.ts.next_raw();
+        }
+        Some(dots[0].span.to(dots[2].span))
+    }
+
+    fn comma_items(&mut self, close: Tk, what: &str, spreads: bool) -> Option<Vec<Item>> {
         self.expr_depth += 1;
         let mut items = Vec::new();
         let result = loop {
@@ -1035,23 +1194,28 @@ impl Parser<'_> {
                 self.ts.next_raw();
                 break Some(items);
             }
+            let spread = self.spread_mark();
+            if let Some(dots) = spread.filter(|_| !spreads) {
+                self.errors.push(ConfigError::new(dots, "`...` spreads only into a list `[...xs]` or a record `{ ...r }`"));
+                break None;
+            }
             // `x => body` or `(a, b) => body`: a lambda, for functions that
-            // take one.
-            if let Some((params, skip)) = self.lambda_params() {
+            // take one; its body is an expression of its own.
+            if let Some((params, skip)) = self.lambda_params().filter(|_| spread.is_none()) {
                 let start = self.ts.peek_raw(0).map(|t| t.span).expect("peeked");
                 for _ in 0..skip {
                     self.ts.next_raw();
                 }
-                match self.expr() {
+                match self.slotted(false, Self::expr) {
                     Some(body) => {
                         let span = start.to(body.span);
-                        items.push(Expr { kind: ExprKind::Lambda(params, Box::new(body)), span });
+                        items.push(Item { spread: false, value: Expr { kind: ExprKind::Lambda(params, Box::new(body)), span } });
                     }
                     None => break None,
                 }
             } else {
-                match self.expr() {
-                    Some(e) => items.push(e),
+                match self.slotted(true, Self::expr) {
+                    Some(value) => items.push(Item { spread: spread.is_some(), value }),
                     None => break None,
                 }
             }

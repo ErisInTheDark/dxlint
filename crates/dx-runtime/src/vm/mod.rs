@@ -375,8 +375,8 @@ fn lower_in<'a>(e: &'a CExpr, g: &Scope<'a, '_>, args: &[Lowered], bound: u16) -
                 Lowered::Unbound => return Err(e),
             });
         }
-        // `[] x` and `.nodes` remain list views, including pipeline seeds.
-        CExpr::Binary(BinOp::Join, a, b) if matches!(&**a, CExpr::Const(Value::List(items)) if items.is_empty()) => {
+        // `[...x]` and `.nodes` remain list views, including pipeline seeds.
+        CExpr::Binary(BinOp::Concat, a, b) if matches!(&**a, CExpr::Const(Value::List(items)) if items.is_empty()) => {
             return Ok(Lowered::Seq(seq(b, g, args, bound)));
         }
         CExpr::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) if null_test(a, b).is_some() => {
@@ -1438,7 +1438,8 @@ fn binary_rest<H: Host>(h: &Runtime<'_, H>, op: BinOp, a: V, b: V) -> Option<V> 
         BinOp::Mul if !matches!((a, b), (V::Node(_) | V::Source(_) | V::Str(_) | V::Text(_), V::Num(_)) | (V::Num(_), V::Node(_) | V::Source(_) | V::Str(_) | V::Text(_))) => {
             V::Num(h.num(a)? * h.num(b)?)
         }
-        BinOp::Join if matches!(a, V::List(_)) || matches!(b, V::List(_)) => {
+        BinOp::Join if matches!(a, V::List(_)) || matches!(b, V::List(_)) => return h.fail(crate::expr::JOINED_LIST.into()),
+        BinOp::Concat => {
             let mut items = h.items(a);
             items.extend(h.items(b));
             h.list(&items)?

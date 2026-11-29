@@ -76,7 +76,7 @@ fn ts_reference_compute(n, strict) = when {
   n is (ts_string, ts_number, ts_boolean, ts_null, ts_bigint, ts_regex)
     || n is ts_template && count(n.expression) == 0 then {
     value literal: n.literal_value
-    value if literal == null then null else ts_reference_atom("literal:" literal.type, literal.value)
+    value if literal == null then null else ts_reference_atom(("literal:" literal.type), literal.value)
   }
   n is (ts_member, ts_index) then {
     value object: ts_reference_read(n.object.node, strict)

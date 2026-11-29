@@ -135,8 +135,8 @@ fn readonly_initializer_annotation(initializer) = {
 in ts_class_property rule es-prefer-readonly {
   option onlyInlineLambdas boolean = false "Limit initialised members to direct arrow functions"
   when !onlyInlineLambdas || init == null || init is ts_arrow
-  when (contains([] modifier, "private") || key is ts_private_name)
-    && !contains([] modifier, "readonly") && !contains([] modifier, "accessor")
+  when (contains([...modifier], "private") || key is ts_private_name)
+    && !contains([...modifier], "readonly") && !contains([...modifier], "accessor")
     && readonly_member_key(key.node)
   when readonly_writes != null && readonly_member_writes == 0
   report at {start: style_head_offset, end: key.end_offset}
@@ -153,7 +153,7 @@ in ts_class_property rule es-prefer-readonly {
 in ts_parameter rule es-prefer-readonly:parameter {
   option onlyInlineLambdas boolean = false "Limit initialised members to direct arrow functions"
   when !onlyInlineLambdas || init == null || init is ts_arrow
-  when contains([] modifier, "private") && !contains([] modifier, "readonly")
+  when contains([...modifier], "private") && !contains([...modifier], "readonly")
   when readonly_writes != null && readonly_member_writes == 0
   report at {start: style_head_offset, end: name.end_offset}
   warn "Member '{name}' is never reassigned; mark it as `readonly`."

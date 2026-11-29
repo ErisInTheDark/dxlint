@@ -86,20 +86,20 @@ in promise_function_async_function let promise_function_async_kind =
 in promise_function_async_function let promise_function_async_checked = true
 in ts_method let promise_function_async_exempt =
   contains(["get", "set"], kind)
-  || parent is ts_class && !contains([] modifier, "static") && key not ts_computed_key && static_name == "constructor"
+  || parent is ts_class && !contains([...modifier], "static") && key not ts_computed_key && static_name == "constructor"
 fn promise_function_async_edit(n) = {
   value anchor: if n is ts_method then find(n.modifier.nodes, modifier => modifier.text == "*") ?? n.key.node else n
   value before: anchor.token_neighbours.before
   value separator: if before.end == anchor.offset then expression_fix_separator(before.text, "async") else ""
-  value { start: anchor.offset, text: separator "async " }
+  value { start: anchor.offset, text: (separator "async ") }
 }
 in promise_function_async_function rule es-promise-function-async {
   option allowAny boolean = true "Allow any and unknown return types"
   option allowedPromiseNames string[] = [] "Additional promise type names"
-  when body != null && !contains([] modifier, "async")
+  when body != null && !contains([...modifier], "async")
   when !(promise_function_async_exempt.nonempty ?? false)
   when promise_function_async_checked
-  let names = ("Promise" allowedPromiseNames)
+  let names = ["Promise", ...allowedPromiseNames]
   let policy = promise_async_policy(node, names)
   when policy.known
   let disallowed_unknown = !allowAny && policy.dynamic
@@ -155,7 +155,7 @@ in ts_call rule es-prefer-promise-reject-errors {
   option allowThrowingAny boolean = false "Allow any values"
   option allowThrowingUnknown boolean = false "Allow unknown values"
   when rejection_call
-  let reason = first([] argument.rejection_reason)
+  let reason = first([...argument.rejection_reason])
   when reason != null || !allowEmptyReject
   when reason == null || (if re_test(file, /\.[cm]?tsx?$/) then rejection_reason_known(reason.subject) && reason.kind != "error" && !(allowThrowingAny && reason.kind == "any") && !(allowThrowingUnknown && reason.kind == "unknown") && type_value_allowed(allow, reason.subject) == false else !reason.possible)
   when prefer_promise_reject_errors_checked
@@ -192,7 +192,7 @@ fn stringification_member(n, handle, key) = {
 fn stringification_ignored_base(n, carrier, ignored) = if carrier == null then false else {
   value sites: walk([carrier], site => {
     value constructed: if site.kind != "ts_declarator" then [] else flat_map(value_constituents(value_lookup(declaration_value(n, site), "prototype").member) ?? [], arm => map(arm, part => part.carrier))
-    value (site_field(n, site, "extends") ?? []) (site_sources(n, site).sites ?? []) filter(constructed, item => item != null)
+    value [...(site_field(n, site, "extends") ?? []), ...(site_sources(n, site).sites ?? []), ...filter(constructed, item => item != null)]
   })
   value any(sites, site => contains(["ts_class", "ts_interface"], site.kind) && contains(ignored, site.name)
     || site.description.kind == "named" && contains(ignored, site.description.name))
@@ -241,7 +241,7 @@ fn stringification_certainty(n, handle, ignored, check_unknown, seen) = {
   value if arms == null then null else if count(arms) == 0 then 0 else stringification_union(map(arms, arm => {
     value concrete: filter(stringification_parts(arm), part => part.traits != ["parameter"])
     value parts: if count(concrete) > 0 then concrete else arm.parts
-    value states: map(parts, part => stringification_part(n, part, ignored, check_unknown, seen [handle]))
+    value states: map(parts, part => stringification_part(n, part, ignored, check_unknown, [...seen, handle]))
     value when {
       any(states, state => state == 0) then 0
       any(states, state => state == null) then null
@@ -352,11 +352,11 @@ in ts_call.argument, ts_new.argument rule es-no-implied-eval {
 }
 in ts_call {
   rule es-no-implied-eval:core {
-    when eval_timer && callee.eval_name != "execScript" && !re_test(file, /\.[cm]?tsx?$/) && first([] argument.eval_string) == true
+    when eval_timer && callee.eval_name != "execScript" && !re_test(file, /\.[cm]?tsx?$/) && first([...argument.eval_string]) == true
     warn "Implied eval. Consider passing a function instead of a string."
   }
   rule es-no-implied-eval:exec {
-    when eval_timer && callee.eval_name == "execScript" && !re_test(file, /\.[cm]?tsx?$/) && first([] argument.eval_string) == true
+    when eval_timer && callee.eval_name == "execScript" && !re_test(file, /\.[cm]?tsx?$/) && first([...argument.eval_string]) == true
     warn "Implied eval. Do not use execScript()."
   }
 }
@@ -510,7 +510,7 @@ fn typed_lacks_symbol(n, name) = value_has_member(n, {global: "Symbol", class: "
 }
 in ts_for_of rule es-await-thenable:for-of {
   report at { start: offset, end: last(overlapping(ts_close_paren, right.end_offset, body.offset)).end_offset }
-  when contains([] modifier, "await") && typed_lacks_symbol(right.node, "asyncIterator")
+  when contains([...modifier], "await") && typed_lacks_symbol(right.node, "asyncIterator")
   warn "Unexpected `for await...of` of a value that is not async iterable."
 }
 in ts_declarator.init rule es-await-thenable:using {
@@ -530,7 +530,7 @@ in ts_template.expression rule es-restrict-template-expressions {
   option allowRegExp boolean = true "Allow regular expressions"
   option allowNever boolean = false "Allow never values"
   option allow string[] | null = null "Allowed types and values; null keeps standard library Error, URL and URLSearchParams"
-  let enabled_template_options = ["string"] (if allowAny then ["any"] else []) (if allowArray then ["array"] else []) (if allowBoolean then ["boolean"] else []) (if allowNullish then ["nullish"] else []) (if allowNumber then ["number"] else []) (if allowRegExp then ["regexp"] else []) (if allowNever then ["never"] else [])
+  let enabled_template_options = ["string", ...(if allowAny then ["any"] else []), ...(if allowArray then ["array"] else []), ...(if allowBoolean then ["boolean"] else []), ...(if allowNullish then ["nullish"] else []), ...(if allowNumber then ["number"] else []), ...(if allowRegExp then ["regexp"] else []), ...(if allowNever then ["never"] else [])]
   when parent.tagged_template != true
   when template_type_checks != null
   when any(restrict_template_expressions_type_checks, clause => !any(clause, gate => contains(enabled_template_options, gate.option) || gate.name != null && (if allow == null then gate.from == "lib" && contains(["Error", "URL", "URLSearchParams"], gate.name) else contains(allow, gate.name))))

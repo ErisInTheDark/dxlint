@@ -126,7 +126,7 @@ fn redundant_findings(n) = {
       }
     }
   }
-  value special dominance
+  value [...special, ...dominance]
 }
 
 in ts_union, ts_intersection {

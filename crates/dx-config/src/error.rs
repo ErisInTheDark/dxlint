@@ -11,11 +11,19 @@ pub struct ConfigError {
     /// Other places the error is about ("first defined here", "still used
     /// here"), possibly in other files.
     pub related: Vec<(Span, String)>,
+    /// Edits that resolve it (each span's text replaced), which `--fix`
+    /// writes: how an old form migrates to the current one.
+    pub fix: Vec<(Span, String)>,
 }
 
 impl ConfigError {
     pub fn new(span: impl Into<Option<Span>>, message: impl Into<String>) -> Self {
-        ConfigError { span: span.into(), message: message.into(), notes: Vec::new(), related: Vec::new() }
+        ConfigError { span: span.into(), message: message.into(), notes: Vec::new(), related: Vec::new(), fix: Vec::new() }
+    }
+
+    pub fn fix(mut self, edits: Vec<(Span, String)>) -> Self {
+        self.fix = edits;
+        self
     }
 
     pub fn note(mut self, note: impl Into<String>) -> Self {

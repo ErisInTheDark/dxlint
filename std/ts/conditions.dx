@@ -6,7 +6,7 @@ import .ts/values/inspection
 define {
 
 in ts_switch let switch_default_comment = {
-  value case_end: last([] case.end_offset)
+  value case_end: last([...case.end_offset])
   value if count(case) == 0 then null else {
     value descendants(ts_comment)
     filter (comment) comment.offset >= case_end && comment.end_offset < end_offset
@@ -492,7 +492,7 @@ fn strict_boolean_value_variants(arms) = when {
       map (primitive) strict_boolean_value_variant(arms, primitive)
       filter (variant) variant != null
     }
-    value variants (if any(arms, arm => strict_boolean_value_has(arm, "enum")) then ["enum"] else [])
+    value [...variants, ...(if any(arms, arm => strict_boolean_value_has(arm, "enum")) then ["enum"] else [])]
   }
 }
 fn strict_boolean_callback_variants(n) = {

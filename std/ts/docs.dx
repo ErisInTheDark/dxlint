@@ -32,7 +32,7 @@ fn ts_doc(n, site) = {
 # `@tag` in a doc comment: `{reason}`, the text after it up to the next tag
 # (empty when none); null without the tag.
 fn ts_doc_tag(doc, tag) =
-  if doc == null || !re_test(doc, "(?m)^@" tag "\\b") then null
+  if doc == null || !re_test(doc, ("(?m)^@" tag "\\b")) then null
   else {reason: {
     value doc
     re_find ("(?m)^@" tag "[^\\n]*(?:\\n[^@\\n][^\\n]*)*")

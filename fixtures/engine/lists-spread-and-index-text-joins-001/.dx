@@ -1,0 +1,13 @@
+lang t "*.t"
+
+# Values side by side join text only; lists and records join by spread,
+# and a touching `[` indexes (null past the end or for a missing key).
+fn pair(a, b) = a b
+fn around(x) = [...[1, 2], x, ...[]]
+fn merged() = { ...{ a: 1, b: 2 }, b: 3, c: 4 }
+
+in .t match word /[a-z]+/ {
+  rule values info "{len(around(text))} {around(text)[2]} {around(text)[9] == null} {merged()['b']} {merged()['a']} {merged()['z'] == null} {join(keys(merged()), ',')} {pair('x', text)}"
+  # Only known when it runs: two lists joined side by side fail.
+  rule joined info "{pair([text], [text])}"
+}

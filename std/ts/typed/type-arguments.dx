@@ -14,8 +14,8 @@ fn type_argument_local(n) = {
   value binding: if target is ts_identifier then name_binding(target) else null
   value owners: map(binding.declarations ?? [], declaration => declaration.parent.node)
   value preferred: if n is ts_type_reference then
-      filter(owners, owner => owner is ts_interface) filter(owners, owner => owner is ts_type_alias) filter(owners, owner => owner is ts_class)
-    else filter(owners, owner => owner is ts_declarator) filter(owners, owner => owner is ts_class) filter(owners, owner => owner is (ts_function, ts_arrow))
+      [...filter(owners, owner => owner is ts_interface), ...filter(owners, owner => owner is ts_type_alias), ...filter(owners, owner => owner is ts_class)]
+    else [...filter(owners, owner => owner is ts_declarator), ...filter(owners, owner => owner is ts_class), ...filter(owners, owner => owner is (ts_function, ts_arrow))]
   value candidates: if count(preferred) > 0 then preferred else owners
   value parameterized: filter(candidates, owner => count(owner.type_parameter.nodes) > 0)
   value chosen: first(parameterized)
@@ -69,7 +69,7 @@ fn type_argument_named(n) = {
   value sites: filter(map(found, site => type_argument_declared(n, site_parent(n, site), 0)), site => site != null)
   # A type reference reads the type side; a class heritage reads the value side.
   value ordered: if n is ts_type_reference then
-      filter(sites, site => site.kind == "ts_interface") filter(sites, site => site.kind == "ts_type_alias") filter(sites, site => site.kind == "ts_class")
+      [...filter(sites, site => site.kind == "ts_interface"), ...filter(sites, site => site.kind == "ts_type_alias"), ...filter(sites, site => site.kind == "ts_class")]
     else sites
   value parameterized: filter(ordered, site => count(site_field(n, site, "type_parameter") ?? []) > 0)
   value if count(parameterized) > 0 then first(parameterized)
@@ -359,7 +359,7 @@ fn reduce_type_argument_fix(source, n) = {
   value assertion: assertion_fix(source, n)
   value insertion: if call.optional != null then call.optional.end_offset else call.callee.end_offset
   value edits: {
-    value if count(call.type_argument.nodes) == 0 then [{ start: insertion, end: insertion, text: "<" n.type.text ">" }] else []
+    value if count(call.type_argument.nodes) == 0 then [{ start: insertion, end: insertion, text: ("<" n.type.text ">") }] else []
     concat [{ start: assertion.target.offset, end: assertion.target.end_offset, text: assertion.text }]
   }
   value replacement: if assertion == null then null else expression_fix_edits(call.text, call.offset, edits)

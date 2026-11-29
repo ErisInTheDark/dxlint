@@ -33,7 +33,7 @@ in ts_import_attributes let attribute_list_parts = {
 }
 in ts_import_attributes let attribute_list_edges = {
   value attribute_list_parts
-  fold ([]) (edges, part) edges part.attribute_list_child_edges
+  fold ([]) (edges, part) [...edges, ...part.attribute_list_child_edges]
 }
 in ts_import_attributes let attribute_list_plain = filter(attribute_list_edges, edge => !edge.comment)
 in ts_import_attributes let attribute_list_open = attribute_list_edge(open.node)
@@ -51,28 +51,28 @@ in ts_import_attributes let attribute_list_context = {
   },
   empty_comments: count(attribute_list_edges) > 0,
 }
-in ts_import_attributes let attribute_list_spacing_pairs = ([[attribute_list_open, attribute_list_first]]
-  (if count(attribute_list_edges) == 0 then [] else [[attribute_list_last, attribute_list_close]]))
+in ts_import_attributes let attribute_list_spacing_pairs = ([[attribute_list_open, attribute_list_first],
+  ...(if count(attribute_list_edges) == 0 then [] else [[attribute_list_last, attribute_list_close]])])
 in ts_import_attributes let attribute_list_wrapping_pairs = (
-  [[attribute_list_open, { value attribute_list_plain; first; nonempty } ?? attribute_list_close]]
-  {
+  [[attribute_list_open, { value attribute_list_plain; first; nonempty } ?? attribute_list_close],
+  ...{
     value attribute_list_items
     slice 1
     map (item) [
       { value attribute_list_plain; filter (edge) edge.end <= item.offset; last },
       attribute_list_edge(item.key.node),
     ]
-  }
-  [[{ value attribute_list_plain; last; nonempty } ?? attribute_list_open, attribute_list_close]]
+  },
+  [{ value attribute_list_plain; last; nonempty } ?? attribute_list_open, attribute_list_close]]
 )
 in ts_import_attributes let attribute_list_comments = descendants(ts_import_attribute_comment)
 in ts_import_attributes let core_list_layout = (
-  map(attribute_list_spacing_pairs, pair => {
+  [...map(attribute_list_spacing_pairs, pair => {
     value before: first(pair)
     value after: last(pair)
     value core_list_site(source, attribute_list_context, "spacing", before, after, attribute_list_comments)
-  })
-  (if attribute_list_context.count > 0 then
+  }),
+  ...(if attribute_list_context.count > 0 then
     map(attribute_list_wrapping_pairs, pair => {
       value before: first(pair)
       value after: last(pair)
@@ -83,6 +83,6 @@ in ts_import_attributes let core_list_layout = (
       value before: first(pair)
       value after: last(pair)
       value core_list_site(source, attribute_list_context, "empty_wrapping", before, after, attribute_list_comments)
-    }))
+    }))]
 )
 }

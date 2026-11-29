@@ -6,10 +6,10 @@ fn scoping_global_root(n) = {
 }
 fn scoping_global_bindings(n) =
   if ts_source_type(n.scoping_program) != "script" then [] else {
-    value owners: if n is ts_variable_declaration then [] n.declaration.nodes else [n]
+    value owners: if n is ts_variable_declaration then [...n.declaration.nodes] else [n]
     value exported: ts_exported_names(n.scoping_program)
     value owners
-    fold ([]) (entries, owner) entries {
+    fold ([]) (entries, owner) [...entries, ...{
       value if owner.name == null then [] else overlapping(ts_identifier, owner.name.offset, owner.name.end_offset)
       filter (site) scoping_within(site, owner.name.node) && scoping_global_root(site)
       map (site) {
@@ -18,7 +18,7 @@ fn scoping_global_bindings(n) =
         setting: ts_global_setting(n.scoping_program, site.identifier_name),
         name: site.identifier_name, offset: owner.offset, end: site.end_offset
       }
-    }
+    }]
   }
 fn scoping_global_mentions(program) = {
   value mentions: {

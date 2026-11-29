@@ -2,7 +2,7 @@ define {
 
 in ts_program {
   let enum_consistency_declarations = descendants(ts_enum)
-  let enum_consistency_imports = descendants(ts_import) descendants(ts_import_specifier) descendants(ts_import_equals)
+  let enum_consistency_imports = [...descendants(ts_import), ...descendants(ts_import_specifier), ...descendants(ts_import_equals)]
 }
 fn enum_consistency_root(n) = { value n; walk (current) current.parent.node; last }
 fn enum_consistency_group(n) = {
@@ -11,7 +11,7 @@ fn enum_consistency_group(n) = {
     if group.stop != null then group
     else if owner is ts_namespace then
       if !group.merge then {names: group.names, merge: false, stop: owner}
-      else {names: group.names [owner.name.text ?? "global"], merge: owner.parent is ts_export, stop: null}
+      else {names: [...group.names, owner.name.text ?? "global"], merge: owner.parent is ts_export, stop: null}
     else if owner is (ts_function, ts_method, ts_arrow)
       || owner is ts_block && owner.parent not ts_namespace
       then {names: group.names, merge: group.merge, stop: owner}

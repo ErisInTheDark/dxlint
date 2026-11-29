@@ -3,8 +3,8 @@ import .ts/expression-fixes
 
 define {
 
-in ts_object let assign_source_accessor = any([] property.accessor_kind, k => k == "get" || k == "set")
-in ts_object let assign_source_proto = contains([] property.static_name, "__proto__")
+in ts_object let assign_source_accessor = any([...property.accessor_kind], k => k == "get" || k == "set")
+in ts_object let assign_source_proto = contains([...property.static_name], "__proto__")
 in ts_parenthesized forward assign_source_accessor, assign_source_proto from expression
 
 fn object_spread_call_open(n) = {
@@ -87,7 +87,7 @@ in ts_call rule es-prefer-object-spread {
   when ts_global_method_candidate(node, "assign")
   when global_method_callee == "Object.assign"
   when !any(argument.nodes, arg => unparenthesised_node(arg) is ts_spread)
-  when count(argument) == 1 || !any([] argument.assign_source_accessor, a => a == true) && !{ value [] argument.assign_source_proto; slice 1; any (p) p == true }
+  when count(argument) == 1 || !any([...argument.assign_source_accessor], a => a == true) && !{ value [...argument.assign_source_proto]; slice 1; any (p) p == true }
   let replacement = object_spread_fix(source, node)
   fix at node if replacement != null as expression_fix_edges(node, replacement)
   warn if count(argument) == 1 then "Use an object literal instead of `Object.assign`. eg: `{{ foo: bar }}`." else "Use an object spread instead of `Object.assign` eg: `{{ ...foo }}`."

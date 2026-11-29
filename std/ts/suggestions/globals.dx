@@ -20,7 +20,7 @@ fn ts_global_visible(n, key) = {
 fn ts_global_alias(n) = {
   value declaration: n.declaration.node
   value declarator: declaration.parent.node
-  value writes: any([] declaration.references, reference => contains(["write", "read_write"], reference.access))
+  value writes: any([...declaration.references], reference => contains(["write", "read_write"], reference.access))
   value if n not ts_identifier || declaration not ts_declarator.name || writes then null else declarator.init.node
 }
 fn ts_global_value_compute(n) =
@@ -123,13 +123,13 @@ fn ts_global_default_receiver(function) = {
   value callback_receiver: scoping_receiver_callback(parent, current, factory)
   value when {
     scoping_receiver_uppercase(function.name.node)
-        || any([] function.parameter.nodes, parameter => parameter.name == "this") then false
+        || any([...function.parameter.nodes], parameter => parameter.name == "this") then false
     parent is (ts_property, ts_class_property) then current not (ts_property.value, ts_class_property.init)
     parent is (ts_assignment, ts_assignment_pattern) then left not (ts_member, ts_index) && !(anonymous && scoping_receiver_uppercase(parent.left.node))
     parent is ts_declarator || current is ts_parameter.init then !anonymous || !scoping_receiver_uppercase(parent.name.node)
     parent is (ts_member, ts_index) then {
       value call: if parent.parent is ts_call && parent.parent.callee.node == parent then parent.parent.node else null
-      value receiver: first([] call.argument.nodes)
+      value receiver: first([...call.argument.nodes])
       value !(contains(["bind", "call", "apply"], parent.static_name)
         && current is (ts_member.object, ts_index.object) && receiver != null && !scoping_receiver_nullish(receiver))
     }

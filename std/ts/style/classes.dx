@@ -33,9 +33,9 @@ in ts_method, ts_class_property let style_key_end = key.member_key_node.end_offs
 in ts_parameter let style_key_end = name.end_offset
 in ts_method, ts_class_property let style_head_end = if key is ts_computed_key then token(key.member_key_node, "after").end else key.node.end_offset
 in ts_parameter let style_head_end = name.end_offset
-in ts_method, ts_class_property, ts_parameter let style_head_offset = { value [] decorator.after_decorator; last; nonempty } ?? offset
+in ts_method, ts_class_property, ts_parameter let style_head_offset = { value [...decorator.after_decorator]; last; nonempty } ?? offset
 in ts_method, ts_class_property, ts_parameter let style_member = { name: style_member_name, head: style_head_offset, end: style_head_end, public: style_public_modifier, key: style_key_offset, key_end: style_key_end }
-in ts_method let class_constructor = parent is ts_class && key is (ts_identifier, ts_string) && static_name == "constructor" && !contains([] modifier, "static") && kind != "get" && kind != "set"
+in ts_method let class_constructor = parent is ts_class && key is (ts_identifier, ts_string) && static_name == "constructor" && !contains([...modifier], "static") && kind != "get" && kind != "set"
 in ts_class_property rule es-explicit-member-accessibility:property {
   option accessibility ("explicit" | "no-public" | "off") = "explicit" "Required accessibility."
   option ignoredMethodNames string[] = [] "Ignored method names."
@@ -43,7 +43,7 @@ in ts_class_property rule es-explicit-member-accessibility:property {
   when ts_program.typescript_source
   let check = overrides.properties.nonempty ?? accessibility
   let shape = style_member
-  when !re_test(key, /^#/) && (check == "explicit" && !{ value @modifiers; has_accessibility } || check == "no-public" && contains([] modifier, "public"))
+  when !re_test(key, /^#/) && (check == "explicit" && !{ value @modifiers; has_accessibility } || check == "no-public" && contains([...modifier], "public"))
   report at if check == "no-public" then shape.public else { start: shape.head, end: shape.end }
   warn "{if check == 'no-public' then 'Public' else 'Missing'} accessibility modifier on class property {shape.name}."
   let edit = if check == "no-public" then style_public_range else null
@@ -60,7 +60,7 @@ in ts_method rule es-explicit-member-accessibility:method {
   } ?? accessibility
   let shape = style_member
   when parent is ts_class && !re_test(key, /^#/) && !contains(ignoredMethodNames, shape.name)
-  when check == "explicit" && !{ value @modifiers; has_accessibility } || check == "no-public" && contains([] modifier, "public")
+  when check == "explicit" && !{ value @modifiers; has_accessibility } || check == "no-public" && contains([...modifier], "public")
   report at if check == "no-public" then shape.public else { start: shape.head, end: shape.end }
   warn "{if check == 'no-public' then 'Public' else 'Missing'} accessibility modifier on {if kind == 'get' then 'get property accessor' else if kind == 'set' then 'set property accessor' else 'method definition'} {shape.name}."
   let edit = if check == "no-public" then style_public_range else null
@@ -73,8 +73,8 @@ in ts_parameter rule es-explicit-member-accessibility:parameter {
   when ts_program.typescript_source
   let check = overrides.parameterProperties.nonempty ?? accessibility
   let shape = style_member
-  when contains([] modifier, "readonly") && parent is ts_method
-  when check == "explicit" && !{ value @modifiers; has_accessibility } || check == "no-public" && contains([] modifier, "public")
+  when contains([...modifier], "readonly") && parent is ts_method
+  when check == "explicit" && !{ value @modifiers; has_accessibility } || check == "no-public" && contains([...modifier], "public")
   report at if check == "no-public" then shape.public else { start: shape.head, end: shape.end }
   warn "{if check == 'no-public' then 'Public' else 'Missing'} accessibility modifier on parameter property {shape.name}."
   let edit = if check == "no-public" then style_public_range else null
@@ -87,17 +87,17 @@ in ts_template let member_literal = count(expression) == 0
 in ts_tagged_template let member_literal = quasi.member_literal
 in ts_parenthesized let member_literal = expression.member_literal
 in ts_return let returned_member_literal = argument.member_literal == true
-in ts_block let first_member_literal = first([] body.returned_member_literal) == true && first(body.nodes) is ts_return
+in ts_block let first_member_literal = first([...body.returned_member_literal]) == true && first(body.nodes) is ts_return
 in ts_computed_key let member_static_name = ts_runtime_string(expression.node)
 in ts_method, ts_class_property let member_static_name = static_name.nonempty ?? key.member_static_name
 in ts_method let setter_member_name = if kind == "set" then member_static_name else null
 in ts_member, ts_index let written_this_member = if object is ts_this && write_site != null then static_name else null
-in style_tree_node let constructor_write_names = if is (ts_function, ts_arrow, ts_method, ts_class) then [] else [] written_this_member { value [] children.constructor_write_names; fold ([]) (names, child) names child }
+in style_tree_node let constructor_write_names = if is (ts_function, ts_arrow, ts_method, ts_class) then [] else [...written_this_member, ...{ value [...children.constructor_write_names]; fold ([]) (names, child) [...names, ...child] }]
 in ts_method let constructor_member_writes = if class_constructor then body.constructor_write_names else []
-in ts_class let constructor_member_writes = { value [] member.constructor_member_writes; fold ([]) (names, child) names child }
-in ts_class let setter_member_names = [] member.setter_member_name
-in ts_method let literal_member_candidate = kind == "get" && !contains([] modifier, "override") && body.first_member_literal && (member_static_name == null || !contains(parent.setter_member_names, member_static_name))
-in ts_class_property let literal_member_candidate = contains([] modifier, "readonly") && !contains([] modifier, "declare") && !contains([] modifier, "override") && init.member_literal == true && (member_static_name == null || !contains(parent.constructor_member_writes, member_static_name))
+in ts_class let constructor_member_writes = { value [...member.constructor_member_writes]; fold ([]) (names, child) [...names, ...child] }
+in ts_class let setter_member_names = [...member.setter_member_name]
+in ts_method let literal_member_candidate = kind == "get" && !contains([...modifier], "override") && body.first_member_literal && (member_static_name == null || !contains(parent.setter_member_names, member_static_name))
+in ts_class_property let literal_member_candidate = contains([...modifier], "readonly") && !contains([...modifier], "declare") && !contains([...modifier], "override") && init.member_literal == true && (member_static_name == null || !contains(parent.constructor_member_writes, member_static_name))
 in ts_method.key rule es-class-literal-property-style {
   default option mode ("fields" | "getters") = "fields" "Preferred literal member declaration."
   when mode == "fields" && parent.literal_member_candidate
@@ -114,18 +114,18 @@ in ts_class_property.key rule es-class-literal-property-style:getters {
 }
 
 in ts_parameter let is_parameter_property = { value @modifiers; re_test /\b(?:public|private|protected|readonly)\b/ }
-in ts_method, ts_class_property let is_static = contains([] modifier, "static")
-in ts_method let constructor_parameter_properties = any([] parameter.is_parameter_property, p => p == true)
+in ts_method, ts_class_property let is_static = contains([...modifier], "static")
+in ts_method let constructor_parameter_properties = any([...parameter.is_parameter_property], p => p == true)
 in ts_method let class_constructor_only = class_constructor && !constructor_parameter_properties
 in ts_class_property, ts_index_signature, ts_static_block, ts_empty let class_constructor_only = false
-in ts_method let class_static_only = if class_constructor then !constructor_parameter_properties else is_static && !contains([] modifier, "abstract")
-in ts_class_property let class_static_only = is_static && !contains([] modifier, "abstract")
+in ts_method let class_static_only = if class_constructor then !constructor_parameter_properties else is_static && !contains([...modifier], "abstract")
+in ts_class_property let class_static_only = is_static && !contains([...modifier], "abstract")
 in ts_index_signature let class_static_only = false
 in ts_static_block, ts_empty let class_static_only = true
 in ts_class let class_shape = when {
   count(member) == 0 then "empty"
-  all([] member.class_constructor_only, m => m == true) then "constructor"
-  all([] member.class_static_only, m => type_of(m) == "null" || m == true) then "static"
+  all([...member.class_constructor_only], m => m == true) then "constructor"
+  all([...member.class_static_only], m => type_of(m) == "null" || m == true) then "static"
   else then null
 }
 in ts_class let no_extraneous_class_checked = true
@@ -148,16 +148,16 @@ in ts_parameter let constructor_forwarding_key = if init == null then name.const
 in ts_parameter let constructor_parameter_exempt = is_parameter_property || count(decorator) > 0
 in ts_call let constructor_super_call = if callee is ts_super then node else null
 in ts_expression_statement let constructor_super_call = expression.constructor_super_call
-in ts_block let constructor_super_call = if count(body) == 1 then first([] body.constructor_super_call) else null
+in ts_block let constructor_super_call = if count(body) == 1 then first([...body.constructor_super_call]) else null
 fn constructor_spreads_arguments(arg) = arg is ts_spread && arg.argument is ts_identifier && arg.argument == "arguments"
 in ts_method rule es-no-useless-constructor {
   # A public constructor of a derived class may widen a protected one.
   when class_constructor && body != null && count(decorator) == 0 && !{ value @modifiers; re_test /\b(?:private|protected)\b/ }
   when !(ts_class.extends != null && { value @modifiers; re_test /\bpublic\b/ })
-  when !any([] parameter.constructor_parameter_exempt)
+  when !any([...parameter.constructor_parameter_exempt])
   let super_call = body.constructor_super_call
   when if ts_class.extends == null then count(body.body) == 0 else super_call != null && count(parameter) == count(parameter.constructor_forwarding_key)
-    && (count(super_call.argument) == 1 && { value super_call.argument.nodes; first; constructor_spreads_arguments } || count(parameter) == count(super_call.argument) && [] parameter.constructor_forwarding_key == [] super_call.argument.constructor_forwarding_key)
+    && (count(super_call.argument) == 1 && { value super_call.argument.nodes; first; constructor_spreads_arguments } || count(parameter) == count(super_call.argument) && [...parameter.constructor_forwarding_key] == [...super_call.argument.constructor_forwarding_key])
   report at { start: offset, end: key.end_offset }
   warn "Useless constructor."
 }

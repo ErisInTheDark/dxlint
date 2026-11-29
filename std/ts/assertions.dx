@@ -74,7 +74,7 @@ in ts_as, ts_type_assertion rule es-consistent-type-assertions:array {
 }
 
 fn assertion_outer(n) = { value n; walk (current) if current.parent is ts_parenthesized then current.parent else null; last }
-fn assertion_literal_preserved(n) = assertion_outer(n).parent is ts_declarator && assertion_outer(n).parent.parent.kind == "const" || assertion_outer(n).parent is ts_class_property && { value [] assertion_outer(n).parent.modifier; contains "readonly" }
+fn assertion_literal_preserved(n) = assertion_outer(n).parent is ts_declarator && assertion_outer(n).parent.parent.kind == "const" || assertion_outer(n).parent is ts_class_property && { value [...assertion_outer(n).parent.modifier]; contains "readonly" }
 fn assertion_const_scalar(n) = {
   value operand: unparenthesised_node(n.expression.node)
   value literal: operand is (ts_number, ts_string, ts_boolean, ts_bigint)
@@ -482,7 +482,7 @@ fn assertion_fix_parens(source, n, body, needed) = if needed == null then null e
   value max(needed, result)
 }
 fn assertion_fix_result(n, text, asi) = if asi == null then null else {
-  target: n, text: (if asi then ";" else "") expression_fix_edges(n, text)
+  target: n, text: ((if asi then ";" else "") expression_fix_edges(n, text))
 }
 fn assertion_fix_output(n, text) = {
   value statement: expression_fix_statement(n)

@@ -5,8 +5,8 @@ define {
 in ts_return let return_value_object = (argument.unwrapped_node.nonempty ?? argument.node) is ts_object
 in ts_return let return_value_braced = { value result: "{{"; value starts_with(argument, result) }
 in ts_block let single_return = count(body) == 1 && first(body.nodes) is ts_return
-in ts_block let return_value_object = first([] body.return_value_object) == true
-in ts_block let return_value_braced = first([] body.return_value_braced) == true
+in ts_block let return_value_object = first([...body.return_value_object]) == true
+in ts_block let return_value_braced = first([...body.return_value_braced]) == true
 
 in ts_function let function_this = function_uses_this(node)
 in ts_member let bind_property_site = property.node
@@ -19,7 +19,7 @@ in ts_member, ts_index let bind_target = when {
 in ts_parenthesized forward function_this, bind_target from expression
 
 in ts_parameter let required_parameter = init == null && optional == null && name not ts_rest && !starts_with(text, "...")
-in ts_function, ts_arrow, ts_method let parameter_required = [] parameter.required_parameter
+in ts_function, ts_arrow, ts_method let parameter_required = [...parameter.required_parameter]
 
 in ts_node let return_assignment_context = when {
   parent is ts_return then { arrow: false, offset: parent.offset }
@@ -75,16 +75,16 @@ in ts_identifier rule es-prefer-rest-params {
 in ts_call rule es-prefer-spread {
   when callee.called_method_name == "apply" && count(argument) == 2
   let second_argument_node = {
-    value [] argument.unwrapped_node
+    value [...argument.unwrapped_node]
     slice 1
     first
     nonempty
   } ?? { value argument.nodes; slice 1; first }
   when second_argument_node not (ts_array, ts_spread)
   when {
-    value [] argument.unparenthesised_tokens
+    value [...argument.unparenthesised_tokens]
     tokens: first
-    value [] argument.null_call_receiver
+    value [...argument.null_call_receiver]
     null_receiver: first
     value unchanged_call_receiver(callee.invoked_receiver, tokens, null_receiver)
   }
@@ -164,9 +164,9 @@ fn arrow_body_expression_fix(source, n) = if n.body.single_return != true || fir
      { start: statement.offset, end: statement.offset + 6, text: "" },
      { start: body.end_offset - 1, end: body.end_offset, text: "" }]
     else [{ start: body.offset, end: argument.offset, text: "" }, { start: last_end, end: body.end_offset, text: "" }]
-  value punctuation: ((if semicolon != null then [{ start: semicolon.offset, end: semicolon.end_offset, text: "" }] else [])
-    (if wrap then [{ start: argument.offset, end: argument.offset, text: "(" }, { start: last_end, end: last_end, text: ")" }] else []))
-  value changes: punctuation edits
+  value punctuation: ([...(if semicolon != null then [{ start: semicolon.offset, end: semicolon.end_offset, text: "" }] else []),
+    ...(if wrap then [{ start: argument.offset, end: argument.offset, text: "(" }, { start: last_end, end: last_end, text: ")" }] else [])])
+  value changes: [...punctuation, ...edits]
   value replacement: expression_fix_edits(body.text, body.offset, changes)
   value if argument == null || hazard || parens == null || !expression_fix_retains_comments(body, replacement) then null
     else { start: body.offset, end: body.end_offset, text: replacement }
@@ -182,8 +182,8 @@ fn arrow_body_block_fix(source, n) = {
   value edits: if object then
     ([{ start: opening.offset, end: opening.end_offset, text: if newline then "{{" else "{{return " },
      { start: opening.paired_token.start, end: opening.paired_token.end, text: "" },
-     { start: body.end_offset, end: body.end_offset, text: "}}" }]
-    (if newline then [{ start: next.start, end: next.start, text: "return " }] else []))
+     { start: body.end_offset, end: body.end_offset, text: "}}" },
+    ...(if newline then [{ start: next.start, end: next.start, text: "return " }] else [])])
     else [{ start: body.offset, end: body.offset, text: "{{return " }, { start: body.end_offset, end: body.end_offset, text: "}}" }]
   value replacement: expression_fix_edits(body.text, body.offset, edits)
   value if !expression_fix_retains_comments(body, replacement) then null
@@ -242,15 +242,15 @@ in ts_function, ts_arrow, ts_method rule es-no-empty-function {
 in ts_call rule es-no-useless-call {
   let method_name = callee.direct_method_name
   when method_name == "call" && count(argument) > 0 || method_name == "apply" && count(argument) == 2 && ({
-    value [] argument.unwrapped_node
+    value [...argument.unwrapped_node]
     slice 1
     first
     nonempty
   } ?? { value argument.nodes; slice 1; first }) is ts_array
   when {
-    value [] argument.unparenthesised_tokens
+    value [...argument.unparenthesised_tokens]
     tokens: first
-    value [] argument.null_call_receiver
+    value [...argument.null_call_receiver]
     null_receiver: first
     value unchanged_call_receiver(callee.invoked_receiver, tokens, null_receiver)
   }

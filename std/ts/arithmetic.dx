@@ -36,12 +36,11 @@ fn arithmetic_object_type(arm) = any(arm.parts, part =>
   && !arithmetic_has_type([arm], ["string", "number", "bigint", "boolean", "symbol", "null", "undefined", "any", "unknown"])
 fn arithmetic_regexp(arm) = if any(arm.parts, part => part.carrier.description.name == "RegExp") then true
   else if all(arm.parts, part => part.carrier_known) then false else null
-fn arithmetic_string_like(options) = ([]
-  (if options.allowAny then ["`any`"] else [])
-  (if options.allowBoolean then ["`boolean`"] else [])
-  (if options.allowNullish then ["`null`"] else [])
-  (if options.allowRegExp then ["`RegExp`"] else [])
-  (if options.allowNullish then ["`undefined`"] else []))
+fn arithmetic_string_like(options) = ([...(if options.allowAny then ["`any`"] else []),
+  ...(if options.allowBoolean then ["`boolean`"] else []),
+  ...(if options.allowNullish then ["`null`"] else []),
+  ...(if options.allowRegExp then ["`RegExp`"] else []),
+  ...(if options.allowNullish then ["`undefined`"] else [])])
 fn arithmetic_operand_errors(subject, t, other, options) =
   if count(t) == 0 || arithmetic_has_type(t, ["symbol", "unknown"])
     || !options.allowAny && arithmetic_has_type(t, ["any"])
@@ -80,13 +79,13 @@ in ts_binary, ts_assignment rule es-restrict-plus-operands {
   let left_type = left.arithmetic_type
   let right_type = right.arithmetic_type
   when arithmetic_known(left_type) && arithmetic_known(right_type)
-  let errors = (arithmetic_operand_errors(left.node, left_type, right_type, settings)
-    arithmetic_operand_errors(right.node, right_type, left_type, settings))
+  let errors = ([...arithmetic_operand_errors(left.node, left_type, right_type, settings),
+    ...arithmetic_operand_errors(right.node, right_type, left_type, settings)])
   let pair_error = if len(errors) == 0 then arithmetic_pair_error(left_type, right_type, settings) else null
   let string_types = arithmetic_string_like(settings)
   let string_like = (if len(string_types) == 0 then "string" else "string, allowing a string + "
     (if len(string_types) == 1 then first(string_types) else "any of: " join(string_types, ", ")))
-  each finding in errors (if pair_error != null then [{ node: node, pair: pair_error }] else []) {
+  each finding in [...errors, ...(if pair_error != null then [{ node: node, pair: pair_error }] else [])] {
     report at finding.node
     warn when {
       finding.pair == "numeric" then "Numeric '+' operations must either be both bigints or both numbers. Got `{arithmetic_type_name(left.node)}` + `{arithmetic_type_name(right.node)}`."

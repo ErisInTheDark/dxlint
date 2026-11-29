@@ -4,7 +4,7 @@ fn core_list_gap_parts(source, from, to, comments) = {
   value comments
   filter (comment) comment.offset >= from && comment.end_offset <= to
   fold ({ cursor: from, text: "" }) (state, comment) {
-    cursor: comment.end_offset, text: state.text byte_slice(source, state.cursor, comment.offset),
+    cursor: comment.end_offset, text: (state.text byte_slice(source, state.cursor, comment.offset)),
   }
 }
 fn core_list_gap_text(source, to, parts) = parts.text byte_slice(source, parts.cursor, to)

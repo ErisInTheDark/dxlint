@@ -40,7 +40,7 @@ fn structure_declaration_group(entries) = {
         uninitialized: state.counts.uninitialized + counts.uninitialized,
         requires: state.counts.requires + counts.requires,
       },
-      entries: state.entries [structure_declaration_entry(n, counts, state.counts)],
+      entries: [...state.entries, structure_declaration_entry(n, counts, state.counts)],
     }
   }
 }

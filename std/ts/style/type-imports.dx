@@ -24,8 +24,8 @@ in ts_import_specifier {
   let type_only_name = if kind != null then null else if local != null then local.type_only_name else imported.type_only_name
 }
 in ts_import {
-  let import_uses = compact([default_import.import_use, namespace.import_use] specifier.import_use)
-  let type_only_names = compact([default_import.type_only_name, namespace.type_only_name] specifier.type_only_name)
+  let import_uses = compact([default_import.import_use, namespace.import_use, ...specifier.import_use])
+  let type_only_names = compact([default_import.type_only_name, namespace.type_only_name, ...specifier.type_only_name])
   let import_type_named = kind == "type" && default_import == null && namespace == null && import_named_open != null
   let import_has_attributes = { value overlapping(ts_import_attributes, offset, end_offset); count } > 0
 }
@@ -38,7 +38,7 @@ fn import_inline_edits(items) = map(items, item => { start: item.offset, end: it
 fn import_whole_edits(source, n) = {
   value inline: filter(n.specifier.nodes, item => item.kind == "type")
   value removals: map(inline, item => import_remove_type(source, item))
-  value [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] removals
+  value [{ start: n.first_token.end, end: n.first_token.end, text: " type" }, ...removals]
 }
 fn import_named_run(n, first_item, last_item, items) = {
   value before: first_item.token_neighbours.before
@@ -86,7 +86,7 @@ fn import_merge_target(n) = {
 fn import_merge_edit(target, text) = {
   value before: target.import_named_close
   value needs_comma: count(target.specifier) > 0 && last(target.specifier.nodes).token_neighbours.after.text != ","
-  value { start: before.start, end: before.start, text: (if needs_comma then "," else "") text }
+  value { start: before.start, end: before.start, text: ((if needs_comma then "," else "") text) }
 }
 fn import_split_edits(source, n, style) = {
   value items: n.specifier.nodes
@@ -109,11 +109,11 @@ fn import_split_edits(source, n, style) = {
   value default_type: n.default_import.import_use == "type"
   value default_prefix: if default_type && !all_type then "import type " import_default_text(source, n) " from " n.from.text ";" newline else ""
   value prefix: named_prefix namespace_prefix default_prefix
-  value edits: ((if prefix != "" then [{ start: n.offset, end: n.offset, text: prefix }] else [])
-    import_named_removals(runs)
-    (if target != null then [import_merge_edit(target, named_text)] else [])
-    (if namespace_type then [{ start: n.default_import.token_neighbours.after.start, end: n.namespace.end_offset, text: "" }] else [])
-    (if default_type then (if all_type then [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] else [import_default_remove(source, n)]) else []))
+  value edits: ([...(if prefix != "" then [{ start: n.offset, end: n.offset, text: prefix }] else []),
+    ...import_named_removals(runs),
+    ...(if target != null then [import_merge_edit(target, named_text)] else []),
+    ...(if namespace_type then [{ start: n.default_import.token_neighbours.after.start, end: n.namespace.end_offset, text: "" }] else []),
+    ...(if default_type then (if all_type then [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] else [import_default_remove(source, n)]) else [])])
   value edits
 }
 fn import_policy_edits(source, n, style, preference) = when {
@@ -121,7 +121,7 @@ fn import_policy_edits(source, n, style, preference) = when {
   n.namespace != null && n.default_import == null then import_whole_edits(source, n)
   n.default_import != null && count(n.specifier) == 0 && n.namespace == null then {
     value edits: import_whole_edits(source, n)
-    value edits (if n.import_named_open != null then [{ start: n.default_import.token_neighbours.after.start, end: n.import_named_close.end, text: "" }] else [])
+    value [...edits, ...(if n.import_named_open != null then [{ start: n.default_import.token_neighbours.after.start, end: n.import_named_close.end, text: "" }] else [])]
   }
   style == "inline-type-imports" && (n.default_import == null || n.default_import.import_use != "type") && n.namespace == null then {
     value moving: filter(n.specifier.nodes, item => item.import_use == "type")

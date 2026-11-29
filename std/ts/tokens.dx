@@ -41,7 +41,7 @@ fn ts_token_gaps(source, start, end, text) = if !contains(text, "/") then [text]
       filter (comment) comment.offset >= start && comment.end_offset <= end
       sort_by (comment) comment.offset
     }
-    value starts: [start] map(comments, comment => comment.end_offset)
+    value starts: [start, ...map(comments, comment => comment.end_offset)]
     value starts
     map (from, index) byte_slice(source, from, first(slice(comments, index, index + 1)).offset ?? end)
 }

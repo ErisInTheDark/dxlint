@@ -31,7 +31,7 @@ fn problem_number_scientific(text, as_float) = {
 fn problem_number_precision(text) = {
   value raw: lower(replace(text, "_", ""))
   value legacy_octal: re_test(raw, /^0[0-7]+$/)
-  value number: js_number(if legacy_octal then "0o" slice(raw, 1) else raw)
+  value number: js_number(if legacy_octal then ("0o" slice(raw, 1)) else raw)
   value when {
     number == null then false
     re_test(raw, /^0[xbo]/) || legacy_octal then {

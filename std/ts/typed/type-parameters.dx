@@ -27,9 +27,9 @@ fn type_parameter_object(part, target, from_class, seen) = {
     else if signatures == null then { known: false, uses: [] }
     else type_parameter_usages([
       type_parameter_usages(map(children,
-        edge => type_parameter_handle(edge.handle, target, false, from_class, seen [part.handle]))),
+        edge => type_parameter_handle(edge.handle, target, false, from_class, [...seen, part.handle]))),
       type_parameter_usages(flat_map(signatures, arm => map(arm,
-        signature => type_parameter_handle_signature(signature, target, from_class, seen [part.handle])))),
+        signature => type_parameter_handle_signature(signature, target, from_class, [...seen, part.handle])))),
     ])
 }
 fn type_parameter_part(part, target, returned, from_class, seen) =
@@ -52,9 +52,9 @@ fn type_parameter_part(part, target, returned, from_class, seen) =
       })
       value uses: type_parameter_usages(map(part.carrier.arguments,
         argument => if argument.value_handle != null
-          then type_parameter_handle(argument, target, returned, from_class, seen [part.handle])
-          else type_parameter_parts(argument, target, returned, from_class, seen [part.handle])))
-      value { known: uses.known, uses: if multiple then uses.uses uses.uses else uses.uses }
+          then type_parameter_handle(argument, target, returned, from_class, [...seen, part.handle])
+          else type_parameter_parts(argument, target, returned, from_class, [...seen, part.handle])))
+      value { known: uses.known, uses: if multiple then ([...uses.uses, ...uses.uses]) else uses.uses }
     }
     any(part.traits, trait => contains(["structural", "callable"], trait))
       && !any(part.traits, trait => contains(["constructible", "intersection"], trait)) then type_parameter_object(part, target, from_class, seen)
@@ -217,7 +217,7 @@ fn type_parameter_inferred_usage(n, target, returns) = {
   value result: if known then first(first(value_signatures(n))).result else null
   value body_values: if n is ts_arrow && n.body.node != null && n.body.node not ts_block then [n.body.node] else []
   value returned_values: map(returns, item => item.argument.node)
-  value values: if result != null then [] else filter(body_values returned_values, value => value != null)
+  value values: if result != null then [] else filter([...body_values, ...returned_values], value => value != null)
   value states: map(values, value => {
     value usage: type_parameter_handle(value, target, true, false, [])
     # A property read the layer cannot resolve (`x.length` on a constrained
@@ -240,15 +240,15 @@ fn type_parameter_written_usage(n, references, result, target, returns, queries)
   value result_layer: if result == null then null else type_parameter_result_layer(result, target)
   value result_uses: if result_layer != null && result_layer.known && count(result_layer.uses) > count(result_syntax)
     then result_layer.uses else result_syntax
-  value syntax_uses: ([true] flat_map(other_references, reference => type_parameter_reference_uses(reference, result))
-    result_uses)
+  value syntax_uses: ([true, ...flat_map(other_references, reference => type_parameter_reference_uses(reference, result)),
+    ...result_uses])
   value result_queries: if result == null then [] else
     filter(queries, query => result.offset <= query.offset && query.end_offset <= result.end_offset)
   value inferred: if result != null
     then { known: !(count(result_syntax) == 0 && result_layer != null && !result_layer.known && count(result_queries) > 0),
       uses: [] }
     else type_parameter_inferred_usage(n, target, returns)
-  value if inferred.known then { known: true, uses: (syntax_uses inferred.uses) } else { known: false, uses: [] }
+  value if inferred.known then { known: true, uses: ([...syntax_uses, ...inferred.uses]) } else { known: false, uses: [] }
 }
 
 in ts_type_parameter rule es-no-unnecessary-type-parameters warn "Type parameter {name} is {type_parameter_uses} in the {type_parameter_descriptor} signature." {

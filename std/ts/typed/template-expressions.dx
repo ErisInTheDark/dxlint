@@ -57,7 +57,7 @@ fn template_interpolation_fix(source, n, interpolation, next_opens, post_opens) 
     value fixed_raw: if protect_next then slice(raw, 0, -1) "\\$" else raw
     value {
       target: { start: interpolation.previous.end_offset - 2 - (if protect_previous then 1 else 0), end: interpolation.following.offset + 1 },
-      text: (if protect_previous then "\\$" else "") fixed_raw
+      text: ((if protect_previous then "\\$" else "") fixed_raw)
     }
   }
 }
@@ -66,7 +66,7 @@ in ts_template let template_expression_nodes = expression.nodes
 in ts_template_type let template_expression_nodes = type.nodes
 in ts_template, ts_template_type rule es-no-unnecessary-template-expression {
   when parent not ts_tagged_template
-  let single = count(template_expression_nodes) == 1 && first([] quasi.text) == "`${{" && last([] quasi.text) == "}}`"
+  let single = count(template_expression_nodes) == 1 && first([...quasi.text]) == "`${{" && last([...quasi.text]) == "}}`"
   let comments = descendants(ts_comment)
   let type_syntax = is ts_template_type
   let interpolation_pairs = {

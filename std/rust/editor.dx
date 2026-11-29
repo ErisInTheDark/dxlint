@@ -127,10 +127,10 @@ fn rs_editor_quiet_lines(lines) = fold(lines, { at: 0, open: null, spans: [] }, 
   value lead: re_replace(line, /^([ \t]*).*$/, "$1")
   value next: state.at + 1
   value when {
-    state.open != null && state.open.macro && trim_end(line) == state.open.indent "}}" then { at: next, open: null, spans: state.spans [{ from: state.open.from, to: state.at }] }
-    state.open != null && !state.open.macro && contains(line, ";") then { at: next, open: null, spans: state.spans [{ from: state.open.from, to: state.at }] }
+    state.open != null && state.open.macro && trim_end(line) == state.open.indent "}}" then { at: next, open: null, spans: [...state.spans, { from: state.open.from, to: state.at }] }
+    state.open != null && !state.open.macro && contains(line, ";") then { at: next, open: null, spans: [...state.spans, { from: state.open.from, to: state.at }] }
     state.open != null then { at: next, open: state.open, spans: state.spans }
-    re_test(line, /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b/) && contains(line, ";") then { at: next, open: null, spans: state.spans [{ from: state.at, to: state.at }] }
+    re_test(line, /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b/) && contains(line, ";") then { at: next, open: null, spans: [...state.spans, { from: state.at, to: state.at }] }
     re_test(line, /^[ \t]*(?:pub(?:\([^)]*\))?[ \t]+)?use\b/) then { at: next, open: { from: state.at, indent: lead, macro: false }, spans: state.spans }
     re_test(line, /^[ \t]*macro_rules!/) && !re_test(line, /\}[ \t;]*$/) then { at: next, open: { from: state.at, indent: lead, macro: true }, spans: state.spans }
     else then { at: next, open: null, spans: state.spans }
@@ -171,7 +171,7 @@ fn editor_relabel_contents(contents, language, rewrites) = when {
   get(contents, "kind") != null then { kind: get(contents, "kind"), value: editor_relabel_markdown(get(contents, "value"), language, rewrites) }
   else then { language: language, value: editor_rewritten(get(contents, "value"), rewrites) }
 }
-fn editor_relabel_markdown(text, language, rewrites) = editor_rewritten(re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, "${{1}}" language), rewrites)
+fn editor_relabel_markdown(text, language, rewrites) = editor_rewritten(re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, ("${{1}}" language)), rewrites)
 fn editor_rewritten(text, rewrites) = fold(rewrites, text, (done, r) => re_replace(done, r.pattern, r.text))
 
 # The status bar while `dxlint host` works out documents: which document of
@@ -182,11 +182,11 @@ fn editor_progress(step) = when {
     value file: re_replace(step.name, /^.*\//, "")
     value within: if step.parts == 0 then 0 else step.part / step.parts
     value {
-      message: "{step.index + 1}/{step.total} - {file}" (if step.parts == 0 then "" else " {step.part}/{step.parts}"),
+      message: ("{step.index + 1}/{step.total} - {file}" (if step.parts == 0 then "" else " {step.part}/{step.parts}")),
       percentage: if step.total == 0 then null else (step.index + within) * 100 / step.total
     }
   }
-  step.step == "command" then { message: "running `{step.name}` ({editor_elapsed(step.elapsed)})" (if step.said == "" then "" else ": {step.said}"), percentage: null }
+  step.step == "command" then { message: ("running `{step.name}` ({editor_elapsed(step.elapsed)})" (if step.said == "" then "" else ": {step.said}")), percentage: null }
   step.step == "listing" then {
     value folder: re_replace(step.name, /^.*\/([^\/]+)\/src$/, "$1")
     value { message: "listing {folder} ({step.index})", percentage: null }
@@ -201,7 +201,7 @@ fn editor_unique_hints(hints) = if type_of(hints) != "list" then hints else fold
   value label: get(hint, "label")
   value text: if type_of(label) == "list" then { value label; map (part) get(part, "value"); join "" } else label
   value key: "{get(get(hint, 'position'), 'line')}:{get(get(hint, 'position'), 'character')}:{get(hint, 'kind')}:{text}"
-  value if key in state.seen then state else { seen: state.seen [key], kept: state.kept [hint] }
+  value if key in state.seen then state else { seen: [...state.seen, key], kept: [...state.kept, hint] }
 }).kept
 
 }

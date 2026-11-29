@@ -22,7 +22,7 @@ in ts_node let ts_directive_prologue = {
     value body.body.nodes
     fold ({ active: true, statements: [] }) (state, statement)
       if state.active && statement is ts_expression_statement && statement.expression is ts_string
-        then { active: true, statements: state.statements [statement] }
+        then { active: true, statements: [...state.statements, statement] }
       else { active: false, statements: state.statements }
   }
   value state.statements

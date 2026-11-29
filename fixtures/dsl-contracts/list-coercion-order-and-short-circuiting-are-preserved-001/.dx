@@ -21,7 +21,7 @@ in .t, paren {
                   || !any([1, 0], n => risky(n) == 1)
                   || all([1, 0], n => if n == 1 then false else risky(n) == 0)
                   || !all(null, n => risky(0)) || any(null, n => risky(0))
-                  || null [1] != [1] || [1] 2 != [1, 2]
+                  || [...null, 1] != [1] || [1, 2] != [1, 2]
                 warn "list semantics changed"
                 }
             }

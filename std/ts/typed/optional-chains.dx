@@ -30,7 +30,7 @@ fn optional_side(n, op) = if n is ts_logical && "{n.operator}" == "{op}" then n.
 in ts_logical let optional_operands = {
   value lhs: unparenthesised_node(left.node)
   value rhs: unparenthesised_node(right.node)
-  value optional_side(lhs, operator) optional_side(rhs, operator)
+  value [...optional_side(lhs, operator), ...optional_side(rhs, operator)]
 }
 fn optional_base(n) = when {
   n is (ts_member, ts_index) && n.property not ts_private_name then n.object.node
@@ -150,7 +150,7 @@ fn optional_span(items, opts) = {
 }
 fn optional_flush(state, opts) = {
   value span: optional_span(state.items, opts)
-  value if span != null then state.reports [{span: span, items: state.items}] else state.reports
+  value if span != null then [...state.reports, {span: span, items: state.items}] else state.reports
 }
 fn optional_group(current, next) = current.matches && next.matches && contains(["null", "undefined"], current.kind)
   && contains(["null", "undefined"], next.kind) && current.kind != next.kind && optional_same(current.subject, next.subject)
@@ -181,7 +181,7 @@ fn optional_terminal(state, current, op, opts) = {
   value compared: if right then current.node.right.node else current.node.left.node
   value other: if right then current.node.left.node else current.node.right.node
   value accepted: len(state.items) > 0 && left != right && optional_terminal_allowed(other, current.node.operator, op)
-  value if accepted then optional_flush({items: state.items [{node: current.node, subject: compared, kind: "last",
+  value if accepted then optional_flush({items: [...state.items, {node: current.node, subject: compared, kind: "last",
     yoda: right, terminal: true, end: current.node.end_offset}], reports: state.reports}, opts) else optional_flush(state, opts)
 }
 fn optional_accept(state, current, next, opts) = {
@@ -191,7 +191,7 @@ fn optional_accept(state, current, next, opts) = {
   # A paired seed retains both checks. Extending a chain retains only the first;
   # the second check validates the guard but is not part of the replacement.
   value seed: if grouped then [optional_item(current), optional_item(next)] else [optional_item(current)]
-  value if extends then {items: state.items [optional_item(current)], reports: state.reports, skip: grouped}
+  value if extends then {items: [...state.items, optional_item(current)], reports: state.reports, skip: grouped}
     else if same then {items: state.items, reports: state.reports, skip: grouped}
     else {items: seed, reports: optional_flush(state, opts), skip: grouped}
 }
@@ -200,7 +200,7 @@ fn optional_step(state, current, next, op, last, opts) = when {
   current.kind == "last" then {items: [], reports: optional_terminal(state, current, op, opts), skip: false}
   optional_valid(current, next, op, last, opts) then optional_accept(state, current, next, opts)
   else then {
-    value extended: {items: state.items [{node: current.node, subject: current.subject, kind: current.kind,
+    value extended: {items: [...state.items, {node: current.node, subject: current.subject, kind: current.kind,
       yoda: current.yoda, terminal: true, end: current.node.end_offset}], reports: state.reports}
     value {items: [], reports: if current.kind == "undefined" && len(state.items) > 0 && { value last(state.items).subject; optional_extends current.subject }
       then optional_flush(extended, opts) else optional_flush(state, opts), skip: false}
@@ -208,7 +208,7 @@ fn optional_step(state, current, next, op, last, opts) = when {
 }
 
 fn optional_part(n) = if n is (ts_member, ts_index) then {
-  text: if n is ts_index then "[" n.index.text "]" else n.property.text,
+  text: if n is ts_index then ("[" n.index.text "]") else n.property.text,
   dot: n is ts_member, optional: n.optional != null, nonNull: n.object is ts_non_null
 } else if n is ts_call then {
   text: { value start: n.callee.end_offset - n.offset; value n; byte_slice start; trim_start; re_replace /^\?\.\s*/ "" },
@@ -228,7 +228,7 @@ fn optional_render(items) = {
     value parts: optional_parts(item.subject)
     value count: len(parts)
     value appended: { value parts; slice result.count; map (part, index) optional_render_part(part, result.count > 0 && index == 0); join "" }
-    value {count: max(result.count, count), text: result.text appended}
+    value {count: max(result.count, count), text: (result.text appended)}
   }
   then (result) result.text
 }
@@ -262,7 +262,7 @@ fn optional_tail(source, span, boundary) = {
     filter (token) token.paired_token.start >= span.start && token.paired_token.start < span.end }
   value removed
   fold ({offset: span.end, text: ""}) (tail, token) {
-    text: tail.text byte_slice(source, tail.offset, token.offset), offset: token.end_offset
+    text: (tail.text byte_slice(source, tail.offset, token.offset)), offset: token.end_offset
   }
   then (tail) tail.text byte_slice(source, tail.offset, boundary.end_offset)
 }
@@ -277,7 +277,7 @@ fn optional_fix_output(boundary, target, text) = {
   value asi: if statement != null && contains(["(", "[", "/", "`"], head)
     then expression_fix_asi(statement, boundary.token_neighbours.before, owners, text) else false
   value if asi == null then null else {target: target,
-    text: (if asi then ";" else "") expression_fix_edges(edges, text)}
+    text: ((if asi then ";" else "") expression_fix_edges(edges, text))}
 }
 fn optional_edit(source, report, boundary) = {
   value text: optional_output(report.items)
@@ -306,7 +306,7 @@ in ts_logical rule es-prefer-optional-chain {
     bigint: checkBigInt, requireNullish: requireNullish, boundary: node}
   let operands = { value optional_operands; map (operand) { value operand; unparenthesised_node; optional_operand operator } }
   let state = {
-    value following: { value operands; slice 1 } [null]
+    value following: [...{ value operands; slice 1 }, null]
     value operands
     zip following
     fold ({items: [], reports: [], skip: false}) (state, pair) {

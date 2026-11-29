@@ -28,7 +28,7 @@ define {
   } else [owner.body.node]
 
   fn ts_calls_widens_return(owner) = {
-    value if (contains([] owner.modifier, "async") || contains([] owner.modifier, "*"))
+    value if (contains([...owner.modifier], "async") || contains([...owner.modifier], "*"))
       && value_has_expected(owner) != false then false else {
       value arguments: ts_calls_return_arguments(owner)
       value if count(arguments) == 0 || !all(arguments, argument => argument != null
@@ -73,7 +73,7 @@ define {
     }
     when node is ts_method && calls_constructor { generics parent.type_parameter }
     when !(node is ts_method && calls_constructor) { generics type_parameter }
-    when !calls_overload_implementation && !contains([] node.modifier, "async") && !contains([] node.modifier, "*")
+    when !calls_overload_implementation && !contains([...node.modifier], "async") && !contains([...node.modifier], "*")
       && !(node is ts_method && node.calls_constructor) {
       when calls_concise_result != null && calls_inferred_widen {
         signature calls_parameters receiver calls_receivers returns calls_concise_result.widened
@@ -82,7 +82,7 @@ define {
         signature calls_parameters receiver calls_receivers returns return_type ?? calls_concise_result ?? (returned default trait void, undefined, nullable, falsy, nonthenable)
       }
     }
-    when !calls_overload_implementation && contains([] node.modifier, "async") && !contains([] node.modifier, "*") {
+    when !calls_overload_implementation && contains([...node.modifier], "async") && !contains([...node.modifier], "*") {
       when calls_concise_result != null && calls_inferred_widen {
         signature calls_parameters receiver calls_receivers returns instance "Promise" of calls_concise_result.widened
       }
@@ -90,21 +90,21 @@ define {
         signature calls_parameters receiver calls_receivers returns return_type ?? instance "Promise" of (calls_concise_result ?? (returned default trait void, undefined, nullable, falsy, nonthenable))
       }
     }
-    when !calls_overload_implementation && contains([] node.modifier, "*") {
+    when !calls_overload_implementation && contains([...node.modifier], "*") {
       when return_type != null {
         signature calls_parameters receiver calls_receivers returns return_type
       }
       when return_type == null {
-        when !contains([] node.modifier, "async") && !calls_generator_delegates {
+        when !contains([...node.modifier], "async") && !calls_generator_delegates {
           signature calls_parameters receiver calls_receivers returns instance "Generator" of (...calls_generator_yields using (argument ?? trait undefined, nullable, falsy, nonthenable)), (returned default trait void, undefined, nullable, falsy, nonthenable), (trait unknown)
         }
-        when !contains([] node.modifier, "async") && calls_generator_delegates {
+        when !contains([...node.modifier], "async") && calls_generator_delegates {
           signature calls_parameters receiver calls_receivers returns instance "Generator" of (trait unknown), (returned default trait void, undefined, nullable, falsy, nonthenable), (trait unknown)
         }
-        when contains([] node.modifier, "async") && !calls_generator_delegates {
+        when contains([...node.modifier], "async") && !calls_generator_delegates {
           signature calls_parameters receiver calls_receivers returns instance "AsyncGenerator" of (...calls_generator_yields using (instance "Awaited" of (argument ?? trait undefined, nullable, falsy, nonthenable))), (instance "Awaited" of (returned default trait void, undefined, nullable, falsy, nonthenable)), (trait unknown)
         }
-        when contains([] node.modifier, "async") && calls_generator_delegates {
+        when contains([...node.modifier], "async") && calls_generator_delegates {
           signature calls_parameters receiver calls_receivers returns instance "AsyncGenerator" of (trait unknown), (instance "Awaited" of (returned default trait void, undefined, nullable, falsy, nonthenable)), (trait unknown)
         }
       }
@@ -119,7 +119,7 @@ define {
   }
 
   in ts_method {
-    let calls_constructor = parent is ts_class && kind == null && !contains([] modifier, "static") && (
+    let calls_constructor = parent is ts_class && kind == null && !contains([...modifier], "static") && (
       key is ts_identifier && key == "constructor" || key is ts_string && js_string(key.text) == "constructor"
     )
     fits callable when kind != "get" && kind != "set" && !calls_constructor
@@ -193,7 +193,7 @@ define {
   # `any`/`unknown`) before assignability.
   in ts_call, ts_new { overloads exact first }
   in ts_tagged_template {
-    let calls_arguments = [] quasi.node quasi.expression.nodes
+    let calls_arguments = [...quasi.node, ...quasi.expression.nodes]
     calls tag with calls_arguments
   }
 
@@ -208,18 +208,18 @@ define {
   in ts_method, ts_class_property, ts_property {
     let calls_member_key = if key is ts_computed_key then key.expression.node else ts_value_key(key.node)
     # A union context types a property by the alternatives that have it (TypeScript).
-    when parent is ts_object || parent is ts_class && contains([] modifier, "static") {
+    when parent is ts_object || parent is ts_class && contains([...modifier], "static") {
       in it expects parent.expected.?[calls_member_key]
     }
     when parent is ts_class && parent.extends != null {
-      when !contains([] modifier, "static") {
+      when !contains([...modifier], "static") {
         in it expects parent.extends.["prototype"].[calls_member_key]
       }
-      when contains([] modifier, "static") {
+      when contains([...modifier], "static") {
         in it expects parent.extends.[calls_member_key]
       }
     }
-    when parent is ts_class && parent.implements != null && !contains([] modifier, "static") {
+    when parent is ts_class && parent.implements != null && !contains([...modifier], "static") {
       in it expects (...parent.implements).[calls_member_key]
     }
   }

@@ -41,7 +41,7 @@ in ts_assignment rule es-no-cond-assign:always {
 in ts_identifier let is_nan = text == "NaN" && is_real_global
 in ts_member, ts_index let is_nan = object == "Number" && object.is_real_global == true && static_name == "NaN"
 in ts_parenthesized let is_nan = expression.is_nan == true
-in ts_sequence let is_nan = last([] expression.is_nan) == true
+in ts_sequence let is_nan = last([...expression.is_nan]) == true
 in ts_binary rule es-use-isnan {
   when operator ~ /(?:[<>]|[!=]=)=?/ && (left.is_nan == true || right.is_nan == true)
   warn "Use the isNaN function to compare with NaN."
@@ -56,7 +56,7 @@ in ts_case rule es-use-isnan:case {
   warn "'case NaN' can never match. Use Number.isNaN before the switch."
 }
 in use_isnan_searches rule es-use-isnan:index-of {
-  when (callee.static_name == "indexOf" || callee.static_name == "lastIndexOf") && count(argument) <= 2 && first([] argument.is_nan) == true
+  when (callee.static_name == "indexOf" || callee.static_name == "lastIndexOf") && count(argument) <= 2 && first([...argument.is_nan]) == true
   warn "Array prototype method '{callee.static_name}' cannot find NaN."
 }
 
@@ -111,7 +111,7 @@ fn problem_self_assignments(a, b) = {
   walk (item) {
     value pairs: problem_self_assignment_pairs(item.left, item.right)
     value width: len(str(len(pairs)))
-    value map(pairs, (pair, index) => {left: pair.left, right: pair.right, path: item.path pad_start(str(index), width, "0")})
+    value map(pairs, (pair, index) => {left: pair.left, right: pair.right, path: (item.path pad_start(str(index), width, "0"))})
   }
   sort_by (item) item.path
   filter (item) {

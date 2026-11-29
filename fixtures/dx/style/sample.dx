@@ -67,4 +67,4 @@ rule either {
 }
 
 fn split_lines(x) = split(re_replace(x, "\r\n", "\n"), "\n")
-fn counted(x) = count([] x.nodes)
+fn counted(x) = count([...x.nodes])

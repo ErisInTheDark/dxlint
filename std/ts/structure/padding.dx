@@ -130,7 +130,7 @@ in ts_node let structure_padding_names = {
     plain,
     if keyword != null && structure_padding_keyword == keyword then keyword else null,
     sized,
-    if sized != null then (if structure_padding_multiline then "multiline-" else "singleline-") sized else null,
+    if sized != null then ((if structure_padding_multiline then "multiline-" else "singleline-") sized) else null,
   ]
   compact
 }
@@ -142,13 +142,13 @@ in ts_expression_statement let structure_padding_cjs_export = expression.structu
   && { value expression.structure_unwrapped.left.text; re_replace /\s/ ""; re_test /^(?:module\.)?exports(?:$|[.\[])/ }
 in ts_expression_statement let structure_padding_exports_tag = expression.structure_unwrapped is ts_assignment
   && expression.structure_unwrapped.left.structure_padding_exports
-in ts_function let structure_padding_selectors = { value [if name != null then structure_padding_type "[id.name=" name "]" else null, structure_padding_type]; compact }
+in ts_function let structure_padding_selectors = { value [if name != null then (structure_padding_type "[id.name=" name "]") else null, structure_padding_type]; compact }
 in ts_export let structure_padding_selectors = {
-  value [if declaration != null then structure_padding_type "[declaration.type=" (declaration.structure_padding_declaration_type.nonempty ?? "") "]" else null, structure_padding_type]
+  value [if declaration != null then (structure_padding_type "[declaration.type=" (declaration.structure_padding_declaration_type.nonempty ?? "") "]") else null, structure_padding_type]
   compact
 }
 in ts_expression_statement let structure_padding_selectors = {
-  value [if expression.structure_unwrapped.callee is ts_identifier then "ExpressionStatement[expression.callee.name=" expression.structure_unwrapped.callee.text "]" else null, structure_padding_type]
+  value [if expression.structure_unwrapped.callee is ts_identifier then ("ExpressionStatement[expression.callee.name=" expression.structure_unwrapped.callee.text "]") else null, structure_padding_type]
   compact
 }
 in ts_node let structure_padding_trimmed = {
@@ -187,8 +187,8 @@ fn structure_padding_gap_end(previous, next, source) = {
 }
 
 fn structure_padding_segments(end, start, comments) = {
-  value left: [end] map(comments, comment => comment.end_offset)
-  value right: map(comments, comment => comment.offset) [start]
+  value left: [end, ...map(comments, comment => comment.end_offset)]
+  value right: [...map(comments, comment => comment.offset), start]
   value zip(left, right)
   map (segment) { start: first(segment), end: last(segment) }
 }

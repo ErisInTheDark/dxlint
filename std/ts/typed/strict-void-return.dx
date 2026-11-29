@@ -101,7 +101,7 @@ in ts_call.argument, ts_new.argument, ts_declarator.init, ts_assignment.right, t
   let expected_known = expected != null && all(expected_signatures, signature => signature.result_known)
   let argument_transfer = strict_void_argument_transfer(actual)
   when strict_void_signatures_known(signatures) || unwrapped is (ts_function, ts_arrow, ts_method)
-    && (contains([] unwrapped.modifier, "async") || contains([] unwrapped.modifier, "*") || unwrapped.return_type == null)
+    && (contains([...unwrapped.modifier], "async") || contains([...unwrapped.modifier], "*") || unwrapped.return_type == null)
   when if argument_transfer != null
     then argument_transfer
       && !strict_void_source_allowed(signatures, allowReturnAny)

@@ -70,7 +70,7 @@ in ts_call rule es-symbol-description {
 
 in ts_call rule es-prefer-numeric-literals {
   when count(argument) == 2 && parse_int_name != null
-  when first([] argument.literal_value).type == "string"
+  when first([...argument.literal_value]).type == "string"
   when { value argument; last_argument: last; value contains(["2", "8", "16"], last_argument) }
   let radix_label = when {
     last(argument) == "2" then "binary"

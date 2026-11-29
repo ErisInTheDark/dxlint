@@ -17,13 +17,13 @@ fn concatenation_starts_curly(n) = {
     walk (current) if current is ts_binary then unparenthesised_node(current.left.node) else null
     last
   }
-  value if bare is ts_template then count(bare.expression) > 0 && first([] bare.quasi.text) == "`${{"
+  value if bare is ts_template then count(bare.expression) > 0 && first([...bare.quasi.text]) == "`${{"
     else bare not ts_string
 }
 fn concatenation_ends_curly(n) = {
   value bare: unparenthesised_node(n)
   value if bare is ts_binary then concatenation_starts_curly(bare.right.node)
-    else if bare is ts_template then count(bare.expression) > 0 && last([] bare.quasi.text) == "}}`"
+    else if bare is ts_template then count(bare.expression) > 0 && last([...bare.quasi.text]) == "}}`"
     else bare not ts_string
 }
 fn concatenation_legacy_escape(n) = {
@@ -35,7 +35,7 @@ fn concatenation_gap(source, start, end) = {
   value overlapping(ts_token, start, end)
   filter (token) start <= token.offset && token.end_offset <= end
   pieces: fold ({ text: "", cursor: start }) (state, token) {
-    text: state.text byte_slice(source, state.cursor, token.offset),
+    text: (state.text byte_slice(source, state.cursor, token.offset)),
     cursor: token.end_offset
   }
   value pieces.text byte_slice(source, pieces.cursor, end)

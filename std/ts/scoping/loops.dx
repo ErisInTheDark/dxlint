@@ -1,7 +1,7 @@
 define {
 
 fn scoping_loop_immediate(function) = function is (ts_function, ts_arrow)
-  && !any([] function.modifier.nodes, modifier => contains(["async", "*"], modifier.text))
+  && !any([...function.modifier.nodes], modifier => contains(["async", "*"], modifier.text))
   && scoping_receiver_immediate(function) != null
   && count(function.name.references) == 0
 in ts_node let scoping_loop_context =

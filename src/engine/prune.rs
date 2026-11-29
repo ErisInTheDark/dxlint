@@ -68,7 +68,7 @@ pub(super) fn expr_names<'a>(e: &'a Expr, out: &mut Names<'a>) {
             args.iter().for_each(|a| expr_names(a, out));
         }
         ExprKind::Unary(_, a) => expr_names(a, out),
-        ExprKind::Binary(_, a, b) | ExprKind::Nullish(a, b) => {
+        ExprKind::Binary(_, a, b) | ExprKind::Nullish(a, b) | ExprKind::Index(a, b) => {
             expr_names(a, out);
             expr_names(b, out);
         }

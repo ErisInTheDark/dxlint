@@ -11,5 +11,5 @@ in .t, paren {
 
 
         in .t match word /\b[a-z]+\b/ {
-          rule j warn "{text len(text) null '!'}|{join([text] ['b'] 'c', '-')}|{len(text) + 1}"
+          rule j warn "{text len(text) null '!'}|{join([text, 'b', 'c'], '-')}|{len(text) + 1}"
         }

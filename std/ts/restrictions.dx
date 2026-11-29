@@ -22,7 +22,7 @@ in ts_program rule es-module-only-used-from {
 
 # One name's sites (overloads, merges) decide together, and report once.
 fn export_usage_site(owner, name, at, before) = { owner: owner, name: name, at: at, before: before }
-fn export_usage_tagged(text, tags) = text != null && any(tags, tag => re_test(text, "(?:^|[\\s*/])" re_escape(tag) "(?:$|[^\\w-])"))
+fn export_usage_tagged(text, tags) = text != null && any(tags, tag => re_test(text, ("(?:^|[\\s*/])" re_escape(tag) "(?:$|[^\\w-])")))
 fn export_usage_bound(declarator) = if declarator.name.node is ts_identifier then [declarator.name.node] else {
   value [declarator.name.node]
   walk (current) current.children.nodes
@@ -37,7 +37,7 @@ fn export_usage_statement_sites(statement, source_text) = {
     statement is ts_export_assignment then [export_usage_site(statement, "=", statement, before)]
     statement.kind == "default" then [export_usage_site(statement, "default", statement.declaration.name.node ?? statement, before)]
     statement.operator == "*" then if statement.namespace == null then [] else [export_usage_site(statement, ts_module_name(statement.namespace.node), statement.namespace.node, before)]
-    count(statement.specifier) > 0 then map(statement.specifier.nodes, item => export_usage_site(item, ts_module_name(item.exported.node ?? item.local.node), item.exported.node ?? item.local.node, before item.export_usage_before))
+    count(statement.specifier) > 0 then map(statement.specifier.nodes, item => export_usage_site(item, ts_module_name(item.exported.node ?? item.local.node), item.exported.node ?? item.local.node, (before item.export_usage_before)))
     statement.declaration.node is ts_variable_declaration then flat_map(statement.declaration.declaration.nodes, declarator => map(export_usage_bound(declarator), bound => export_usage_site(declarator, bound.text, bound, before)))
     statement.declaration != null then [export_usage_site(statement, "{statement.declaration.name}", statement.declaration.name.node, before)]
     else then []
@@ -150,11 +150,11 @@ fn restriction_import_parents(path) = {
 }
 fn restriction_import_source(value) = if type_of(value) == "str" then trim(value) else null
 in ts_import_specifier, ts_export_specifier let restriction_import_all_members_type = kind == "type" && (previous == null || previous.restriction_import_all_members_type == true)
-in ts_call let restriction_import_argument = first([] argument.static_name)
+in ts_call let restriction_import_argument = first([...argument.static_name])
 in ts_import {
   let restriction_import_source = restriction_import_source(from.static_name)
   let restriction_import_type = kind == "type"
-  let restriction_import_all_type = kind == "type" || default_import == null && namespace == null && count(specifier) > 0 && last([] specifier.restriction_import_all_members_type) == true
+  let restriction_import_all_type = kind == "type" || default_import == null && namespace == null && count(specifier) > 0 && last([...specifier.restriction_import_all_members_type]) == true
   let restriction_import_name = ""
   let restriction_import_item = false
   let restriction_import_offset = offset
@@ -169,7 +169,7 @@ in ts_import {
 in ts_export {
   let restriction_import_source = restriction_import_source(from.static_name)
   let restriction_import_type = kind == "type"
-  let restriction_import_all_type = kind == "type" || namespace == null && count(specifier) > 0 && last([] specifier.restriction_import_all_members_type) == true
+  let restriction_import_all_type = kind == "type" || namespace == null && count(specifier) > 0 && last([...specifier.restriction_import_all_members_type]) == true
   let restriction_import_star = count(specifier) == 0 && declaration == null
   let restriction_import_name = if restriction_import_star then "*" else ""
   let restriction_import_item = restriction_import_star
@@ -336,7 +336,7 @@ in ts_import {
     restriction_declaration_count == 1 then "single"
     else then "multiple"
   }
-  let restriction_declaration_local = default_import.nonempty ?? namespace.nonempty ?? { value [] specifier.restriction_declaration_local; first; nonempty } ?? ""
+  let restriction_declaration_local = default_import.nonempty ?? namespace.nonempty ?? { value [...specifier.restriction_declaration_local]; first; nonempty } ?? ""
 }
 in ts_export {
   let restriction_declaration_export = true
@@ -348,7 +348,7 @@ in ts_export {
     restriction_declaration_count == 1 then "single"
     else then "multiple"
   }
-  let restriction_declaration_local = namespace.nonempty ?? { value [] specifier.restriction_declaration_local; first; nonempty } ?? ""
+  let restriction_declaration_local = namespace.nonempty ?? { value [...specifier.restriction_declaration_local]; first; nonempty } ?? ""
 }
 in ts_import, ts_export let restriction_declaration_entry = if from == null then null else {
   node: node,
@@ -850,7 +850,7 @@ in ts_member, ts_index rule es-no-restricted-globals:member {
   let root = object.restriction_global_root
   let name = static_name
   let matched = find_last(globals, g => restriction_global_entry(g).name == name)
-  when checkGlobalObject && root != null && type_of(name) == "str" && contains(["globalThis", "self", "window"] globalObjects, root) && matched != null
+  when checkGlobalObject && root != null && type_of(name) == "str" && contains(["globalThis", "self", "window", ...globalObjects], root) && matched != null
   report at restriction_global_property_report
   warn "Unexpected use of '{name}'." (if restriction_global_entry(matched).message != null && restriction_global_entry(matched).message != "" then " " restriction_global_entry(matched).message else "")
 }

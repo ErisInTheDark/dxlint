@@ -129,7 +129,7 @@ fn regexp_traversal(nodes, id, after_children) = {
   value width: len(str(len(nodes)))
   value {entry: regexp_record(nodes, id), path: ""}
   walk (item) map(item.entry.children, (child, index) => {
-    entry: regexp_record(nodes, child), path: item.path pad_start(str(index), width, "0"),
+    entry: regexp_record(nodes, child), path: (item.path pad_start(str(index), width, "0")),
   })
   sort_by (item) item.path (if contains(after_children, item.entry.kind) then "~" else "")
   map (item) item.entry
@@ -257,7 +257,7 @@ fn regexp_character_parts(nodes, input, entry) = {
     map(units, unit => {
       value index: index_of(units, unit)
       value {
-        id: str(entry.id) ":" str(index), value: unit.value,
+        id: (str(entry.id) ":" str(index)), value: unit.value,
         start: if separate then entry.start + unit.offset - 1 else entry.start,
         end: if separate then entry.start + unit.end_offset - 1 else entry.end
       }

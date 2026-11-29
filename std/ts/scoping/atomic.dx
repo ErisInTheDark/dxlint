@@ -28,7 +28,7 @@ fn scoping_atomic_binding(assignment, reference) = {
 fn scoping_atomic_updates(assignment) = {
   value owner: assignment.scoping_execution_owner
   value suspending: owner is (ts_function, ts_arrow, ts_method)
-    && any([] owner.modifier.nodes, modifier => contains(["async", "*"], modifier.text))
+    && any([...owner.modifier.nodes], modifier => contains(["async", "*"], modifier.text))
   value if !suspending then [] else {
     value walk(assignment.left.node, child => child.children.nodes)
     filter (reference) reference is ts_identifier && reference.scoping_atomic_target.owner == assignment

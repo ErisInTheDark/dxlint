@@ -5,7 +5,7 @@ import .ts/effects
 
 in ts_node let identifier_name = null
 in ts_identifier, ts_private_name let identifier_name =
-  if !contains(text, "\\") then text else js_string('"' text '"') ?? text
+  if !contains(text, "\\") then text else js_string(('"' text '"')) ?? text
 
 fn ts_identifier_name_valid(name) = re_test(name, /^[\p{ID_Start}_$][\p{ID_Continue}$\u{200c}\u{200d}]*$/)
 
@@ -317,7 +317,7 @@ in ts_node let conditional_ancestor = when {
   else then parent.conditional_ancestor
 }
 
-in ts_node let ts_name_ambient = contains([] node.modifier, "declare") || parent.ts_name_ambient == true
+in ts_node let ts_name_ambient = contains([...node.modifier], "declare") || parent.ts_name_ambient == true
 fn ts_name_self_owner(n) = when {
   n.ts_name_kind == "function" then n.ts_name_site
   contains(["var", "let", "const", "using"], n.ts_name_kind)

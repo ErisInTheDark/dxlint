@@ -65,7 +65,7 @@ in ts_comment let capitalized_comments_checked = true
   when (if mode == "always" then restriction_comment_lowercase else restriction_comment_uppercase)
     && !re_test(restriction_comment_body, /^\s*(?:eslint|jshint\s+|jslint\s+|istanbul\s+|globals?\s+|exported\s+|jscs)/)
     && !re_test(restriction_comment_clean, /^\s*[^:/?#\s]+:\/\/[^?#]/)
-    && !(ignorePattern != "" && re_test(restriction_comment_clean, "^\\s*(?:" ignorePattern ")"))
+    && !(ignorePattern != "" && re_test(restriction_comment_clean, ("^\\s*(?:" ignorePattern ")")))
   let edit = comment_case_fix(node, restriction_comment_body, mode)
   fix at edit.target as edit.text
   warn if mode == "always" then "Comments should not begin with a lowercase character." else "Comments should not begin with an uppercase character."

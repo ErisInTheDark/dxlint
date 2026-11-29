@@ -11,8 +11,8 @@ fn tested(xs) = any(xs, x => x.ok)
 fn branchy(xs) = { value xs; filter (x) (if x then 1 else 0); count }
 fn bracketed(xs) = count(filter(xs, (x) => x))
 fn piped(xs) = { value xs; filter (x) x; count }
-fn lists(a, b, c) = ([] a b c)
-fn deeper(a, b, c, d) = ([a] (b ?? []) c ({ value d; count }))
+fn lists(a, b, c) = [...a, ...b, ...c]
+fn deeper(a, b, c, d) = [...[a], ...b ?? [], ...c, ...{ value d; count }]
 fn pair(a, b) = concat(a, b)
 
 fn chain(n) =

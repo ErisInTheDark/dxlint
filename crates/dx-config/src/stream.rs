@@ -227,6 +227,12 @@ impl Stream {
         self.frames.iter().filter(|f| f.is_macro).count()
     }
 
+    /// Whether tokens come from a macro's expansion now: their spans point
+    /// into its definition, not where they are used.
+    pub fn in_macro(&self) -> bool {
+        self.macro_depth() > 0
+    }
+
     /// If the next token invokes a macro, replaces it (and its arguments)
     /// with the expansion and returns true.
     pub fn expand(&mut self, errors: &mut Vec<ConfigError>) -> bool {

@@ -21,11 +21,11 @@ fn typed_template_append(clauses, clause) = if clauses == null then null else {
   value gates: unique(clause)
   value present: any(clauses, previous => count(previous) == count(gates)
     && all(gates, gate => contains(previous, gate)))
-  value if present then clauses else if count(clauses) >= 256 then null else [] clauses [gates]
+  value if present then clauses else if count(clauses) >= 256 then null else [...clauses, gates]
 }
 fn typed_template_disjoin(left, right) = if left == null || right == null then null else
   fold(unique(left), [], (clauses, a) =>
-    fold(unique(right), clauses, (clauses, b) => typed_template_append(clauses, [] a b)))
+    fold(unique(right), clauses, (clauses, b) => typed_template_append(clauses, [...a, ...b])))
 fn typed_template_part(part, n, depth) = {
   value gates: typed_template_named(part, n)
   value primitive: find([
@@ -43,11 +43,11 @@ fn typed_template_part(part, n, depth) = {
     primitive != null then [[{option: last(primitive)}]]
     shape.array || shape.tuple then
       if elements == null || any(children, child => child == null) then null
-      else [] [[{option: "array"}]] flat_map(children, child => child)
+      else [[{option: "array"}], ...flat_map(children, child => child)]
     regexp then [[{option: "regexp"}]]
     else then [[]]
   }
-  value if clauses == null then null else map(clauses, clause => [] clause gates)
+  value if clauses == null then null else map(clauses, clause => [...clause, ...gates])
 }
 fn typed_template_value(handle, n, depth) = {
   value arms: value_parts(handle)
@@ -80,7 +80,7 @@ fn typed_template_alias(n) = {
 fn typed_template_checks(n) = {
   value clauses: typed_template_value(n, n, 0)
   value aliases: typed_template_alias(n)
-  value if clauses == null then null else map(clauses, clause => [] clause aliases)
+  value if clauses == null then null else map(clauses, clause => [...clause, ...aliases])
 }
 
 in ts_node let template_type_checks = typed_template_checks(node)

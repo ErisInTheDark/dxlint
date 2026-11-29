@@ -37,7 +37,7 @@ fn export_policy_text(source, n, inline) = when {
   }
   count(n.export_values) == 0 then {
     value removals: map(n.export_inline, item => import_remove_type(source, item))
-    value edits: [{ start: n.first_token.end, end: n.first_token.end, text: " type" }] removals
+    value edits: [{ start: n.first_token.end, end: n.first_token.end, text: " type" }, ...removals]
     value expression_fix_edits(n.text, n.offset, edits)
   }
   inline then {
@@ -47,9 +47,9 @@ fn export_policy_text(source, n, inline) = when {
   else then {
     value open: { value overlapping(ts_open_brace, n.first_token.end, n.end_offset); first }
     value close: open.paired_token
-    value types: { value n.export_types n.export_inline; map (item) export_specifier_text(item); join ", " }
+    value types: { value [...n.export_types, ...n.export_inline]; map (item) export_specifier_text(item); join ", " }
     value values: { value n.export_values; map (item) export_specifier_text(item); join ", " }
-    value edits: [{ start: open.end_offset, end: close.start, text: " " values " " }]
+    value edits: [{ start: open.end_offset, end: close.start, text: (" " values " ") }]
     value body: expression_fix_edits(n.text, n.offset, edits)
     value source_suffix: if n.from != null then " from '" n.from.literal_value.value "'" else ""
     value newline: if contains(source, "\r\n") then "\r\n" else "\n"

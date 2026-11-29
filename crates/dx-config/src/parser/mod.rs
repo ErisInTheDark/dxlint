@@ -102,6 +102,9 @@ pub struct Parser<'a> {
     pipe_step: Option<usize>,
     /// Reading `when { }` arms: a line starting with `is`/`not` starts an arm.
     in_arms: bool,
+    /// Reading one comma slot (a call argument, list item, record value,
+    /// index): it holds one value, so joining texts there needs `( )`.
+    in_slot: bool,
     /// Inside a name item (`declares ... where filter in nearest block`):
     /// there `in` belongs to the item, not the membership operator.
     no_in: bool,
@@ -182,6 +185,7 @@ impl<'a> Parser<'a> {
             expr_depth: 0,
             pipe_step: None,
             in_arms: false,
+            in_slot: false,
             no_in: false,
             overriding: None,
             replaced: Vec::new(),
@@ -3873,6 +3877,40 @@ mod tests {
         let ExprKind::Binary(BinOp::Eq, lhs, _) = &rule.when[0].kind else { panic!("{:?}", rule.when[0]) };
         assert!(matches!(&lhs.kind, ExprKind::Binary(BinOp::Join, sum, _) if matches!(sum.kind, ExprKind::Binary(BinOp::Add, ..))));
         assert_eq!((rule.files.len(), rule.ignore.len(), c.langs[0].globs.len(), c.ignores.len()), (2, 2, 2, 2));
+    }
+
+    /// A comma slot holds one value: a join there (a forgotten comma reads the
+    /// same) is an error whose fix writes the parentheses.
+    #[test]
+    fn joins_in_comma_slots_need_parentheses() {
+        let source = "in x rule a { when f(\"a\" b, c) && [\"x\" \"y\"] != [] }\n";
+        let (_, errors, _) = parse_str(source);
+        let mut fixed = source.to_string();
+        let mut edits: Vec<_> = errors.iter().flat_map(|e| e.fix.iter()).collect();
+        edits.sort_by_key(|(span, _)| std::cmp::Reverse(span.start));
+        for (span, text) in edits {
+            fixed.replace_range(span.start as usize..span.end as usize, text);
+        }
+        assert_eq!((errors.len(), fixed.as_str()), (2, "in x rule a { when f((\"a\" b), c) && [(\"x\" \"y\")] != [] }\n"));
+        // Parentheses, lambda bodies, pipeline steps and a value's own top
+        // level take joins.
+        ok("in x rule a { when f((\"a\" b)) && map(xs, x => \"a\" x) != [] && { value xs; map (x) \"a\" x; first } == \"a\" }\n");
+    }
+
+    #[test]
+    fn spreads_and_touching_brackets() {
+        let c = ok("in x rule a { let l = [a, ...b, c]; let v = [...b]; let r = { ...q, k: 1 }; let i = xs[0]; let j = \"{xs [0]}\" }\n");
+        let value = |name: &str| &c.rules[0].locals.iter().find(|(local, _)| local.text == name).expect("let").1.kind;
+        let concat = |e: &ExprKind| matches!(e, ExprKind::Binary(BinOp::Concat, ..));
+        let ExprKind::Binary(BinOp::Concat, front, tail) = value("l") else { panic!("{:?}", value("l")) };
+        assert!(concat(&front.kind) && matches!(&tail.kind, ExprKind::List(items) if items.len() == 1));
+        assert!(matches!(value("v"), ExprKind::Binary(BinOp::Concat, empty, _) if matches!(&empty.kind, ExprKind::List(items) if items.is_empty())));
+        assert!(matches!(value("r"), ExprKind::Binary(BinOp::Merge, _, fields) if matches!(&fields.kind, ExprKind::Record(entries) if entries.len() == 1)));
+        assert!(matches!(value("i"), ExprKind::Index(..)));
+        let ExprKind::Template(parts) = value("j") else { panic!("{:?}", value("j")) };
+        assert!(matches!(&parts[0], TemplatePart::Expr(e, _) if matches!(e.kind, ExprKind::Binary(BinOp::Join, ..))), "a spaced `[` is the next value");
+        let (_, errors, _) = parse_str("in x rule a { when f(...xs) }\n");
+        assert_eq!(errors.len(), 1, "a call takes no spread");
     }
 
     #[test]

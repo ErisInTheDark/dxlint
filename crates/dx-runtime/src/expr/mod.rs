@@ -28,6 +28,7 @@ use std::collections::HashMap;
 
 use crate::config::ast::{BinOp, Dropped, Expr, ExprKind, Name, PipelineStage, PipelineStep, TemplatePart, UnOp};
 use crate::config::error::{closest, ConfigError};
+use crate::config::source::Span;
 use crate::fx_hash::FxHashMap;
 use crate::grammar::{full_match, Grammar, Tree};
 use crate::line_index::LineIndex;
@@ -460,7 +461,7 @@ impl Scope<'_> {
 
     fn trait_subject(&self, value: &Expr, errors: &mut Vec<ConfigError>) -> Option<CExpr> {
         match &value.kind {
-            ExprKind::Binary(BinOp::Join, member, key) => {
+            ExprKind::Index(member, key) => {
                 let base = match &member.kind {
                     ExprKind::Var(path) if path.last().is_some_and(|name| name.text == "member") && path.len() > 1 =>
                         Some(Expr { kind: ExprKind::Var(path[..path.len() - 1].to_vec()), span: member.span }),
@@ -483,6 +484,14 @@ impl Scope<'_> {
                     };
                     return Some(CExpr::Semantic(base, crate::names::Value::From(Box::new(subject), Box::new(key), 0)));
                 }
+            }
+            // `x.member "k"`, the older form of `x.member["k"]`.
+            ExprKind::Binary(BinOp::Join, member, key) if matches!(&member.kind, ExprKind::Var(path) if path.last().is_some_and(|name| name.text == "member"))
+                && matches!(key.kind, ExprKind::Str(_) | ExprKind::Num(_)) => {
+                let (open, close) = (Span { end: key.span.start, ..member.span }, Span { start: key.span.end, ..key.span });
+                errors.push(ConfigError::new(value.span, "a semantic member is indexed: `member[\"k\"]`")
+                    .fix(vec![(Span { start: member.span.end, ..open }, "[".into()), (close, "]".into())]));
+                return None;
             }
             ExprKind::Var(path) => {
                 if let Some(index) = path.iter().enumerate().skip(1).find_map(|(index, name)| semantic_step(&name.text).map(|_| index)) {
@@ -565,6 +574,35 @@ impl Scope<'_> {
         Some(selection(self.grammar, &ids, label))
     }
 
+    /// Whether a join `e` surely has a list among its operands: lists join
+    /// by spread now (`[...a, ...b]`), so it migrates (`join_of_lists`).
+    fn joins_a_list(&self, e: &Expr) -> bool {
+        let mut operands = Vec::new();
+        join_operands(e, &mut operands);
+        operands.into_iter().any(|operand| self.surely_list(operand))
+    }
+
+    fn surely_list(&self, e: &Expr) -> bool {
+        const LISTS: &[&str] = &[
+            "map", "filter", "flat_map", "flat", "concat", "take", "drop", "split", "unique", "sort", "sort_by", "reverse", "keys",
+            "values", "zip", "chunk", "re_matches", "lines", "range", "scan", "unique_by", "take_while", "skip_while",
+        ];
+        match &e.kind {
+            ExprKind::List(_) | ExprKind::Binary(BinOp::Concat, ..) => true,
+            ExprKind::Call(name, args) => self.grammar.function(&name.text).is_none()
+                && (LISTS.contains(&name.text.as_str()) || name.text == "fold" && args.get(1).is_some_and(|seed| self.surely_list(seed))),
+            ExprKind::NodeCall(_, name, _) => name.text == "descendants",
+            ExprKind::Var(path) => path.len() > 1 && path.last().is_some_and(|name| name.text == "nodes"),
+            // `if c then [x] else []`, `xs ?? []`: a list on some branch.
+            ExprKind::If(_, a, b) | ExprKind::Nullish(a, b) => self.surely_list(a) || self.surely_list(b),
+            ExprKind::Pipeline(steps) => steps.last().is_some_and(|step| match &step.stage {
+                PipelineStage::Call(name, args) => LISTS.contains(&name.text.as_str()) || name.text == "fold" && args.first().is_some_and(|seed| self.surely_list(seed)),
+                PipelineStage::Value(value) => steps.len() == 1 && self.surely_list(value),
+                PipelineStage::Then(..) => false,
+            }),            _ => false,
+        }
+    }
+
     pub fn compile(&self, e: &Expr, errors: &mut Vec<ConfigError>) -> Option<CExpr> {
         Some(match &e.kind {
             ExprKind::Pipeline(steps) => self.pipeline_steps(steps, None, errors)?,
@@ -618,6 +656,11 @@ impl Scope<'_> {
                     return None;
                 }
                 self.member_path(base, &keys)
+            }
+            ExprKind::Index(base, key) => {
+                let base = self.compile(base, errors);
+                let key = self.compile(key, errors);
+                CExpr::Call(functions::lookup("get").expect("`get` is a built-in"), vec![base?, key?])
             }
             ExprKind::Lambda(..) => {
                 errors.push(ConfigError::new(
@@ -894,6 +937,13 @@ impl Scope<'_> {
                     UnOp::Not => CExpr::Not(inner),
                     UnOp::Neg => CExpr::Neg(inner),
                 }
+            }
+            ExprKind::Binary(BinOp::Join, ..) if self.joins_a_list(e) => {
+                errors.push(join_of_lists(e));
+                let mut operands = Vec::new();
+                join_operands(e, &mut operands);
+                let compiled = operands.into_iter().map(|operand| self.compile(operand, errors)).collect::<Option<Vec<_>>>()?;
+                compiled.into_iter().reduce(|a, b| CExpr::Binary(BinOp::Concat, Box::new(a), Box::new(b))).expect("a join has operands")
             }
             ExprKind::Binary(op, a, b) => {
                 let a = self.compile(a, errors);
@@ -1637,6 +1687,77 @@ fn eval_args<'a, T>(
     }
 }
 
+/// What joining a list says: only text joins side by side.
+pub const JOINED_LIST: &str = "a list cannot join side by side: lists spread, `[...a, ...b]`";
+
+/// `{ ...a, ...b }`: `a`'s entries, then `b`'s replacing equal keys in
+/// place or following; null spreads nothing.
+pub fn merge<'s>(a: &Value<'s>, b: &Value<'s>) -> Result<Value<'s>, String> {
+    let entries = |v: &Value<'s>| match v {
+        Value::Record(r) => Ok(r.iter().map(|(k, v)| (k.clone(), v.clone())).collect::<Vec<_>>()),
+        Value::Null => Ok(Vec::new()),
+        other => Err(format!("only a record spreads into a record, got a {}", other.type_name())),
+    };
+    let mut merged = entries(a)?;
+    for (key, value) in entries(b)? {
+        match merged.iter_mut().find(|(k, _)| *k == key) {
+            Some(slot) => slot.1 = value,
+            None => merged.push((key, value)),
+        }
+    }
+    Ok(Value::record(merged))
+}
+
+/// A join chain's operands, left to right (`a b c`).
+fn join_operands<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+    match &e.kind {
+        ExprKind::Binary(BinOp::Join, a, b) => {
+            join_operands(a, out);
+            join_operands(b, out);
+        }
+        _ => out.push(e),
+    }
+}
+
+/// A join holding a list, with the fix writing it as one list literal: a
+/// list literal's items come in as they are, text literals as items, the
+/// rest spread (`[] a "b" [c]` is `[...a, "b", c]`), which keeps what the
+/// join gave.
+fn join_of_lists(e: &Expr) -> ConfigError {
+    let mut operands = Vec::new();
+    join_operands(e, &mut operands);
+    let at = |offset: u32, text: &str| (Span { start: offset, end: offset, ..e.span }, text.to_string());
+    let empty = |operand: &Expr| matches!(&operand.kind, ExprKind::List(values) if values.is_empty());
+    // A join in parentheses spans them: the list goes inside, since they
+    // may be what ends it (`zip (a [null]) (x, y)`).
+    let (start, end) = (operands.first().map_or(e.span.start, |first| first.span.start), operands.last().map_or(e.span.end, |last| last.span.end));
+    let mut edits = vec![at(start, "[")];
+    for (i, operand) in operands.iter().enumerate() {
+        let span = operand.span;
+        let next = operands.get(i + 1).map(|next| next.span.start);
+        match &operand.kind {
+            // `[]`: nothing, with the gap after it.
+            _ if empty(operand) => {
+                edits.push((Span { start: span.start, end: next.unwrap_or(span.end), ..span }, String::new()));
+                continue;
+            }
+            ExprKind::List(_) => {
+                edits.push((Span { start: span.start, end: span.start + 1, ..span }, String::new()));
+                edits.push((Span { start: span.end - 1, end: span.end, ..span }, String::new()));
+            }
+            ExprKind::Str(_) | ExprKind::Template(_) | ExprKind::Num(_) => {}
+            _ => edits.push(at(span.start, "...")),
+        }
+        if operands[i + 1..].iter().any(|later| !empty(later)) {
+            edits.push(at(span.end, ","));
+        }
+    }
+    edits.push(at(end, "]"));
+    // Operands spliced in by a macro have no text here to edit.
+    let local = operands.iter().all(|operand| operand.span.file == e.span.file && operand.span.start >= e.span.start && operand.span.end <= e.span.end);
+    ConfigError::new(e.span, "lists join by spread: `[...a, ...b]` (values side by side join only text)").fix(if local { edits } else { Vec::new() })
+}
+
 pub fn binary<'s>(op: BinOp, a: Value<'s>, b: Value<'s>) -> Result<Value<'s>, String> {
     Ok(match op {
         BinOp::And | BinOp::Or => Value::Bool(b.truthy()),
@@ -1647,9 +1768,11 @@ pub fn binary<'s>(op: BinOp, a: Value<'s>, b: Value<'s>) -> Result<Value<'s>, St
         BinOp::Gt => Value::Bool(a.compare(&b).is_gt()),
         BinOp::Ge => Value::Bool(a.compare(&b).is_ge()),
         BinOp::Join => match (&a, &b) {
-            (Value::List(_), _) | (_, Value::List(_)) => Value::List(a.item_slice().iter().chain(b.item_slice()).cloned().collect()),
+            (Value::List(_), _) | (_, Value::List(_)) => return Err(JOINED_LIST.into()),
             _ => Value::from(a.text().into_owned() + &b.text()),
         },
+        BinOp::Concat => Value::List(a.item_slice().iter().chain(b.item_slice()).cloned().collect()),
+        BinOp::Merge => merge(&a, &b)?,
         BinOp::Add => Value::Num(a.num()? + b.num()?),
         BinOp::Sub => Value::Num(a.num()? - b.num()?),
         BinOp::Mul => match (&a, &b) {

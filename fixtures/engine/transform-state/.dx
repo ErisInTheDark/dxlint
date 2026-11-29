@@ -28,7 +28,7 @@ fn st_member(owner, name) = find(owner.member.nodes, m => m is ts_class_property
 
 # What an initializer reads. Paths are outermost member chains and bare names.
 fn st_root(n) = { value [n]; walk (c) if c is ts_member then c.object.node else null; last }
-fn st_nodes(e) = { value [e] e.descendants(ts_node) }
+fn st_nodes(e) = { value [e, ...e.descendants(ts_node)] }
 fn st_chains(e) = { value st_nodes(e); filter (m) m is ts_member && !(m is ts_member.object) && !(m is ts_call.callee) && st_root(m) is (ts_this, ts_super, ts_identifier) }
 fn st_names(e) = {
   value st_nodes(e)
@@ -56,7 +56,7 @@ in ts_class_property let st_is_guarded = st_derived != null && !st_is_volatile &
 # Own state and unguarded own deriveds are mask edges; everything else is a guard.
 fn st_guards(m) = if m.st_is_volatile then [] else {
   value owner: m.st_class
-  value st_chains(m.init.node) st_names(m.init.node)
+  value [...st_chains(m.init.node), ...st_names(m.init.node)]
   filter (c) c is ts_identifier || !st_own(c, owner) || contains(owner.st_deriveds, "{c.property}") && st_member(owner, "{c.property}").st_is_guarded
   map (c) st_path(c)
   unique_by (path) path

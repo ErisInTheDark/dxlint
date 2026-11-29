@@ -59,7 +59,7 @@ fn layout_property_quote_site(owner, group) = {
   value quoted: key is (ts_string, ts_import_attribute_key, ts_import_attribute_string) && re_test(key.text, /^["']/)
   value numeric: key is (ts_number, ts_bigint)
   value name: if key is ts_identifier || owner is ts_import_attribute && !quoted then key.text else key.literal_value.value
-  value identifier: if contains(name, "\\") then js_string("\"" name "\"") ?? "" else name
+  value identifier: if contains(name, "\\") then js_string(("\"" name "\"")) ?? "" else name
   value redundant_number: re_test(name, /^(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?$/)
     && js_to_string(js_number(name)) == name
   value redundant: re_test(identifier, /^[$_\p{ID_Start}][$\u{200c}\u{200d}\p{ID_Continue}]*$/) || redundant_number

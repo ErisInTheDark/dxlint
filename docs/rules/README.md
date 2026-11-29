@@ -11,8 +11,8 @@ Pages are adapted from the documentation of [ESLint](https://eslint.org/docs/lat
 
 | Rule | What it reports | Types | Fix | Ruleset | Parity |
 | --- | --- | --- | --- | --- | --- |
-| [dx-concat-join](dx-concat-join.md) | Report nested `concat` calls: lists join side by side. |  | autofix |  |  |
-| [dx-count-null](dx-count-null.md) | Report `count([] x)`: `count` already counts null as 0 and a single value as 1. |  | autofix |  |  |
+| [dx-concat-join](dx-concat-join.md) | Report nested `concat` calls: lists join by spread. |  | autofix |  |  |
+| [dx-count-null](dx-count-null.md) | Report `count([...x])`: `count` already counts null as 0 and a single value as 1. |  | autofix |  |  |
 | [dx-files-clause](dx-files-clause.md) | Report a rule's `when` that tests the file's extension with `ends_with(file, ".x")`: a `files "*.x"` clause says the same, and other files are skipped before they are parsed. |  | autofix |  |  |
 | [dx-let-equals](dx-let-equals.md) | Require `=` between a `let`'s name and its value, as `fn` and `option` defaults write it. |  | autofix |  |  |
 | [dx-lines](dx-lines.md) | Report text split into lines by hand (`split(re_replace(x, "\r\n", "\n"), "\n")`): `lines(x)` splits on any line ending. |  | autofix |  |  |

@@ -47,11 +47,11 @@ fn import_deprecation_tag(n, declarations) = {
   value if count(sites) == 0 then null else {
     value imported: name_binding(n).node.imported_name ?? n.text
     value deprecation_first(flat_map(reverse(sites), site =>
-      (if declarations then [import_deprecation_doc(n, site)] else []) import_specifier_docs(n, site, imported)))
+      [...(if declarations then [import_deprecation_doc(n, site)] else []), ...import_specifier_docs(n, site, imported)]))
   }
 }
 fn deprecation_local_doc(n) = {
-  value owner: find(walk([] n.declaration, current =>
+  value owner: find(walk([...n.declaration], current =>
     if current is (ts_declarator, ts_identifier) then current.parent.node else null),
     current => current is ts_variable_declaration)
   value if owner == null then null else ts_doc_comment(owner.deprecation_leading)
@@ -134,18 +134,18 @@ fn deprecation_reason(n) = {
   # is not that member: only a member access reports it.
   value own_sites: if subject not ts_identifier then sites else filter(sites, site =>
     !contains(["ts_property_signature", "ts_property", "ts_pattern_property", "ts_method_signature", "ts_class_property"], site.kind))
-  value declarations: unique([] members (if origin != null then [origin] else []) own_sites)
+  value declarations: unique([...members, ...(if origin != null then [origin] else []), ...own_sites])
   value owners: if call == null then declarations else filter(roots.sites ?? [], site =>
     !contains(["ts_function", "ts_arrow", "ts_method", "ts_function_type", "ts_method_signature", "ts_call_signature"], site.kind))
   value signatures: if call != null && selection != null && !selection.uncertain && count(selection.selected) == 1
     then selection.selected else []
-  value docs: map(unique([] signatures owners), site => ts_doc(subject, site))
+  value docs: map(unique([...signatures, ...owners]), site => ts_doc(subject, site))
   # A namespace import's member: the module's export specifiers may carry
   # the tag (`imported.X` with `export { /** @deprecated */ X }`).
   value namespace: subject is ts_member && subject.object is ts_identifier
     && name_binding(subject.object.node).node is ts_import.namespace
   value published: if namespace then flat_map(members, site => import_specifier_docs(subject, site, deprecation_symbols(subject).name)) else []
-  value own: deprecation_first([deprecation_local_doc(subject)] docs published)
+  value own: deprecation_first([deprecation_local_doc(subject), ...docs, ...published])
   # A name bound by an import is deprecated where its module publishes it;
   # with one selected signature, only the export specifiers' docs join its own.
   value imported: if own == null && subject is ts_identifier

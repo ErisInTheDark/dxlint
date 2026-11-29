@@ -11,5 +11,5 @@ in .t, paren {
 
 
         in .t match word /[a-z]+/ {
-          rule fold info "{ { value [3, 1, 4]; fold ([]) (seen, n) seen [n + count(seen)]; join ',' } }|{get({ ab: 1 }, text)}|{index_of(['x', text], text)}|{index_of([], 1)}"
+          rule fold info "{ { value [3, 1, 4]; fold ([]) (seen, n) [...seen, n + count(seen)]; join ',' } }|{get({ ab: 1 }, text)}|{index_of(['x', text], text)}|{index_of([], 1)}"
         }

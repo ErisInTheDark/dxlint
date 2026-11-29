@@ -32,7 +32,7 @@ in ts_this rule es-no-invalid-this {
 
 in ts_this let arrow_bound_this = true
 in ts_parenthesized forward arrow_bound_this from expression
-in ts_call let arrow_bind_lexical = count(argument) == 1 && first([] argument.arrow_bound_this) == true
+in ts_call let arrow_bind_lexical = count(argument) == 1 && first([...argument.arrow_bound_this]) == true
 in ts_node let arrow_bound_callback = when {
   parent is ts_parenthesized then parent.arrow_bound_callback
   is ts_call.callee && parent.arrow_callback_receiver != null then parent.arrow_bind_lexical
@@ -50,7 +50,7 @@ in ts_node let arrow_callback_barrier =
   else is ts_super || is ts_meta_property && starts_with(text, "new") || any(children.arrow_callback_barrier, b => b == true)
 fn arrow_callback_fix(source, n, lexical) = {
   value parameters: n.parameter.nodes
-  value names: map([] n.parameter.name, name => "{name}")
+  value names: map([...n.parameter.name], name => "{name}")
   value distinct: unique(names)
   value duplicates: count(distinct) != count(names)
   value unsafe: n.body.scoping_receiver_read == true && !lexical || duplicates || first(names) == "this" || count(n.type_parameter) != 0
@@ -72,12 +72,12 @@ fn arrow_callback_fix(source, n, lexical) = {
   value before_body: n.body.node.token_neighbours.before
   value comments: overlapping(ts_comment, keyword.end_offset, opening.offset)
   value prefix: if count(comments) == 0 then [{ start: keyword.offset, end: opening.offset, text: "" }]
-    else ([{ start: keyword.offset, end: keyword.end_offset, text: "" }] (if n.name != null then [{ start: n.name.offset, end: n.name.end_offset, text: "" }] else []))
-  value edits: prefix [{ start: before_body.end, end: before_body.end, text: " =>" }] (if bound != null then [{ start: wrapped.end_offset, end: bound.end_offset, text: "" }] else [])
+    else ([{ start: keyword.offset, end: keyword.end_offset, text: "" }, ...(if n.name != null then [{ start: n.name.offset, end: n.name.end_offset, text: "" }] else [])])
+  value edits: [...prefix, { start: before_body.end, end: before_body.end, text: " =>" }, ...(if bound != null then [{ start: wrapped.end_offset, end: bound.end_offset, text: "" }] else [])]
   value replacement: expression_fix_edits(target.text, target.offset, edits)
   value shape: { kind: "ts_arrow", precedence: if bound != null && wrapped is ts_parenthesized then 20 else 1 }
   value parens: expression_fix_parens(source, target, shape)
-  value async_break: contains([] n.modifier, "async") && { value source; byte_slice keyword.offset opening.offset; re_test /[\n\r\u{2028}\u{2029}]/ }
+  value async_break: contains([...n.modifier], "async") && { value source; byte_slice keyword.offset opening.offset; re_test /[\n\r\u{2028}\u{2029}]/ }
   value if unsafe || lexical && bound == null || keyword == null || opening == null || before_body == null
     || async_break || parens == null || !expression_fix_retains_comments(target, replacement) then null
     else { start: target.offset, end: target.end_offset, text: expression_fix_wrap(replacement, parens > 0) }
@@ -88,7 +88,7 @@ in ts_function rule es-prefer-arrow-callback {
   # Cheap checks first: the barrier scan walks the whole body.
   let callback = arrow_callback_receiver
   when callback != null && !(allowNamedFunctions && name != null)
-  when !contains([] modifier, "*") && (name.uses.nonempty ?? 0) + (name.self_uses.nonempty ?? 0) + (name.writes.nonempty ?? 0) == 0 && !function_uses_arguments(node)
+  when !contains([...modifier], "*") && (name.uses.nonempty ?? 0) + (name.self_uses.nonempty ?? 0) + (name.writes.nonempty ?? 0) == 0 && !function_uses_arguments(node)
   when !allowUnboundThis || body.scoping_receiver_read != true || callback
   when !any(children.arrow_callback_barrier, b => b == true)
   warn "Unexpected function expression."
@@ -120,15 +120,15 @@ in ts_return let scoping_callback_destination = {
   value if owner.parent is ts_call && owner.parent.callee.node == owner then owner.parent.scoping_callback_destination else null
 }
 in ts_function, ts_arrow let scoping_callback_method = {
-  value destination: if contains([] modifier, "*") then null else scoping_callback_destination
+  value destination: if contains([...modifier], "*") then null else scoping_callback_destination
   value callee: destination.call.callee.scoping_unparen_node.nonempty ?? destination.call.callee.node
   value method: callee.static_name
   value object: callee.object.scoping_unparen_node.nonempty ?? callee.object.node
   value factory: scoping_array_factory(callee)
-  value arguments: [] destination.call.argument.nodes
+  value arguments: [...destination.call.argument.nodes]
   value index: if factory then 1 else 0
   value next_index: index + 1
-  value asynchronous: contains([] modifier, "async")
+  value asynchronous: contains([...modifier], "async")
   value when {
     destination == null || body == null || callee not (ts_member, ts_index)
       || { value arguments; slice index next_index; first } != destination.argument then null
@@ -243,7 +243,7 @@ in ts_parenthesized forward scoping_descriptor_method from expression
 in ts_string let scoping_string_value = literal_value.value
 in ts_parenthesized forward scoping_string_value from expression
 in ts_call let scoping_descriptor_kind = callee.scoping_descriptor_method
-in ts_call let scoping_descriptor_name = { value [] argument.scoping_string_value; slice 1 2; first }
+in ts_call let scoping_descriptor_name = { value [...argument.scoping_string_value]; slice 1 2; first }
 in ts_object let scoping_descriptors = parent is ts_call && contains(["defineProperties", "create"], parent.scoping_descriptor_kind)
 in ts_property let scoping_descriptor_holder =
   if parent.scoping_descriptors then {name: if key is ts_identifier then key else null} else null
@@ -334,7 +334,7 @@ in ts_identifier, ts_private_name rule es-camelcase {
   warn if candidate.private then "#{candidate.name} is not in camel case." else "Identifier '{candidate.name}' is not in camel case."
 }
 
-in ts_block let scoping_block_meaningful = { value [] body.scoping_following_meaningful; first; nonempty } ?? false
+in ts_block let scoping_block_meaningful = { value [...body.scoping_following_meaningful]; first; nonempty } ?? false
 in ts_return let scoping_bare_return = argument == null
 in ts_statement let scoping_meaningful =
   if is ts_block then scoping_block_meaningful
@@ -342,7 +342,7 @@ in ts_statement let scoping_meaningful =
 in ts_statement let scoping_following_meaningful = scoping_meaningful || next.scoping_following_meaningful
 in ts_statement let scoping_following_break = is ts_break || next.scoping_following_break
 in ts_case let scoping_case_meaningful = any(body.nodes, statement => statement.scoping_meaningful == true) || next.scoping_case_meaningful == true
-in ts_case let scoping_case_exit = first([] body.scoping_following_break) || next.node == null || next.scoping_case_meaningful != true
+in ts_case let scoping_case_exit = first([...body.scoping_following_break]) || next.node == null || next.scoping_case_meaningful != true
 in ts_statement, ts_case let scoping_return_tail = when {
   parent is ts_function_like then true
   parent is ts_loop || is ts_try.finalizer then false
@@ -374,7 +374,7 @@ fn scoping_return_void(subject, asynchronous) = {
 in ts_program let scoping_return_void_annotation = false
 in ts_function, ts_arrow, ts_method let scoping_return_void_annotation =
   return_type != null && {
-    value asynchronous: contains([] modifier, "async")
+    value asynchronous: contains([...modifier], "async")
     value scoping_return_void(return_type.node, asynchronous)
   }
 in ts_program, ts_function, ts_arrow, ts_method let scoping_return_entry = if is ts_program then node else body.node

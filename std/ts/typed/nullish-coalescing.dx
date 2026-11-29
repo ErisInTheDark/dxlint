@@ -38,8 +38,8 @@ fn nullish_comparisons(n) = {
       a == null || b == null
         || { value a.operands; all (part) logical_nullish(part) != null }
         || { value b.operands; all (part) logical_nullish(part) != null } then null
-      n.operator == "||" && contains(["==", "==="], a.operator) && contains(["==", "==="], b.operator) then { operator: if a.operator == "==" || b.operator == "==" then "==" else "===", operands: a.operands b.operands }
-      n.operator == "&&" && contains(["!=", "!=="], a.operator) && contains(["!=", "!=="], b.operator) then { operator: if a.operator == "!=" || b.operator == "!=" then "!=" else "!==", operands: a.operands b.operands }
+      n.operator == "||" && contains(["==", "==="], a.operator) && contains(["==", "==="], b.operator) then { operator: if a.operator == "==" || b.operator == "==" then "==" else "===", operands: ([...a.operands, ...b.operands]) }
+      n.operator == "&&" && contains(["!=", "!=="], a.operator) && contains(["!=", "!=="], b.operator) then { operator: if a.operator == "!=" || b.operator == "!=" then "!=" else "!==", operands: ([...a.operands, ...b.operands]) }
       else then null
     }
   } else null

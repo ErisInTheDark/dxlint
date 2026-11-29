@@ -95,9 +95,9 @@ fn member_subjects_query_declared_values_without_proving_absent_members() {
             }
         }
         in container {
-            rule member warn "member" { when node.member "key" always good }
+            rule member warn "member" { when node.member["key"] always good }
             rule absent warn "absent" {
-                when node.member "missing" could good || node.member "missing" always good
+                when node.member["missing"] could good || node.member["missing"] always good
             }
         }
     "#);

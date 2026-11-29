@@ -20,9 +20,9 @@ fn scoping_const_pattern_children(n) =
   else n.children.nodes
 fn scoping_const_invalid_pattern(host, scope) = {
   value left: host.left.node
-  value direct: if left is (ts_array, ts_array_pattern) then [] left.element.nodes
+  value direct: if left is (ts_array, ts_array_pattern) then [...left.element.nodes]
     else if left is (ts_object, ts_object_pattern) then {
-      value [] left.property.nodes
+      value [...left.property.nodes]
       map (property) property.value.node ?? property.key.node
     } else []
   value any(direct, item => item is ts_identifier && item.declaration != null && {

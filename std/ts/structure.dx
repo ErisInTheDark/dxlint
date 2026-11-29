@@ -232,9 +232,9 @@ fn structure_declaration_split_edit(declarator, source, kind, exported) = {
   value {
     start: comma.start,
     end: if after != comma.end && separated then next else comma.end,
-    text: if after == comma.end then "; " prefix " "
-      else if separated then ";" byte_slice(source, comma.end, next) prefix " "
-      else "; " prefix,
+    text: if after == comma.end then ("; " prefix " ")
+      else if separated then (";" byte_slice(source, comma.end, next) prefix " ")
+      else ("; " prefix),
   }
 }
 fn structure_declaration_split(declarations, kind, exported, source) = {
@@ -291,9 +291,9 @@ fn structure_declaration_findings(info, settings, source) = {
   value issues: compact([
     if init_mode == "always" && settings.separateRequires && counts.requires > 0 && counts.requires < total then { message: "Split requires to be separated into a single block.", fix: null } else null,
     structure_declaration_issue(consecutive_message, join_fix),
-    if always_failed && both_always then { message: "Combine this with the previous '" kind "' statement.", fix: join_fix } else null,
-    if always_failed && !both_always && init_mode == "always" && counts.initialized > 0 then { message: "Combine this with the previous '" kind "' statement with initialized variables.", fix: join_fix } else null,
-    if always_failed && !both_always && uninit_mode == "always" && counts.uninitialized > 0 && !info.for_binding then { message: "Combine this with the previous '" kind "' statement with uninitialized variables.", fix: join_fix } else null,
+    if always_failed && both_always then { message: ("Combine this with the previous '" kind "' statement."), fix: join_fix } else null,
+    if always_failed && !both_always && init_mode == "always" && counts.initialized > 0 then { message: ("Combine this with the previous '" kind "' statement with initialized variables."), fix: join_fix } else null,
+    if always_failed && !both_always && uninit_mode == "always" && counts.uninitialized > 0 && !info.for_binding then { message: ("Combine this with the previous '" kind "' statement with uninitialized variables."), fix: join_fix } else null,
     structure_declaration_issue(split_message, split_fix)
   ])
   value map(issues, issue => {node: info.node, message: issue.message, fix: issue.fix})
@@ -430,7 +430,7 @@ fn structure_comment_alignment(row, comment, source) = {
   value extra: slice(leading, prefix_size)
   value missing: (if trim(row.core_line_content) != "" && !re_test(reference.core_line_content, /^\s*\/?\*\s/) then " " else "") extra padding
   value prefix: structure_comment_indent(comment, source) " *"
-  value { start: row.offset, end: row.offset + byte_len(leading), text: prefix (if starred then "" else missing) }
+  value { start: row.offset, end: row.offset + byte_len(leading), text: (prefix (if starred then "" else missing)) }
 }
 
 in ts_block_comment rule es-multiline-comment-style:shape {
@@ -621,12 +621,12 @@ in ts_program rule es-indent-binary-ops {
       value add: operand_add(info)
       value subtract: closes_more && !contains(["]", ")", "}}"], info.first) && !chain
       value left: if chain then operand_cached_indent(state, info.root_line, info.root) else operand_cached_indent(state, info.left_line, info.left)
-      value state [{
+      value [...state, {
         offset: info.offset,
         end: info.offset + byte_len(info.right),
         right_line: info.right_line,
         actual: operand_cached_indent(state, info.right_line, info.right),
-        expected: if add && !subtract then left repeat(unit, width) else if subtract && !add then { value left; slice width } else left,
+        expected: if add && !subtract then (left repeat(unit, width)) else if subtract && !add then { value left; slice width } else left,
       }]
     }
   }
@@ -652,7 +652,7 @@ fn structure_operator_fix(before, after, next, policy, operator, before_comment,
     value if left == before_text && right == after_text then null else {
       start: start,
       end: end,
-      text: left operator right (if right == "" && contains(["+", "-"], operator) && next.text == operator then " " else ""),
+      text: (left operator right (if right == "" && contains(["+", "-"], operator) && next.text == operator then " " else "")),
     }
   }
 

@@ -16,7 +16,7 @@ fn ts_runtime_binding_init(n) = {
 }
 fn ts_runtime_quasi(q) = {
   value body: slice(q.text, 1, if re_test(q.text, /\$\{$/) then -2 else -1)
-  value js_string_parts("`" body "`").text
+  value js_string_parts(("`" body "`")).text
 }
 fn ts_runtime_template(n, seen) = {
   value expressions: n.expression.nodes
@@ -61,7 +61,7 @@ fn ts_runtime_binary(n, seen) = {
   value when {
     left == null || right == null || !contains(["+", "-", "*", "/", "%", "**"], n.operator.text) then null
     n.operator == "+" && (left.type == "string" || right.type == "string")
-      then { type: "string", value: js_to_string(left) js_to_string(right) }
+      then { type: "string", value: (js_to_string(left) js_to_string(right)) }
     left.type == "bigint" || right.type == "bigint" then null
     else then {
       value number: js_number_binary(n.operator.text, js_number(left), js_number(right))
@@ -79,7 +79,7 @@ fn ts_runtime_index(n, seen) = {
 }
 fn ts_runtime_compute(n, seen) =
   if n == null || contains(seen, n) then null else {
-    value path: seen [n]
+    value path: [...seen, n]
     value when {
       n is ts_string then {
         value decoded: js_string(n.text)

@@ -63,7 +63,7 @@ fn scoping_binding_writes(declaration, iteration) = {
     filter (site) (iteration || site.scoping_site_kind == "var") && site.scoping_binding_declarator.init != null
       || iteration && site.scoping_binding_declarator.parent is (ts_for_in.left, ts_for_of.left)
   }
-  value writes initial
+  value [...writes, ...initial]
 }
 fn scoping_binding_context(n) = {
   value n
@@ -98,7 +98,7 @@ fn scoping_definition_separate(reference, boundary) = {
   value walk(reference, current => if current.parent.node == boundary then null else current.parent.node)
   any (current) current.parent.node != boundary
     && (current is (ts_function.body, ts_function.parameter, ts_arrow.body, ts_arrow.parameter, ts_method.body, ts_method.parameter)
-      || current is ts_class_property.init && !contains([] current.parent.modifier, "static"))
+      || current is ts_class_property.init && !contains([...current.parent.modifier], "static"))
 }
 fn scoping_definition_initializes(reference, owner) =
   when {
@@ -107,9 +107,9 @@ fn scoping_definition_initializes(reference, owner) =
       && scoping_within(reference, owner.value.right.node)
     owner is ts_declarator then scoping_within(reference, owner.init.node)
       || owner.parent.parent is (ts_for_in, ts_for_of) && scoping_within(reference, owner.parent.parent.right.node)
-    owner is ts_class then scoping_within(reference, owner) && !any([] owner.member.nodes, member =>
+    owner is ts_class then scoping_within(reference, owner) && !any([...owner.member.nodes], member =>
       member is ts_static_block && scoping_within(reference, member)
-      || member is ts_class_property && contains([] member.modifier, "static") && scoping_within(reference, member.init.node))
+      || member is ts_class_property && contains([...member.modifier], "static") && scoping_within(reference, member.init.node))
     else then false
   }
 fn scoping_definition_context(reference) = if reference.reference_kind == null then null else {
@@ -119,7 +119,7 @@ fn scoping_definition_context(reference) = if reference.reference_kind == null t
   value owners: declaration.scoping_definition_owners
   value can_initialize: !separate && reference.access != "type"
   value decorated: can_initialize && any(owners, owner => owner is ts_class
-    && any([] owner.decorator.nodes, decorator => scoping_within(reference, decorator)))
+    && any([...owner.decorator.nodes], decorator => scoping_within(reference, decorator)))
   value initialized: can_initialize && any(owners, owner => scoping_definition_initializes(reference, owner))
   value if declaration == null || scope == null then null
     else { kind: reference.reference_kind, before: !decorated && (reference.end_offset < declaration.end_offset || initialized),

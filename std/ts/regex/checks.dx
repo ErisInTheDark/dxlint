@@ -40,7 +40,7 @@ fn regexp_group_error(nodes, entry) = {
     starts_with(entry.text, "(?<") && !starts_with(entry.text, "(?<=") && !starts_with(entry.text, "(?<!")
       && (open == "(" || regexp_name(name) == null) then { message: "Invalid capture group name", offset: entry.start }
     open == "(" && starts_with(entry.text, "(?") then { message: "Invalid group", offset: entry.start }
-    duplicate != null then { message: "Duplicated flag '" duplicate "'", offset: entry.start }
+    duplicate != null then { message: ("Duplicated flag '" duplicate "'"), offset: entry.start }
     starts_with(open, "(?") && ends_with(open, ":") && open != "(?:" && re_count(flags, /-/) > 1 then { message: "Invalid group", offset: entry.start }
     open == "(?-:" then { message: "Invalid empty flags", offset: entry.start }
     len(entry.fields.close) == 0 then { message: "Unterminated group", offset: entry.end }
@@ -56,7 +56,7 @@ fn regexp_escape_error(nodes, input, entry) = {
     raw == "\\" && (unicode || byte_char(input.text, entry.end) != "c") then { message: "\\ at end of pattern", offset: entry.end }
     !unicode then null
     starts_with(raw, "\\u") && (!re_test(raw, /^\\u(?:[0-9a-fA-F]{4}|[dD][89aAbB][0-9a-fA-F]{2}\\u[dD][c-fC-F][0-9a-fA-F]{2}|\{[0-9a-fA-F]+\})$/)
-      || js_string_parts('"' raw '"') == null) then { message: "Invalid unicode escape", offset: entry.end }
+      || js_string_parts(('"' raw '"')) == null) then { message: "Invalid unicode escape", offset: entry.end }
     starts_with(raw, "\\x") && !re_test(raw, /^\\x[0-9a-fA-F]{2}$/) then { message: "Invalid escape", offset: entry.end }
     starts_with(raw, "\\c") && !re_test(raw, /^\\c[A-Za-z]$/) then { message: if in_class then "Invalid class escape" else "Invalid unicode escape", offset: entry.end }
     re_test(raw, /^\\[pP]/) then {

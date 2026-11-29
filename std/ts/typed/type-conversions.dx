@@ -37,7 +37,7 @@ fn conversion_call(n) = {
   value first: first(n.argument.nodes)
   value if callee is ts_identifier && conversion_global(callee) && primitive != null
     && first != null && conversion_primitive(first, primitive, true) then
-    conversion_finding(primitive, "Passing a " primitive " to " callee.text "()", callee.offset)
+    conversion_finding(primitive, ("Passing a " primitive " to " callee.text "()"), callee.offset)
   else if callee is ts_member && callee.property.text == "toString"
     && conversion_primitive(callee.object.node, "string", true) && !ts_value_has_enum(callee.object.node) then
     conversion_finding("string", "Calling a string's .toString() method", callee.property.offset)

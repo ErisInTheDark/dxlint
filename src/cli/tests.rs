@@ -527,6 +527,33 @@ in shout rule other {other} "other"
 }
 
 #[test]
+fn fix_migrates_older_dx_forms_to_what_they_meant() {
+    let old = r#"
+lang t "*.t"
+import rules:dx-off
+fn items(x) = [] [x] [2]
+fn counted(x) = len([x] [2] [3])
+@macro sep (if true then "-" else "")
+fn quoted() = json_string("a" @sep "b")
+in .t match word /WORD/ {
+  rule r warn "{len(items(1))}:{counted(1)}:{quoted()}"
+}
+"#;
+    let dir = project("cli-fix-config", &[(".dx", old), ("a.t", "WORD")]);
+    assert_ne!(dxlint(&dir, &["check"]).code, 0);
+    dxlint(&dir, &["--fix"]);
+    let fixed = std::fs::read_to_string(dir.join(".dx")).expect("config");
+    // A list joined in a call's argument becomes the argument; a macro
+    // call is edited where it is written, never in its definition.
+    for form in ["fn items(x) = [x, 2]", "fn counted(x) = len([x, 2, 3])", r#"json_string(("a" @sep "b"))"#, r#"@macro sep (if true then "-" else "")"#] {
+        assert!(fixed.contains(form), "{fixed}");
+    }
+    assert_eq!(dxlint(&dir, &["check"]).code, 0);
+    let out = dxlint(&dir, &["--format", "jsonl"]);
+    assert!(stdout(&out).contains(r#""message":"2:3:\"a-b\"""#), "{}", stdout(&out));
+}
+
+#[test]
 fn dx_library_reads_the_built_in_library_from_disk() {
     // A library dir whose `whitespace` module defines a different rule.
     let library = project("library-override", &[

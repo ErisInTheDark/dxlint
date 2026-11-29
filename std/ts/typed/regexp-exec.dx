@@ -46,14 +46,14 @@ in ts_call let regexp_match_exec_offset = regexp_match_exec_offset(node)
 fn regexp_exec_literal(text) = {
   value characters: split(text, "")
   value escaped: fold(characters, { text: "", escaped: false }, (state, character) => {
-    text: state.text (when {
+    text: (state.text (when {
       character == "/" && !state.escaped then "\\/"
       character == "\n" then (if state.escaped then "n" else "\\n")
       character == "\r" then (if state.escaped then "r" else "\\r")
       character == "\u{2028}" then (if state.escaped then "u2028" else "\\u2028")
       character == "\u{2029}" then (if state.escaped then "u2029" else "\\u2029")
       else then character
-    }),
+    })),
     escaped: character == "\\" && !state.escaped
   })
   value "/" (if escaped.text == "" then "(?:)" else escaped.text) "/"

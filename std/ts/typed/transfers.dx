@@ -100,7 +100,7 @@ fn return_value_finding(n) = {
   value target_carrier: assignment_carrier(receiver)
   value element: first(carrier.arguments)
   value target_element: first(target_carrier.arguments)
-  value asynchronous: contains([] owner.modifier, "async")
+  value asynchronous: contains([...owner.modifier], "async")
   value promise: source != null && source could thenable && ts_value_category(sender) == null
     && !assignment_array(sender, source)
   value awaited_handle: if promise then ts_awaited_value(source, source) else null

@@ -24,7 +24,7 @@ in ts_call rule guard-contract {
       else if expected.text == '"undefined"' then subject always undefined
       else if expected.text == '"object"' then subject always object
       else if expected.text == '"function"' then subject could callable || subject could constructible
-      else if expected.text == '"array"' then subject.member 0 always string
+      else if expected.text == '"array"' then subject.member[0] always string
       else if expected.text == '"one"' then guard_literal(arms, 1)
       else if expected.text == '"ready"' then guard_literal(arms, "ready")
       else if expected.text == '"true"' then subject always boolean && subject always truthy

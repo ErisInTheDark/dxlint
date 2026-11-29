@@ -55,9 +55,6 @@ fn dx_concat_level(source, call, args) = when {
 }
 fn dx_concat_more(parts, part) = if parts == null then null else concat(parts, [part])
 fn dx_part(span, container) = { start: span.start, end: span.end, container: container }
-# A part as a join operand: names, calls, lists and strings stand alone;
-# anything else (an operator, a `{` block, which ends a join) is bracketed.
-fn dx_join_part(source, part) = if re_test(dx_masked(source, part.container, part.start, part.end), /^[ \t]*(?:[A-Za-z_][A-Za-z0-9_.]*_*|_+)[ \t]*$/) && !starts_with(dx_text(source, part), "{{") then dx_text(source, part) else "({dx_text(source, part)})"
 
 # The text between two `else if`s continues one expression: no blank line,
 # and no line starting another clause, step or item.
@@ -94,7 +91,7 @@ fn dx_piece(source, span, delta) = trim(splice(byte_slice(source, span.start, sp
     map (n) { start: n.offset, end: n.end_offset, text: repeat("_", n.end_offset - n.offset) }
   })
   then (unstrung) re_matches(unstrung, /\n[ \t]*/)
-  map (m) { start: span.start + m.offset, end: span.start + m.end_offset, text: if delta >= 0 then m.text repeat(" ", delta) else "\n" slice(m.text, 1 - delta) }
+  map (m) { start: span.start + m.offset, end: span.start + m.end_offset, text: if delta >= 0 then (m.text repeat(" ", delta)) else ("\n" slice(m.text, 1 - delta)) }
 }))
 # A value, bracketed when it holds a bare `if` (whose `else` on a later line
 # would read as an arm).
@@ -140,19 +137,18 @@ define {
   }
 
   in dx_code match dx_nested_concat /\bconcat(?=\([ \t]*concat\()/
-  in dx_nested_concat rule dx-concat-join warn "Lists join side by side: write `[] a b c` instead of nested `concat`." {
+  in dx_nested_concat rule dx-concat-join warn "Lists join by spread: write `[...a, ...b, ...c]` instead of nested `concat`." {
     # The outermost call of a nest reports: its fix flattens the whole nest.
     when !(parent is dx_parentheses && any(overlapping(dx_nested_concat, parent.offset - 1, parent.offset), c => c.end_offset == parent.offset))
     let call = dx_call(end_offset)
     let parts = dx_concat_parts(source, call)
     let flat = parts != null && !any(parts, p => contains(dx_masked(source, p.container, p.start, p.end), "\n"))
-    let joined = {
+    let spread = {
       value parts ?? []
-      map (p) dx_join_part(source, p)
-      join " "
+      map (p) "..." dx_text(source, p)
+      join ", "
     }
-    let lead = if starts_with(joined, "[") then "" else "[] "
-    fix at { start: offset, end: call.end_offset } if flat as "(" lead joined ")"
+    fix at { start: offset, end: call.end_offset } if flat as "[" spread "]"
   }
 
   in dx_code match dx_else_if /\belse[ \t]+if\b/
@@ -245,11 +241,13 @@ define {
     fix at { start: offset, end: call.end_offset } as "lines(" re_replace(byte_slice(source, call.offset + 1, call.end_offset), /^[ \t]*re_replace\(([^(),\n]*),[\s\S]*$/, "$1") ")"
   }
 
-  in dx_code match dx_count_null_list /\bcount(?=\(\[\][ \t]+)/
-  in dx_count_null_list rule dx-count-null warn "`count` already counts null as 0: drop the `[]`." {
+  in dx_code match dx_count_null_list /\bcount(?=\(\[\.\.\.)/
+  in dx_count_null_list rule dx-count-null warn "`count` already counts null as 0: drop the `[...]`." {
     let call = dx_call(end_offset)
-    let gap_end = call.offset + 3 + byte_len(re_find(byte_slice(source, call.offset + 3, call.end_offset), /^[ \t]+/))
-    report at { start: offset, end: gap_end }
-    fix at { start: call.offset + 1, end: gap_end } as ""
+    let list = find(overlapping(dx_brackets, call.offset + 1, call.offset + 2), b => b.offset == call.offset + 1)
+    # The list is the whole argument, one spread and nothing else.
+    when list != null && list.end_offset == call.end_offset - 1 && re_test(dx_masked(source, list, list.offset + 1, list.end_offset - 1), /^\.\.\.[^,]*$/)
+    report at { start: offset, end: call.offset + 5 }
+    fix at { start: call.offset + 1, end: call.end_offset - 1 } as byte_slice(source, call.offset + 5, call.end_offset - 2)
   }
 }

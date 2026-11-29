@@ -389,8 +389,9 @@ Write these inside any comment:
 | `'text'` | single-quoted string: the one to write inside a `{...}` hole, where `"` would end the template |
 | `"""` ... `"""` | multi-line string, see below |
 | `42`, `1.5`, `7e-8`, `true`, `false`, `null` | literals |
-| `[a, b]` | list |
-| `{ key: value, ... }` | record (keys are names or strings) |
+| `[a, b]`, `[...xs, b]` | list; `...xs` spreads a list's items in (null spreads nothing, any other value is one item) |
+| `{ key: value, ... }`, `{ ...r, key: value }` | record (keys are names or strings); `...r` spreads a record's entries in, later keys winning |
+| `xs[0]`, `r["key"]` | a list's item (0-based) or a record's value, null when missing; the `[` touches what it indexes (`xs [0]` is two values) |
 | `name` | a field of the node, an option, a `let`, or a variable |
 | `option.key`, `x.key`, `f(...).key` | a record's value for `key` (`null` when missing) |
 | `x?.key` | the same, written where `x` may be null (null stays null); plain `.` still reads through null for now, `?.` marks the intended reads ahead of null checking |
@@ -410,7 +411,7 @@ Write these inside any comment:
 | `n.descendants(layer)` | the same under node `n`, any expression giving a node: `item.body.descendants(ts_return)`, `first(xs).descendants(ts_call)`; empty when `n` is not a node |
 | `walk(roots, n => next)` | the nodes reachable from `roots` by `next` (nodes or lists of them), each once, roots first: `walk(references.nodes, n => n.writer.right.node)` |
 | `f(a, b)` | function call |
-| `a b` | join: values side by side join as text (`text "="`), or as lists if either is one (`[a] [b]`) |
+| `a b` | join: texts side by side join as text (`text "="`); lists spread instead (`[...a, ...b]`), and joining one is an error |
 | `!a` `-a` `a * b` `a % b` `a + b` `a - b` | arithmetic (`text * n` repeats text) |
 | `== != < <= > >=` | comparisons (numbers compare numerically, even as text; only null equals null, so a missing value is not `""`; two nodes are equal only when they are the same node) |
 | `a && b`, `a \|\| b` | logic, short-circuiting |
@@ -438,7 +439,13 @@ Write these inside any comment:
 `len(x) + 1 "px"` is `"4px"`, and `a == "x" "y"` compares with `"xy"`. A join
 runs to the end of the line (inside brackets, across lines) or to `then`,
 `else`, `fix` or a `{`. Numbers join as their text, `null` as nothing. `+`
-only adds numbers.
+only adds numbers. A comma slot (a call argument, list item, record value,
+index) holds one value, so a join there is written in parentheses:
+`f(("a" b))`, `["a", ("b" c)]`; at the top of an expression, in `( )`, a
+lambda body or a pipeline step it needs none. So a forgotten comma
+(`["a" "b"]`) is an error, never a silent join. `dxlint --fix` (or `dxlint
+--fix check`, which only touches `.dx`) rewrites the older forms: joins in
+comma slots, lists joined side by side, `member "k"`.
 
 **Long expressions.** A line that starts with `&&`, `||`, `??`, a comparison,
 `+`, `-`, `*`, `%` or `is` continues the expression above it (in `when { }`
@@ -700,7 +707,7 @@ in ts_if.test rule too-complex warn "{operators} operators" { when operators > 2
   [Expressions](#expressions)).
 - Native facts read the same way: `callee.resolved` is the fact of the
   `callee` field's node, `parent.type_flags` the parent's.
-- `[] field.name` is always a list, whether the field matched none, one or
+- `[...field.name]` is always a list, whether the field matched none, one or
   several nodes.
 - An attribute that depends on itself fails like any expression error.
 - Attributes also lift builtins onto fields: `in ts_identifier let used = uses`
@@ -950,7 +957,7 @@ std follows these, and a project's `.dx` reads best when it does too.
 - **Whole words.** Prefix a name with its language or topic (`ts_`, `quilt_`, `wrap_`) so a reader knows where it belongs; no one- or two-letter abbreviations (`q_voff`, `mp_`): spell out what it is (`quilt_view_offset`, `match_pattern`).
 - **One topic per file.** Split a big config into imported files by feature (`import lint/autosort.dx`), each starting with a comment that says what it checks or maps to and how, in a sentence or two.
 - **Name the steps.** A `let name = value` per intermediate value reads better than nested calls, and `dxlint eval` and `describe` can show it.
-- **Blocks over nested calls.** A pipeline (`{ value xs; filter (x) ...; count }`) reads top to bottom where `count(filter(xs, ...))` reads inside out; `edit node { at ... as ... }` says which spans change where a hand-written splicing `fn` hides it; lists join side by side (`a b c`). Look in `dxlint functions` before writing a helper: `lines`, `count` of null, `in` already exist.
+- **Blocks over nested calls.** A pipeline (`{ value xs; filter (x) ...; count }`) reads top to bottom where `count(filter(xs, ...))` reads inside out; `edit node { at ... as ... }` says which spans change where a hand-written splicing `fn` hides it; lists join by spread (`[...a, ...b, ...c]`). Look in `dxlint functions` before writing a helper: `lines`, `count` of null, `in` already exist.
 - **Break long expressions at operators.** A line may end in an operator or start with one (`&&`, `||`, `??`, a comparison, `+`, `-`, `*`, `%`), and a `fix at <span>` may put its `as` on the next line. `when { }` reads better than an `if` chain of three or more branches, and `match x { }` than arms comparing `x` with values.
 - **Generated code.** Text a fix or transform writes is easiest to read as a `"""` string when it spans lines; keep `{{`/`}}` escapes for one-liners.
 
@@ -960,11 +967,11 @@ The `dx-*` rules point these out in every project ([imports](#imports-and-macros
 | --- | --- | --- |
 | `dx-let-equals` | `let name value` without `=` | adds `= ` |
 | `dx-pipeline-calls` | `join(map(`, `any(map(`, `count(filter(`, `map(filter(`, `first(filter(` | a pipeline; `find(xs, f)`, `any(xs, f)` |
-| `dx-concat-join` | `concat(concat(` | `([] a b c)` |
+| `dx-concat-join` | `concat(concat(` | `[...a, ...b, ...c]` |
 | `dx-when-arms` | three or more conditions in one `if ... else if` chain | `when { }` arms, one per line |
 | `dx-files-clause` | a rule's `when` testing `ends_with(file, ".x")` | `files "*.x"` |
 | `dx-lines` | `split(re_replace(x, "\r\n", "\n"), "\n")` | `lines(x)` |
-| `dx-count-null` | `count([] x)` | `count(x)` |
+| `dx-count-null` | `count([...x])` | `count(x)` |
 
 ## Defining a language
 

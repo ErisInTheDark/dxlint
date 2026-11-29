@@ -112,14 +112,14 @@ fn jsx_newline_text(text, remove) = {
     value parts
     fold ({ index: 0, text: "" }) (state, part) {
       index: state.index + 1,
-      text: state.text (when {
+      text: (state.text (when {
         state.index == 0 then ""
         remove then {
           value if state.index == len(parts) - 1 || contains(part, "\n") then "\n" else "\n\n"
         }
         state.index == len(parts) - 1 then "\n\n"
         else then "\n"
-      }) part
+      }) part)
     }
   }
   value result.text
@@ -174,9 +174,9 @@ fn jsx_wrap_edit(source, n, selected, parenthesized, opening, closing) = {
   value when {
     parenthesized then {
       start: n.offset, end: n.end_offset,
-      text: (if opening then "\n" else "") n.text (if closing then "\n" else "")
+      text: ((if opening then "\n" else "") n.text (if closing then "\n" else ""))
     }
-    !newline then { start: n.offset, end: n.end_offset, text: "(" n.text ")" }
+    !newline then { start: n.offset, end: n.end_offset, text: ("(" n.text ")") }
     before != null && position(before.end).js_line < position(n.offset).js_line then {
       value comments: { value source; byte_slice before.end n.offset; trim }
       value tab: starts_with(n.jsx_line_prefix, "\t")
@@ -190,10 +190,10 @@ fn jsx_wrap_edit(source, n, selected, parenthesized, opening, closing) = {
       value {
         start: before.start,
         end: if after != null && contains([";", "}}"], after.text) then after.start else n.end_offset,
-        text: leading "(\n" indent comments (if comments != "" then "\n" indent else "") n.text "\n" tail_indent ")"
+        text: (leading "(\n" indent comments (if comments != "" then "\n" indent else "") n.text "\n" tail_indent ")")
       }
     }
-    else then { start: n.offset, end: n.end_offset, text: "(\n" n.text "\n)" }
+    else then { start: n.offset, end: n.end_offset, text: ("(\n" n.text "\n)") }
   }
 }
 in ts_jsx_element, ts_jsx_fragment rule es-jsx-wrap-multilines {
@@ -255,7 +255,7 @@ fn jsx_presence_line_fix(line) = if jsx_trim_space(line.text) == "" then line.te
   sort_by (entity) entity.offset
   result: fold ({ end: start, text: prefix }) (state, entity) {
     end: entity.end_offset,
-    text: state.text { value byte_slice(line.text, state.end - line.offset, entity.offset - line.offset); jsx_presence_wrap } entity.text
+    text: (state.text { value byte_slice(line.text, state.end - line.offset, entity.offset - line.offset); jsx_presence_wrap } entity.text)
   }
   value result.text { value byte_slice(line.text, result.end - line.offset); jsx_presence_wrap }
 }
@@ -638,7 +638,7 @@ in ts_equals rule es-jsx-equals-spacing:after {
 in ts_jsx_opening {
   let jsx_opening_single = !jsx_break(text)
   let jsx_property_count = count(property)
-  let jsx_first_prop_headline = first([] property.jsx_prop_headline) == true
+  let jsx_first_prop_headline = first([...property.jsx_prop_headline]) == true
 }
 in ts_jsx_attribute, ts_jsx_spread_attribute {
   let jsx_prop_same = !space_before.line_break

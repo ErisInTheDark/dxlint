@@ -18,7 +18,7 @@ protocol typescript {
 
 define {
 
-fn ts_mapper_cuts(pieces, lines) = { value { value pieces; flat_map (p) [p.source.offset, p.source.end_offset] } lines; unique; sort }
+fn ts_mapper_cuts(pieces, lines) = { value [...{ value pieces; flat_map (p) [p.source.offset, p.source.end_offset] }, ...lines]; unique; sort }
 
 # Line edges beside made-up text, cut so its atom spans one line: the start
 # of the last line with text in the piece before it, or the end of the first
@@ -37,15 +37,15 @@ fn ts_mapper_lines(text, pieces, pairs, length) = {
   value gaps: { value pairs; filter (pair) first(pair) != null && last(pair).output.offset > first(pair).output.end_offset; flat_map (pair) ts_mapper_last_line(text, first(pair)) }
   value end: if count(pieces) > 0 && length > last(pieces).output.end_offset then ts_mapper_last_line(text, last(pieces)) else []
   value start: if count(pieces) > 0 && first(pieces).output.offset > 0 then ts_mapper_first_line(text, first(pieces)) else []
-  value gaps end start
+  value [...gaps, ...end, ...start]
 }
 
 # A same-text piece as segments split at every cut inside its span:
 # `[virtual start, length, original start, length]`.
 fn ts_mapper_segments(p, cuts) = {
   value inside: between(cuts, p.source.offset, p.source.end_offset)
-  value starts: [p.source.offset] inside
-  value { value starts; zip (inside [p.source.end_offset]) (start, end) [p.output.offset + start - p.source.offset, end - start, start, end - start] }
+  value starts: [p.source.offset, ...inside]
+  value { value starts; zip ([...inside, p.source.end_offset]) (start, end) [p.output.offset + start - p.source.offset, end - start, start, end - start] }
 }
 
 # The first and the last stretch between two cuts in a piece's source. A
@@ -59,14 +59,14 @@ fn ts_mapper_atom(start, end, at) = [start, end - start, at.start, at.end - at.s
 
 # Renamed text maps as a whole; across a cut, only as an atom on its last stretch.
 fn ts_mapper_alias(p, cuts, aliases) = if count(between(cuts, p.source.offset, p.source.end_offset)) > 0 then [ts_mapper_atom(p.output.offset, p.output.end_offset, ts_mapper_tail(p, cuts))]
-  else [[p.output.offset, p.output.end_offset - p.output.offset, p.source.offset, p.source.end_offset - p.source.offset, 2] (if p.source.offset in aliases then [1044479] else [])]
+  else [[p.output.offset, p.output.end_offset - p.output.offset, p.source.offset, p.source.end_offset - p.source.offset, 2, ...(if p.source.offset in aliases then [1044479] else [])]]
 
 # Kind 0 is verbatim. A segment starting at a `hintless` place takes every
 # feature but inlay hints (TypeScript's feature bits: twenty, hints 1 << 12).
 fn ts_mapper_tuple(p, segment, hintless) = when {
-  p.kind == "mirror" then segment [0, 0]
-  contains(hintless, first(drop(segment, 2))) then segment [0, 1044479]
-  else then segment [0]
+  p.kind == "mirror" then [...segment, 0, 0]
+  contains(hintless, first(drop(segment, 2))) then [...segment, 0, 1044479]
+  else then [...segment, 0]
 }
 
 fn ts_mapper_piece(p, cuts, hintless, aliases) = if p.kind == "renamed" then ts_mapper_alias(p, cuts, aliases) else map(ts_mapper_segments(p, cuts), s => ts_mapper_tuple(p, s, hintless))
@@ -107,7 +107,7 @@ fn ts_mapper_after_first(text, offsets) = map(offsets, at => {
 # starts sort in no fixed order.
 fn ts_mapper_word_end(text, p) = p.kind != "mirror" && p.kind != "renamed" && re_test(byte_char(text, p.source.end_offset, true), /[A-Za-z0-9_$]/)
 fn ts_mapper_after(text, before, start, end, cuts) = if !ts_mapper_word_end(text, before) then [ts_mapper_atom(start, end, ts_mapper_tail(before, cuts))]
-  else [[start, 0, before.source.end_offset, 0, 0]] (if end > start + 1 then [ts_mapper_atom(start + 1, end, ts_mapper_tail(before, cuts))] else [])
+  else [[start, 0, before.source.end_offset, 0, 0], ...(if end > start + 1 then [ts_mapper_atom(start + 1, end, ts_mapper_tail(before, cuts))] else [])]
 
 # Made-up text before piece `p` (after `before`, or from the start): an atom
 # on the source of the piece before it, or of `p` when it is the first.
@@ -126,11 +126,11 @@ fn ts_mapper_end(text, last_piece, cuts, length) = when {
 
 # Pieces come in output order; so do the segments.
 fn ts_mapper_mappings(text, out, pieces, length) = {
-  value pairs: zip([null] pieces, pieces)
+  value pairs: zip([null, ...pieces], pieces)
   value hintless: ts_mapper_hintless(text, out, pairs)
   value aliases: ts_mapper_hintless_aliases(out, pairs)
-  value cuts: ts_mapper_cuts(pieces, ts_mapper_lines(text, pieces, pairs, length) hintless ts_mapper_after_first(text, hintless))
-  value { value pairs; flat_map (pair) ts_mapper_gap(text, first(pair), last(pair), cuts) ts_mapper_piece(last(pair), cuts, hintless, aliases) } ts_mapper_end(text, last(pieces), cuts, length)
+  value cuts: ts_mapper_cuts(pieces, [...ts_mapper_lines(text, pieces, pairs, length), ...hintless, ...ts_mapper_after_first(text, hintless)])
+  value [...{ value pairs; flat_map (pair) [...ts_mapper_gap(text, first(pair), last(pair), cuts), ...ts_mapper_piece(last(pair), cuts, hintless, aliases)] }, ...ts_mapper_end(text, last(pieces), cuts, length)]
 }
 
 fn ts_content_mapping(mapped, content) = {

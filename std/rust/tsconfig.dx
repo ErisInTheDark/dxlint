@@ -36,13 +36,13 @@ fn rs_target_folder(t) = re_replace(re_replace(t.src_path, /\\/, "/"), /\/[^\/]*
 fn rs_reached(packages, graph, frontier, seen) = fold(@rs_reexport_depths, { frontier: frontier, seen: seen }, (state, depth) => {
   value found: unique(flat_map(state.frontier, id => rs_reexported(packages, graph, id)))
   value fresh: filter(found, id => !(id in state.seen))
-  value { frontier: fresh, seen: state.seen fresh }
+  value { frontier: fresh, seen: ([...state.seen, ...fresh]) }
 }).seen
 fn rs_reexported(packages, graph, id) = {
   value target: rs_library_target(find(packages, p => p.id == id))
   value resolved: find(graph, n => n.id == id)
   value root: if target == null then "" else re_replace(read_text(re_replace(target.src_path, /\\/, "/")) ?? "", /\s+/, " ")
-  value if resolved == null || root == "" then [] else { value resolved.deps ?? []; filter (d) any(["pub use " d.name, "pub use ::" d.name, "pub extern crate " d.name], s => contains(root, s)); map (d) d.pkg }
+  value if resolved == null || root == "" then [] else { value resolved.deps ?? []; filter (d) any([("pub use " d.name), ("pub use ::" d.name), ("pub extern crate " d.name)], s => contains(root, s)); map (d) d.pkg }
 }
 fn rs_bundle_path(library) = ".dxlint/rust/{library.name}.d.ts"
 # Rust's own crates, from the toolchain's sources (`rustc --print sysroot`'s
@@ -57,10 +57,10 @@ fn rs_std_libraries(sysroot) = if sysroot == null || trim(sysroot) == "" then []
 # module its path names. TypeScript loads one file per crate instead of one
 # per module.
 fn rs_bundles(metadata, sysroot) = {
-  value libraries: rs_std_libraries(sysroot) rs_libraries(metadata)
+  value libraries: [...rs_std_libraries(sysroot), ...rs_libraries(metadata)]
   value map(libraries, library => {
     path: rs_bundle_path(library),
-    parts: map(list_files(library.folder, "rs"), file => { file: file }) [rs_crate_aliases(library, libraries)] (if library.name == "std" then [rs_std_reexports(library.folder)] else [])
+    parts: ([...map(list_files(library.folder, "rs"), file => { file: file }), rs_crate_aliases(library, libraries), ...(if library.name == "std" then [rs_std_reexports(library.folder)] else [])])
   })
 }
 
@@ -100,19 +100,19 @@ fn rs_std_reexports(folder) = {
   value own: rs_top_modules(folder)
   value alloc: filter(rs_top_modules("{base}/alloc/src"), name => !(name in own))
   value core: filter(rs_top_modules("{base}/core/src"), name => !(name in own) && !(name in alloc))
-  value passed: map(alloc, name => rs_reexport("alloc", name)) map(core, name => rs_reexport("core", name))
+  value passed: [...map(alloc, name => rs_reexport("alloc", name)), ...map(core, name => rs_reexport("core", name))]
   value join(passed, "")
 }
 fn rs_reexport(crate, name) = "declare module " json_string(rs_ts_spec("std", [name])) " {{ export * from " json_string(rs_ts_spec(crate, [name])) "; }}\n"
 # The modules at the top of a crate's source folder (`a.rs`, `a/mod.rs`).
 fn rs_top_modules(folder) = {
   value list_files(folder, "rs")
-  map (file) re_replace(re_replace(file, re_escape(folder "/"), ""), /\/mod\.rs$|\.rs$/, "")
+  map (file) re_replace(re_replace(file, re_escape((folder "/")), ""), /\/mod\.rs$|\.rs$/, "")
   filter (name) !contains(name, "/") && !(name in ["lib", "main"])
 }
 
 fn rs_tsconfig(metadata, sysroot) = {
-  value bundles: map(rs_std_libraries(sysroot) rs_libraries(metadata), library => json_string(rs_bundle_path(library)))
+  value bundles: map([...rs_std_libraries(sysroot), ...rs_libraries(metadata)], library => json_string(rs_bundle_path(library)))
   value own: [
     { key: "@rs-root/*", values: ["./*/main.rs", "./*/lib.rs"] },
     { key: "@rs/*", values: ["./*.rs", "./*/mod.rs"] }
@@ -125,7 +125,7 @@ fn rs_tsconfig(metadata, sysroot) = {
     "    \"target\": \"esnext\", \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": [],\n"
     "    \"paths\": {{" paths "\n    }}\n"
     "  }},\n"
-    "  \"files\": [" join(["\"node_modules/@inthedark/dxlint/std/rust/prelude.d.ts\""] bundles [json_string(@rs_expansions_path)], ", ") "],\n"
+    "  \"files\": [" join(["\"node_modules/@inthedark/dxlint/std/rust/prelude.d.ts\"", ...bundles, json_string(@rs_expansions_path)], ", ") "],\n"
     "  \"include\": [\"**/*.rs\"],\n"
     "  \"exclude\": [\"target\", \"node_modules\"]\n"
     "}}\n")

@@ -24,7 +24,7 @@ in ts_property_signature let naming_type_member_context = if type is ts_function
 in naming_name_node let naming_context = if naming_owner == null then null else if naming_binding then (
   when {
     naming_owner is ts_declarator then "variable"
-    naming_owner is ts_parameter then (if any([] naming_owner.modifier, m => contains(["public", "protected", "private", "readonly"], m)) then "parameter-property" else "parameter")
+    naming_owner is ts_parameter then (if any([...naming_owner.modifier], m => contains(["public", "protected", "private", "readonly"], m)) then "parameter-property" else "parameter")
     naming_owner is ts_function then "function"
     naming_owner is ts_class then "class"
     naming_owner is ts_interface then "interface"
@@ -43,7 +43,7 @@ in naming_name_node let naming_context = if naming_owner == null then null else 
         else then "object-method"
       }
     naming_owner is ts_class_property then when {
-        contains([] naming_owner.modifier, "accessor") then "auto-accessor"
+        contains([...naming_owner.modifier], "accessor") then "auto-accessor"
         naming_owner.init is (ts_function, ts_arrow) then "class-method"
         else then "class-property"
       }

@@ -127,7 +127,7 @@ in ts_parameter rule es-prefer-readonly-parameter-types {
   option ignoreInferredTypes boolean = false "Check only parameters with written types"
   option treatMethodsAsReadonly boolean = false "Ignore method writability"
   when parent is (ts_function, ts_arrow, ts_method, ts_function_type, ts_method_signature, ts_call_signature)
-  when checkParameterProperties || !any([] modifier, modifier => contains(["private", "public", "protected", "readonly"], modifier))
+  when checkParameterProperties || !any([...modifier], modifier => contains(["private", "public", "protected", "readonly"], modifier))
   when !ignoreInferredTypes || type != null
   when type not ts_type_keyword
     || !contains(["any", "unknown", "undefined", "null", "void", "never", "boolean", "number", "string", "bigint", "symbol"], type.text)

@@ -9,7 +9,7 @@ in ts_node let structure_list_main = null
 in ts_array let structure_list_main = {kind: "ArrayExpression", brackets: "[]", items: element.nodes}
 in ts_array_pattern let structure_list_main = {kind: "ArrayPattern", brackets: "[]", items: element.nodes}
 in ts_object let structure_list_main = {kind: "ObjectExpression", brackets: "{{}}", items: property.nodes}
-in ts_object_pattern let structure_list_main = {kind: "ObjectPattern", brackets: "{{}}", items: property.nodes rest.nodes}
+in ts_object_pattern let structure_list_main = {kind: "ObjectPattern", brackets: "{{}}", items: [...property.nodes, ...rest.nodes]}
 in ts_function let structure_list_main = {
   kind: if parent is (ts_program, ts_block, ts_export) then "FunctionDeclaration" else "FunctionExpression",
   brackets: "()", items: parameter.nodes,
@@ -27,14 +27,14 @@ in ts_type_literal let structure_list_main = {kind: "TSTypeLiteral", brackets: "
 in ts_tuple_type let structure_list_main = {kind: "TSTupleType", brackets: "[]", items: element.nodes}
 fn structure_list_groups(n) = {
   value main: n.structure_list_main
-  value (if main == null then [] else [main]) {
+  value [...(if main == null then [] else [main]), ...{
     value n.layout_syntax_lists
     filter (list) contains(["type_parameter", "type_argument"], list.field)
     map (list) {
       kind: if list.field == "type_parameter" then "TSTypeParameterDeclaration" else "TSTypeParameterInstantiation",
       brackets: "<>", items: list.items,
     }
-  }
+  }]
 }
 fn structure_list_comment(n) = {
   start: n.offset, end: n.end_offset,
@@ -98,7 +98,7 @@ fn structure_list_wrap(items, left, after_open) = {
     value {
       previous: item.end_offset,
       edge: previous ?? state.edge,
-      pairs: state.pairs (if first == null || entry.index == 0 && after_open.start == first.start then [] else [[before, first]]),
+      pairs: ([...state.pairs, ...(if first == null || entry.index == 0 && after_open.start == first.start then [] else [[before, first]])]),
     }
   }
 }
@@ -118,9 +118,9 @@ fn structure_list_sites(source, n, group) = {
     value last_edge: structure_list_last(
       if before_close.start >= last_end then before_close else token(last(items), "last"),
       structure_list_comments(last_end, right.start)) ?? left
-    value spacing: [[left, first_edge]] (if first_edge.start == right.start then [] else [[last_edge, right]])
+    value spacing: [[left, first_edge], ...(if first_edge.start == right.start then [] else [[last_edge, right]])]
     value wrapping: if count(items) == 0 then spacing else
-      structure_list_wrap(items, left, after_open).pairs [[before_close ?? left, right]]
+      [...structure_list_wrap(items, left, after_open).pairs, [before_close ?? left, right]]
     value context: {
       kind: group.kind, brackets: group.brackets, count: count(items),
       single: layout_same_line(byte_slice(source, left.start, right.end)),
@@ -132,7 +132,7 @@ fn structure_list_sites(source, n, group) = {
     value spacing_sites: map(spacing, pair => core_list_site(source, context, "spacing", first(pair), last(pair), comments))
     value wrapping_sites: map(wrapping, pair => core_list_site(source, context,
       if count(items) == 0 then "empty_wrapping" else "wrapping", first(pair), last(pair), comments))
-    value spacing_sites wrapping_sites
+    value [...spacing_sites, ...wrapping_sites]
   }
 }
 in ts_node let list_layout = {

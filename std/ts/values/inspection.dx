@@ -148,7 +148,7 @@ fn ts_value_print_handle_part(part, seen) = {
 }
 fn ts_value_print_handle_arm(arm, seen, n) = if count(arm.parts) == 0 then "unknown" else {
   value printed: map(arm.parts, part => {
-    value text: ts_value_print_handle_part(part, [] seen n)
+    value text: ts_value_print_handle_part(part, [...seen, ...n])
     value { text: text, parameter: contains(part.traits, "parameter") }
   })
   value definite: filter(printed, item => item.text != "unknown")

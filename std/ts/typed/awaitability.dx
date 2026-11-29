@@ -47,7 +47,7 @@ fn ts_awaited_step(entry) = {
     known: arms != null && all(states, state => state.known),
     leaves: if arms == [] then [value_union(entry.source, [])] else flat_map(states, state => state.leaves),
     children: map(flat_map(states, state => state.children), source =>
-      {source: source, seen: entry.seen [entry.source]}),
+      {source: source, seen: [...entry.seen, entry.source]}),
   }
 }
 fn ts_awaited_union(values) = if count(values) == 0 then null else value_union(first(values), slice(values, 1))
@@ -56,10 +56,10 @@ fn ts_awaited_value(n, source) = {
   value states: walk({pending: [{source: source, seen: []}], leaves: [], steps: 0, known: true}, state =>
     if !state.known || count(state.pending) == 0 || state.steps >= limit then [] else {
       value step: ts_awaited_step(first(state.pending))
-      value pending: slice(state.pending, 1) step.children
+      value pending: [...slice(state.pending, 1), ...step.children]
       value [{
         pending: pending,
-        leaves: state.leaves step.leaves,
+        leaves: ([...state.leaves, ...step.leaves]),
         steps: state.steps + 1,
         known: step.known && count(pending) <= limit,
       }]
@@ -133,7 +133,7 @@ fn ts_missing_await(n) = {
     value body: n.body.node
     value generator: contains(n.modifier, "*")
     value sites: {
-      value [body] body.ts_await_descendants
+      value [body, ...body.ts_await_descendants]
       filter (current) current is ts_await_sites && current.ts_await_owner == n
     }
     value awaited: any(sites, site => site is ts_await
@@ -150,7 +150,7 @@ fn ts_missing_await(n) = {
                 else ts_awaitable_result(site.argument.node))))
         value if asynchronous then null else {
           value name: ts_await_function_name(n)
-          value { name: upper(slice(name, 0, 1)) slice(name, 1) }
+          value { name: (upper(slice(name, 0, 1)) slice(name, 1)) }
         }
       }
     }
