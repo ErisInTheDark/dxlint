@@ -343,6 +343,9 @@ fn rs_ts_type_path(ctx, path) = {
     count(segments) == 1 && head == "Self" then renamed(first(segments).name, unmarked(ctx.self_type ?? "any"))
     count(segments) == 1 && !ctx.extends && rs_ts_bindings(inner_ctx, last_segment.argument) != "" then "(" rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument) rs_ts_bindings(inner_ctx, last_segment.argument) ")"
     count(segments) == 1 then rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
+    # In a trait's statics and value, `Self` is a type parameter: its
+    # associated type is whatever member of that name it has.
+    head == "Self" && count(segments) == 2 && ctx.self_type == "Self" then "(Self extends {{ readonly " rs_ts_key(last_segment.name) ": infer A }} ? A : any)"
     head == "Self" then "any"
     rs_ts_inline_super(ctx, segments) then rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
     # `D::Error` with `D: Deserializer`: the associated type, a member of the
