@@ -533,24 +533,27 @@ lang t "*.t"
 import rules:dx-off
 fn items(x) = [] [x] [2]
 fn counted(x) = len([x] [2] [3])
+fn kept(x) = { value [x, 0]; filter (c) c != 0 }
+fn both() = kept(1) kept(2)
 @macro sep (if true then "-" else "")
 fn quoted() = json_string("a" @sep "b")
 in .t match word /WORD/ {
-  rule r warn "{len(items(1))}:{counted(1)}:{quoted()}"
+  rule r warn "{len(items(1))}:{counted(1)}:{len(both())}:{quoted()}"
 }
 "#;
     let dir = project("cli-fix-config", &[(".dx", old), ("a.t", "WORD")]);
     assert_ne!(dxlint(&dir, &["check"]).code, 0);
     dxlint(&dir, &["--fix"]);
     let fixed = std::fs::read_to_string(dir.join(".dx")).expect("config");
-    // A list joined in a call's argument becomes the argument; a macro
-    // call is edited where it is written, never in its definition.
-    for form in ["fn items(x) = [x, 2]", "fn counted(x) = len([x, 2, 3])", r#"json_string(("a" @sep "b"))"#, r#"@macro sep (if true then "-" else "")"#] {
+    // A list joined in a call's argument becomes the argument; a `fn`
+    // returning a list is one; a macro call is edited where it is written,
+    // never in its definition.
+    for form in ["fn items(x) = [x, 2]", "fn counted(x) = len([x, 2, 3])", "fn both() = [...kept(1), ...kept(2)]", r#"json_string(("a" @sep "b"))"#, r#"@macro sep (if true then "-" else "")"#] {
         assert!(fixed.contains(form), "{fixed}");
     }
     assert_eq!(dxlint(&dir, &["check"]).code, 0);
     let out = dxlint(&dir, &["--format", "jsonl"]);
-    assert!(stdout(&out).contains(r#""message":"2:3:\"a-b\"""#), "{}", stdout(&out));
+    assert!(stdout(&out).contains(r#""message":"2:3:2:\"a-b\"""#), "{}", stdout(&out));
 }
 
 #[test]

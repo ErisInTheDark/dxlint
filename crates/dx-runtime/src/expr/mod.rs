@@ -583,21 +583,31 @@ impl Scope<'_> {
     }
 
     fn surely_list(&self, e: &Expr) -> bool {
+        self.surely_list_in(e, 0)
+    }
+
+    /// `depth`: config `fn` bodies followed so far (recursive ones stop).
+    fn surely_list_in(&self, e: &Expr, depth: usize) -> bool {
+        const DEPTH: usize = 8;
+        let surely_list = |e: &Expr| self.surely_list_in(e, depth);
         const LISTS: &[&str] = &[
             "map", "filter", "flat_map", "flat", "concat", "take", "drop", "split", "unique", "sort", "sort_by", "reverse", "keys",
             "values", "zip", "chunk", "re_matches", "lines", "range", "scan", "unique_by", "take_while", "skip_while",
         ];
         match &e.kind {
             ExprKind::List(_) | ExprKind::Binary(BinOp::Concat, ..) => true,
-            ExprKind::Call(name, args) => self.grammar.function(&name.text).is_none()
-                && (LISTS.contains(&name.text.as_str()) || name.text == "fold" && args.get(1).is_some_and(|seed| self.surely_list(seed))),
+            ExprKind::Call(name, args) => match self.grammar.function(&name.text) {
+                // A config `fn` gives what its body gives.
+                Some(f) => depth < DEPTH && self.surely_list_in(&self.grammar.functions[f].source, depth + 1),
+                None => LISTS.contains(&name.text.as_str()) || name.text == "fold" && args.get(1).is_some_and(|seed| surely_list(seed)),
+            },
             ExprKind::NodeCall(_, name, _) => name.text == "descendants",
             ExprKind::Var(path) => path.len() > 1 && path.last().is_some_and(|name| name.text == "nodes"),
             // `if c then [x] else []`, `xs ?? []`: a list on some branch.
-            ExprKind::If(_, a, b) | ExprKind::Nullish(a, b) => self.surely_list(a) || self.surely_list(b),
+            ExprKind::If(_, a, b) | ExprKind::Nullish(a, b) => surely_list(a) || surely_list(b),
             ExprKind::Pipeline(steps) => steps.last().is_some_and(|step| match &step.stage {
-                PipelineStage::Call(name, args) => LISTS.contains(&name.text.as_str()) || name.text == "fold" && args.first().is_some_and(|seed| self.surely_list(seed)),
-                PipelineStage::Value(value) => steps.len() == 1 && self.surely_list(value),
+                PipelineStage::Call(name, args) => LISTS.contains(&name.text.as_str()) || name.text == "fold" && args.first().is_some_and(|seed| surely_list(seed)),
+                PipelineStage::Value(value) => steps.len() == 1 && surely_list(value),
                 PipelineStage::Then(..) => false,
             }),            _ => false,
         }

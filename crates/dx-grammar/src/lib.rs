@@ -240,6 +240,9 @@ pub struct UserFn {
     pub name: String,
     pub arity: usize,
     pub body: std::sync::OnceLock<dx_ir::expr::CExpr>,
+    /// The body as written: what the compiler reads about its result (a
+    /// list or not) before every body is compiled.
+    pub source: std::sync::Arc<dx_config::ast::Expr>,
 }
 
 impl dx_tree::Matchers for Grammar {
@@ -818,7 +821,7 @@ pub fn function_declarations<'a>(config: &'a Config, errors: &mut Vec<ConfigErro
 fn user_functions(config: &Config, errors: &mut Vec<ConfigError>, is_builtin: &dyn Fn(&str) -> bool, queries: &[dx_ir::expr::QuerySpec]) -> Vec<UserFn> {
     function_declarations(config, errors, is_builtin, queries)
         .into_iter()
-        .map(|def| UserFn { name: def.name.text.clone(), arity: def.params.len(), body: std::sync::OnceLock::new() })
+        .map(|def| UserFn { name: def.name.text.clone(), arity: def.params.len(), body: std::sync::OnceLock::new(), source: def.body.clone() })
         .collect()
 }
 
