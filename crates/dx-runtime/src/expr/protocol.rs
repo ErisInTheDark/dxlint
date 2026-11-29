@@ -3,7 +3,7 @@
 //! `server` block runs and its `hover`s (`dxlint host`). The serving process
 //! installs a [`Host`] for its lifetime; elsewhere these functions fail.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use super::Value;
 
@@ -70,6 +70,22 @@ const HOSTED: &str = "only a `server`'s protocol, which `dxlint host` runs, fron
 
 thread_local! {
     static HOST: RefCell<Option<Box<dyn Host>>> = const { RefCell::new(None) };
+    static TAKEN_IN: Cell<u64> = const { Cell::new(0) };
+}
+
+/// Bytes the host's answers have brought into this thread so far: what a
+/// whole computation's step budget grows with.
+pub(super) fn taken_in() -> u64 {
+    TAKEN_IN.get()
+}
+
+fn size(value: &Value<'_>) -> u64 {
+    match value {
+        Value::Str(_) | Value::Node(..) => value.text().len() as u64,
+        Value::List(items) => items.iter().map(size).sum::<u64>() + 1,
+        Value::Record(entries) => entries.iter().map(|(_, value)| size(value) + 1).sum::<u64>() + 1,
+        Value::Null | Value::Bool(_) | Value::Num(_) => 1,
+    }
 }
 
 /// Serves protocol requests on this thread with `host` until dropped.
@@ -88,7 +104,7 @@ impl Drop for Installed {
 
 pub(super) fn with<'s>(name: &str, ask: impl FnOnce(&mut dyn Host) -> Result<Value<'static>, String>) -> Result<Value<'s>, String> {
     HOST.with(|slot| match slot.borrow_mut().as_deref_mut() {
-        Some(host) => ask(host),
+        Some(host) => ask(host).inspect(|answer| TAKEN_IN.set(TAKEN_IN.get() + size(answer))),
         None if name == "indexed" => Err(format!("`{name}` {ASKED}")),
         None => Err(format!("`{name}` answers only inside a `protocol` method (`dxlint map --protocol`, or a `server`'s)")),
     })

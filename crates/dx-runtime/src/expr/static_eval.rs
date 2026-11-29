@@ -7,6 +7,10 @@ use std::cell::Cell;
 const NEEDS_NODE: &str = "needs a node to evaluate";
 const OUT_OF_STEPS: &str = "stopped: too many steps without finishing (an endless loop, or work that grows too fast with its input)";
 const MAX_FN_VISITS: usize = 4096;
+/// Steps a whole computation gains, once out, per byte the host's answers
+/// brought it since: work growing with its input finishes, a loop taking
+/// nothing in still stops.
+const STEPS_PER_BYTE: u64 = 100;
 
 pub(super) struct StaticEval<'a> {
     options: &'a [Value<'static>],
@@ -22,11 +26,29 @@ pub(super) struct StaticEval<'a> {
     spent: Vec<Cell<u64>>,
     /// Why it stopped, once out of steps: every later step fails the same.
     stopped: std::cell::OnceCell<String>,
+    /// For a whole computation: the host's bytes taken in when its budget
+    /// last grew (`protocol::taken_in`).
+    taken_in: Cell<u64>,
 }
 
 impl<'a> StaticEval<'a> {
     pub(super) fn new(options: &'a [Value<'static>], functions: &'a [UserFn]) -> Self {
-        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false, entered: Default::default(), spent: Vec::new(), stopped: Default::default() }
+        Self { options, functions, remaining: Cell::new(MAX_FN_VISITS), recursive: false, entered: Default::default(), spent: Vec::new(), stopped: Default::default(), taken_in: Cell::new(0) }
+    }
+
+    /// Takes one step; out of them, a whole computation first grows its
+    /// budget by what it took in since it last did.
+    fn step(&self) -> Result<(), String> {
+        if let Some(stopped) = self.stopped.get() { return Err(stopped.clone()) }
+        if self.remaining.get() == 0 && self.recursive {
+            let taken_in = super::protocol::taken_in();
+            let grown = (taken_in - self.taken_in.replace(taken_in)).saturating_mul(STEPS_PER_BYTE);
+            self.remaining.set(usize::try_from(grown).unwrap_or(usize::MAX));
+        }
+        match self.remaining.get() {
+            0 => Err(self.out_of_steps()),
+            remaining => { self.remaining.set(remaining - 1); Ok(()) }
+        }
     }
 
     /// Out of steps, with the functions that spent most of them.
@@ -51,7 +73,10 @@ impl<'a> StaticEval<'a> {
     /// server's document), not a constant folded at compile time: `steps`
     /// expression visits.
     pub(super) fn with_budget(functions: &'a [UserFn], steps: usize) -> Self {
-        Self { options: &[], functions, remaining: Cell::new(steps), recursive: true, entered: Default::default(), spent: functions.iter().map(|_| Cell::new(0)).collect(), stopped: Default::default() }
+        Self {
+            options: &[], functions, remaining: Cell::new(steps), recursive: true, entered: Default::default(),
+            spent: functions.iter().map(|_| Cell::new(0)).collect(), stopped: Default::default(), taken_in: Cell::new(super::protocol::taken_in()),
+        }
     }
 
     pub(super) fn eval(&self, e: &CExpr) -> Result<Value<'static>, String> {
@@ -70,9 +95,7 @@ impl Frame<'_, '_> {
         // Depth alone cannot bound acyclic functions that repeatedly call
         // shared bodies. All nested frames spend the same attempt's budget.
         if let Some(&function) = self.calls.last() {
-            let remaining = self.owner.remaining.get();
-            if remaining == 0 { return Err(self.owner.out_of_steps()); }
-            self.owner.remaining.set(remaining - 1);
+            self.owner.step()?;
             if let Some(spent) = self.owner.spent.get(function as usize) { spent.set(spent.get() + 1) }
         }
         let eval = |e: &CExpr| self.eval(e);
@@ -147,5 +170,42 @@ impl Frame<'_, '_> {
             }
             _ => return Err(NEEDS_NODE.into()),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::StaticEval;
+    use crate::config::ast::{Expr, ExprKind};
+    use crate::config::source::{FileId, Span};
+    use crate::expr::pipeline::Stage;
+    use crate::expr::protocol::{install, Host};
+    use crate::expr::{functions, CExpr, Each, Value};
+    use crate::grammar::UserFn;
+
+    struct Reads;
+    impl Host for Reads {
+        fn map_file(&mut self, _: &str, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn config_identity(&mut self, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn config_files(&mut self, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn read_text(&mut self, _: &str) -> Result<Value<'static>, String> { Ok(Value::from("text")) }
+    }
+
+    /// `fn each(items) = map(items, _ => body)` on 1000 items, given 100 steps.
+    fn each(body: CExpr) -> Result<Value<'static>, String> {
+        let source = std::sync::Arc::new(Expr { kind: ExprKind::Null, span: Span::new(FileId(0), 0, 0) });
+        let function = UserFn { name: "each".into(), arity: 1, body: Default::default(), source };
+        function.body.set(CExpr::Each(Box::new(Stage { kind: Each::Map, depth: 0, arity: 1, input: CExpr::Param(0), args: vec![], body }))).expect("fresh body");
+        let items = Value::list((0..1000).map(|n| Value::Num(f64::from(n))).collect());
+        StaticEval::with_budget(&[function], 100).eval(&CExpr::UserCall(0, vec![CExpr::Const(items)]))
+    }
+
+    #[test]
+    fn a_computation_out_of_steps_goes_on_only_with_what_it_took_in() {
+        let _host = install(Box::new(Reads));
+        let read = functions::lookup("read_text").expect("read_text");
+        assert!(each(CExpr::Call(read, vec![CExpr::Const(Value::from("f"))])).is_ok());
+        let idle = each(CExpr::Const(Value::from("f"))).expect_err("no input");
+        assert!(idle.contains("too many steps"), "{idle}");
     }
 }
