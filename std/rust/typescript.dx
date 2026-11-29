@@ -439,11 +439,35 @@ fn rs_ts_self_parameter(f) = find(f.parameters.parameter.nodes ?? [], p => p is 
 # ---- items ------------------------------------------------------------------
 
 fn rs_ts_file(file, path) = {
-  value items: file.item.nodes ?? []
+  value outer: file.item.nodes ?? []
+  value project: !starts_with(path, @rs_ts_expansion_prefix) && !rs_ts_outside(path)
+  value items: if project then [...outer, ...rs_ts_local_items(file, outer)] else outer
   value ctx: rs_ts_context(path, items)
   value imports: rs_ts_hoisted_uses(ctx, file) rs_ts_namespace_imports(ctx, file) rs_ts_glob_imports(ctx, file) rs_ts_macro_imports(ctx, file)
   value body: "export {{}};\n" imports rs_ts_items(ctx, items) rs_ts_scope_exports(ctx, file)
   value if ctx.signatures then rs_ts_ambient(ctx, items, body, imports) else body
+}
+# Items inside fn bodies: TypeScript takes no namespace in a function, so they
+# join the module, by their own name where no other item of the file has it
+# (Rust can't name them from outside, so only collisions could change a
+# meaning); impls always. A derive's `const _ = {..}` block keeps its own.
+fn rs_ts_local_items(file, outer) = {
+  value found: {
+    value file.descendants(rs_block)
+    flat_map (b) b.body.nodes ?? []
+    filter (i) i is (rs_struct, rs_enum, rs_trait, rs_impl, rs_type_alias, rs_const, rs_static, rs_use) && "{i.name}" != "_"
+      && { value [i.parent.node]; walk (c) if c == null || c is (rs_fn, rs_const, rs_static) then null else c.parent.node; last } is rs_fn
+  }
+  # A `use` names what its leaves bring in (and moves up with them, so the
+  # items that move up still see it); a glob brings in unknown names: stays.
+  value named: map(found, i => { item: i, names: if i is rs_impl then [] else if i is rs_use then rs_ts_local_use_names(i) else ["{i.name}"] })
+  value moving: flat_map(named, n => n.names ?? [])
+  value taken: flat_map(outer, i => if i is rs_use then rs_ts_local_use_names(i) ?? [] else ["{i.name}"])
+  value { value named; filter (n) n.names != null && all(n.names, name => !(name in taken) && count(filter(moving, other => other == name)) == 1); map (n) n.item }
+}
+fn rs_ts_local_use_names(u) = {
+  value leaves: rs_ts_use_leaves(u.tree, [], [])
+  value if any(leaves, l => l.glob) then null else map(leaves, l => "{l.alias ?? rs_ts_leaf_name(l)}")
 }
 # A dependency's file declares its module (`declare module "@rs/glam/src/vec3"
 # { ... }`), so one declarations file can hold a whole crate (`rs_bundles`).
