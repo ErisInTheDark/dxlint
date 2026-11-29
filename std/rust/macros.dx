@@ -142,36 +142,37 @@ fn rs_owner(file, members) = {
 # and attribute macros by their path's last name; `name! { ... }` /
 # `name!(...);` starting a line, as an item.
 fn rs_macro_sites(text, table) = {
-  value derives: { value re_matches(text, /#\s*\[\s*derive\s*\(([^()]*)\)\s*\]/); flat_map (m) rs_derive_sites(text, m, table) }
-  value attributes: { value re_matches(text, /#\s*\[\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*(\(|\]|=)/); flat_map (m) rs_attribute_sites(text, m, table) }
-  value bangs: { value re_matches(text, /(?m)^[ \t]*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*!\s*[({\[]/); flat_map (m) rs_bang_sites(text, m, table) }
+  value index: rs_mark_index(text)
+  value derives: { value re_matches(text, /#\s*\[\s*derive\s*\(([^()]*)\)\s*\]/); filter (m) !rs_quiet_at(index, m.offset); flat_map (m) rs_derive_sites(text, index, m, table) }
+  value attributes: { value re_matches(text, /#\s*\[\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*(\(|\]|=)/); filter (m) !rs_quiet_at(index, m.offset); flat_map (m) rs_attribute_sites(text, index, m, table) }
+  value bangs: { value re_matches(text, /(?m)^[ \t]*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*!\s*[({\[]/); filter (m) !rs_quiet_at(index, m.offset); flat_map (m) rs_bang_sites(text, index, m, table) }
   value [...derives, ...attributes, ...bangs]
 }
 fn rs_macro_kind(table, name) = find(table, m => m.name == name)?.kind
-fn rs_derive_sites(text, m, table) = {
+fn rs_derive_sites(text, index, m, table) = {
   value names: { value split(first(m.groups), ","); map (n) trim(last(split(trim(n), "::"))); filter (n) rs_macro_kind(table, n) == "CustomDerive" }
   value if names == [] then [] else {
-    value item: rs_item_after(text, m.offset)
+    value item: rs_item_after(text, index, m.offset)
     value body: rs_without_attributes(item.text, item.offset, m.offset, m.end_offset)
     value map(names, n => { offset: item.offset, macro: n, body: body, attributes: null, item: null })
   }
 }
-fn rs_attribute_sites(text, m, table) = {
+fn rs_attribute_sites(text, index, m, table) = {
   value name: get(m.groups, 1)
   value if name == "derive" || rs_macro_kind(table, name) != "Attr" then [] else {
-    value item: rs_item_after(text, m.offset)
-    value close: rs_group_end(text, m.offset + byte_len(first(re_matches(rs_bytes(text, m.offset, m.offset + 64), /^#\s*/)).text))
+    value item: rs_item_after(text, index, m.offset)
+    value close: rs_group_end(index, m.offset + byte_len(first(re_matches(rs_bytes(text, m.offset, m.offset + 64), /^#\s*/)).text))
     value inside: rs_bytes(text, m.offset, close)
     value args: re_matches(inside, /^#\s*\[[^(\]]*\(([\s\S]*)\)\s*\]$/)
     value rest: rs_without_attributes(item.text, item.offset, m.offset, close)
     value [{ offset: item.offset, macro: name, body: rest, attributes: if args == [] then "" else first(first(args).groups), item: rest }]
   }
 }
-fn rs_bang_sites(text, m, table) = {
+fn rs_bang_sites(text, index, m, table) = {
   value name: get(m.groups, 1)
   value if rs_macro_kind(table, name) != "FuncLike" then [] else {
     value open: m.end_offset - 1
-    value close: rs_group_end(text, open)
+    value close: rs_group_end(index, open)
     value [{ offset: m.offset, macro: name, body: rs_bytes(text, open + 1, close - 1), attributes: null, item: null }]
   }
 }
@@ -180,9 +181,9 @@ fn rs_bang_sites(text, m, table) = {
 fn rs_bytes(text, from, to) = byte_slice(text, from, to)
 # The item an attribute at `at` sits on: its attributes from the first one
 # before it, through its `;` or closing `}` at depth 0: `{ offset, text }`.
-fn rs_item_after(text, at) = {
+fn rs_item_after(text, index, at) = {
   value start: rs_attributes_start(text, at)
-  value end: rs_item_end(text, at)
+  value end: rs_item_end(index, at)
   value { offset: start, text: rs_bytes(text, start, end) }
 }
 # Where the run of attributes holding the one at `at` starts.
@@ -192,31 +193,55 @@ fn rs_attributes_start(text, at) = {
 }
 # The marks that open, close or end things, past strings and comments.
 @macro rs_marks /"(?:\\[\s\S]|[^"\\])*"|\/\/[^\n]*|\/\*[\s\S]*?\*\/|'(?:\\.|[^'\\\n])'|[(){}\[\];]/
-# The byte after the bracket closing the one at `open`.
-fn rs_group_end(text, open) = {
-  value marks: re_matches(rs_bytes(text, open, byte_len(text)), @rs_marks)
-  value found: fold(marks, { depth: 0, end: null }, (state, mark) => when {
-    state.end != null then state
-    mark.text in ["(", "{{", "["] then { depth: state.depth + 1, end: null }
-    mark.text in [")", "}}", "]"] && state.depth == 1 then { depth: 0, end: open + mark.end_offset }
-    mark.text in [")", "}}", "]"] then { depth: state.depth - 1, end: null }
-    else then state
+# `text`'s marks found once, so where a group or item ends is a binary
+# search: `{ size, offsets, depths, closes, ends, quiet }`. `depths` is the
+# depth after each mark (at `offsets`); `closes` holds each closing bracket
+# keyed by the depth it returns to, `ends` each `;` and `}` keyed by the depth
+# after it, both `depth * rs_level() + offset`, ascending; `quiet` each string
+# or comment as `offset * rs_level() + length`.
+fn rs_mark_index(text) = {
+  value marks: re_matches(text, @rs_marks)
+  value depths: scan(marks, 0, (depth, m) => when {
+    m.text in ["(", "{{", "["] then depth + 1
+    m.text in [")", "}}", "]"] then depth - 1
+    else then depth
   })
-  value found.end ?? byte_len(text)
+  value keyed: zip(marks, depths)
+  value {
+    size: byte_len(text),
+    offsets: map(marks, m => m.offset),
+    depths: depths,
+    closes: sort({ value keyed; filter (p) first(p).text in [")", "}}", "]"]; map (p) last(p) * rs_level() + first(p).offset }),
+    ends: sort({ value keyed; filter (p) first(p).text in [";", "}}"]; map (p) last(p) * rs_level() + first(p).offset }),
+    quiet: { value marks; filter (m) byte_len(m.text) > 1; map (m) m.offset * rs_level() + byte_len(m.text) }
+  }
+}
+fn rs_level() = 4294967296
+# The depth before byte `at`.
+fn rs_depth_at(index, at) = {
+  value before: len(between(index.offsets, -1, at))
+  value if before == 0 then 0 else index.depths[before - 1]
+}
+# Whether byte `at` is inside a string or comment.
+fn rs_quiet_at(index, at) = {
+  value key: last(between(index.quiet, -1, at * rs_level()))
+  value if key == null then false else {
+    value start: floor(key / rs_level())
+    value at < start + (key - start * rs_level())
+  }
+}
+# The byte after the bracket closing the one at `open`.
+fn rs_group_end(index, open) = {
+  value level: rs_depth_at(index, open)
+  value close: first(between(index.closes, level * rs_level() + open, (level + 1) * rs_level()))
+  value if close == null then index.size else close - level * rs_level() + 1
 }
 # The byte after the item starting with the attribute at `at`: its first
-# `;` at depth 0, or its first `{ ... }` group's end.
-fn rs_item_end(text, at) = {
-  value marks: re_matches(rs_bytes(text, at, byte_len(text)), @rs_marks)
-  value found: fold(marks, { depth: 0, end: null }, (state, mark) => when {
-    state.end != null then state
-    mark.text in ["(", "[", "{{"] then { depth: state.depth + 1, end: null }
-    mark.text == "}}" && state.depth == 1 then { depth: 0, end: at + mark.end_offset }
-    mark.text in [")", "]", "}}"] then { depth: state.depth - 1, end: null }
-    mark.text == ";" && state.depth == 0 then { depth: 0, end: at + mark.end_offset }
-    else then state
-  })
-  value found.end ?? byte_len(text)
+# `;` at its depth, or its first `{ ... }` group's end.
+fn rs_item_end(index, at) = {
+  value level: rs_depth_at(index, at)
+  value end: first(between(index.ends, level * rs_level() + at - 1, (level + 1) * rs_level()))
+  value if end == null then index.size else end - level * rs_level() + 1
 }
 # `item` (starting at byte `offset` of the file) without the attribute from
 # `from` to `to` (file bytes).
@@ -224,42 +249,43 @@ fn rs_without_attributes(item, offset, from, to) = rs_bytes(item, 0, from - offs
 
 # An attribute macro's expansion without the item it was given back.
 fn rs_added_items(expanded, item) = {
-  value given: rs_token_key(item)
-  value join(filter(rs_top_items(expanded), part => rs_token_key(part) != given), "\n")
+  value given: rs_token_key(rs_lex(item))
+  value { value rs_top_items(expanded); filter (part) part.key != given; map (part) part.text; join "\n" }
 }
-# Text as its tokens, spaced alike: two texts with the same tokens match.
-fn rs_token_key(text) = { value rs_lex(text); map (t) t.text; join " " }
-# The items of `text`, each its own text.
+# Tokens as one text, spaced alike: two texts with the same tokens match.
+fn rs_token_key(tokens) = { value tokens; map (t) t.text; join " " }
+# The items of `text` (each through its `;` or `}` at depth 0, with what
+# comes before it): `{ text, key }`, `key` its `rs_token_key`.
 fn rs_top_items(text) = {
-  value ends: fold(rs_lex(text), { depth: 0, start: 0, items: [] }, (state, t) => when {
-    t.text in ["(", "[", "{{"] then { depth: state.depth + 1, start: state.start, items: state.items }
-    t.text == "}}" && state.depth == 1 then { depth: 0, start: t.end, items: ([...state.items, rs_bytes(text, state.start, t.end)]) }
-    t.text in [")", "]", "}}"] then { depth: state.depth - 1, start: state.start, items: state.items }
-    t.text == ";" && state.depth == 0 then { depth: 0, start: t.end, items: ([...state.items, rs_bytes(text, state.start, t.end)]) }
-    else then state
-  })
-  value filter(map(ends.items, i => trim(i)), i => i != "")
+  value tokens: rs_lex(text)
+  value depths: scan(tokens, 0, (depth, t) => depth + rs_depth_step(t))
+  value ending: map(zip(tokens, depths), p => first(p).text in [";", "}}"] && last(p) == 0)
+  value counted: scan(ending, 0, (n, e) => if e then n + 1 else n)
+  value grouped: group_by(map(tokens, (t, i) => { token: t, item: counted[i] - (if ending[i] then 1 else 0), ending: ending[i] }), x => x.item)
+  value { value grouped; filter (g) last(g.items).ending; map (g) {
+    value start: if g.key == 0 then 0 else last(grouped[g.key - 1].items).token.end
+    value { text: trim(rs_bytes(text, start, last(g.items).token.end)), key: rs_token_key(map(g.items, x => x.token)) }
+  } }
 }
 
 # ---- Rust tokens ------------------------------------------------------------------
 
-@macro rs_punct /^[~!@#$%^&*\-+=|\\:;,.<>\/?]$/
 # `text`'s tokens, comments dropped: `{ kind, text, at, end, joint }` (kind
 # `ident`, `literal`, `punct`, `open`, `close`; bytes); a lifetime is `'`
 # (joint) then its name.
 fn rs_lex(text) = {
-  value found: re_matches(text, /\/\/[^\n]*|\/\*[\s\S]*?\*\/|(?:b|c)?r#*"[\s\S]*?"#*|(?:b|c)?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])'|'[\p{L}_][\p{L}\p{N}_]*|(?:r#)?[\p{L}_][\p{L}\p{N}_]*|(?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128))?|[(){}\[\]]|[~!@#$%^&*\-+=|\\:;,.<>\/?]/)
-  value kept: filter(found, m => !starts_with(m.text, "//") && !starts_with(m.text, "/*"))
+  # Groups, in order: comment, quoted literal, lifetime, ident, number, open,
+  # close, punct.
+  value kept: { value re_matches(text, /(\/\/[^\n]*|\/\*[\s\S]*?\*\/)|((?:b|c)?r#*"[\s\S]*?"#*|(?:b|c)?"(?:\\[\s\S]|[^"\\])*"|b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])')|('[\p{L}_][\p{L}\p{N}_]*)|((?:r#)?[\p{L}_][\p{L}\p{N}_]*)|((?:0x[0-9a-fA-F_]+|0o[0-7_]+|0b[01_]+|[0-9][0-9_]*(?:\.[0-9][0-9_]*)?(?:[eE][+-]?[0-9_]+)?)(?:[iu](?:8|16|32|64|128|size)|f(?:16|32|64|128))?)|([({\[])|([)}\]])|([~!@#$%^&*\-+=|\\:;,.<>\/?])/); filter (m) m.groups[0] == null }
   value flat_map(zip(kept, ([...slice(kept, 1), null])), pair => {
     value m: first(pair)
     value next: last(pair)
-    value joint: next != null && next.offset == m.end_offset && re_test(next.text, @rs_punct)
     value when {
-      re_test(m.text, /^'[\p{L}_]/) then [{ kind: "punct", text: "'", at: m.offset, end: m.offset + 1, joint: true }, { kind: "ident", text: slice(m.text, 1), at: m.offset + 1, end: m.end_offset, joint: false }]
-      m.text in ["(", "{{", "["] then [{ kind: "open", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
-      m.text in [")", "}}", "]"] then [{ kind: "close", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
-      re_test(m.text, @rs_punct) then [{ kind: "punct", text: m.text, at: m.offset, end: m.end_offset, joint: joint }]
-      re_test(m.text, /^(?:r#)?[\p{L}_]/) && !re_test(m.text, /^(?:b|c)?r#*"/) && !re_test(m.text, /^(?:b|c)?["']/) then [{ kind: "ident", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+      m.groups[2] != null then [{ kind: "punct", text: "'", at: m.offset, end: m.offset + 1, joint: true }, { kind: "ident", text: slice(m.text, 1), at: m.offset + 1, end: m.end_offset, joint: false }]
+      m.groups[5] != null then [{ kind: "open", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+      m.groups[6] != null then [{ kind: "close", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
+      m.groups[7] != null then [{ kind: "punct", text: m.text, at: m.offset, end: m.end_offset, joint: next != null && next.offset == m.end_offset && next.groups[7] != null }]
+      m.groups[3] != null then [{ kind: "ident", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
       else then [{ kind: "literal", text: m.text, at: m.offset, end: m.end_offset, joint: false }]
     }
   })
