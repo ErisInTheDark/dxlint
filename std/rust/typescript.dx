@@ -689,11 +689,17 @@ fn rs_ts_trait(ctx, t) = {
   value static_ctx: rs_ts_with(ctx, "Self")
   value static_fns: filter(items, f => f is rs_fn && rs_ts_self_parameter(f) == null)
   value statics: map(static_fns, f => rs_ts_key(f.name) rs_ts_signature(static_ctx, f) "; ")
-  # As a value (`Trait::f(x)`, `map(Trait::f)`), a static takes `Self` and
-  # the trait's parameters as its own: the expected result picks `Self`, and
-  # with nothing to pick from it is `any`, as before it had a value.
+  # As a value (`Trait::f(x)`, `map(Trait::f)`, `Trait::m(&x)`), each fn
+  # takes `Self` and the trait's parameters as its own: the expected result
+  # or the receiver picks `Self`, and with nothing to pick from it is `any`,
+  # as before the trait had a value. A method takes its receiver first.
   value trait_parameters: map(rs_ts_parameter_names(t.generic), p => "{p} = any")
-  value callable: map(static_fns, f => rs_ts_key(f.name) rs_ts_static_value(static_ctx, f, [...trait_parameters, "Self = any"]) "; ")
+  value self_bound: "Self extends " rs_ts_key(t.name) rs_ts_name_list(rs_ts_parameter_names(t.generic)) " = any"
+  value callable: {
+    value items
+    filter (f) f is rs_fn
+    map (f) rs_ts_key(f.name) rs_ts_fn_value(static_ctx, f, [...trait_parameters, self_bound]) "; "
+  }
   value name: rs_ts_plain("{t.name}")
   value parameters: rs_ts_name_list(["Self", ...rs_ts_parameter_names(t.generic)])
   value (
@@ -702,12 +708,13 @@ fn rs_ts_trait(ctx, t) = {
     "export declare const " mirror(t.name) ": {{ " join(callable, "") "}};"
   )
 }
-# `f`'s signature with `extra` type parameters after its own (defaulted
-# ones last, as TypeScript wants).
-fn rs_ts_static_value(ctx, f, extra) = {
+# `f` as a plain function: `extra` type parameters after its own (defaulted
+# ones last, as TypeScript wants), a method's receiver as `self: Self`.
+fn rs_ts_fn_value(ctx, f, extra) = {
   value own: rs_ts_generic_list(ctx, f.generic?.parameter.nodes ?? [], f.where?.predicate.nodes ?? [])
   value inner: if own == "" then [] else [slice(own, 1, len(own) - 1)]
-  value "<" join([...inner, ...extra], ", ") ">" slice(rs_ts_signature(ctx, f), len(own))
+  value parameters: [...(if rs_ts_self_parameter(f) == null then [] else ["self: Self"]), ...filter([rs_ts_parameters(ctx, f.parameters)], p => p != "")]
+  value "<" join([...inner, ...extra], ", ") ">(" join(parameters, ", ") "): " rs_ts_return(ctx, f)
 }
 # `Trait.$Static<Self, ...>` for a trait an impl or derive names.
 fn rs_ts_static_heritage(ctx, t, self_text) = {
