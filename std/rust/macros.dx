@@ -7,10 +7,11 @@
 #   server rust_macro_srv { run as rs_macro_server(command_text("rust_sysroot", [])); framing lines }
 #   server rust { ... documents as rs_expansions(command_text("cargo_metadata", []), "rust_proc_macro_build", "rust_macro_srv") }
 #
-# Building touches only the proc-macro crates (never the workspace's other
-# code): the workspace's own in one `cargo build -p`, each dependency's in
-# its own. Every piece is a plain `fn`: a
-# toolchain that changes the server's protocol is followed here.
+# Building touches only library targets: the workspace's own proc-macro
+# crates in one `cargo build --workspace --lib` (features as every member
+# asks, like the workspace's own builds), each dependency's in its own
+# `cargo build -p`. Every piece is a plain `fn`: a toolchain that changes the
+# server's protocol is followed here.
 
 define {
 
@@ -38,10 +39,13 @@ fn rs_proc_macro_libraries(parsed, build, server) = {
   value graph: get(get(parsed, "resolve"), "nodes") ?? []
   value reached: rs_unconditional(graph, members, members)
   value crates: filter(parsed?.packages ?? [], p => p.id in reached && any(p.targets ?? [], t => "proc-macro" in t.kind))
-  # The workspace's own build together, so Cargo merges their features as a
-  # workspace build does; each dependency apart.
+  # Cargo merges features only over the packages a build selects, and a
+  # workspace crate may lean on features another member's dependencies turn
+  # on (syn's `full`), so the workspace's own build with every member
+  # selected; `--lib` keeps its binaries out. Each dependency apart.
   value own: filter(crates, p => p.id in members)
-  value built: [...rs_proc_macro_build(own, true, build), ...flat_map(filter(crates, p => !(p.id in members)), p => rs_proc_macro_build([p], false, build))]
+  value deps: filter(crates, p => !(p.id in members))
+  value built: [...rs_proc_macro_build(own, ["--workspace", "--lib", "--keep-going"], build), ...flat_map(deps, p => rs_proc_macro_build([p], ["-p", "{p.name}@{p.version}"], build))]
   value flat_map(unique(built), library => {
     value answer: ask_server(server, "ListMacros", { dylib_path: library })
     value listed: get(get(answer, "ListMacros"), "Ok")
@@ -55,11 +59,12 @@ fn rs_unconditional(graph, frontier, seen) = if frontier == [] then seen else {
   value next: { value graph; filter (n) n.id in frontier; flat_map (n) n.deps ?? []; filter (d) any(d.dep_kinds ?? [], k => k.target == null); map (d) d.pkg; unique; filter (id) !(id in seen) }
   value rs_unconditional(graph, next, ([...seen, ...next]))
 }
-# The dlls one `cargo build -p a -p b ...` of `packages` gives; the
-# workspace's own (`own`) rebuild when their sources change.
-fn rs_proc_macro_build(packages, own, build) = if packages == [] then [] else {
-  value sources: if own then { value packages; flat_map (p) p.targets ?? []; flat_map (t) list_files(rs_macro_folder(t.src_path), "rs") } else []
-  value said: command_text(build, flat_map(packages, p => ["-p", "{p.name}@{p.version}"]), sources) ?? ""
+# The proc-macro dlls the build command with `args` gives for `packages`;
+# path packages' (no `source`) rebuild when their sources change.
+fn rs_proc_macro_build(packages, args, build) = if packages == [] then [] else {
+  value local: filter(packages, p => p.source == null)
+  value sources: { value local; flat_map (p) p.targets ?? []; flat_map (t) list_files(rs_macro_folder(t.src_path), "rs") }
+  value said: command_text(build, args, sources) ?? ""
   value lines(said)
   filter (line) starts_with(line, "{{")
   map (line) json_parse(line)

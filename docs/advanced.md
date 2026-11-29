@@ -1635,9 +1635,11 @@ an arm calling its own macro, and everything else, reads as `any`).
 Proc macros are expanded for real, as you type, all in std's `.rs/macros`
 (plain `fn`s a config may override, so a toolchain changing the format is
 followed without a dxlint release): it builds only the proc-macro crates
-this machine's build reaches (`cargo build -p` on each, again when
-`Cargo.lock` or one of the workspace's own proc-macro crates changes; your
-other code is never checked), and asks the toolchain's
+this machine's build reaches (the workspace's own in one
+`cargo build --workspace --lib`, so they get the features a workspace build
+gives them, each dependency's with `cargo build -p`; again when `Cargo.lock`
+or one of the workspace's own proc-macro crates changes; binaries are never
+built), and asks the toolchain's
 `rust-analyzer-proc-macro-srv` (rustc's sysroot, `libexec`: `rustup
 component add rust-analyzer` if it is missing), started by `rs_macro_server`,
 to expand every `#[derive(...)]`, attribute and item-level `name!(...)`
