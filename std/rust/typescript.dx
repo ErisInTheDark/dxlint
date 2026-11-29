@@ -140,7 +140,9 @@ fn rs_ts_module_spec(ctx, segments) = {
     count(segments) == 0 then rs_ts_spec(ctx.crate, ctx.module)
     first(segments) == "crate" then rs_ts_spec(ctx.crate, drop(segments, 1))
     first(segments) == "self" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, [...ctx.module, ...drop(segments, 1)])
-    first(segments) == "super" then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ([...rs_ts_up(ctx.module, segments), ...rs_ts_after_supers(segments)]))
+    # Read from a scope outside its inline `mod`, a `super` may reach above
+    # the crate: nothing to name.
+    first(segments) == "super" then if ctx.inline > 0 || rs_ts_supers(segments) > count(ctx.module) then null else rs_ts_spec(ctx.crate, ([...rs_ts_up(ctx.module, segments), ...rs_ts_after_supers(segments)]))
     first(segments) in ctx.scope.mods then if ctx.inline > 0 then null else rs_ts_spec(ctx.crate, ([...ctx.module, ...segments]))
     first(segments) ~ /std|core|alloc/ then "@rust/" join(segments, "/")
     alias != null then rs_ts_module_spec(ctx, [...alias, ...drop(segments, 1)])
@@ -156,7 +158,11 @@ fn rs_ts_module_alias(ctx, name) = {
 }
 fn rs_ts_leaf_name(leaf) = if last(leaf.segments) == "self" then last(take(leaf.segments, count(leaf.segments) - 1)) else last(leaf.segments)
 fn rs_ts_supers(segments) = fold(segments, { n: 0, done: false }, (state, s) => if state.done || s != "super" then { n: state.n, done: true } else { n: state.n + 1, done: false }).n
-fn rs_ts_up(module, segments) = take(module, count(module) - rs_ts_supers(segments))
+# `super::A` inside inline `mod`s it climbs no further than: `A` as written in
+# the enclosing namespace, which TypeScript's own scoping finds.
+fn rs_ts_inline_super(ctx, segments) = count(segments) > 1 && ctx.inline >= count(segments) - 1
+  && rs_ts_supers(map(segments, s => "{s.name}")) == count(segments) - 1
+fn rs_ts_up(module, segments) =take(module, count(module) - rs_ts_supers(segments))
 fn rs_ts_after_supers(segments) = drop(segments, rs_ts_supers(segments))
 # A path splits where a type starts (`Enum::Variant`, `f32::consts`,
 # a derive's `__S::Ok`): the module before it.
@@ -237,7 +243,7 @@ fn rs_ts_scope_exports(ctx, file) = {
   value mods: filter(ctx.scope.items, i => i is rs_mod)
   value leaves: filter({ value rs_ts_value_leaves(ctx, ctx.scope.leaves); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, u => u != null)
   value globbed: rs_ts_glob_names(ctx, file)
-  value seen: [...map(items, i => rs_ts_name_text(i.name)), ...map(mods, m => "$mod_" rs_ts_plain("{m.name}") " as " here rs_ts_plain("{m.name}")), ...map(leaves, u => rs_ts_name_text(u.local)), ...globbed]
+  value seen: [...map(items, i => rs_ts_name_text(i.name)), ...map(mods, m => (if m.items != null then rs_ts_name_text(m.name) else "$mod_" rs_ts_plain("{m.name}")) " as " here rs_ts_plain("{m.name}")), ...map(leaves, u => rs_ts_name_text(u.local)), ...globbed]
   value own: { value items; filter (i) i.visibility != null; map (i) rs_ts_name_text(i.name) }
   value public_uses: { value filter(ctx.scope.items, u => u is rs_use && u.visibility != null); flat_map (u) filter({ value rs_ts_use_leaves(u.tree, [], []); filter (l) !l.glob; map (l) rs_ts_use_import(ctx, l) }, x => x != null); map (u) rs_ts_name_text(u.local) }
   value scoped: [...map(unique(filter(seen, s => !contains(s, " as "))), s => s " as " here s), ...filter(seen, s => contains(s, " as "))]
@@ -338,6 +344,7 @@ fn rs_ts_type_path(ctx, path) = {
     count(segments) == 1 && !ctx.extends && rs_ts_bindings(inner_ctx, last_segment.argument) != "" then "(" rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument) rs_ts_bindings(inner_ctx, last_segment.argument) ")"
     count(segments) == 1 then rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
     head == "Self" then "any"
+    rs_ts_inline_super(ctx, segments) then rs_ts_key(last_segment.name) rs_ts_generic_arguments(inner_ctx, last_segment.argument)
     # `D::Error` with `D: Deserializer`: the associated type, a member of the
     # trait's interface (`rs_ts_trait_member`).
     rs_ts_module_part([head]) == [] then rs_ts_key(first(segments).name) rs_ts_generic_arguments(inner_ctx, first(segments).argument) { value drop(segments, 1); map (s) "[\"" (if starts_with("{s.name}", "r#") then renamed(s.name, rs_ts_plain("{s.name}")) else copy(s.name)) "\"]"; join "" }
@@ -680,13 +687,27 @@ fn rs_ts_trait(ctx, t) = {
   value items: t.items?.item.nodes ?? []
   value members: map(items, i => rs_ts_trait_member(inner, i))
   value static_ctx: rs_ts_with(ctx, "Self")
-  value statics: { value items; filter (f) f is rs_fn && rs_ts_self_parameter(f) == null; map (f) rs_ts_key(f.name) rs_ts_signature(static_ctx, f) "; " }
+  value static_fns: filter(items, f => f is rs_fn && rs_ts_self_parameter(f) == null)
+  value statics: map(static_fns, f => rs_ts_key(f.name) rs_ts_signature(static_ctx, f) "; ")
+  # As a value (`Trait::f(x)`, `map(Trait::f)`), a static takes `Self` and
+  # the trait's parameters as its own: the expected result picks `Self`, and
+  # with nothing to pick from it is `any`, as before it had a value.
+  value trait_parameters: map(rs_ts_parameter_names(t.generic), p => "{p} = any")
+  value callable: map(static_fns, f => rs_ts_key(f.name) rs_ts_static_value(static_ctx, f, [...trait_parameters, "Self = any"]) "; ")
   value name: rs_ts_plain("{t.name}")
   value parameters: rs_ts_name_list(["Self", ...rs_ts_parameter_names(t.generic)])
   value (
     "export interface " rs_ts_key(t.name) rs_ts_generics(ctx, t.generic) (if supers == [] then "" else " extends " join(supers, ", ")) " {{ " join(members, "") "}}\n"
-    "export declare namespace {name} {{ interface $Static{parameters} {{ " join(statics, "") "}} }}"
+    "export declare namespace {name} {{ interface $Static{parameters} {{ " join(statics, "") "}} }}\n"
+    "export declare const " mirror(t.name) ": {{ " join(callable, "") "}};"
   )
+}
+# `f`'s signature with `extra` type parameters after its own (defaulted
+# ones last, as TypeScript wants).
+fn rs_ts_static_value(ctx, f, extra) = {
+  value own: rs_ts_generic_list(ctx, f.generic?.parameter.nodes ?? [], f.where?.predicate.nodes ?? [])
+  value inner: if own == "" then [] else [slice(own, 1, len(own) - 1)]
+  value "<" join([...inner, ...extra], ", ") ">" slice(rs_ts_signature(ctx, f), len(own))
 }
 # `Trait.$Static<Self, ...>` for a trait an impl or derive names.
 fn rs_ts_static_heritage(ctx, t, self_text) = {

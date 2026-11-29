@@ -521,6 +521,7 @@ fn rs_ts_value_path(b, path) = {
     path.qualified != null then "($_ as any)"
     head == "self" && count(segments) == 1 then renamed(first(segments).name, "this")
     head == "Self" then renamed(first(segments).name, b.t.self_value ?? "$_")
+    rs_ts_inline_super(b.t, segments) then rs_ts_segment(b, last(segments), true)
     spec != null then rs_ts_namespace(spec) "." rs_ts_property(first(rest).name) (if alone then rs_ts_generic_arguments(b.t, first(rest).argument) else "")
     modules != [] then { value modules; map (m) rs_ts_plain(m); join "." } "." rs_ts_property(first(rest).name) (if alone then rs_ts_generic_arguments(b.t, first(rest).argument) else "")
     else then rs_ts_segment(b, first(segments), alone)
