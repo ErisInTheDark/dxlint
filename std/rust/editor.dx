@@ -74,6 +74,8 @@ fn rs_editor_rust_items(items) = filter(items, item => get(item, "kind") != 14 &
   { ts: 2739, holds: "error[E0382]", code: "E0382", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0382.html" },
   { ts: 2345, holds: "error[E0502]", code: "E0502", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0502.html" },
   { ts: 2739, holds: "error[E0502]", code: "E0502", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0502.html" },
+  { ts: 2345, holds: "error[E0499]", code: "E0499", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0499.html" },
+  { ts: 2739, holds: "error[E0499]", code: "E0499", message: "$said", binding: false, href: "https://doc.rust-lang.org/error_codes/E0499.html" },
   { ts: 6133, holds: "", code: "unused_variables", message: "unused variable: `$name`", binding: true, href: "https://doc.rust-lang.org/rustc/lints/listing/warn-by-default.html#unused-variables" }
 ]
 fn rs_editor_diagnostics(params, report) = when {

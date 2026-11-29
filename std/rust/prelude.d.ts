@@ -74,15 +74,19 @@ declare function $read(...names: any[]): void;
 declare const $filled: unique symbol;
 declare const $emptied: unique symbol;
 declare const $lending: unique symbol;
+declare const $lendingMut: unique symbol;
 declare const $mutating: unique symbol;
 interface $Live<T> { readonly [$filled]: T }
 interface $Gone<T> { readonly [$emptied]: T }
 // Lent: a reference to it kept in a local is still used later.
 interface $Lent<T> { readonly [$lending]: T }
-type $Slot<T> = $Live<T> | $Gone<T> | $Lent<T>;
+// Mutably lent: a `&mut` to it kept in a local is still used later.
+interface $LentMut<T> { readonly [$lendingMut]: T }
+type $Slot<T> = $Live<T> | $Gone<T> | $Lent<T> | $LentMut<T>;
 // A `&mut self` method's receiver: `this: this & $Mut`.
 interface $Mut { readonly [$mutating]?: true }
 declare function $lent<T>(slot: $Slot<T>): $Lent<T>;
+declare function $lentMut<T>(slot: $Slot<T>): $LentMut<T>;
 declare function $unlent<T>(slot: $Slot<T>): $Live<T>;
 // Whether a value holds a reference (an elided `&` a method handed back,
 // inside an `Option`, `Result`, tuple, array or iterator).
@@ -102,13 +106,18 @@ type $HoldsRef<X> = 0 extends (1 & X) ? false
 declare function $lentIf<T>(slot: $Slot<T>, holder: never): $Live<T>;
 declare function $lentIf<T, H>(slot: $Slot<T>, holder: H): [$HoldsRef<H>] extends [false] ? $Live<T> : $Live<T> | $Lent<T>;// Whether `T`'s `method` takes `&mut self` (`"&mut"`: a `&mut` borrow).
 type $Mutates<T, K> = K extends "&mut" ? true : K extends keyof T ? (T[K] extends (this: infer R, ...args: any) => any ? (typeof $mutating extends keyof R ? true : false) : false) : false;
-// A method's receiver, or a `&mut` borrow: like `$use`, and mutating a lent
-// slot is an error whose type says rustc's E0502.
+// A method's receiver, or a `&mut` borrow: like `$use`. Mutating a lent slot
+// is an error whose type says rustc's E0502; any use of a mutably lent one is
+// E0499 (taking `&mut`) or E0502 (taking `&`), named after the place `N`.
 // A part of a slot (`v.items`, `v[i]`) used as `method`'s receiver or `&mut`
-// borrowed: mutating it while the slot is lent is E0502 too.
+// borrowed counts the same.
 // (`slot` is the place's first word, where rustc points; `value` the part.)
-declare function $recvAt<S, V, M extends string, K extends string, B extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? ([Extract<S, $Lent<any>>] extends [never] ? S : $Mutates<V, K> extends true ? { readonly $error: "error[E0502]"; readonly $said: B } : S) : { readonly $error: "error[E0382]"; readonly $said: M }, value: V, said: M, method: K, borrowed: B): V;
-declare function $recv<S, M extends string, K extends string, B extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? ([Extract<S, $Lent<any>>] extends [never] ? S : $Mutates<S extends $Slot<infer T> ? T : S, K> extends true ? { readonly $error: "error[E0502]"; readonly $said: B } : S) : { readonly $error: "error[E0382]"; readonly $said: M }, said: M, method: K, borrowed: B): S extends $Slot<infer T> ? T : S;
+type $Borrowing<S, V, K, B extends string, N extends string> = [Extract<S, $LentMut<any>>] extends [never]
+	? ([Extract<S, $Lent<any>>] extends [never] ? S : $Mutates<V, K> extends true ? { readonly $error: "error[E0502]"; readonly $said: B } : S)
+	: $Mutates<V, K> extends true ? { readonly $error: "error[E0499]"; readonly $said: `cannot borrow \`${N}\` as mutable more than once at a time` }
+	: { readonly $error: "error[E0502]"; readonly $said: `cannot borrow \`${N}\` as immutable because it is also borrowed as mutable` };
+declare function $recvAt<S, V, M extends string, K extends string, B extends string, N extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? $Borrowing<S, V, K, B, N> : { readonly $error: "error[E0382]"; readonly $said: M }, value: V, said: M, method: K, borrowed: B, place: N): V;
+declare function $recv<S, M extends string, K extends string, B extends string, N extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? $Borrowing<S, S extends $Slot<infer T> ? T : S, K, B, N> : { readonly $error: "error[E0382]"; readonly $said: M }, said: M, method: K, borrowed: B, place: N): S extends $Slot<infer T> ? T : S;
 // What a move leaves filled: `Copy` values, and what reads as one (`Option`,
 // `Result`, arrays and tuples of them). A type parameter is one when its
 // bounds say so.

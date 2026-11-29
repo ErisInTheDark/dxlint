@@ -50,11 +50,12 @@ fn rs_ts_moved_names(root) = {
 # ---- borrows ---------------------------------------------------------------------
 #
 # `let r = &v;` (or `&v.f`, `&v[i]`) keeps a shared borrow of the slot `v` in
-# a local: `v = $lent(v);` after it, `v = $unlent(v);` after the last
-# statement of that block still naming `r` (before the block's value when that
-# is the last), so the borrow ends where rustc's would or sooner. A method
-# call on a lent slot is `$recv`, which reads the method's `&mut self` mark.
-fn rs_ts_lent_of(s) = if rs_ts_holder_pattern(s) && s.value is rs_reference && s.value.mutable == null then rs_ts_place_root(s.value.argument) else null
+# a local: `v = $lent(v);` after it (`$lentMut` for `&mut v`), `v =
+# $unlent(v);` after the last statement of that block still naming `r`
+# (before the block's value when that is the last), so the borrow ends where
+# rustc's would or sooner. A method call on a lent slot is `$recv`, which
+# reads the method's `&mut self` mark.
+fn rs_ts_lent_of(s) = if rs_ts_holder_pattern(s) && s.value is rs_reference then rs_ts_place_root(s.value.argument) else null
 # `let r = v.first()?.get(..)`: the local a method chain starts at, which
 # lends it when what `r` got holds a reference (`$lentIf`).
 fn rs_ts_chain_lent_of(s) = if rs_ts_holder_pattern(s) then rs_ts_chain_root(s.value) else null
@@ -89,11 +90,11 @@ fn rs_ts_block_loans(b, statements) = if b.moved == [] then [] else filter(map(s
       value rebinding: find(later, x => x is rs_let && holder in map(rs_ts_pattern_names(x.pattern), n => rs_ts_plain("{n}")))
       value seen: if rebinding == null then later else take(later, index_of(later, rebinding) + 1)
       value naming: filter(seen, x => rs_ts_names(x, holder))
-      value { slot: lender, holder: rs_ts_name_text(holder), sure: sure != null, from: s, until: if naming == [] then s else last(naming) }
+      value { slot: lender, holder: rs_ts_name_text(holder), sure: sure != null, mutable: sure != null && s.value.mutable != null, from: s, until: if naming == [] then s else last(naming) }
     }
   }
 }), l => l != null)
-fn rs_ts_lends(loans, s) = { value loans; filter (l) l.from == s; map (l) l.slot " = " (if l.sure then "$lent(" l.slot ")" else "$lentIf(" l.slot ", $peek(" l.holder "))") "; "; join "" }
+fn rs_ts_lends(loans, s) = { value loans; filter (l) l.from == s; map (l) l.slot " = " (if l.mutable then "$lentMut(" l.slot ")" else if l.sure then "$lent(" l.slot ")" else "$lentIf(" l.slot ", $peek(" l.holder "))") "; "; join "" }
 fn rs_ts_returns(loans, s) = { value loans; filter (l) l.until == s; map (l) l.slot " = $unlent(" l.slot "); "; join "" }
 fn rs_ts_borrowed_message(name) = "cannot borrow `" name "` as mutable because it is also borrowed as immutable"
 # `S { a }` moves `a`.
@@ -432,7 +433,8 @@ fn rs_ts_tracked_part(b, e) = e is (rs_field_access, rs_index) && (rs_ts_place_r
 fn rs_ts_recv_at(b, e, method) = {
   value root: rs_ts_place_path(e)
   value name: rs_ts_plain("{first(root.path.segment.nodes).name}")
-  value "$recvAt(" rs_ts_value_path(b, root.path) ", " rs_ts_part(b, e) ", " json_string(rs_ts_moved_message(root, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(re_replace("{e}", /\s+/, ""))) ")"
+  value place: re_replace("{e}", /\s+/, "")
+  value "$recvAt(" rs_ts_value_path(b, root.path) ", " rs_ts_part(b, e) ", " json_string(rs_ts_moved_message(root, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(place)) ", " json_string(place) ")"
 }
 # The path a place expression starts at.
 fn rs_ts_place_path(e) = when e is {
@@ -453,7 +455,7 @@ fn rs_ts_part(b, e) = when e is {
 # A tracked slot used as `method`'s receiver (or `&mut` borrowed).
 fn rs_ts_recv(b, e, method) = {
   value name: rs_ts_plain("{first(e.path.segment.nodes).name}")
-  value "$recv(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(name)) ")"
+  value "$recv(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(method) ", " json_string(rs_ts_borrowed_message(name)) ", " json_string(name) ")"
 }
 fn rs_ts_slot_target(b, e) = e is rs_path_expression && e.path.qualified == null && count(e.path.segment.nodes) == 1 && rs_ts_plain("{first(e.path.segment.nodes).name}") in ([...b.moved, ...b.peek])
 fn rs_ts_arguments(b, list) = { value list; map (x) rs_ts_expr(b, x); join ", " }
