@@ -543,7 +543,7 @@ in ts_call rule es-no-alert {
 }
 in ts_labeled let restriction_target = body.node
 in ts_labeled let restriction_label_entry = {name: "{label}", target: restriction_target}
-in ts_statement, ts_case let restriction_label_targets = (parent.restriction_label_targets.nonempty ?? []) (if is ts_labeled then [restriction_label_entry] else [])
+in ts_statement, ts_case let restriction_label_targets = [...(parent.restriction_label_targets.nonempty ?? []), ...(if is ts_labeled then [restriction_label_entry] else [])]
 in ts_break, ts_continue let restriction_target = (find_last(restriction_label_targets, target => target.name == label)).target
 in ts_labeled, ts_break, ts_continue let no_labels_checked = true
 in ts_labeled rule es-no-labels {
