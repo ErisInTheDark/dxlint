@@ -115,6 +115,10 @@ struct Server {
     /// The editor's name for itself (`clientInfo.name`): where it draws a
     /// lens is `.dx`'s to say.
     client: String,
+    /// The editor asks again for every file's lenses and inlay hints when
+    /// told to (`workspace/*/refresh`): what `index` rules filed in one file
+    /// shows in others.
+    refreshes: bool,
     warned_no_config: bool,
     /// Open documents whose diagnostics are out of date.
     dirty: HashSet<PathBuf>,
@@ -204,6 +208,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
         inspect_hover: false,
         filings: shown::Filings::default(),
         client: String::new(),
+        refreshes: false,
         warned_no_config: false,
         dirty: HashSet::new(),
         rediscover: false,
@@ -628,6 +633,8 @@ impl Server {
         }
         self.inspect_hover = params["initializationOptions"]["inspectHover"].as_bool().unwrap_or(false);
         self.client = params["clientInfo"]["name"].as_str().unwrap_or_default().to_owned();
+        let workspace = &params["capabilities"]["workspace"];
+        self.refreshes = workspace["codeLens"]["refreshSupport"].as_bool().unwrap_or(false) || workspace["inlayHint"]["refreshSupport"].as_bool().unwrap_or(false);
         // Clients turn commands off in workspaces they do not trust.
         if params["initializationOptions"]["runCommands"].as_bool().unwrap_or(true) {
             let inbox = std::sync::Mutex::new(self.inject.clone());
@@ -830,7 +837,17 @@ impl Server {
             self.config_touched(&path);
         } else {
             self.buffer_changed(&path);
+            self.refresh_shown(&path);
             self.dirty.insert(path);
+        }
+    }
+
+    /// After `path` changed: other files' lenses and inlay hints may list
+    /// what its `index` rules file, so the editor asks for them again.
+    fn refresh_shown(&self, path: &Path) {
+        if !self.refreshes || !self.projects.linter_for(path).is_some_and(|linter| linter.indexes()) { return }
+        for method in ["workspace/codeLens/refresh", "workspace/inlayHint/refresh"] {
+            self.out.request(&format!("dxlint-{method}"), method, Value::Null);
         }
     }
 
@@ -840,6 +857,7 @@ impl Server {
         self.retry_failed_commands();
         if self.docs.contains_key(&path) && !self.projects.is_config(&path) {
             self.source_changed(&path);
+            self.refresh_shown(&path);
         }
     }
 
