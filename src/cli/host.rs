@@ -645,6 +645,10 @@ struct Documents<'d> {
     again: bool,
     /// Whether a document of the pass under way failed.
     failed: bool,
+    /// Whether the first pass's `document`s (the server's config) are still
+    /// being worked out: the editor's requests wait, as the server can't
+    /// answer for its files before it has them.
+    awaiting: bool,
     shared: Shared,
     /// The files each `documents as` line (by index) read last time.
     reads: HashMap<usize, HashSet<PathBuf>>,
@@ -657,7 +661,7 @@ impl<'d> Documents<'d> {
     fn new(documents: &'d [ServerDocument], sets: &'d [(String, String)], sources: Sources, mappings: Arc<Mappings>, shared: Shared, root: &'d Path) -> Self {
         Documents {
             documents, sets, sources, mappings, root, opened: HashMap::new(), watched: Vec::new(), computing: false, whole: false, again: false, failed: false,
-            shared, reads: HashMap::new(), dirty: HashSet::new(), due: None,
+            awaiting: false, shared, reads: HashMap::new(), dirty: HashSet::new(), due: None,
         }
     }
 
@@ -739,6 +743,7 @@ impl<'d> Documents<'d> {
         }
         self.computing = true;
         self.whole = true;
+        self.awaiting = !computed.is_empty() && !computed.iter().any(|(path, _)| self.opened.contains_key(path));
         self.dirty.clear();
         let mut paths: Vec<&str> = computed.iter().map(|(path, _)| path.as_str()).collect();
         if !self.sets.is_empty() { paths.push("declarations") }
@@ -749,6 +754,8 @@ impl<'d> Documents<'d> {
     }
 
     fn computed(&mut self, line: &mut Line, linter: &Arc<Linter>, computed: Computed) {
+        // A pass posts its `document`s first.
+        self.awaiting = false;
         for (path, text) in computed.texts {
             match text {
                 Ok(text) => self.send(line, &path, text),
@@ -827,6 +834,7 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
     let running = Rc::new(RefCell::new(String::new()));
     let sources: Sources = Rc::default();
     let mut documents = Documents::new(documents, sets, sources.clone(), Arc::new(mappings), shared.clone(), root);
+    let mut held: Vec<Json> = Vec::new();
     let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone(), sources, shared: shared.clone() }));
     loop {
         // Busy traffic doesn't hold back what edits made due.
@@ -859,6 +867,10 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
             Event::EditorClosed | Event::ServerClosed => return,
             Event::Documents(computed) => {
                 documents.computed(&mut line.borrow_mut(), &linter, computed);
+                if !documents.awaiting {
+                    let mut line = line.borrow_mut();
+                    for message in held.drain(..).rev() { line.queued.push_front(Event::Editor(message)) }
+                }
                 continue;
             }
             Event::Progress(step) => {
@@ -867,6 +879,20 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
             }
             Event::Editor(message) => message,
         };
+        // Until the server has its config, the editor's requests wait; a
+        // cancel answers a waiting one.
+        if documents.awaiting {
+            if message["method"] == "$/cancelRequest" {
+                if let Some(at) = held.iter().position(|waiting| waiting["id"] == message["params"]["id"]) {
+                    let id = held.remove(at)["id"].clone();
+                    let _ = line.borrow().to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32800, "message": "cancelled" } }));
+                    continue;
+                }
+            } else if message.get("id").is_some() && message["method"].is_string() && message["method"] != "shutdown" {
+                held.push(message);
+                continue;
+            }
+        }
         // The editor's answer to a request of ours.
         if message.get("method").is_none() && message["id"].as_str().is_some_and(|id| line.borrow_mut().ours.remove(id)) {
             continue;
@@ -1145,6 +1171,26 @@ mod tests {
         assert_eq!(reply(1).map(|m| m["result"].clone()), Some(json!(1)), "{editor:#?}");
         assert_eq!(reply(2).map(|m| m["error"]["code"].clone()), Some(json!(-32800)), "{editor:#?}");
         assert_eq!(server.iter().filter(|m| m["method"] == "a/once").count(), 1, "the cancelled one never reaches the server");
+    }
+
+    #[test]
+    fn requests_wait_for_the_servers_config_and_a_cancel_answers_a_waiting_one() {
+        let root = scratch("waiting");
+        let config = r#"
+            server s {
+              run "x"
+              files "*"
+              document "virtual.json" as "[" "]"
+            }
+        "#;
+        let cancel = json!({ "jsonrpc": "2.0", "method": "$/cancelRequest", "params": { "id": 2 } });
+        let (editor, server) = relayed(&root, config, vec![initialized(), request(1, "c/plain"), request(2, "c/plain"), cancel], None,
+            |message| json!(message["params"]["n"]));
+        let methods: Vec<&str> = server.iter().filter_map(|m| m["method"].as_str()).collect();
+        assert_eq!(methods, ["initialized", "textDocument/didOpen", "c/plain"], "{server:#?}");
+        assert_eq!(server[2]["id"], 1);
+        assert_eq!(editor.iter().find(|m| m["id"] == 2).map(|m| m["error"]["code"].clone()), Some(json!(-32800)), "{editor:#?}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
