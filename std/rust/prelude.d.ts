@@ -125,8 +125,12 @@ type $CopyLike = number | string | boolean | bigint | symbol | null | undefined 
 declare function $slot<T>(value: T): $Slot<T>;
 declare function $fill<T>(slot: $Slot<T>): $Live<T>;
 // Assigning a slot fills it, whatever TypeScript made of its first value's
-// type (`let mut x = None;` is an `Option<never>` slot).
-declare function $refill<T>(slot: $Slot<T>, value: [T][T extends any ? 0 : never]): $Live<T>;
+// type (`let mut x = None;` is an `Option<never>` slot). Assigning (or `+=`)
+// while it is lent is an error whose type says rustc's E0506.
+type $Assignable<S, N extends string> = [Extract<S, $Lent<any> | $LentMut<any>>] extends [never] ? S
+	: { readonly $error: "error[E0506]"; readonly $said: `cannot assign to \`${N}\` because it is borrowed` };
+declare function $refill<S, N extends string>(slot: $Assignable<S, N>, value: S extends $Slot<infer T> ? T : never, place: N): $Live<S extends $Slot<infer T> ? T : never>;
+declare function $assign<S, N extends string>(slot: $Assignable<S, N>, place: N): S extends $Slot<infer T> ? T : S;
 declare function $moved<T extends $CopyLike>(slot: $Slot<T>): $Live<T>;
 // A value of a type nothing is known of (`unknown`) stays: no false error.
 declare function $moved<T>(slot: $Slot<T>): unknown extends T ? $Live<T> : $Gone<T>;

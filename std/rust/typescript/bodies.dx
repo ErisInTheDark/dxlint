@@ -401,8 +401,8 @@ fn rs_ts_expr(b, e) = when e is {
     e.left is rs_underscore then "void " rs_ts_expr(b, e.right)
     e.left is rs_unary && e.left.operator == "*" then "$set(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
     # A slot assigned again holds a value again; `a += x` changes it in place.
-    rs_ts_slot_target(b, e.left) && "{e.operator}" == "=" then rs_ts_value_path(b, e.left.path) " = $refill(" rs_ts_plain("{first(e.left.path.segment.nodes).name}") ", " rs_ts_expr(b, e.right) ")"
-    rs_ts_slot_target(b, e.left) then "void [$peek(" rs_ts_value_path(b, e.left.path) "), " rs_ts_expr(b, e.right) "]"
+    rs_ts_slot_target(b, e.left) && "{e.operator}" == "=" then rs_ts_value_path(b, e.left.path) " = $refill(" rs_ts_plain("{first(e.left.path.segment.nodes).name}") ", " rs_ts_expr(b, e.right) ", " json_string(rs_ts_plain("{first(e.left.path.segment.nodes).name}")) ")"
+    rs_ts_slot_target(b, e.left) then "void [$assign(" rs_ts_value_path(b, e.left.path) ", " json_string(rs_ts_plain("{first(e.left.path.segment.nodes).name}")) "), " rs_ts_expr(b, e.right) "]"
     else then rs_ts_expr(b, e.left) " " e.operator " " rs_ts_expr(b, e.right)
   }
   rs_closure then rs_ts_closure(b, e)
