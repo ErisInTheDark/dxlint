@@ -358,7 +358,7 @@ fn rs_ts_expr(b, e) = when e is {
   rs_path_expression then {
     value name: if count(e.path.segment.nodes) == 1 && e.path.qualified == null then rs_ts_plain("{first(e.path.segment.nodes).name}") else null
     value when {
-      name != null && name in b.moved then "$use(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(name) ")"
+      name != null && name in b.moved then (if rs_ts_moves_from(e) then "$take(" else "$use(") rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(name) ")"
       name != null && name in b.peek then "$peek(" rs_ts_value_path(b, e.path) ")"
       else then rs_ts_value_path(b, e.path)
     }
@@ -424,7 +424,7 @@ fn rs_ts_expr(b, e) = when e is {
 fn rs_ts_shorthand(b, f) = {
   value name: rs_ts_plain("{f.name}")
   value when {
-    name in b.moved then rs_ts_key(f.name) ": $use(" rs_ts_name_text(name) ", " json_string(("use of moved value: `" name "`")) ", " json_string(name) ")"
+    name in b.moved then rs_ts_key(f.name) ": $take(" rs_ts_name_text(name) ", " json_string(("use of moved value: `" name "`")) ", " json_string(name) ")"
     name in b.peek then rs_ts_key(f.name) ": $peek(" rs_ts_name_text(name) ")"
     else then rs_ts_name(f.name)
   }

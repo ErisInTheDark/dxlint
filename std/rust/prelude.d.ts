@@ -139,6 +139,14 @@ declare function $moved<T>(slot: $Slot<T>): unknown extends T ? $Live<T> : $Gone
 declare function $use<S, M extends string, N extends string>(slot: [Extract<S, $Gone<any>>] extends [never]
 	? ([Extract<S, $LentMut<any>>] extends [never] ? S : { readonly $error: "error[E0503]"; readonly $said: `cannot use \`${N}\` because it was mutably borrowed` })
 	: { readonly $error: "error[E0382]"; readonly $said: M }, said: M, place: N): S extends $Slot<infer T> ? T : S;
+// A read that moves (`f(v)`, `let w = v`): like `$use`, and moving a borrowed
+// value is E0505; a `Copy` one only copies (E0503 while mutably borrowed). A
+// value TypeScript can't type (`any`, `unknown`) never errors.
+type $Taking<S, N extends string> = [Extract<S, $Lent<any> | $LentMut<any>>] extends [never] ? S
+	: [S extends $Slot<infer T> ? T : S] extends [infer T] ? (0 extends (1 & T) ? S : unknown extends T ? S
+		: [T] extends [$CopyLike] ? ([Extract<S, $LentMut<any>>] extends [never] ? S : { readonly $error: "error[E0503]"; readonly $said: `cannot use \`${N}\` because it was mutably borrowed` })
+		: { readonly $error: "error[E0505]"; readonly $said: `cannot move out of \`${N}\` because it is borrowed` }) : S;
+declare function $take<S, M extends string, N extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? $Taking<S, N> : { readonly $error: "error[E0382]"; readonly $said: M }, said: M, place: N): S extends $Slot<infer T> ? T : S;
 declare function $peek<S>(slot: S): S extends $Slot<infer T> ? T : S;
 
 // Methods keep their receiver's Rust type (`x.max(y)` on an `f32` is `f32`).
