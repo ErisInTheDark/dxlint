@@ -1009,6 +1009,7 @@ in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as sna
 | `in A transform name ... { rewrite ... }` | what files map to for other tools, see [Transforms](#transforms-syntax-of-your-own) |
 | `in A highlight name <token type>` | how editors colour `A`'s nodes, see [Highlighting](#highlighting) |
 | `in A hover name as <markdown>` | what editors show for `A`'s nodes, see [Hovers](#hovers) |
+| `in A lens name before\|after as <parts>`, `in A inlay name start\|end as <parts>`, `in A index name by <keys> [as <label>]` | code lenses, inlay hints and what `indexed` finds across files, see [Lenses, inlay hints and indexes](#lenses-inlay-hints-and-indexes) |
 | `server name { ... }` | a language server the VS Code extension runs, see [Editor servers](#editor-servers) |
 | `protocol name { method m (params) = expr }` | an adapter `dxlint map --protocol` serves, see [Adapters](#adapters-speaking-a-tools-own-protocol) |
 | `override <definition>`, `drop ...` | replace or remove what an import defined, see [Changing imported definitions](#changing-imported-definitions-override-drop) |
@@ -1793,6 +1794,39 @@ in front of a hosted server: `hover_at(uri, position)` gives the innermost
 `rust_editor` asks the server where the thing under the cursor is declared
 and shows the `hover` there, else the server's own answer; std's Rust
 declarations come with `import .rs/typescript`.
+
+### Lenses, inlay hints and indexes
+
+`in A lens name before|after as <parts>` shows a line of clickable parts
+beside `A`'s nodes' line (a code lens), and `in A inlay name start|end as
+<parts>` shows them at that end of the node, inside the line. Both run only
+when an editor asks, like hovers, and dxlint's own language server answers.
+A part is a text, or `{ text, at?, peek? }`: `at` a place a click goes to,
+`peek` a list of places a click lists, each `{ file, offset, end }`.
+
+`in A index name by <keys> [as <label>]` files `A`'s nodes under each key
+(a text or a list of them) with their label; `indexed(name, key)` gives what
+every file of the project filed there, as `[{ file, offset, end, label }]`.
+It answers only in lenses, inlays and hovers (what an editor asks for), never
+while linting:
+
+```dx
+# `@tags ore metal` files its line under `ore` and `metal`; a `@related ore`
+# line gets a lens naming every line tagged `ore`, in any file.
+in .t match tags_line /@tags[^\n]*/
+in .t match related_line /@related[^\n]*/
+in tags_line index tagged by split(trim(slice(text, 5)), " ") as trim(slice(text, 5))
+in related_line lens related after as {
+  value key: trim(slice(text, 8))
+  value editor_lens_names("Also tagged {key}:", indexed("tagged", key))
+}
+```
+
+`editor_lens_names(label, entries)` (std) makes `label` then one part per
+entry, or past 7 the first 5 and a part listing the rest. Which line a lens
+sits on is the `dxlint_editor` protocol's `lens/line` method (std/dx/editor.dx,
+told the editor's name): VS Code draws a lens above its line, so `after` goes
+on the next one there.
 
 ## Editor and tooling
 

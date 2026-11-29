@@ -10,6 +10,7 @@ mod convert;
 mod live_cache;
 mod projects;
 mod scan;
+mod shown;
 pub(crate) mod transport;
 pub(crate) mod uri;
 
@@ -109,6 +110,11 @@ struct Server {
     /// Hover in source files shows the layers and facts at the cursor
     /// (`dxlint.inspectHover`).
     inspect_hover: bool,
+    /// What `index` rules filed, for lenses and inlay hints (`shown.rs`).
+    filings: shown::Filings,
+    /// The editor's name for itself (`clientInfo.name`): where it draws a
+    /// lens is `.dx`'s to say.
+    client: String,
     warned_no_config: bool,
     /// Open documents whose diagnostics are out of date.
     dirty: HashSet<PathBuf>,
@@ -196,6 +202,8 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
         progress: false,
         renames: false,
         inspect_hover: false,
+        filings: shown::Filings::default(),
+        client: String::new(),
         warned_no_config: false,
         dirty: HashSet::new(),
         rediscover: false,
@@ -293,6 +301,8 @@ impl Server {
                     "codeAction/resolve" => self.out.respond(id, self.resolve_action(params)),
                     "textDocument/formatting" => self.out.respond(id, self.format(params)),
                     "textDocument/hover" => self.out.respond(id, self.hover(params)),
+                    "textDocument/codeLens" => self.out.respond(id, self.code_lenses(params)),
+                    "textDocument/inlayHint" => self.out.respond(id, self.inlay_hints(params)),
                     "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
                     "dxlint/servers" => self.out.respond(id, self.servers()),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
@@ -617,6 +627,7 @@ impl Server {
             self.scan_workspace = scan;
         }
         self.inspect_hover = params["initializationOptions"]["inspectHover"].as_bool().unwrap_or(false);
+        self.client = params["clientInfo"]["name"].as_str().unwrap_or_default().to_owned();
         // Clients turn commands off in workspaces they do not trust.
         if params["initializationOptions"]["runCommands"].as_bool().unwrap_or(true) {
             let inbox = std::sync::Mutex::new(self.inject.clone());
@@ -631,6 +642,8 @@ impl Server {
                 "codeActionProvider": { "codeActionKinds": ["quickfix", FIX_ALL_KINDS[0], FIX_ALL_KINDS[1]], "resolveProvider": true },
                 "documentFormattingProvider": true,
                 "hoverProvider": true,
+                "codeLensProvider": { "resolveProvider": false },
+                "inlayHintProvider": true,
                 "definitionProvider": true,
                 "referencesProvider": true,
                 "documentSymbolProvider": true,

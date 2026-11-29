@@ -1,0 +1,20 @@
+# How dxlint's own language server shows `lens` rules, per editor: every
+# config has it (std/dx.dx is the prelude), so any config may `override` it.
+# `lens`: `{ client, place, line, last }`, `client` the name the editor gives
+# itself (`clientInfo.name`), `line` the line of the lens's node, `last` the
+# file's last line; the answer is the line the lens goes on.
+protocol dxlint_editor {
+  method "lens/line" (lens) = dx_editor_lens_line(lens)
+}
+# VS Code draws a lens above the line it belongs to: one `after` its node's
+# line belongs to the next.
+fn dx_editor_lens_line(lens) = if lens.place == "after" && lens.client == "Visual Studio Code" && lens.line < lens.last then lens.line + 1 else lens.line
+
+# Lens parts naming `entries` (what `indexed` gave) after `label`: each its
+# own part up to 7; past that the first 5 and a `N more` part peeking at the
+# rest.
+fn editor_lens_names(label, entries) = {
+  value shown: if count(entries) <= 7 then entries else take(entries, 5)
+  value rest: if count(entries) <= 7 then [] else drop(entries, 5)
+  value [{ text: label }, ...map(shown, e => { text: e.label, at: e }), ...(if rest == [] then [] else [{ text: "{count(rest)} more", peek: rest }])]
+}

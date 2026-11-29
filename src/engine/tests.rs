@@ -98,6 +98,96 @@ fn hovers_describe_only_when_asked_and_the_innermost_wins() {
 }
 
 #[test]
+fn lenses_and_inlays_give_their_parts_only_when_asked() {
+    let l = linter(r#"
+        in .t match word /\b[a-z]+\b/
+        in word lens names after as [{ text: "see {text}", at: { file: "/root/b.t", offset: 1, end: 2 } }, "plain"] { when text != "skip" }
+        in word inlay kinds end as ": word"
+    "#);
+    let text = "abc skip";
+    assert!(lint(&l, text).is_empty(), "linting never runs lenses or inlays");
+    let lenses = l.shown(Path::new("/root/file.t"), text, true);
+    assert_eq!(lenses.len(), 1);
+    assert_eq!((lenses[0].place.as_str(), lenses[0].start, lenses[0].end), ("after", 0, 3));
+    assert_eq!(lenses[0].parts, serde_json::json!([{ "text": "see abc", "at": { "file": "/root/b.t", "offset": 1, "end": 2 } }, "plain"]));
+    let inlays = l.shown(Path::new("/root/file.t"), text, false);
+    assert_eq!(inlays.iter().map(|s| (s.place.as_str(), s.end, s.parts.clone())).collect::<Vec<_>>(), [("end", 3, serde_json::json!(": word")), ("end", 8, serde_json::json!(": word"))]);
+    assert!(errors("in word lens names beside as \"x\"").iter().any(|e| e.contains("expected `before` or `after`")));
+}
+
+#[test]
+fn indexed_reads_what_the_asker_filed_and_nothing_while_linting() {
+    use crate::expr::protocol::{install, Host};
+    use crate::expr::Value;
+    struct Filings(Vec<(String, String, serde_json::Value)>);
+    impl Host for Filings {
+        fn map_file(&mut self, _: &str, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn config_identity(&mut self, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn config_files(&mut self, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn indexed(&mut self, name: &str, key: &str) -> Result<Value<'static>, String> {
+            let found: Vec<serde_json::Value> = self.0.iter().filter(|(n, k, _)| n == name && k == key).map(|(_, _, e)| e.clone()).collect();
+            Ok(crate::expr::json::from_json(&serde_json::Value::Array(found)))
+        }
+    }
+    let l = linter(r#"
+        in .t match word /\b[a-z]+\b/
+        in word index words by [text, "all"] as "w:{text}"
+        in word lens related before as map(indexed("words", text), e => { text: e.label, at: e })
+        in word inlay counted end as count(indexed("words", "all"))
+        fn all_words() = count(indexed("words", "all"))
+        in word rule linting warn "{all_words()}"
+    "#);
+    let other = Path::new("/root/other.t");
+    let filed = l.filed(other, "abc def");
+    assert_eq!(filed.iter().map(|f| (f.keys.clone(), f.label.clone(), f.start)).collect::<Vec<_>>(), [
+        (vec!["abc".to_string(), "all".to_string()], serde_json::json!("w:abc"), 0),
+        (vec!["def".to_string(), "all".to_string()], serde_json::json!("w:def"), 4),
+    ]);
+    let entries = filed.iter().flat_map(|f| f.keys.iter().map(move |k| (f.index.clone(), k.clone(),
+        serde_json::json!({ "file": "/root/other.t", "offset": f.start, "end": f.end, "label": f.label })))).collect();
+    let _host = install(Box::new(Filings(entries)));
+    let lenses = l.shown(Path::new("/root/file.t"), "abc", true);
+    assert_eq!(lenses[0].parts, serde_json::json!([{ "text": "w:abc", "at": { "file": "/root/other.t", "offset": 0, "end": 3, "label": "w:abc" } }]));
+    assert_eq!(l.shown(Path::new("/root/file.t"), "abc", false)[0].parts, serde_json::json!(2));
+    drop(_host);
+    let linted = lint(&l, "abc");
+    assert!(linted.iter().any(|d| d.rule == "linting" && d.message.contains("never while linting")), "{linted:?}");
+}
+
+#[test]
+fn std_names_up_to_seven_and_places_lenses_per_editor() {
+    use crate::expr::protocol::{install, Host};
+    use crate::expr::{json, Ctx, Value};
+    struct Many(usize);
+    impl Host for Many {
+        fn map_file(&mut self, _: &str, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn config_identity(&mut self, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn config_files(&mut self, _: &str) -> Result<Value<'static>, String> { Err("no".into()) }
+        fn indexed(&mut self, _: &str, _: &str) -> Result<Value<'static>, String> {
+            Ok(json::from_json(&serde_json::Value::Array((0..self.0).map(|i| serde_json::json!({ "file": "/root/a.t", "offset": i, "end": i + 1, "label": format!("n{i}") })).collect())))
+        }
+    }
+    // Real configs have it through their prelude (`import .dx`).
+    let l = linter(r#"
+        import .dx/editor
+        in .t match word /\b[a-z]+\b/
+        in word lens related after as editor_lens_names("Also:", indexed("w", text))
+    "#);
+    let names = |n: usize| {
+        let _host = install(Box::new(Many(n)));
+        l.shown(Path::new("/root/file.t"), "abc", true).remove(0).parts
+    };
+    let texts = |parts: serde_json::Value| parts.as_array().expect("parts").iter().map(|p| p["text"].as_str().expect("text").to_owned()).collect::<Vec<_>>();
+    assert_eq!(texts(names(7)), ["Also:", "n0", "n1", "n2", "n3", "n4", "n5", "n6"]);
+    let eight = names(8);
+    assert_eq!(texts(eight.clone()), ["Also:", "n0", "n1", "n2", "n3", "n4", "3 more"]);
+    assert_eq!(eight[6]["peek"].as_array().map(Vec::len), Some(3));
+    let method = crate::config::ast::Protocol::function_name("dxlint_editor", "lens/line");
+    let line = |client: &str, place: &str| Ctx::call_static(&l.grammar, &method, vec![json::from_json(&serde_json::json!({ "client": client, "place": place, "line": 4, "last": 9 }))]).expect("std method").num().expect("number");
+    assert_eq!((line("Visual Studio Code", "after"), line("Visual Studio Code", "before"), line("other", "after")), (5.0, 4.0, 4.0));
+}
+
+#[test]
 fn context_blocks_preserve_message_severity() {
     let l = linter(r#"
         in .t {

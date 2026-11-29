@@ -17,6 +17,7 @@ pub(crate) use dx_runtime::language_options;
 pub mod transform;
 pub mod highlight;
 mod hover;
+pub use hover::{Filed, Shown};
 mod message;
 mod module_graph;
 pub(crate) mod profile;

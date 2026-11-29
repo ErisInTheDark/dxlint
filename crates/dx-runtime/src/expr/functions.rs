@@ -371,6 +371,22 @@ pub static FUNCTIONS: &[Function] = &[
         call: |a| serde_json::from_str::<serde_json::Value>(&a[0].text()).map(|json| super::json::from_json(&json)).map_err(|e| format!("not JSON: {e}")),
     },
     Function {
+        name: "indexed",
+        signature: "indexed(name, key)",
+        doc: "in a `lens`, `inlay` or `hover` rule: what the `index` rule `name` filed under `key` in every project file, as `[{ file, offset, end, label }]`",
+        min: 2,
+        max: 2,
+        call: |a| super::protocol::with("indexed", |host| host.indexed(&a[0].text(), &a[1].text())),
+    },
+    Function {
+        name: "json_text",
+        signature: "json_text(value)",
+        doc: "`value` as JSON text (records as objects, lists as arrays): what `json_parse` reads back",
+        min: 1,
+        max: 1,
+        call: |a| Ok(Value::from(super::json::to_json(&a[0]).to_string())),
+    },
+    Function {
         name: "hover_at",
         signature: "hover_at(uri, position)",
         doc: "in a `server`'s `protocol` method: the markdown the config's `hover`s show for file `uri` at `position` (`{ line, character }`), or null",

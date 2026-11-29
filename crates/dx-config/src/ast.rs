@@ -595,6 +595,15 @@ pub enum RuleKind {
     /// `in <layer> hover name as <markdown>`: what editors show for its nodes
     /// (its message), hovering them or a use of them.
     Hover,
+    /// `in <layer> lens name before|after as <parts>`: a line of clickable
+    /// parts editors show beside its nodes' line.
+    Lens(Name),
+    /// `in <layer> inlay name start|end as <parts>`: parts editors show at
+    /// that end of its nodes, inside the line.
+    Inlay(Name),
+    /// `in <layer> index name by <keys> [as <label>]`: its nodes, filed under
+    /// each key, for `indexed(name, key)` to find in any project file.
+    Index,
 }
 
 impl RuleKind {
@@ -605,6 +614,9 @@ impl RuleKind {
             RuleKind::Transform => "transform",
             RuleKind::Highlight(_) => "highlight",
             RuleKind::Hover => "hover",
+            RuleKind::Lens(_) => "lens",
+            RuleKind::Inlay(_) => "inlay",
+            RuleKind::Index => "index",
         }
     }
 }

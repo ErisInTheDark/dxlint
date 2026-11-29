@@ -34,7 +34,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// Words defining something written like a rule on a context's layers.
-const RULE_WORDS: [&str; 4] = ["rule", "transform", "highlight", "hover"];
+const RULE_WORDS: [&str; 7] = ["rule", "transform", "highlight", "hover", "lens", "inlay", "index"];
 
 /// Items about names and effects; words only
 /// in item position on a layer.
@@ -572,7 +572,7 @@ impl<'a> Parser<'a> {
             loop {
                 let Some(token) = self.ts.peek_raw(ahead) else { return false };
                 if token.is_ident("match") { break }
-                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && ["let", "rule", "transform", "highlight", "hover", "indent", "forward", "when"].contains(&&*token.text) { return false }
+                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && ["let", "rule", "transform", "highlight", "hover", "lens", "inlay", "index", "indent", "forward", "when"].contains(&&*token.text) { return false }
                 ahead += 1;
             }
         }
@@ -606,7 +606,7 @@ impl<'a> Parser<'a> {
             let Some(token) = self.ts.peek_raw(ahead) else { return false };
             if token.is_ident("forward") { return true }
             if token.kind == Tk::LBrace { break }
-            if token.kind == Tk::Newline || token.kind == Tk::Ident && ["match", "let", "indent", "when", "rule", "transform", "highlight", "hover"].contains(&&*token.text) { return false }
+            if token.kind == Tk::Newline || token.kind == Tk::Ident && ["match", "let", "indent", "when", "rule", "transform", "highlight", "hover", "lens", "inlay", "index"].contains(&&*token.text) { return false }
             ahead += 1;
         }
         // Every line of the block a `let`, continuation lines included.
@@ -794,7 +794,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "in") => self.context_item(),
             (Tk::Ident, "match") => self.matcher(ctx),
             (Tk::Ident, "rule") => self.rule(ctx),
-            (Tk::Ident, "transform" | "highlight" | "hover") if ctx.is_some() => self.rule(ctx),
+            (Tk::Ident, "transform" | "highlight" | "hover" | "lens" | "inlay" | "index") if ctx.is_some() => self.rule(ctx),
             (Tk::Ident, "indent") => self.indent(ctx),
             (Tk::Ident, "let") => self.attr(ctx),
             (Tk::Ident, "forward") => self.forward(ctx),
@@ -2489,6 +2489,51 @@ impl<'a> Parser<'a> {
             let Some(text) = self.expr() else { return };
             def.message = Some(text);
             def.kind = RuleKind::Hover;
+        } else if kw.is_ident("lens") || kw.is_ident("inlay") {
+            let lens = kw.is_ident("lens");
+            let places: [&str; 2] = if lens { ["before", "after"] } else { ["start", "end"] };
+            let shape = if lens { "`in <layer> lens name before|after as <parts>`" } else { "`in <layer> inlay name start|end as <parts>`" };
+            self.skip(false, true);
+            let Some(place) = self.ident(if lens { "`before` or `after`: which side of its line" } else { "`start` or `end`: which end of its node" }) else { return };
+            if !places.contains(&&*place.text) {
+                self.errors.push(ConfigError::new(place.span, format!("expected `{}` or `{}`", places[0], places[1])).note(shape));
+                return;
+            }
+            self.skip(false, true);
+            let Some(word) = self.ident("`as`, then the parts it shows") else { return };
+            if &*word.text != "as" {
+                self.errors.push(ConfigError::new(word.span, format!("a {} is {shape}", kw.text)));
+                return;
+            }
+            self.skip(false, true);
+            // Its diagnostics carry the parts, as JSON.
+            let Some(parts) = self.expr() else { return };
+            let span = parts.span;
+            def.message = Some(Expr { kind: ExprKind::Call(Name { text: "json_text".into(), span }, vec![parts]), span });
+            let place = Name { text: place.text.to_string(), span: place.span };
+            def.kind = if lens { RuleKind::Lens(place) } else { RuleKind::Inlay(place) };
+        } else if kw.is_ident("index") {
+            let shape = "`in <layer> index name by <keys> [as <label>]`";
+            self.skip(false, true);
+            let Some(word) = self.ident("`by`, then the keys its nodes are filed under") else { return };
+            if &*word.text != "by" {
+                self.errors.push(ConfigError::new(word.span, format!("an index is {shape}")));
+                return;
+            }
+            self.skip(false, true);
+            let Some(keys) = self.expr() else { return };
+            let label = if self.peek().is_some_and(|t| t.is_ident("as")) {
+                self.bump();
+                self.skip(false, true);
+                let Some(label) = self.expr() else { return };
+                label
+            } else {
+                Expr { kind: ExprKind::Null, span: keys.span }
+            };
+            // Its diagnostics carry `[keys, label]`, as JSON.
+            let span = keys.span;
+            def.message = Some(Expr { kind: ExprKind::Call(Name { text: "json_text".into(), span }, vec![Expr { kind: ExprKind::List(vec![keys, label]), span }]), span });
+            def.kind = RuleKind::Index;
         }
         def.defined_only = self.defining > 0;
         self.rule_tail(&mut def, None);
@@ -2496,9 +2541,9 @@ impl<'a> Parser<'a> {
             self.errors.push(ConfigError::new(token_type.span, "a highlight only colours its nodes: no severity or message")
                 .note("`in <layer> highlight name <token type>`; `rule name off` turns it off"));
         }
-        if let (RuleKind::Hover, Some(_)) = (&def.kind, def.severity) {
-            self.errors.push(ConfigError::new(def.name.span, "a hover only describes its nodes: no severity")
-                .note("`in <layer> hover name as <markdown>`; `rule name off` turns it off"));
+        if let (RuleKind::Hover | RuleKind::Lens(_) | RuleKind::Inlay(_) | RuleKind::Index, Some(_)) = (&def.kind, def.severity) {
+            self.errors.push(ConfigError::new(def.name.span, format!("a {} only describes its nodes: no severity", def.kind.keyword()))
+                .note(format!("`in <layer> {} name ...`; `rule name off` turns it off", def.kind.keyword())));
         }
         let existing = self.config.rules.iter().position(|r| r.name.text == def.name.text);
         match (existing, overriding) {
@@ -2689,7 +2734,7 @@ impl<'a> Parser<'a> {
                 .note("`rewrite { at <span> as \"text\" }`; `fix` belongs to rules, which repair code")),
             (RuleKind::Check, "rewrite") => self.errors.push(ConfigError::new(word.span, "`rewrite` belongs to transforms; a rule repairs code with `fix`")),
             (RuleKind::Highlight(_), _) => self.errors.push(ConfigError::new(word.span, format!("a highlight only colours its nodes: no `{}`", word.text))),
-            (RuleKind::Hover, _) => self.errors.push(ConfigError::new(word.span, format!("a hover only describes its nodes: no `{}`", word.text))),
+            (RuleKind::Hover | RuleKind::Lens(_) | RuleKind::Inlay(_) | RuleKind::Index, _) => self.errors.push(ConfigError::new(word.span, format!("a {} only describes its nodes: no `{}`", def.kind.keyword(), word.text))),
             _ => return true,
         }
         false
@@ -3087,8 +3132,8 @@ impl<'a> Parser<'a> {
                 (Tk::Ident, "suggest") if !matches!(def.kind, RuleKind::Check) => {
                     self.bump();
                     let message = match def.kind {
-                        RuleKind::Transform => "a transform offers no suggestions: its `rewrite` is what the file maps to",
-                        _ => "a highlight only colours its nodes: no suggestions",
+                        RuleKind::Transform => "a transform offers no suggestions: its `rewrite` is what the file maps to".to_string(),
+                        _ => format!("a {} only describes its nodes: no suggestions", def.kind.keyword()),
                     };
                     self.errors.push(ConfigError::new(t.span, message));
                 }

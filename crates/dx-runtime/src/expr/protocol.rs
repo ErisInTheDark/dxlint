@@ -55,7 +55,14 @@ pub trait Host {
     fn document_source(&mut self, _uri: &str, _position: Value<'static>) -> Result<Value<'static>, String> {
         Err(HOSTED.to_owned())
     }
+    /// What the config's `index` rule `name` filed under `key` in every
+    /// project file: `[{ file, offset, end, label }]`.
+    fn indexed(&mut self, _name: &str, _key: &str) -> Result<Value<'static>, String> {
+        Err(ASKED.to_owned())
+    }
 }
+
+const ASKED: &str = "answers only in what an editor asks for (`lens`, `inlay` and `hover` rules), never while linting";
 
 const COMPUTING: &str = "answers in a `server`'s `document(s) ... as` expression";
 
@@ -82,6 +89,7 @@ impl Drop for Installed {
 pub(super) fn with<'s>(name: &str, ask: impl FnOnce(&mut dyn Host) -> Result<Value<'static>, String>) -> Result<Value<'s>, String> {
     HOST.with(|slot| match slot.borrow_mut().as_deref_mut() {
         Some(host) => ask(host),
+        None if name == "indexed" => Err(format!("`{name}` {ASKED}")),
         None => Err(format!("`{name}` answers only inside a `protocol` method (`dxlint map --protocol`, or a `server`'s)")),
     })
 }
