@@ -134,8 +134,11 @@ declare function $assign<S, N extends string>(slot: $Assignable<S, N>, place: N)
 declare function $moved<T extends $CopyLike>(slot: $Slot<T>): $Live<T>;
 // A value of a type nothing is known of (`unknown`) stays: no false error.
 declare function $moved<T>(slot: $Slot<T>): unknown extends T ? $Live<T> : $Gone<T>;
-// Reading a slot some path left gone is an error whose type says rustc's.
-declare function $use<S, M extends string>(slot: [Extract<S, $Gone<any>>] extends [never] ? S : { readonly $error: "error[E0382]"; readonly $said: M }, said: M): S extends $Slot<infer T> ? T : S;
+// Reading a slot some path left gone, or one mutably lent, is an error whose
+// type says rustc's (E0382, E0503).
+declare function $use<S, M extends string, N extends string>(slot: [Extract<S, $Gone<any>>] extends [never]
+	? ([Extract<S, $LentMut<any>>] extends [never] ? S : { readonly $error: "error[E0503]"; readonly $said: `cannot use \`${N}\` because it was mutably borrowed` })
+	: { readonly $error: "error[E0382]"; readonly $said: M }, said: M, place: N): S extends $Slot<infer T> ? T : S;
 declare function $peek<S>(slot: S): S extends $Slot<infer T> ? T : S;
 
 // Methods keep their receiver's Rust type (`x.max(y)` on an `f32` is `f32`).

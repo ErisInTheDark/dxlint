@@ -358,7 +358,7 @@ fn rs_ts_expr(b, e) = when e is {
   rs_path_expression then {
     value name: if count(e.path.segment.nodes) == 1 && e.path.qualified == null then rs_ts_plain("{first(e.path.segment.nodes).name}") else null
     value when {
-      name != null && name in b.moved then "$use(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ")"
+      name != null && name in b.moved then "$use(" rs_ts_value_path(b, e.path) ", " json_string(rs_ts_moved_message(e, name)) ", " json_string(name) ")"
       name != null && name in b.peek then "$peek(" rs_ts_value_path(b, e.path) ")"
       else then rs_ts_value_path(b, e.path)
     }
@@ -389,7 +389,10 @@ fn rs_ts_expr(b, e) = when e is {
     "{e.operator}" == "!" then "$not(" rs_ts_expr(b, e.argument) ")"
     else then rs_ts_expr(b, e.argument)
   }
-  rs_reference then "$ref(" (if e.mutable != null && rs_ts_tracked(b, e.argument) then rs_ts_recv(b, e.argument, "&mut") else if e.mutable != null && rs_ts_tracked_part(b, e.argument) then rs_ts_recv_at(b, e.argument, "&mut") else rs_ts_expr(b, e.argument)) ")"
+  rs_reference then {
+    value kind: if e.mutable != null then "&mut" else "&"
+    value "$ref(" (if rs_ts_tracked(b, e.argument) then rs_ts_recv(b, e.argument, kind) else if rs_ts_tracked_part(b, e.argument) then rs_ts_recv_at(b, e.argument, kind) else rs_ts_expr(b, e.argument)) ")"
+  }
   rs_cast then "(" rs_ts_expr(b, e.expression) " as any as " rs_ts_type(b.t, e.type) ")"
   rs_binary then when {
     "{e.operator}" in @rs_ts_operator_functions then "$" rs_ts_operator_name("{e.operator}") "(" rs_ts_expr(b, e.left) ", " rs_ts_expr(b, e.right) ")"
@@ -421,7 +424,7 @@ fn rs_ts_expr(b, e) = when e is {
 fn rs_ts_shorthand(b, f) = {
   value name: rs_ts_plain("{f.name}")
   value when {
-    name in b.moved then rs_ts_key(f.name) ": $use(" rs_ts_name_text(name) ", " json_string(("use of moved value: `" name "`")) ")"
+    name in b.moved then rs_ts_key(f.name) ": $use(" rs_ts_name_text(name) ", " json_string(("use of moved value: `" name "`")) ", " json_string(name) ")"
     name in b.peek then rs_ts_key(f.name) ": $peek(" rs_ts_name_text(name) ")"
     else then rs_ts_name(f.name)
   }
