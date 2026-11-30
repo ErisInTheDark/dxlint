@@ -1343,7 +1343,25 @@ impl Linter {
         }
         self.defer(&mut out);
         Diagnostic::dedup(&mut out);
+        if only.is_none() && self.rules.iter().enumerate().any(|(i, rule)| matches!(rule.kind, crate::config::ast::RuleKind::Transform) && rule.applies_to(&rel, lang, occurs, severity(i))) {
+            self.keep_fixes_mapping_takes(path, text, &mut out);
+        }
         out
+    }
+
+    /// In a file transforms map, fixes and suggestions apply only where the
+    /// mapping takes every edit as written ([`transform::Mapped::takes`]).
+    /// Their problems are still reported.
+    fn keep_fixes_mapping_takes(&self, path: &Path, text: &str, found: &mut [Diagnostic]) {
+        if !found.iter().any(|d| d.fix.is_some() || !d.suggestions.is_empty()) {
+            return;
+        }
+        let mapped = self.mapped(path, text);
+        let fits = |fix: &Fix| fix.edits.iter().all(|edit| mapped.takes(text, edit));
+        for d in found.iter_mut() {
+            d.fix.take_if(|fix| !fits(fix));
+            d.suggestions.retain(|suggestion| fits(&suggestion.fix));
+        }
     }
 
     /// `defer to`: a deferring rule's problem goes wherever its region (where

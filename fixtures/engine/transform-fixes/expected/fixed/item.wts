@@ -1,0 +1,4 @@
+class Item {
+	private readonly seed = 0;
+	private state quality: Array<number> = [];
+}

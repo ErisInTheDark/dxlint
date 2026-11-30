@@ -1,0 +1,4 @@
+class Item {
+	private seed = 0;
+	private state quality: number[] = [];
+}

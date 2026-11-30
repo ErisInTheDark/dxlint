@@ -1510,6 +1510,12 @@ navigation, debugging) by them:
 | renamed | `renamed(node, "$_{node}")` | the whole text stands for the node under another name, so errors about `$_x` can name `x` |
 | made up | everything else (`"private $_"`, `{str(node)}`, joined or replaced text) | nowhere; TypeScript reports an error in it on the source line before it (the first line, for text the output starts with), with its own message |
 
+A rule's fix or suggestion in a mapped file applies only where every edit,
+cut down to the text it really changes, lands on kept text or inside a copied
+node: made-up text is made again from the edited file, but text at a copy's
+edges belongs to the syntax around the node, which the copy doesn't carry.
+Its problem is still reported, without the fix.
+
 `copy`, `mirror` and `renamed` work in any expression, so a transform can
 build its output in `fn`s and still keep where each piece came from:
 `fn getter(k) = " get " copy(k) "() {{ return this.$_{k}; }}"`.

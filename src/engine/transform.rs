@@ -7,10 +7,20 @@
 use std::ops::Range;
 use std::path::Path;
 
-use super::{Diagnostic, Linter};
+use super::{Diagnostic, Edit, Linter};
 use crate::config::ast::{Expr, ExprKind, FixDef, TemplatePart};
 
 pub use crate::expr::mapped::{copy_mark, PieceKind};
+
+/// The part of `original` that `edit` really changes: text it writes back
+/// unchanged at either end is left out.
+fn changed(original: &str, edit: &Edit) -> Range<usize> {
+    let Some(old) = original.as_bytes().get(edit.start..edit.end) else { return edit.start..edit.end };
+    let new = edit.text.as_bytes();
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..].iter().rev().zip(new[prefix..].iter().rev()).take_while(|(a, b)| a == b).count();
+    edit.start + prefix..edit.end - suffix
+}
 
 /// A stretch of the output that comes from the original; what no piece
 /// covers is made up.
@@ -191,6 +201,31 @@ fn rewritten(mapped: &mut Mapped, original: &str, text: &str) {
 }
 
 impl Mapped {
+    /// Whether `edit` of `original` means in the output what it meant to the
+    /// rule that wrote it. Cut down to the text it really changes, it must
+    /// land on kept text, or inside one copied node: what a transform made up
+    /// is made again from the edited text, but text at a copy's edges belongs
+    /// to the syntax around the node, which the copy doesn't carry.
+    pub fn takes(&self, original: &str, edit: &Edit) -> bool {
+        let range = changed(original, edit);
+        let kept: Vec<&Range<usize>> = self.pieces.iter().filter(|piece| piece.kind == PieceKind::Kept).map(|piece| &piece.source).collect();
+        let holding = |at: usize| kept.get(kept.partition_point(|source| source.end <= at)).filter(|source| source.start <= at);
+        let on_kept = if range.is_empty() {
+            let at = range.start;
+            (at == 0 || holding(at - 1).is_some()) && (at == original.len() || holding(at).is_some())
+        } else {
+            let mut at = range.start;
+            while let Some(source) = holding(at).filter(|_| at < range.end) {
+                at = source.end;
+            }
+            at >= range.end
+        };
+        on_kept || self.pieces.iter().filter(|piece| matches!(piece.kind, PieceKind::Copy | PieceKind::Mirror)).any(|piece| match range.is_empty() {
+            true => piece.source.start < range.start && range.start < piece.source.end,
+            false => piece.source.start <= range.start && range.end <= piece.source.end,
+        })
+    }
+
     /// A source map (version 3) of the output, back to `original` in `file`:
     /// every piece is a mapping, copies included.
     pub fn source_map(&self, file: &str, original: &str) -> String {
@@ -315,6 +350,26 @@ mod tests {
             Piece { output: 12..13, source: 6..7, kind: PieceKind::Copy },
             Piece { output: 26..27, source: 6..7, kind: PieceKind::Mirror },
         ]);
+    }
+
+    /// Edits land on kept text or inside a copied node; text at a copy's
+    /// edges or in made-up text would not mean what the fix meant.
+    #[test]
+    fn kept_text_and_copied_insides_take_edits() {
+        let original = "a; state xy: T[] = 1; b;";
+        let key = copy_mark::mark(PieceKind::Copy, 9, 11, "xy");
+        let ty = copy_mark::mark(PieceKind::Copy, 13, 16, "T[]");
+        // `state xy: T[]` (3..16) rewritten around copies of its key and type; an import inserted at 0.
+        let mapped = apply(original, vec![edit(0, 0, "import; "), edit(3, 16, &format!("declare {key}: {ty}; declare ${key}: {ty}"))]);
+        let takes = |start: usize, end: usize, text: &str| mapped.takes(original, &Edit { start, end, text: text.into() });
+        let len = original.len();
+        assert!(takes(0, 1, "A") && takes(0, 0, "x") && takes(len, len, "x"), "around a transform's insertion");
+        assert!(takes(17, 20, " = 2") && takes(19, 19, "+"), "inside kept text");
+        assert!(!takes(3, 8, "const") && !takes(5, 5, "x"), "inside made-up text");
+        assert!(!takes(16, 16, "x") && !takes(3, 3, "x"), "at the edge of rewritten text");
+        assert!(!takes(1, 18, "x"), "across rewritten text");
+        assert!(takes(13, 16, "Array<T>") && takes(9, 11, "z") && takes(10, 10, "_"), "inside a copied node");
+        assert!(!takes(9, 11, "readonly xy") && !takes(9, 11, "xy?"), "at a copied node's edge, however written");
     }
 
     #[test]

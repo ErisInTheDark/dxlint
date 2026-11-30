@@ -1,0 +1,26 @@
+import .ts
+
+lang js "*.js" "*.ts" "*.wts"
+extend parser ts {
+  files "*.wts"
+  production class_modifier |= /state/ same_line peek(accessor_next)
+}
+
+# A `state` member's head maps to a declared field around copies of its key
+# and type: a fix inside the copied type applies, one before the key would
+# land in made-up text.
+in ts_class_property transform st-field {
+  when contains([...modifier], "state") && type != null
+  rewrite at { start: first(modifier.nodes).offset, end: type.end_offset } as "declare {key}: {type}; declare ${key}: {type}"
+}
+
+in ts_class_property rule mark-readonly warn "mark it readonly" {
+  when !contains([...modifier], "readonly")
+  report at key
+  fix at key.node as "readonly " key
+}
+
+in ts_array_type rule array-generic warn "use Array<T>" {
+  report at node
+  fix at node as "Array<" type ">"
+}
