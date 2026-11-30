@@ -20,7 +20,7 @@ pub(crate) use build::{class_bits, intern, lower_path, PathOf};
 pub use resolve::{NameKey, ReferenceLookup, ResolveOperand, Resolved, ScopeIndex, ScopeInfo, Scopes, Table};
 
 /// One `declares` item.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Declare {
     /// Declaration classes (bits).
     pub classes: u64,
@@ -41,7 +41,7 @@ pub struct Declare {
 }
 
 /// One `resolves` item.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Resolve {
     /// Declaration classes (bits) looked up.
     pub classes: u64,
@@ -56,7 +56,7 @@ pub use values::compile::Value;
 
 /// One `unwraps` item: what the node stands for (no effect), or what
 /// evaluating it does.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Unwrapping {
     pub classes: u64,
     /// Index into [`Vocabulary::effects`].
@@ -76,7 +76,7 @@ pub struct Unwrapping {
 
 /// One effect on a field path, for the effects names already answer
 /// (writes: `assigned`, `mutated`, user effects).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Effect {
     /// Index into [`Names::effects`].
     pub effect: u16,
@@ -88,7 +88,7 @@ pub struct Effect {
 }
 
 /// One `scope` item.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OpenScope {
     /// Scope classes (bits).
     pub classes: u64,
@@ -98,7 +98,7 @@ pub struct OpenScope {
 }
 
 /// What one matcher's nodes do with names.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct KindNames {
     /// Scopes the node opens, each inside the previous.
     pub scopes: Vec<OpenScope>,
@@ -152,13 +152,17 @@ pub struct KindNames {
 
 /// A `when` condition of one item on one layer; the engine compiles it
 /// with the layer's fields and lowers it to the VM ([`Names::conditions`]).
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Condition {
     /// Index of the item in the config's name items.
     pub item: usize,
     pub matcher: u32,
+    #[serde(with = "dx_core::serial::once_lock")]
     pub expr: std::sync::OnceLock<dx_ir::expr::CExpr>,
+    #[serde(with = "dx_core::serial::once_lock")]
     pub lowered: std::sync::OnceLock<dx_ir::vm::VExpr>,
     /// Its syntax-only conjuncts ([`dx_ir::vm::VExpr::syntax_guard`]).
+    #[serde(with = "dx_core::serial::once_lock")]
     pub guard: std::sync::OnceLock<Option<dx_ir::vm::VExpr>>,
 }
 
@@ -166,18 +170,21 @@ pub struct Condition {
 /// specifier, a literal's identity): compiled with that layer's fields and
 /// lowered to the VM like a [`Condition`]; read through the semantic
 /// `World::operand`.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Operand {
     /// Source item or resolution mode.
     pub of: dx_config::ast::OperandOf,
     pub matcher: u32,
     /// Which of the item's expressions ([`dx_config::ast::NameItem::operand`]).
     pub part: u8,
+    #[serde(with = "dx_core::serial::once_lock")]
     pub expr: std::sync::OnceLock<dx_ir::expr::CExpr>,
+    #[serde(with = "dx_core::serial::once_lock")]
     pub lowered: std::sync::OnceLock<dx_ir::vm::VExpr>,
 }
 
 /// The class and effect names items use; bits and indexes count into these.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Vocabulary {
     pub declaration_classes: Vec<String>,
     pub scope_classes: Vec<String>,
@@ -214,7 +221,7 @@ impl Vocabulary {
 }
 
 /// The tables, per matcher (empty when the config has no name items).
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Names {
     pub effect_roles: Vec<effects::EffectRole>,
     pub vocabulary: std::sync::Arc<Vocabulary>,

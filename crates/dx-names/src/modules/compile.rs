@@ -1,20 +1,20 @@
 use dx_config::ast::modules::{operand, Item};
 pub use super::profiles::compile as profiles;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Profile {
     pub name: Box<str>,
     pub settings: super::resolution::Settings,
     pub modes: Vec<Mode>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mode {
     pub when: u32,
     pub settings: super::resolution::Settings,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Action {
     Exports { classes: u64, asks: u64, target: Option<u32>, module: Option<u32>, alias: Option<u32> },
     Globals { first: bool, classes: u64, asks: u64, target: Option<u32>, module: Option<u32>, named: Option<u32> },
@@ -24,13 +24,13 @@ pub enum Action {
     Merges { classes: u64 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Conditional {
     pub action: Action,
     pub when: Option<u32>,
 }
 
-#[derive(Default, Clone, Debug)]
+#[derive(Default, Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct KindModules {
     pub items: Vec<Conditional>,
 }

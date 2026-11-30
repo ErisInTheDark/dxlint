@@ -1,7 +1,7 @@
 use super::Name;
 use crate::source::Span;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum KeyDomain { Text, Ordinal, Symbol }
 
 impl KeyDomain {
@@ -15,7 +15,7 @@ impl KeyDomain {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum IndexedMode {
     Slots { repeated: bool, strings: bool },
     Domain(KeyDomain),
@@ -26,13 +26,13 @@ pub enum IndexedMode {
 }
 
 /// Traits that cannot occur together in one possible value.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Exclusive {
     pub traits: Vec<Name>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ProductShape {
     pub name: Name,
     pub items: Name,
@@ -48,14 +48,14 @@ pub struct ProductShape {
 
 /// `apparent <trait> inherits <value>`: the members values with the trait
 /// read through (a primitive's object wrapper), without becoming their own.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Apparent {
     pub name: Name,
     pub inherits: Unwrap,
 }
 
 /// Declarative value expansion, member projection and truth constraints.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Unwrap {
     Current,
     Unknown,

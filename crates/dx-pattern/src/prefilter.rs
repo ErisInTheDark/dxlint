@@ -7,7 +7,38 @@ use super::{Look, Pat};
 
 /// At least one needle must occur in any successful match. Overlay searches
 /// check this once per host, never once per candidate position.
-pub struct RequiredLiteral(Vec<memmem::Finder<'static>>);
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct RequiredLiteral(#[serde(with = "finders")] Vec<memmem::Finder<'static>>);
+
+/// A substring finder saved as its needle ([`dx_core::serial`]).
+mod finder {
+    use memchr::memmem::Finder;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(finder: &Finder<'static>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(finder.needle())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Box<Finder<'static>>, D::Error> {
+        let needle = Vec::<u8>::deserialize(d)?;
+        Ok(Box::new(Finder::new(&needle).into_owned()))
+    }
+}
+
+/// [`finder`]s, one per needle.
+mod finders {
+    use memchr::memmem::Finder;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(finders: &[Finder<'static>], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(finders.iter().map(Finder::needle))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Finder<'static>>, D::Error> {
+        let needles: Vec<Vec<u8>> = Vec::deserialize(d)?;
+        Ok(needles.iter().map(|needle| Finder::new(needle).into_owned()).collect())
+    }
+}
 
 impl RequiredLiteral {
     pub fn build(pat: &Pat) -> Option<Self> {
@@ -50,8 +81,8 @@ impl RequiredLiteral {
 
 /// Set of bytes that can begin a match. Never contains UTF-8 continuation
 /// bytes, so every hit is a char boundary.
-#[derive(Clone, PartialEq, Eq)]
-pub struct ByteSet(pub [bool; 256]);
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ByteSet(#[serde(with = "dx_core::serial::array")] pub [bool; 256]);
 
 impl std::fmt::Debug for ByteSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -96,7 +127,8 @@ impl ByteSet {
 
 /// Which (byte, next byte) pairs can start a match: a 64K-bit table. Far
 /// more selective than first bytes alone (`b"` vs `be`, `r#` vs `re`).
-pub struct PairSet(Box<[u64; 1024]>);
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct PairSet(#[serde(with = "dx_core::serial::boxed_array")] Box<[u64; 1024]>);
 
 impl std::fmt::Debug for PairSet {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -230,8 +262,9 @@ fn starts(pat: &Pat, refs: &dyn Fn(&str) -> ByteSet) -> Option<Starts> {
 /// `(?<=\{)x` only needs trying right after a `{`. ASCII bytes are checked
 /// exactly; any non-ASCII byte is allowed when the lookbehind can end in
 /// non-ASCII text.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PrevSet {
+    #[serde(with = "dx_core::serial::array")]
     ascii: [bool; 128],
     non_ascii: bool,
 }
@@ -314,7 +347,7 @@ fn last_bytes(pat: &Pat, set: &mut PrevSet) -> bool {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub enum Prefilter {
     /// Every char boundary.
     All,
@@ -325,7 +358,7 @@ pub enum Prefilter {
     Byte2(u8, u8),
     Byte3(u8, u8, u8),
     Table(Box<ByteSet>),
-    Literal(Box<memmem::Finder<'static>>),
+    Literal(#[serde(with = "finder")] Box<memmem::Finder<'static>>),
     /// Matches end at end of text and are at most this many bytes long.
     Tail(usize),
     /// Leftmost candidate of any branch (top-level alternation).

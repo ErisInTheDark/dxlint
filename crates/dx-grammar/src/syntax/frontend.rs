@@ -15,7 +15,9 @@ use crate::frontend::{Broken, FieldShape, FileInput, Frontend, Native, Parsed, T
 use dx_ir::value::Value;
 use crate::{Edge, Node, TEXT};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DeclaredFrontend {
+    #[serde(with = "dx_core::serial::shared")]
     parser: Arc<CompiledParser>,
     registration: Registration,
     /// Node kinds, then the visible token kinds.
@@ -35,7 +37,7 @@ pub struct DeclaredFrontend {
     /// Flags on in files their globs match ([`ParserDecl::file_flags`]).
     file_flags: Vec<(dx_core::path_globs::PathGlobs, u32)>,
     /// `name_escape` patterns ([`ParserDecl::name_escapes`]).
-    name_escapes: Vec<Arc<regex_automata::meta::Regex>>,
+    name_escapes: Vec<dx_ir::re::Pattern>,
 }
 
 /// What one parse leaves for token nodes and the file's facts.
@@ -111,7 +113,7 @@ impl DeclaredFrontend {
             token_lines,
             option_flags,
             file_flags,
-            name_escapes: declaration.name_escapes.iter().map(|escape| dx_ir::re::compile(escape)).collect::<Result<_, _>>()?,
+            name_escapes: declaration.name_escapes.iter().map(|escape| dx_ir::re::Pattern::new(escape)).collect::<Result<_, _>>()?,
         })
     }
 
@@ -280,14 +282,14 @@ impl Frontend for DeclaredFrontend {
 struct DeclaredFile<'t> {
     spans: Option<Arc<Spans>>,
     token_lines: &'t [bool],
-    name_escapes: &'t [Arc<regex_automata::meta::Regex>],
+    name_escapes: &'t [dx_ir::re::Pattern],
     /// The code tokens as `token(...)` reads them, built on first use.
     tokens: std::cell::OnceCell<Option<Rc<Tokens>>>,
 }
 
 /// `text` with every `name_escape` match replaced by the character its
 /// first matching group names in hex; unchanged when a code point is invalid.
-fn decode_name<'s>(text: &'s str, escapes: &[Arc<regex_automata::meta::Regex>]) -> Cow<'s, str> {
+fn decode_name<'s>(text: &'s str, escapes: &[dx_ir::re::Pattern]) -> Cow<'s, str> {
     let mut decoded = Cow::Borrowed(text);
     for regex in escapes {
         if !regex.is_match(decoded.as_ref()) { continue }

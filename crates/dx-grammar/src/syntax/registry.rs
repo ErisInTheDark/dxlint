@@ -6,7 +6,9 @@ use dx_config::error::ConfigError;
 
 use super::{CompiledParser, Context, Registration};
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct DeclaredParser {
+    #[serde(with = "dx_core::serial::shared")]
     pub parser: Arc<CompiledParser>,
     pub registration: Registration,
 }
@@ -40,7 +42,7 @@ impl DeclaredParser {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Parsers {
     entries: HashMap<String, DeclaredParser>,
 }

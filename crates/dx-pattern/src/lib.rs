@@ -12,7 +12,7 @@ pub mod syntax;
 use class::CharClass;
 
 /// Zero-width assertions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Look {
     /// `^`: start of a line.
     Bol,
@@ -26,7 +26,7 @@ pub enum Look {
     NotWordBoundary,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Pat {
     Empty,
     Lit { bytes: Vec<u8>, fold: bool },

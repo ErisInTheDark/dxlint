@@ -9,7 +9,7 @@ pub use dx_ir::semantic::{FrameId, KeyId, Leaf, ModifiedId, NodeRef, NodeValue, 
 /// An answer that may be unknown: the budget ran out, a cycle was cut, or
 /// a declaration could not be read. Rules treat unknown as "cannot tell"
 /// (`could` / `always` are false on it).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Known<T> {
     Yes(T),
     Unknown,

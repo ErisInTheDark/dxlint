@@ -1,6 +1,6 @@
 use super::{dispatch::compile as dispatch, Dispatch, Op, Program};
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Action {
     Bind(u16),
     Emit(u16, Option<u16>),
@@ -11,6 +11,7 @@ pub(crate) enum Action {
     Try,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Leaf {
     pub expression: usize,
     pub goal: Option<u16>,
@@ -19,6 +20,7 @@ pub(crate) struct Leaf {
     pub actions: Vec<Action>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Lowered {
     pub inline: Option<super::inline::Inline>,
     pub leaf: Option<Leaf>,

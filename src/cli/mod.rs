@@ -531,6 +531,9 @@ pub struct Project {
     pub lex_time: std::time::Duration,
     pub build_time: std::time::Duration,
     pub build_phases: Vec<(&'static str, std::time::Duration)>,
+    /// A lint build compiled this run, to keep for the next
+    /// ([`crate::engine::kept_build`]).
+    pub kept: Option<crate::engine::kept_build::Pending>,
 }
 
 /// Loads and builds the linter, printing any config errors. Only a
@@ -575,11 +578,35 @@ fn load_tree_with(
 ) -> Result<(Project, Vec<PathBuf>), u8> {
     let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let started = std::time::Instant::now();
+    // A lint build kept from the last run: used while its sources, and the
+    // nested configs found with its ignores, read as they did.
+    let keeps = purpose == Purpose::Lint && extra.is_none();
+    let (nested, looked): (Box<dyn FnOnce(&crate::path_globs::PathGlobs) -> Vec<PathBuf> + '_>, _) = match keeps.then(|| crate::engine::kept_build::candidate(&root, &Disk)).flatten() {
+        Some(candidate) => {
+            let found = nested(candidate.ignores());
+            if let Some((built, folded)) = candidate.built(&root, &found, &Disk) {
+                let load_time = started.elapsed();
+                return project(output, built, load_time, std::time::Duration::ZERO, std::time::Duration::ZERO, None).map(|project| (project, folded));
+            }
+            // The same sources: the same ignores found these.
+            (Box::new(move |_| found), Some(std::cell::RefCell::default()))
+        }
+        None => (Box::new(nested), keeps.then(std::cell::RefCell::default)),
+    };
     config::lexer::take_lexing_time();
-    let (loaded, folded) = config::load_tree(path, nested, extra, &Disk);
+    let (loaded, folded) = config::load_tree(path, |ignores| {
+        let found = nested(ignores);
+        if let Some(looked) = &looked { *looked.borrow_mut() = Some((ignores.clone(), found.clone())) }
+        found
+    }, extra, &Disk);
     let load_time = started.elapsed();
     let lex_time = config::lexer::take_lexing_time();
-    build_project(output, loaded, root, purpose, load_time, lex_time).map(|project| (project, folded))
+    let built_at = std::time::Instant::now();
+    let built = build_for(loaded, root, purpose);
+    let build_time = built_at.elapsed();
+    let kept = looked.and_then(|looked| looked.into_inner())
+        .and_then(|(ignores, found)| crate::engine::kept_build::pending(&built, ignores, found, folded.clone()));
+    project(output, built, load_time, lex_time, build_time, kept).map(|project| (project, folded))
 }
 
 /// The config file `arg` names, else the nearest one above `cwd`.
@@ -674,13 +701,18 @@ fn config_edited(text: &str, mut edits: Vec<(u32, u32, String)>) -> String {
 fn build_project(output: &mut Output<'_>, loaded: config::Loaded, root: PathBuf, purpose: Purpose, load_time: std::time::Duration, lex_time: std::time::Duration) -> Result<Project, u8> {
     let started = std::time::Instant::now();
     let built = build_for(loaded, root, purpose);
-    let build_time = started.elapsed();
+    project(output, built, load_time, lex_time, started.elapsed(), None)
+}
+
+/// A built config's project, its errors printed.
+fn project(output: &mut Output<'_>, built: crate::engine::Built, load_time: std::time::Duration, lex_time: std::time::Duration,
+    build_time: std::time::Duration, kept: Option<crate::engine::kept_build::Pending>) -> Result<Project, u8> {
     let config_ok = built.errors.is_empty();
     if !config_ok {
         render::config_errors(output, &built.errors, &built.sources);
     }
     match built.linter {
-        Some(linter) => Ok(Project { linter, symbols: built.symbols, config_ok, load_time, lex_time, build_time, build_phases: built.phases }),
+        Some(linter) => Ok(Project { linter, symbols: built.symbols, config_ok, load_time, lex_time, build_time, build_phases: built.phases, kept }),
         None => Err(2),
     }
 }

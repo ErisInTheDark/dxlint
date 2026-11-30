@@ -172,6 +172,7 @@ impl Lanes {
 }
 
 /// A command as the root config declares it.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Declared {
     pub argv: Vec<String>,
     pub batch: bool,
@@ -229,6 +230,11 @@ impl Commands {
     /// can vouch for).
     pub fn declares_any(&self) -> bool {
         !self.declared.is_empty()
+    }
+
+    /// The commands as declared, for a build kept between runs.
+    pub fn declared(&self) -> Vec<(String, Declared)> {
+        self.declared.iter().map(|(name, declared)| (name.clone(), declared.clone())).collect()
     }
 
     pub fn disable(&self) {

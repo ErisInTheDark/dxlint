@@ -775,7 +775,7 @@ fn skipped_note(output: &mut Output<'_>, linter: &Linter, skipped: Vec<PathBuf>,
 }
 
 fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project, sources: Option<&Sources>, scope: Scope<'_>, started: Instant, tally: &mut Tally) {
-    let Project { linter, config_ok, load_time, lex_time, build_time, build_phases, .. } = project;
+    let Project { linter, config_ok, load_time, lex_time, build_time, build_phases, kept, .. } = project;
     tally.config_ok &= *config_ok;
     // Loading a config leaves far more free than it keeps, on pages lint
     // workers, with pools of their own, would never use.
@@ -790,7 +790,10 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     // budget gives other results than cached ones.
     let Scope { roots, named, whole, walked, exiting, unchanged } = scope;
     // Shared with the run, which takes saved module answers as it asks.
-    let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| std::sync::Arc::new(Cache::open(&linter).compacting().vouched(unchanged)));
+    let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| {
+        let kept = kept.take().and_then(|kept| kept.encode(linter, &crate::config::source::Disk));
+        std::sync::Arc::new(Cache::open(&linter).compacting().vouched(unchanged).keeping_build(kept))
+    });
     let cwd = output.cwd;
     let root = linter.root.clone();
     let jobs = args.jobs.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |n| n.get());

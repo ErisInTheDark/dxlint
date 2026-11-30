@@ -63,7 +63,7 @@ fn fitted_traits(names: &super::Names) -> u64 {
     names.products.iter().flatten().fold(ordinary, |all, shape| all | shape.traits)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Key {
     Text(Box<str>),
     Ordinal(u32),
@@ -100,20 +100,20 @@ impl Key {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Identity {
     Value(dx_ir::value::Value<'static>),
     Declaration(NodeRef),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Member {
     pub key: Key,
     pub sources: Vec<MemberSource>,
     pub required: Known<bool>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct MemberSource {
     pub site: Leaf,
     pub value: Option<Value>,
@@ -122,7 +122,7 @@ pub struct MemberSource {
     pub edits: Option<super::question::ModifiedId>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MemberOrigin {
     Named,
     Ordinal { repeated: bool },
@@ -135,7 +135,7 @@ impl MemberSource {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CarrierRecipe {
     pub description: u32,
     pub arguments: Option<Vec<u16>>,
@@ -143,7 +143,7 @@ pub struct CarrierRecipe {
     pub when: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct IndexedRecipe {
     pub path: Vec<u16>,
     pub mode: IndexedMode,
@@ -154,7 +154,7 @@ pub struct IndexedRecipe {
     pub runtime: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum IndexedMode {
     Slots { repeated: bool, strings: bool },
     Domain(dx_config::ast::values::KeyDomain),
@@ -162,7 +162,7 @@ pub enum IndexedMode {
     Keys { bind: Option<Vec<u16>> },
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Carrier {
     pub declaration: NodeRef,
     pub description: dx_ir::value::Value<'static>,

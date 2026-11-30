@@ -2,7 +2,7 @@
 
 use super::Pat;
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Definition {
     pub name: String,
     pub trivia: Vec<Pat>,
@@ -18,7 +18,7 @@ pub struct Definition {
     pub pairs: Vec<(TokenMatch, TokenMatch)>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Token {
     pub name: String,
     pub pattern: Pat,
@@ -29,7 +29,7 @@ pub struct Token {
     pub lines: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Goal {
     pub name: String,
     /// Longest match wins; declaration order breaks ties.
@@ -37,14 +37,14 @@ pub struct Goal {
     pub trivia: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Node {
     pub name: String,
     pub fields: Vec<Field>,
     pub literal_text: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Field {
     pub name: String,
     pub kinds: Vec<String>,
@@ -53,13 +53,13 @@ pub struct Field {
     pub repeated: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Production {
     pub name: String,
     pub body: Expr,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct TokenMatch {
     pub token: String,
     pub text: Option<String>,
@@ -67,14 +67,14 @@ pub struct TokenMatch {
     pub emit: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ContextChange {
     pub goal: Option<String>,
     pub set: Vec<String>,
     pub clear: Vec<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
     Token(TokenMatch),
     TokenPattern { pattern: Pat, emit: Option<String> },
@@ -108,7 +108,7 @@ pub enum Expr {
     Pratt(Precedence),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Recover {
     pub inner: Expr,
     /// The list ends before one of these tokens, or at the end of the text.
@@ -118,14 +118,14 @@ pub struct Recover {
     pub field: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Precedence {
     pub atom: Box<Expr>,
     pub prefix: Vec<Prefix>,
     pub rows: Vec<Operator>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Prefix {
     pub operator: Expr,
     pub binding_power: u16,
@@ -134,7 +134,7 @@ pub struct Prefix {
     pub argument: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct Operator {
     pub operator: Expr,
     pub binding_power: u16,

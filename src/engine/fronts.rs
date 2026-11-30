@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::config::ast::{ScopedItem, ScopedKind};
 use crate::path_globs::PathGlobs;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Fronts {
     items: Arc<[ScopedItem]>,
     globs: Vec<PathGlobs>,

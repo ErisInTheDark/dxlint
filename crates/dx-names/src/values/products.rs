@@ -9,7 +9,7 @@ use super::compile::{lower_value, Value};
 use super::super::{class_bits, lower_path, Vocabulary, PRODUCT_ITEMS};
 use super::Key;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Shape {
     pub traits: u64,
     pub description: dx_ir::value::Value<'static>,

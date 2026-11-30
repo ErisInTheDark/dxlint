@@ -14,8 +14,10 @@ pub struct Attr {
     pub defs: Vec<(u32, std::sync::Arc<CExpr>, u32)>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Attributes {
     pub lowering_errors: Vec<(String, String)>,
+    #[serde(skip, default = "vm::stats")]
     pub vm_stats: bool,
     pub values: vm::Values,
     attrs: Vec<CompiledAttr>,
@@ -24,14 +26,17 @@ pub struct Attributes {
     layout: Vec<u16>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct CompiledAttr {
     name: String,
+    #[serde(with = "dx_core::serial::shared_list")]
     defs: Vec<std::sync::Arc<CExpr>>,
     /// Each definition's typed form ([`vm::lower`] is total).
     lowered: Vec<Lowered>,
     routes: Vec<Route>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Lowered {
     /// Small bodies: evaluated on each read.
     Direct(VExpr),
@@ -43,7 +48,7 @@ enum Lowered {
 /// A `Route::Defined` without a field in the matcher's VM record.
 const NO_SLOT: u16 = u16::MAX;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 enum Route {
     Missing,
     /// The definition's index, and its field in the matcher's VM record.

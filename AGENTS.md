@@ -21,6 +21,8 @@ Rust linter; rules in `.dx` (docs/advanced.md). Binary `dxlint`.
 - cache elsewhere: env `DXLINT_CACHE_DIR=<dir>` keeps each config's `.dxcache` in `<dir>/<hash of its folder>/` (sandboxed runs on projects they may not write: `dxlint host` on transition with `CARGO_TARGET_DIR` under `target/`)
 - hosted documents: env `DXLINT_HOST_DOCUMENTS=<dir>` makes `dxlint host` also write every document it opens (tsconfig, declaration bundles) under `<dir>`, to typecheck or read them
 - kept mappings (`src/engine/map_keys.rs`: text, the file language's parse items, met transforms' items + reached helper names, bodies of helpers the run evaluated or folded, `build.rs` engine stamp): env `DXLINT_MAP_CHECK=1` maps afresh every file a kept mapping answers (`dxlint map`, `dxlint host`) and reports any that differ
+- `.dxcache` size: env `DXLINT_CACHE_STATS=1` prints each saved table's count and size when a run reads the cache (a replayed run reads none: touch a file first)
+- kept builds (`src/engine/kept_build.rs`: a lint run's compiled config in `.dxcache`, serde over every compiled type): env `DXLINT_BUILD_CHECK=1` sends every runtime build through a save and load; run `npm run check` with it after changing a compiled type
 - cross-file deps (`crates/dx-core/src/parts.rs`): env `DXLINT_RELINT_CHECK=1` makes the language server lint afresh every file an edit's dep check kept, and print any that differ (slow; replays: scratch/lsp-load/hub.mjs)
 
 ## Layout

@@ -23,7 +23,7 @@ pub(super) const MAX_COPIES: usize = 8;
 pub(super) const MAX_COMBINED: usize = 10;
 
 /// How one `rule ...` line changes severity.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) enum Change {
     Set(Severity),
     /// `rule name`: on at its default, unless it is on already.
@@ -33,7 +33,7 @@ pub(super) enum Change {
 }
 
 /// One configuring line as it applies to one rule definition.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Setting {
     pub scope: Option<usize>,
     pub change: Change,
@@ -42,6 +42,7 @@ pub(super) struct Setting {
 }
 
 /// A definition whose severity or options some block changes.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Scoped {
     /// Compiled copies: the first is the one outside every block.
     pub copies: Vec<usize>,
@@ -117,12 +118,13 @@ pub struct FileSettings {
     pub options: Vec<Option<Vec<Value<'static>>>>,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub struct Scopes {
     globs: Vec<PathGlobs>,
     /// Each block's globs as written, for listings.
     labels: Vec<String>,
     scoped: Vec<Scoped>,
+    #[serde(skip)]
     tables: Mutex<FxHashMap<Vec<bool>, Arc<FileSettings>>>,
 }
 

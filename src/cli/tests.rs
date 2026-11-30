@@ -800,6 +800,27 @@ fn kept_program_inputs_and_catalogs_see_new_pulls_and_ambient_modules() {
 }
 
 #[test]
+fn a_kept_build_serves_runs_until_a_config_source_changes() {
+    let rules = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule w warn \"w {text}\"\n";
+    let dir = project("cli-kept-build", &[(".dx", rules), ("a.t", "abc")]);
+    // With `--stats`, so no run replays the last one's output.
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--stats", "--no-workbench-view"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let stats = String::from_utf8_lossy(&out.stderr).into_owned();
+        (stdout(&out), stats.contains("phases (ms): kept"))
+    };
+    let (first, kept) = run();
+    assert!(first.contains("w abc") && !kept, "{first}");
+    assert_eq!(run(), (first, true));
+    std::fs::write(dir.join(".dx"), rules.replace("w {text}", "v {text}")).expect("write");
+    let (edited, kept) = run();
+    assert!(edited.contains("v abc") && !kept, "{edited}");
+    assert_eq!(run(), (edited, true));
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn config_edits_rerun_only_the_rules_they_reach() {
     let base = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule a warn \"a {text}\"\nin word rule b warn \"b {text}\"\nfn label(t) = \"A {t}\"\noverride in word rule a warn label(text)\nfiles \"one.t\" {\n  rule b info\n}\nfiles \"two.t\" {\n  rule a warn\n}\n";
     let dir = project("cli-cache-config-edits", &[(".dx", base), ("extra.dx", "in word rule c warn \"c {text}\"\n"), ("one.t", "x"), ("two.t", "y")]);

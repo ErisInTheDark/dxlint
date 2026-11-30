@@ -12,5 +12,5 @@ dx-tree = { path = "../dx-tree" }
 dx-ir = { path = "../dx-ir" }
 memchr = "2.7"
 regex-automata = "0.4"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"

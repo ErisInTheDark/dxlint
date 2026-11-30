@@ -12,7 +12,7 @@ dx-tree = { path = "../dx-tree" }
 dx-ir = { path = "../dx-ir" }
 dx-grammar = { path = "../dx-grammar" }
 memchr = "2.7"
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 
 [dev-dependencies]

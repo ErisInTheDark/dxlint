@@ -51,6 +51,34 @@ pub(super) struct Arena {
     texts: Vec<u8>,
 }
 
+/// Saved as its lists' values: a cell packs a text constant as its place in
+/// this process's pool ([`super::records::encode`]), which another process
+/// numbers otherwise. Lists are stored one after another, so allocating
+/// them again in order gives every handle its saved offset.
+impl serde::Serialize for Arena {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let mut lists = Vec::new();
+        let mut at = 0;
+        while at < self.cells.len() {
+            let len = self.cells[at] as usize;
+            lists.push(self.cells[at + 1..at + 1 + len].iter().map(|&cell| super::records::stored(cell)).collect::<Vec<V>>());
+            at += 1 + len;
+        }
+        (lists, &self.texts).serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Arena {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (lists, texts) = <(Vec<Vec<V>>, Vec<u8>)>::deserialize(d)?;
+        let mut arena = Arena { cells: Vec::new(), texts };
+        for list in lists {
+            arena.try_allocate(Region::Config, &list).map_err(|error| serde::de::Error::custom(format!("{error:?}")))?;
+        }
+        Ok(arena)
+    }
+}
+
 impl Arena {
     /// Empties the arena, keeping its capacity for reuse.
     pub(super) fn clear(&mut self) {
@@ -160,7 +188,7 @@ impl Arena {
 
 /// Keys retain written order, including duplicates: reads use the first.
 /// One registry is shared by all lowered attributes and rule conditions.
-#[derive(Default, Debug)]
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub(crate) lowering_errors: Vec<String>,
     shapes: Vec<Box<[Key]>>,
@@ -174,6 +202,7 @@ pub struct Config {
     /// Shapes first met while linting (a native fact's records, say), ids
     /// from [`RUNTIME_SHAPE`]: records always pack. Append-only, shared by
     /// the lint threads.
+    #[serde(skip)]
     runtime_shapes: std::sync::RwLock<RuntimeShapes>,
 }
 
@@ -215,7 +244,7 @@ impl std::ops::Deref for Keys<'_> {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 enum FactShape {
     Scalar,
     Record(u16, Box<[FactShape]>),

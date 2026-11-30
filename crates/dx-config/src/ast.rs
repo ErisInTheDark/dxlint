@@ -13,13 +13,13 @@ pub mod values;
 pub use syntax::ParserDecl;
 pub use values::{Exclusive, Unwrap};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Name {
     pub text: String,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct CommandDef {
     pub name: Name,
     /// The program and its arguments, split like a shell would (no
@@ -36,7 +36,7 @@ pub struct CommandDef {
 }
 
 /// `server name { ... }`: a language server editors run for the project.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ServerDef {
     pub name: Name,
     /// `run "program args"`, split like a command line.
@@ -73,13 +73,13 @@ pub struct ServerDef {
 /// `server` block: opened unsaved for the server at `path` under the root
 /// config's folder unless a real file is there (a project config it finds by
 /// walking up).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ServerDocument {
     pub path: String,
     pub source: DocumentSource,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum DocumentSource {
     /// `from "file"`: that file's text, read with the config.
     Text(String),
@@ -98,13 +98,13 @@ impl ServerDocument {
 }
 
 /// `command "Title" ...` in a `server` block: an editor command.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ServerCommand {
     pub title: String,
     pub action: ServerAction,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ServerAction {
     /// `source_action "kind"`: applies the server's first code action of
     /// that kind.
@@ -114,7 +114,7 @@ pub enum ServerAction {
     Locations(String),
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     /// Joins read from a macro's expansion: their spans point into its
     /// definition, so no edit (`ConfigError::fix`) may rewrite them there.
@@ -204,7 +204,7 @@ pub struct Config {
     pub uses: Vec<Use>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum OperandOf {
     Item(usize),
     Mode { definition: usize, mode: usize },
@@ -231,7 +231,7 @@ impl Config {
 }
 
 /// `fn name(a, b) = body`: computes a value from its arguments alone.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FnDef {
     pub name: Name,
     pub params: Vec<Name>,
@@ -243,8 +243,23 @@ pub struct FnDef {
 /// The names an item's fixed parts mention, as the engine's pruning reads
 /// them: found once and shared by every copy (configurations replaying a
 /// library import).
-#[derive(Clone, Debug, Default)]
-pub struct Mentions(std::sync::Arc<std::sync::OnceLock<Box<[Box<str>]>>>);
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Mentions(#[serde(with = "shared_once")] std::sync::Arc<std::sync::OnceLock<Box<[Box<str>]>>>);
+
+/// [`Mentions`]' shared cell as what it found, if anything.
+mod shared_once {
+    use std::sync::{Arc, OnceLock};
+
+    use serde::{Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer, T: serde::Serialize>(cell: &Arc<OnceLock<T>>, s: S) -> Result<S::Ok, S::Error> {
+        dx_core::serial::once_lock::serialize(cell, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: serde::Deserialize<'de>>(d: D) -> Result<Arc<OnceLock<T>>, D::Error> {
+        dx_core::serial::once_lock::deserialize(d).map(Arc::new)
+    }
+}
 
 impl Mentions {
     pub fn get_or_init(&self, find: impl FnOnce() -> Vec<Box<str>>) -> &[Box<str>] {
@@ -252,7 +267,7 @@ impl Mentions {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Protocol {
     pub name: Name,
     /// Each request method and the `fn` answering it.
@@ -268,7 +283,7 @@ impl Protocol {
 }
 
 /// `macro name(params) body`, as written.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MacroInfo {
     pub name: Name,
     pub params: Vec<String>,
@@ -277,7 +292,7 @@ pub struct MacroInfo {
 }
 
 /// A name the parser resolved itself.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Use {
     /// A macro call.
     Macro(Name),
@@ -290,7 +305,7 @@ pub enum Use {
 }
 
 /// What `drop` removed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Dropped {
     pub name: String,
     /// The `drop` item.
@@ -314,7 +329,7 @@ impl Dropped {
 
 /// `in a or b let name expr`: a value computed for every node of these
 /// layers, readable as `name` on the node and `field.name` from its parent.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct AttrDef {
     pub name: Name,
     pub targets: Vec<Name>,
@@ -327,7 +342,7 @@ pub struct AttrDef {
 }
 
 /// A name item on the nodes of `targets`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct NameDef {
     pub targets: Vec<Name>,
     pub item: NameItem,
@@ -337,7 +352,7 @@ pub struct NameDef {
     pub mentions: Mentions,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum NameItem {
     /// `scope block, function [within field, ...]`: the node opens a scope
     /// of these classes, covering only those fields when given (a
@@ -431,7 +446,7 @@ impl NameItem {
 
 /// A rule's `indent X by n` / `indent in X by n`: the indentation structure
 /// its `indented`, `indent_level` and `indent_anchor` read.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct IndentDecl {
     /// `in`: X's inside (its `until`, or its text after its first line),
     /// anchored at X's line; else X itself when it starts its own line,
@@ -453,7 +468,7 @@ pub struct IndentDecl {
 
 /// `group name a or b`: adds members to a named, open list of layers. Every
 /// `group name ...` line adds; `in name match x` reaches all of them.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct GroupDef {
     pub name: Name,
     pub parents: Vec<Parent>,
@@ -461,13 +476,13 @@ pub struct GroupDef {
 }
 
 /// `lang rust "*.rs" "*.rs.in"`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LangDef {
     pub name: Name,
     pub globs: Vec<(String, Span)>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LanguageOptions {
     pub language: Name,
     pub options: Vec<OptionDef>,
@@ -477,7 +492,7 @@ pub struct LanguageOptions {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Parent {
     /// `.rust`: the root layer of a language.
     Lang(Name),
@@ -506,7 +521,7 @@ impl Parent {
 
 /// `[in A or B [layer L]] match name [pattern]`. Without a pattern it
 /// attaches an existing matcher to more parents.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct MatcherDef {
     pub name: Name,
     pub parents: Vec<Parent>,
@@ -525,7 +540,7 @@ pub struct MatcherDef {
     pub mentions: Mentions,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
     Off,
@@ -561,7 +576,7 @@ impl Severity {
 }
 
 /// What a rule applies to (the context it is declared in).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     /// Every node of a matcher, or of each member of a group: `in fn rule`.
     Matcher(Name),
@@ -572,7 +587,7 @@ pub enum Target {
 }
 
 /// `option name schema = default "description"`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct OptionDef {
     pub name: Name,
     pub schema: Schema,
@@ -584,7 +599,7 @@ pub struct OptionDef {
 }
 
 /// What a definition written like a rule does.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum RuleKind {
     /// `in <layer> rule name`: reports problems.
     Check,
@@ -622,7 +637,7 @@ impl RuleKind {
 }
 
 /// `in target rule name [severity [message]] [fix as expr] [{ clauses }]`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuleDef {
     pub kind: RuleKind,
     pub name: Name,
@@ -749,7 +764,7 @@ impl RuleDef {
 
 /// `in a, b forward x, y from field`: these attributes, where the layers do
 /// not define them, are read from that field's node (transparent wrappers).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ForwardDef {
     pub targets: Vec<Name>,
     pub attrs: Vec<Name>,
@@ -759,7 +774,7 @@ pub struct ForwardDef {
 
 /// `fix [if cond] [target] as expr`, or `fix [if cond] { [target] as expr ... }`:
 /// regions rewritten together.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FixDef {
     /// Only then is the fix attached; otherwise the diagnostic is reported
     /// without it (a suggestion is left out).
@@ -768,7 +783,7 @@ pub struct FixDef {
 }
 
 /// One region of a fix and what it should look like.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FixPart {
     pub target: FixTarget,
     /// `at expr`: an explicit UTF-8 byte span instead of the target.
@@ -783,7 +798,7 @@ impl FixDef {
 }
 
 /// `suggest "title" ...`: a fix offered as a choice, never applied by `--fix`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SuggestDef {
     pub title: Expr,
     pub fix: FixDef,
@@ -796,7 +811,7 @@ impl SuggestDef {
 }
 
 /// `fix as`, `fix space_before as`, `fix space_after as`, `fix file as`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FixTarget {
     #[default]
     Node,
@@ -809,7 +824,7 @@ pub enum FixTarget {
     File,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Report {
     /// The whole node.
     #[default]
@@ -820,7 +835,7 @@ pub enum Report {
     End,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuleItem {
     /// The rule names or globs it touches.
     pub names: Vec<String>,
@@ -830,7 +845,7 @@ pub struct RuleItem {
     pub words: std::sync::Arc<dx_core::fx_hash::FxHashSet<u64>>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuleHelper {
     /// [`crate::stream::word_hash`] of each name it defines: reaching any one
     /// reaches it.
@@ -843,7 +858,7 @@ pub struct RuleHelper {
 }
 
 /// A top-level item the config's fingerprint counts, with its share of it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SharedItem {
     /// Its first token.
     pub at: Span,
@@ -861,7 +876,7 @@ impl SharedItem {
 
 /// What a shared item can shape: a kept mapping depends on every item that
 /// can shape its file's parse or its transforms' run, and on no other.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SharedKind {
     /// Anything lint or mapping may read.
     Plain,
@@ -878,14 +893,14 @@ pub enum SharedKind {
 }
 
 /// An item that touches only the files its globs (config-relative) match.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ScopedItem {
     pub kind: ScopedKind,
     pub globs: Vec<String>,
     pub hash: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ScopedKind {
     /// An `extend parser` block whose every edit holds only in the files its
     /// `files` match: elsewhere files parse as without it.
@@ -899,7 +914,7 @@ pub enum ScopedKind {
 
 /// A one-line `match` item: the matcher it defines or attaches, and its
 /// share of what the config parsed.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct LayerItem {
     pub matcher: String,
     pub hash: u64,
@@ -910,7 +925,7 @@ pub struct LayerItem {
 /// `rule name [severity [message]] [{ set option value; clauses }]`
 /// without a context: turns existing rules on (at their default severity
 /// unless one is given), sets options and adds clauses. `name` may glob.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct RuleConfig {
     /// The name or glob in `patch.name`; the severity, message, `fix` and
     /// `report` replace the rule's own, `when`/`let`/`files`/`ignore` add.
@@ -932,7 +947,7 @@ pub struct RuleConfig {
 }
 
 /// `files "glob" "!glob" { ... }`, or a nested config folded into this one.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FilesScope {
     pub globs: Vec<(String, Span)>,
     pub span: Span,
@@ -940,14 +955,14 @@ pub struct FilesScope {
 
 pub use dx_ir::ops::{BinOp, Quantifier, UnOp};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum TemplatePart {
     Lit(String),
     /// A `{...}` hole and its source text.
     Expr(Expr, String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum ExprKind {
     Str(String),
     Template(Vec<TemplatePart>),
@@ -984,14 +999,14 @@ pub enum ExprKind {
     Trait(Box<Expr>, Quantifier, Vec<Name>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct PipelineStep {
     pub label: Option<Name>,
     pub stage: PipelineStage,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum PipelineStage {
     Value(Expr),
     Call(Name, Vec<Expr>),
@@ -999,7 +1014,7 @@ pub enum PipelineStage {
 }
 
 /// One alternative of an `is` test.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum IsName {
     /// Of this kind (a specialisation, a group member).
     Kind(Name),
@@ -1021,7 +1036,7 @@ impl IsName {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,

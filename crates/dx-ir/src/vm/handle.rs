@@ -14,7 +14,7 @@ pub const CELL_OFFSET_MASK: u32 = (1 << 30) - 1;
 /// The bit marking a [`crate::vm::V::Text`] handle as evaluation scratch, not file.
 pub const SCRATCH_TEXT: u32 = 1 << 31;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Handle(u32);
 
 impl Handle {

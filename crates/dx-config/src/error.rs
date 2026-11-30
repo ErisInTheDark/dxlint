@@ -3,7 +3,7 @@ use super::source::Span;
 /// A problem found while loading a configuration: lexing, parsing, macro
 /// expansion, imports, or compiling rules. Loading collects as many of these
 /// as it can instead of stopping at the first one.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ConfigError {
     pub span: Option<Span>,
     pub message: String,

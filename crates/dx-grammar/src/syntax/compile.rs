@@ -19,6 +19,7 @@ use dx_pattern::dfa::{Dfa, Lexer};
 use dx_pattern::syntax::{Definition, Expr, Precedence, TokenMatch};
 use dx_pattern::Pat;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Program {
     pub expressions: Vec<Op>,
     pub productions: Vec<usize>,
@@ -62,6 +63,7 @@ pub(super) const NO_WORD: u32 = u32::MAX;
 /// Most literals a predicate may list and still be answered by word ids.
 const PREDICATE_WORDS: usize = 64;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Op {
     Token(Terminal),
     TokenPattern { predicate: usize, emit: Option<u16> },
@@ -89,6 +91,7 @@ pub(super) enum Op {
 }
 
 /// How a `recover` list reads what it cannot parse.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Recovery {
     /// The list ends before these, or at the end of the text.
     pub before: Vec<Terminal>,
@@ -96,7 +99,7 @@ pub(super) struct Recovery {
     pub field: Option<u16>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Terminal {
     pub tokens: Vec<u16>,
     /// The literal text's [`Program::words`] id.
@@ -105,6 +108,7 @@ pub(super) struct Terminal {
     pub expected: std::sync::Arc<str>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Prefix {
     pub operator: usize,
     pub power: u16,
@@ -113,6 +117,7 @@ pub(super) struct Prefix {
     pub argument: u16,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Row {
     pub operator: usize,
     pub power: u16,

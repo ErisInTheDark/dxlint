@@ -10,7 +10,7 @@ use super::{Look, Pat};
 const MAX_INSTS: usize = 50_000;
 pub const NO_LABEL: u16 = u16::MAX;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Inst {
     Lit(u32),
     LitFold(u32),
@@ -37,7 +37,7 @@ pub enum Inst {
     Match,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Program {
     pub insts: Vec<Inst>,
     pub lits: Vec<Box<[u8]>>,
@@ -97,7 +97,7 @@ impl Program {
 }
 
 /// Interned field labels, shared by every matcher of a grammar.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Labels {
     names: Vec<String>,
 }

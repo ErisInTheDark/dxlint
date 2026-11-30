@@ -5,6 +5,7 @@ use crate::vm::VExpr;
 use crate::grammar::{Grammar, Tree, ROOT, TEXT};
 
 /// A rule's declarations and target-specific candidates in precedence order.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct IndentPlan {
     rules: Vec<IndentRule>,
     plain: Vec<Vec<usize>>,
@@ -140,6 +141,7 @@ impl Iterator for Candidates<'_> {
 
 
 /// A compiled `indent X by n` / `indent in X by n` rule line.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct IndentRule {
     pub inside: bool,
     /// `dedent`: the levels count back from the anchor.

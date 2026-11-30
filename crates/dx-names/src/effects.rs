@@ -11,7 +11,7 @@ pub type Path = Vec<u16>;
 pub type StepId = u32;
 pub type EffectId = u16;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EffectRole {
     Control(Control),
     Proof,
@@ -28,7 +28,7 @@ impl EffectRole {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Flow {
     Children,
     Nothing,
@@ -69,7 +69,7 @@ impl Flow {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Conditional<T> {
     pub item: T,
     pub when: Option<u32>,
@@ -77,20 +77,20 @@ pub struct Conditional<T> {
     pub span: dx_config::source::Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Catch {
     pub handler: Path,
     pub source: Path,
     pub effects: Vec<EffectId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct After {
     pub finalizer: Path,
     pub sources: Vec<Path>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct KindEffects {
     pub runs: Vec<Conditional<Flow>>,
     pub entries: Vec<Conditional<Path>>,
@@ -99,13 +99,13 @@ pub struct KindEffects {
     pub labels: Vec<Conditional<Path>>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Phase {
     Enter,
     Leave,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EventKind {
     Read,
     Write,

@@ -7,7 +7,7 @@ use std::sync::Arc;
 /// file where it can (`'s`), so reading `text` or a field never allocates.
 /// Lists and records are shared: copying one (reading a `let`, a parameter,
 /// a record's key) never copies its items.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub enum Value<'s> {
     Null,
     Bool(bool),
@@ -120,6 +120,51 @@ impl fmt::Debug for Text<'_> {
 
 /// Literal keys borrow; compiled names share their allocation across evaluations.
 pub type Key = Text<'static>;
+
+impl serde::Serialize for Text<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self)
+    }
+}
+
+/// A saved config's text: shared, as a compiled config's own.
+impl<'de> serde::Deserialize<'de> for Text<'static> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(Text::Shared(String::deserialize(d)?.into()))
+    }
+}
+
+/// A config constant as saved ([`Value`]'s variants, in order).
+#[derive(serde::Deserialize)]
+enum Saved {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(Text<'static>),
+    List(Vec<Saved>),
+    Record(Vec<(Key, Saved)>),
+    Node(u32, Text<'static>),
+}
+
+impl From<Saved> for Value<'static> {
+    fn from(saved: Saved) -> Self {
+        match saved {
+            Saved::Null => Value::Null,
+            Saved::Bool(b) => Value::Bool(b),
+            Saved::Num(n) => Value::Num(n),
+            Saved::Str(text) => Value::Str(text),
+            Saved::List(items) => Value::List(items.into_iter().map(Value::from).collect()),
+            Saved::Record(entries) => Value::Record(entries.into_iter().map(|(key, value)| (key, Value::from(value))).collect()),
+            Saved::Node(id, text) => Value::Node(id, text),
+        }
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Value<'static> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Saved::deserialize(d).map(Value::from)
+    }
+}
 
 /// Node `id`'s `text`, read ([`dx_tree::footprint::value_text`]).
 #[inline]

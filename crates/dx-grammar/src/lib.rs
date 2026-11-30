@@ -30,6 +30,7 @@ use dx_pattern::dfa::{guard_prefix, is_pure, Dfa};
 use dx_pattern::prefilter::{first_set, max_len, ByteSet, PairSet, Prefilter, PrevSet, RequiredLiteral};
 use dx_pattern::Pat;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Matcher {
     pub name: String,
     pub span: Span,
@@ -71,7 +72,7 @@ pub struct Matcher {
     overlays: Vec<u32>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub struct NativeKind {
     /// Index into [`Grammar::natives`].
     pub front: u8,
@@ -106,12 +107,28 @@ impl Eq for NativeKind {}
 pub struct NativeFront {
     pub name: String,
     pub frontend: std::sync::Arc<dyn crate::frontend::Frontend>,
+    /// The same front end as declared: what a saved grammar keeps of it.
+    declared: std::sync::Arc<syntax::DeclaredFrontend>,
     /// Matcher id of its first node kind; kinds are contiguous.
     pub base: u32,
     /// Label id of each of its fields.
     pub labels: Vec<u16>,
     /// The language it is declared for, whose files are all its to read.
     pub lang: usize,
+}
+
+impl serde::Serialize for NativeFront {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (&self.name, &*self.declared, self.base, &self.labels, self.lang).serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for NativeFront {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (name, declared, base, labels, lang) = <(String, syntax::DeclaredFrontend, u32, Vec<u16>, usize)>::deserialize(d)?;
+        let declared = std::sync::Arc::new(declared);
+        Ok(NativeFront { name, frontend: declared.clone(), declared, base, labels, lang })
+    }
 }
 
 impl NativeFront {
@@ -145,6 +162,7 @@ impl Matcher {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Lang {
     pub name: String,
     pub span: Span,
@@ -162,6 +180,7 @@ impl Lang {
 }
 
 /// Everything about one language, resolved for fast parsing.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct View {
     children: Vec<Vec<u32>>,
     child_first: Vec<ByteSet>,
@@ -205,6 +224,7 @@ impl BuildEnv<'static> {
     }
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Grammar {
     shapes: shapes::Shapes,
     pub matchers: Vec<Matcher>,
@@ -225,6 +245,7 @@ pub struct Grammar {
     /// Per matcher: itself and the matchers specialising it, ascending.
     specialisations: Vec<Vec<u32>>,
     /// Warm DFA caches, reused across files (building one is not cheap).
+    #[serde(skip)]
     cache_pool: Mutex<Vec<DfaCaches>>,
     /// What the config `drop`ped: unknown names that were dropped are
     /// reported at their `drop`.
@@ -236,9 +257,11 @@ pub struct Grammar {
 }
 
 /// A config `fn`: its name, its arity and its compiled body.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct UserFn {
     pub name: String,
     pub arity: usize,
+    #[serde(with = "dx_core::serial::once_lock")]
     pub body: std::sync::OnceLock<dx_ir::expr::CExpr>,
     /// The body as written: what the compiler reads about its result (a
     /// list or not) before every body is compiled.
@@ -700,13 +723,14 @@ fn add_natives(
             errors.push(ConfigError::new(name.span, format!("`native {}`: no language `{}`", name.text, parser.language.text)));
             continue;
         };
-        let front: std::sync::Arc<dyn crate::frontend::Frontend> = match syntax::DeclaredFrontend::build(parser) {
+        let declared = match syntax::DeclaredFrontend::build(parser) {
             Ok(front) => std::sync::Arc::new(front),
             Err(error) => {
                 errors.push(ConfigError::new(name.span, format!("`native {}`: {error}", name.text)));
                 continue;
             }
         };
+        let front: std::sync::Arc<dyn crate::frontend::Frontend> = declared.clone();
         let base = matchers.len() as u32;
         let field_names = front.fields();
         let token_field = &field_names[front.token_field() as usize];
@@ -744,7 +768,7 @@ fn add_natives(
             });
         }
         let labels = field_names.iter().map(|f| labels.intern(f)).collect();
-        fronts.push(NativeFront { name: name.text.clone(), frontend: front, base, labels, lang });
+        fronts.push(NativeFront { name: name.text.clone(), frontend: front, declared, base, labels, lang });
     }
     fronts
 }

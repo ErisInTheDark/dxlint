@@ -3,7 +3,7 @@
 
 /// A node in some file: `file` indexes the question's file table (0 is the
 /// file being linted).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct NodeRef {
     pub file: u32,
     pub node: u32,
@@ -18,36 +18,36 @@ impl NodeRef {
 /// A generic instantiation context: the chain of references a node was
 /// reached `through` (`Box<string>` while unwrapping `Box`'s members).
 /// Frames live in the question context; `FrameId::ROOT` is no instantiation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct FrameId(pub u32);
 
 impl FrameId {
     pub const ROOT: FrameId = FrameId(0);
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ProductShapeId(pub u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ProductId(pub u32);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ModifiedId(pub u32);
 
 /// A property key as a value of its own (`keyof`'s members): no syntax node.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct KeyId(pub u32);
 
 /// A scope in some file (a module's root scope, an ambient module, a
 /// namespace body): `scope` indexes that file's resolved scopes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct ScopeRef {
     pub file: u32,
     pub scope: u32,
 }
 
 /// What a leaf stands for: a node, or a scope (a module namespace).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     Node(NodeRef),
     Scope(ScopeRef),
@@ -59,7 +59,7 @@ pub enum Target {
 
 /// A leaf of a value: a node that fits traits (or a namespace scope), seen
 /// through a frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub struct Leaf {
     pub target: Target,
     pub frame: FrameId,
@@ -68,7 +68,7 @@ pub struct Leaf {
 /// What a value unwraps to, in disjunctive form: one of the alternatives
 /// (`|`), each all of its leaves at once (`&`). Unknown when the budget ran
 /// out or something could not be read.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum NodeValue {
     Alternatives(Rows),
     Unknown,
@@ -90,14 +90,14 @@ impl NodeValue {
 /// reaches every node that reads it, so passing it on copies a pointer.
 /// Remembers how far it is already normalized, so passing it on also
 /// never normalizes it again.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Rows {
     rows: std::sync::Arc<Vec<Vec<Leaf>>>,
     normal: Normal,
 }
 
 /// How much of normalization a value's rows already went through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Normal {
     Raw,
     /// Duplicates and absorbing tops settled.
@@ -185,7 +185,7 @@ impl<'a> IntoIterator for &'a Rows {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProductRecipe {
     pub shape: ProductShapeId,
     pub sites: Vec<u16>,
@@ -196,7 +196,7 @@ pub struct ProductRecipe {
     pub readonly: Option<Vec<u16>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Selection {
     pub check: Value,
     pub pattern: Value,
@@ -206,7 +206,7 @@ pub struct Selection {
     pub dynamic_both: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     Current,
     Unknown,

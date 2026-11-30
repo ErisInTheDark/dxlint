@@ -10,6 +10,7 @@ pub mod cache;
 pub mod diagnostic;
 mod fix;
 pub mod fronts;
+pub mod kept_build;
 mod map_keys;
 pub use dx_grammar::frontend;
 mod inspect;
@@ -55,6 +56,7 @@ use dx_core::reads::{Dep, Reads};
 use frontend::{FileInput, Native};
 use suppress::Suppressions;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct OptionSlot {
     pub name: String,
     pub description: Option<String>,
@@ -65,7 +67,7 @@ pub struct OptionSlot {
     pub primary: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Target {
     Matcher(u32),
     Field(u32, u16),
@@ -74,11 +76,12 @@ pub enum Target {
     Lang(Option<usize>),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum NodeSelection {
     Attribute(u16),
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Rule {
     /// A `transform` runs only when a file is mapped ([`transform`]), a
     /// `highlight` only when an editor asks ([`highlight`]).
@@ -104,7 +107,7 @@ pub struct Rule {
     files: PathGlobs,
     ignore: PathGlobs,
     /// `requires`: what the file's text must all match for the rule to run.
-    requires: Vec<std::sync::Arc<dx_ir::re::Regex>>,
+    requires: Vec<dx_ir::re::Pattern>,
     /// `defer to`: rule names or globs ([`Linter::defer`]).
     defers: Vec<String>,
     /// With `each`: the `when`s not reading the item, checked once per node
@@ -255,6 +258,7 @@ impl Rule {
 
 /// A rule that is off and reads library layers nothing else needs: listed,
 /// and turned on like any other, but not compiled while off.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct InertRule {
     pub name: String,
     pub span: Span,
@@ -271,6 +275,7 @@ pub const WORKER_STACK: usize = 64 << 20;
 /// function of the config's sources alone. Projects with equal configs
 /// share one ([`build::build_for_lint`]); a [`Linter`] reads it through
 /// `Deref`.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Compiled {
     /// `files` blocks: per-file severities and option copies.
     pub scopes: scopes::Scopes,

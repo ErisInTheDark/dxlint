@@ -3,7 +3,7 @@
 macro_rules! builtins {
     ($($variant:ident = $name:literal: $doc:literal,)*) => {
         /// A built-in variable.
-        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
         pub enum Builtin {
             $($variant,)*
         }

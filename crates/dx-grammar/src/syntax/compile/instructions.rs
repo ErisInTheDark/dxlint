@@ -1,6 +1,6 @@
 use super::{Action, Op, Program, ScopeRule, Terminal};
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Span {
     pub start: usize,
     pub len: usize,
@@ -10,7 +10,7 @@ impl Span {
     pub fn end(self) -> usize { self.start + self.len }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum Instruction {
     Match { terminal: usize, values: bool },
     Pattern { predicate: usize, emit: Option<u16>, values: bool },
@@ -32,6 +32,7 @@ pub(crate) enum Instruction {
     Pratt { source: usize },
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Code {
     pub instruction: Instruction,
     pub goal: Option<u16>,
@@ -42,7 +43,7 @@ pub(crate) struct Code {
     pub actions: Span,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Instructions {
     pub code: Vec<Code>,
     pub operands: Vec<usize>,

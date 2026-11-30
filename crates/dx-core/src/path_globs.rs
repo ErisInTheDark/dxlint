@@ -18,11 +18,26 @@ pub struct PathGlobs {
     /// empty when nothing is negated, so plain lists stay on `is_match`.
     order: Option<(Vec<(usize, bool)>, Vec<(usize, bool)>)>,
     empty: bool,
+    /// The globs as given: saved as these, built again when loaded.
+    globs: Vec<String>,
 }
 
 impl Default for PathGlobs {
     fn default() -> Self {
-        PathGlobs { component: GlobSet::empty(), path: GlobSet::empty(), order: None, empty: true }
+        PathGlobs { component: GlobSet::empty(), path: GlobSet::empty(), order: None, empty: true, globs: Vec::new() }
+    }
+}
+
+impl serde::Serialize for PathGlobs {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.globs.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for PathGlobs {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let globs = Vec::<String>::deserialize(d)?;
+        PathGlobs::new(globs.iter().map(String::as_str)).map_err(|(glob, message)| serde::de::Error::custom(format!("`{glob}`: {message}")))
     }
 }
 
@@ -33,7 +48,9 @@ impl PathGlobs {
         let (mut component_order, mut path_order) = (Vec::new(), Vec::new());
         let mut negated_any = false;
         let mut empty = true;
+        let mut given = Vec::new();
         for (i, g) in globs.into_iter().enumerate() {
+            given.push(g.to_owned());
             let (negated, pattern) = match g.strip_prefix('!') {
                 Some(rest) => (true, rest),
                 None => (false, g),
@@ -52,7 +69,7 @@ impl PathGlobs {
         }
         let build = |b: GlobSetBuilder| b.build().map_err(|e| ("globs".to_string(), e.to_string()));
         let order = negated_any.then_some((component_order, path_order));
-        Ok(PathGlobs { component: build(component)?, path: build(path)?, order, empty })
+        Ok(PathGlobs { component: build(component)?, path: build(path)?, order, empty, globs: given })
     }
 
     pub fn is_empty(&self) -> bool {

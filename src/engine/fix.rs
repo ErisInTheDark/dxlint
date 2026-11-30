@@ -13,6 +13,7 @@ use crate::expr::CExpr;
 const MAX_PASSES: usize = 10;
 
 /// A compiled `fix` or `suggest` clause.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct FixPlan {
     /// `suggest "title"`; `None` for a rule's own fix.
     pub title: Option<Clause>,
@@ -21,6 +22,7 @@ pub(super) struct FixPlan {
 }
 
 /// One region of a [`FixPlan`].
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PartPlan {
     pub target: FixTarget,
     pub at: Option<Clause>,
@@ -28,6 +30,7 @@ pub(super) struct PartPlan {
 }
 
 /// An expression and its VM form ([`Linter::lower_conditions`]).
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct Clause {
     pub expr: CExpr,
     pub vm: Option<crate::vm::VExpr>,

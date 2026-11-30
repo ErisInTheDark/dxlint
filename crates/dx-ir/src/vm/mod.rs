@@ -17,7 +17,7 @@ use dx_tree::Tree;
 use std::sync::OnceLock;
 
 /// A VM value. Config text is interned; native text belongs to the file.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum V {
     Null,
     Bool(bool),
@@ -81,6 +81,14 @@ impl PartialEq for ConstText {
 
 impl std::fmt::Debug for ConstText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { self.0.text.fmt(f) }
+}
+
+impl serde::Serialize for ConstText {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> { s.serialize_str(self.text()) }
+}
+
+impl<'de> serde::Deserialize<'de> for ConstText {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> { Ok(intern(&String::deserialize(d)?)) }
 }
 
 /// [`intern`]'s constants by index, read without a lock: every record read of
@@ -222,7 +230,7 @@ impl V {
 }
 
 /// A lowered expression, evaluated on one node.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum VExpr {
     Const(V),
     List(Box<[VExpr]>),
@@ -284,7 +292,7 @@ pub enum VExpr {
     GroupBy { of: Box<Seq>, key: Box<VExpr>, bind: Binder, shape: u16 },
     Partition { of: Box<Seq>, test: Box<VExpr>, bind: Binder, shape: u16 },
     /// `re_test(text, "pattern")` with a constant, valid pattern.
-    ReTest(Box<VExpr>, &'static str),
+    ReTest(Box<VExpr>, ConstText),
     /// How many items a sequence has, their sum, its first or last item.
     Count(Box<Seq>),
     Sum(Box<Seq>),
@@ -298,7 +306,7 @@ pub enum VExpr {
     /// `min_by`/`max_by`; the first item wins ties.
     Pick { max: bool, of: Box<Seq>, key: Box<VExpr>, bind: Binder },
     /// A value-only built-in function on its arguments.
-    Call(&'static Function, Box<[VExpr]>),
+    Call(#[serde(with = "crate::functions::by_name")] &'static Function, Box<[VExpr]>),
     /// A built-in variable read by the host (`indent`, `before`, ...).
     Builtin(Builtin),
     Option(usize),
@@ -345,7 +353,7 @@ pub enum VExpr {
 }
 
 /// What `position(offset)` reads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum PositionRead {
     /// One key, by index in [`crate::expr::Position::KEYS`].
     Key(u8),
@@ -416,7 +424,7 @@ impl VExpr {
 /// Binding saves and restores those frame slots, so a lowered sequence can
 /// be walked at any frame depth (a `fn` argument or pipeline value used
 /// inside a deeper lambda).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Binder {
     pub slot: u16,
     pub indexed: bool,
@@ -428,7 +436,7 @@ impl Binder {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum EachKind {
     Find,
     FindLast,
@@ -437,7 +445,7 @@ pub enum EachKind {
 }
 
 /// A list the VM walks without building it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Seq {
     /// `item` on each node of a field (as a field read: one node gives its
     /// value, so a null there is no item), or of every child.
@@ -472,7 +480,7 @@ pub enum Seq {
     Walk(Box<Seq>, Box<Seq>, u16),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SeqStage {
     Filter,
     Map,

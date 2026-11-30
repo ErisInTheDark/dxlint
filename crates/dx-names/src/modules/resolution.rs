@@ -45,7 +45,7 @@ pub fn parse_metadata(text: Option<&str>) -> Result<Option<Arc<Json>>, ()> {
     text.map(|text| metadata::parse(text).map(Arc::new).ok_or(())).transpose()
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Search {
     Relative,
     Paths,
@@ -54,7 +54,7 @@ pub enum Search {
     Packages,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub files: Vec<Box<str>>,
     pub source_files: Box<str>,
@@ -69,7 +69,7 @@ pub struct Config {
     pub base: Box<str>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Packages {
     pub directories: Vec<Box<str>>,
     pub metadata: Box<str>,
@@ -92,7 +92,7 @@ impl Packages {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Globals {
     /// Where a default library file lies, first found per package directory
     /// (one TypeScript release ships them in `typescript`, the next in a
@@ -190,7 +190,7 @@ fn pull(patterns: &[(Box<str>, Vec<Box<str>>)], text: &str, found: &mut Vec<Stri
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct Settings {
     pub search: Vec<Search>,
     pub ambient_scopes: u64,

@@ -80,6 +80,33 @@ pub struct LexerCache {
     candidates: Vec<usize>,
 }
 
+/// Saved as its DFA's bytes: determinizing is most of building one.
+impl serde::Serialize for Lexer {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let (bytes, padding) = self.dfa.to_bytes_native_endian();
+        (&bytes[padding..], &self.longest, self.start.map(|id| id.as_u32())).serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Lexer {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (bytes, longest, start) = <(Vec<u8>, Vec<bool>, Option<u32>)>::deserialize(d)?;
+        // The DFA reads its bytes as `u32`s: copied into `u32`-aligned memory.
+        let mut words = vec![0u32; bytes.len().div_ceil(4)];
+        for (word, chunk) in words.iter_mut().zip(bytes.chunks(4)) {
+            let mut four = [0; 4];
+            four[..chunk.len()].copy_from_slice(chunk);
+            *word = u32::from_ne_bytes(four);
+        }
+        // SAFETY: `words` holds `bytes.len()` initialised bytes, and `u8` has
+        // no alignment or validity requirements.
+        let aligned = unsafe { std::slice::from_raw_parts(words.as_ptr().cast::<u8>(), bytes.len()) };
+        let (dfa, _) = dense::DFA::from_bytes(aligned).map_err(serde::de::Error::custom)?;
+        let start = start.map(|id| StateID::new(id as usize).map_err(serde::de::Error::custom)).transpose()?;
+        Ok(Lexer { dfa: dfa.to_owned(), longest, start })
+    }
+}
+
 impl Lexer {
     pub fn new(patterns: &[&Pat]) -> Option<Self> {
         if patterns.is_empty() { return None; }

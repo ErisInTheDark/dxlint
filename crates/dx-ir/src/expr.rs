@@ -12,12 +12,12 @@ use dx_tree::{Tree, ROOT};
 use std::sync::Arc;
 
 /// A built-in query function, by position in the semantic query table.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct QueryId(pub u16);
 
 /// A query function's handle form, by position in the semantic handle table:
 /// rules that carry a value instead of a node read through it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct HandleId(pub u16);
 
 /// Whether a query function's result propagates unknowns or represents them
@@ -39,7 +39,7 @@ pub struct QuerySpec {
     pub handle: Option<HandleId>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum CExpr {
     Const(Value<'static>),
     Template(Vec<CExpr>),
@@ -55,15 +55,15 @@ pub enum CExpr {
     /// the parent layer.
     Fact(usize, FactOf),
     Opt(usize),
-    Call(&'static Function, Vec<CExpr>),
+    Call(#[serde(with = "crate::functions::by_name")] &'static Function, Vec<CExpr>),
     QueryCall(QueryId, Option<HandleId>, Vec<CExpr>),
     Not(Box<CExpr>),
     Neg(Box<CExpr>),
     Binary(crate::ops::BinOp, Box<CExpr>, Box<CExpr>),
     If(Box<CExpr>, Box<CExpr>, Box<CExpr>),
     /// Shared across cloned expression trees.
-    Test(Box<CExpr>, Arc<Program>),
-    TestDfa(Box<CExpr>, Arc<Dfa>),
+    Test(Box<CExpr>, #[serde(with = "dx_core::serial::shared")] Arc<Program>),
+    TestDfa(Box<CExpr>, #[serde(with = "dx_core::serial::shared")] Arc<Dfa>),
     /// A `let` attribute of the node itself.
     Attr(u16),
     /// A `let` attribute of the node's field (a list when it repeats).
@@ -226,7 +226,7 @@ impl CExpr {
 }
 
 /// One alternative of an `is` test.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum IsTest {
     /// Of one of these matchers (or a specialisation).
     Kind(Vec<u32>),
@@ -239,7 +239,7 @@ pub enum IsTest {
 }
 
 /// What [`CExpr::Token`] reads.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum TokenRead {
     First,
     Last,
@@ -250,7 +250,7 @@ pub enum TokenRead {
 }
 
 /// A function whose last argument is a lambda run on each item.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Each {
     Map,
     Filter,
@@ -290,7 +290,7 @@ impl Each {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum FactOf {
     Node,
     Field(u16),
@@ -300,7 +300,7 @@ pub enum FactOf {
 /// Which nodes `descendants`, `overlapping` and `containing` look for:
 /// `kind` (or a group), or `kind.field` (what fills that field of such a
 /// node, text included: `ts_template.quasi`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct NodeSel {
     kinds: Vec<u32>,
     field: Option<u16>,
@@ -404,7 +404,7 @@ impl std::ops::Deref for AttrNames {
 
 /// A node next to the current one, for `children.x`, `previous.x`,
 /// `next.x`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Relative {
     /// Every direct child, in order (a list, nulls kept).
     Children,

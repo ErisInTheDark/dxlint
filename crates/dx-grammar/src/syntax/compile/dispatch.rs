@@ -10,7 +10,7 @@ struct Bucket {
 /// An arm in a candidate list. `dispatched`: its FIRST set put it in this
 /// list (plain current-goal tokens), so the head token already proves it can
 /// start; fallback arms still need their start check.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Candidate {
     pub index: usize,
     pub dispatched: bool,
@@ -19,6 +19,7 @@ pub(crate) struct Candidate {
 /// Candidate arms per head token. Each distinct candidate list has an id, so
 /// a dispatch that failed one arm resumes in the same list without reading
 /// the head again.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Dispatch {
     buckets: Vec<(u32, FxHashMap<u32, u32>)>,
     fallback: u32,

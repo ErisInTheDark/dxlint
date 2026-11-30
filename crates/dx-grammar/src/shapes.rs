@@ -4,7 +4,7 @@ use super::{Grammar, ROOT, TEXT};
 use std::collections::HashMap;
 use dx_pattern::{compile::NO_LABEL, Pat};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct FieldTargets {
     /// Grammar matcher ids; TEXT is represented separately by `text`.
     pub kinds: Vec<u32>,
@@ -12,7 +12,7 @@ pub struct FieldTargets {
     pub any: bool,
 }
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct Shapes {
     fields: HashMap<(u32, u16), FieldTargets>,
     children: HashMap<u32, Vec<u32>>,

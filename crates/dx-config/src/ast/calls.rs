@@ -4,7 +4,7 @@ use super::{Expr, Name, Unwrap};
 
 pub type Path = Vec<Name>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Item {
     Signature { parameters: Path, receiver: Option<Path>, result: Unwrap },
     /// `signatures <value> [returns <result>]`: the call signatures of the
@@ -30,14 +30,14 @@ pub enum Item {
     ExactFirstOverload,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ExpectedAt {
     #[default]
     Owner,
     Subject,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Variance {
     #[default]
     Contravariant,

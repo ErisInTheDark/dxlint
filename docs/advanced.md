@@ -1432,10 +1432,13 @@ while nothing listed changed; otherwise a saved read whose entry, listing or
 walk is as listed holds without being looked at, so only what changed is
 checked. Runs with `--fix` or a config with `command`s keep nothing; runs
 with `--stats`, `--progress` or a note on stderr keep only the listings.
-Run-shared answers (module resolution, exports, globals, scopes) are kept
-too, each while what it read holds, so the files a change relints don't
-work them out afresh. `DXLINT_QUICK_WHY=1` says what changed and why a run
-was or wasn't kept.
+Run-shared answers (module resolution, exports, globals, scopes, each
+program's input list and ambient modules) are kept too, each while what it
+read holds, so the files a change relints don't work them out afresh. So is
+the compiled config of a lint without config errors: the next run whose
+`.dx` files (the library's included) and nested configs read the same
+loads it instead of compiling them again. `DXLINT_QUICK_WHY=1` says what
+changed and why a run was or wasn't kept.
 
 `--no-cache` lints everything without reading or writing the cache, and
 `--profile` implies it. `--stats` shows how many files came from the cache.

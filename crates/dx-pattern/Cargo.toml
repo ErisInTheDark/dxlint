@@ -10,3 +10,4 @@ dx-core = { path = "../dx-core" }
 memchr = "2.7"
 regex-automata = "0.4"
 regex-syntax = "0.8"
+serde = { version = "1.0", features = ["derive", "rc"] }

@@ -3,7 +3,7 @@
 use super::Name;
 use dx_pattern::syntax::Definition;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ParserDecl {
     pub name: Name,
     pub language: Name,

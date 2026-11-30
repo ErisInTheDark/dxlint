@@ -1,13 +1,13 @@
 use super::{Op, Program};
 use dx_pattern::prefilter::ByteSet;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Probe {
     pub expression: usize,
     pub goal: Option<u16>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct First {
     pub nullable: bool,
     pub skip_safe: bool,
@@ -36,6 +36,7 @@ impl First {
 /// How a run rules out an expression before entering it: what the token at
 /// the position may be, in the current goal and in each goal a start fixes.
 /// Absent when the expression may start anywhere.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Start {
     pub current: GoalStart,
     /// Goals named by starting tokens, each read once per check (the current
@@ -46,6 +47,7 @@ pub(crate) struct Start {
 /// One goal's starting tokens: plain token ids, words (sorted, each with the
 /// kind it must be or `None` for any), then token patterns only their DFA
 /// can answer.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct GoalStart {
     tokens: Box<[u64]>,
     words: Vec<(u32, Option<u16>)>,

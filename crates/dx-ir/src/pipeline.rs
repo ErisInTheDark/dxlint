@@ -2,7 +2,7 @@
 
 use crate::expr::{Each, CExpr};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Stage {
     pub kind: Each,
     pub depth: u16,

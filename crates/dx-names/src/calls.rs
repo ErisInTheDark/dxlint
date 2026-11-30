@@ -10,20 +10,20 @@ pub mod compile;
 
 pub type Path = Vec<u16>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Conditional<T> {
     pub item: T,
     pub when: Option<u32>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Signature {
     pub parameters: Path,
     pub receiver: Option<Path>,
     pub result: Value,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Invoke {
     pub callee: Value,
     pub arguments: Path,
@@ -33,17 +33,17 @@ pub struct Invoke {
     pub receiver: Option<Value>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Expected {
     pub field: Path,
     pub value: Value,
     pub at: ExpectedAt,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum InvokeKind { Call, Construct }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct KindCalls {
     pub signatures: Vec<Conditional<Signature>>,
     pub sources: Vec<Conditional<Value>>,

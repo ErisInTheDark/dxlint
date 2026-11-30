@@ -1,7 +1,7 @@
 //! How an effect ends a step: the controls `runs` flows name. Building the
 //! flows themselves lives in `dx-semantic`.
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Control {
     Returned,
     /// Leaves its target like `returned` but carries no returned value

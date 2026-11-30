@@ -1,12 +1,13 @@
 use super::{lower::Action, lower::Lowered, Op, Program};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub(crate) enum ScopeRule {
     Keep,
     Private,
     Empty,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct Inline {
     pub expression: usize,
     pub goal: Option<u16>,

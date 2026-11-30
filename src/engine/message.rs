@@ -3,6 +3,7 @@ use crate::grammar::UserFn;
 
 /// Message branches remain structural even when their options are constant.
 /// Other expressions still receive ordinary option specialisation.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) enum Plan {
     Leaf(usize),
     If(Box<Plan>, Box<Plan>),

@@ -26,6 +26,7 @@ pub struct Context {
 }
 
 /// Local node kinds and their fields, mapped to the engine's grammar ids.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct Registration {
     pub matchers: Vec<u32>,
     pub labels: Vec<Vec<u16>>,
@@ -72,9 +73,11 @@ pub struct ParseError {
     pub committed: bool,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct CompiledParser {
     definition: Definition,
     program: compile::Program,
+    #[serde(skip)]
     caches: run::Pool,
 }
 

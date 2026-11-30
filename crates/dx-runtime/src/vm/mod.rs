@@ -453,7 +453,7 @@ fn lower_in<'a>(e: &'a CExpr, g: &Scope<'a, '_>, args: &[Lowered], bound: u16) -
             ("get", [record, key]) => VExpr::Get(boxed(record)?, boxed(key)?),
             ("contains", [haystack, needle]) => VExpr::Contains(boxed(haystack)?, boxed(needle)?),
             ("re_test", [text, CExpr::Const(Value::Str(pattern))]) if crate::expr::re::compile(pattern).is_ok() => {
-                VExpr::ReTest(boxed(text)?, intern(pattern).text())
+                VExpr::ReTest(boxed(text)?, intern(pattern))
             }
             ("starts_with", [text, prefix]) => VExpr::StartsWith(boxed(text)?, boxed(prefix)?),
             ("ends_with", [text, suffix]) => VExpr::EndsWith(boxed(text)?, boxed(suffix)?),
@@ -1626,7 +1626,7 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
         },
         VExpr::CallFn(i, args) => h.call(node, *i, args, f)?,
         VExpr::ReTest(text, pattern) => {
-            let run = |hay: &str| h.result(crate::expr::re::test(&[Value::from(hay), Value::from(*pattern)])
+            let run = |hay: &str| h.result(crate::expr::re::test(&[Value::from(hay), Value::from(pattern.text())])
                 .map_err(|error| format!("re_test: {error}"))).map(|value| value.truthy());
             V::Bool(h.with_text(eval!(node, text)?, run)?)
         }

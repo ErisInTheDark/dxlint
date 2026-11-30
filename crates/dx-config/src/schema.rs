@@ -9,7 +9,7 @@ use std::fmt;
 use super::ast::Name;
 use dx_ir::value::Value;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Schema {
     Any,
     Str,
@@ -38,7 +38,7 @@ pub enum Schema {
 /// Answers whether a `check` fn (by name) accepts a value.
 pub type Checker<'a> = &'a dyn Fn(&str, &Value<'static>) -> Option<bool>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SchemaField {
     pub name: String,
     pub schema: Schema,
@@ -46,7 +46,7 @@ pub struct SchemaField {
     pub doc: Option<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum FieldDefault {
     /// `key T`: must be given.
     Required,
@@ -57,7 +57,7 @@ pub enum FieldDefault {
 }
 
 /// `schema name T "doc"`
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct SchemaDef {
     pub name: Name,
     pub schema: Schema,

@@ -172,6 +172,26 @@ pub struct LookDfa {
     pub behind: bool,
     pub negate: bool,
     dfa: hybrid::dfa::DFA,
+    /// Its regex, as saved: a loaded one is built again from it.
+    source: String,
+}
+
+/// Saved regex text as the printer wrote it: byte classes included.
+fn parse_saved(source: &str) -> Result<Hir, String> {
+    regex_syntax::ParserBuilder::new().utf8(false).build().parse(source).map_err(|e| e.to_string())
+}
+
+impl serde::Serialize for LookDfa {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        (self.behind, self.negate, &self.source).serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for LookDfa {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let (behind, negate, source) = <(bool, bool, String)>::deserialize(d)?;
+        parse_saved(&source).and_then(|hir| LookDfa::from_hir(hir, behind, negate)).map_err(serde::de::Error::custom)
+    }
 }
 
 impl std::fmt::Debug for LookDfa {
@@ -182,16 +202,19 @@ impl std::fmt::Debug for LookDfa {
 
 impl LookDfa {
     pub fn new(inner: &Pat, behind: bool, negate: bool) -> Result<LookDfa, String> {
-        static NEXT_ID: AtomicU32 = AtomicU32::new(0);
         // A lazy DFA gives up on unicode word boundaries next to non-ASCII
         // text, so `\b` inside lookarounds is the ASCII one.
-        let hir = ascii_words(to_hir(inner, &|_| None, 0)?);
+        LookDfa::from_hir(ascii_words(to_hir(inner, &|_| None, 0)?), behind, negate)
+    }
+
+    fn from_hir(hir: Hir, behind: bool, negate: bool) -> Result<LookDfa, String> {
+        static NEXT_ID: AtomicU32 = AtomicU32::new(0);
         let nfa = thompson::Compiler::new()
             .configure(thompson::Config::new().reverse(behind).which_captures(thompson::WhichCaptures::None))
             .build_from_hir(&hir)
             .map_err(|e| e.to_string())?;
         let dfa = hybrid::dfa::DFA::builder().build_from_nfa(nfa).map_err(|e| e.to_string())?;
-        Ok(LookDfa { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), behind, negate, dfa })
+        Ok(LookDfa { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), behind, negate, dfa, source: hir.to_string() })
     }
 
     pub fn cache(&self) -> hybrid::dfa::Cache {
@@ -224,6 +247,21 @@ fn ascii_words(hir: Hir) -> Hir {
 
 pub struct Dfa {
     re: Regex,
+    /// Its regex, as saved ([`LookDfa::source`]).
+    source: String,
+}
+
+impl serde::Serialize for Dfa {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.source.serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Dfa {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let source = String::deserialize(d)?;
+        parse_saved(&source).and_then(Dfa::from_hir).map_err(serde::de::Error::custom)
+    }
 }
 
 impl std::fmt::Debug for Dfa {
@@ -248,8 +286,9 @@ impl Dfa {
     /// share their patterns.
     fn from_hir(hir: Hir) -> Result<Dfa, String> {
         static BUILT: dx_core::recent::Recent<String, Regex> = dx_core::recent::Recent::new(1 << 14);
-        let re = BUILT.get_or_insert_with(hir.to_string(), || Regex::builder().build_from_hir(&hir).map_err(|e| e.to_string()))?;
-        Ok(Dfa { re })
+        let source = hir.to_string();
+        let re = BUILT.get_or_insert_with(source.clone(), || Regex::builder().build_from_hir(&hir).map_err(|e| e.to_string()))?;
+        Ok(Dfa { re, source })
     }
 
     pub fn cache(&self) -> Cache {

@@ -7,7 +7,7 @@ use crate::{NameKey, Names};
 
 use super::compile::{Action, Conditional};
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
 pub enum PublicationKind {
     Exports,
     Globals,

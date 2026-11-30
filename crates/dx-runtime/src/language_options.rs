@@ -10,18 +10,20 @@ use crate::grammar::Grammar;
 use crate::names::Names;
 use crate::path_globs::PathGlobs;
 
-#[derive(Default)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Language {
     defaults: Vec<(String, Value<'static>)>,
     patches: Vec<Patch>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 struct Patch {
     files: PathGlobs,
     ignore: PathGlobs,
     values: Vec<(String, Value<'static>)>,
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct LanguageOptions {
     languages: Vec<Language>,
 }

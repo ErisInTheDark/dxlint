@@ -1,6 +1,6 @@
 use super::{Expr, Name};
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Item {
     Exports {
         classes: Vec<Name>,
@@ -77,7 +77,7 @@ impl Item {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Asking {
     All,
     Classes(Vec<Name>),
@@ -93,26 +93,26 @@ pub mod operand {
     pub const NAMED: u8 = 6;
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Definition {
     pub name: Name,
     pub settings: Vec<Setting>,
     pub modes: Vec<Mode>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Setting {
     pub key: Name,
     pub value: SettingValue,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SettingValue {
     Literal(Expr),
     Block(Vec<Setting>),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Mode {
     pub when: Expr,
     pub settings: Vec<Setting>,

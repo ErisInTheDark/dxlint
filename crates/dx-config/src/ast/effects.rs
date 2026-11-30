@@ -2,7 +2,7 @@ use super::Name;
 
 pub type Path = Vec<Name>;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Flow {
     Nothing,
     Field(Path),
@@ -18,7 +18,7 @@ pub enum Flow {
     Select { entries: Path, test: Path, body: Path },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Item {
     Assigned { target: Path, value: Option<super::Unwrap> },
     Runs(Flow),

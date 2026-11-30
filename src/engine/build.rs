@@ -163,7 +163,8 @@ pub fn build_for(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         let linter = Linter::new(compiled, sources.clone(), root, commands);
         return Built { linter: Some(linter), errors, notices, sources, symbols: None, phases: vec![("reused", started.elapsed())] };
     }
-    let built = compile(loaded, root, purpose);
+    let mut built = compile(loaded, root, purpose);
+    if std::env::var_os("DXLINT_BUILD_CHECK").is_some() { built = super::kept_build::round_trip(built) }
     if let Some(linter) = &built.linter {
         RECENT.insert(key, Reuse { compiled: linter.compiled.clone(), errors: built.errors.clone(), notices: built.notices.clone() });
     }
@@ -1417,7 +1418,7 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
     };
     let files = globs(&def.files, errors);
     let ignore = globs(&def.ignore, errors);
-    let requires: Vec<_> = def.requires.iter().filter_map(|(source, span)| match dx_ir::re::compile(source) {
+    let requires: Vec<_> = def.requires.iter().filter_map(|(source, span)| match dx_ir::re::Pattern::new(source) {
         Ok(regex) => Some(regex),
         Err(message) => {
             errors.push(ConfigError::new(*span, message));
