@@ -347,7 +347,9 @@ pub const MISSING: u64 = 0;
 /// The hash of `path`'s bytes on disk, editor buffers aside (what a program
 /// the engine runs sees), unrecorded.
 pub fn disk_hash(path: &Path) -> u64 {
-    std::fs::read(path).map_or(MISSING, |bytes| hash_bytes(&bytes))
+    let bytes = std::fs::read(path);
+    touch_read(path, bytes.is_ok());
+    bytes.map_or(MISSING, |bytes| hash_bytes(&bytes))
 }
 
 pub fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -928,13 +930,227 @@ fn overlay(path: &Path) -> Overlay {
     }
 }
 
+// ---- unchanged runs ----------------------------------------------------------------
+
+/// Every directory whose entries this process asked the disk about, and
+/// whether a file there was read (else only names were probed or listed).
+/// When each of them lists as it did ([`dirs_stamp`]), nothing a run read
+/// can have changed. Never cleared: another run in this process only makes
+/// the set stricter.
+/// Keyed by path (component-wise: `a/b` and `a\b` are one directory).
+fn touched() -> &'static std::sync::Mutex<crate::fx_hash::FxHashMap<PathBuf, bool>> {
+    static TOUCHED: OnceLock<std::sync::Mutex<crate::fx_hash::FxHashMap<PathBuf, bool>>> = OnceLock::new();
+    TOUCHED.get_or_init(Default::default)
+}
+
+fn touch(dir: &Path, read: bool) {
+    // Resolution probes many names in one folder in a row.
+    thread_local! {
+        static LAST: RefCell<(std::ffi::OsString, bool)> = RefCell::default();
+    }
+    let dir = dir.as_os_str();
+    let repeat = LAST.with(|last| {
+        let mut last = last.borrow_mut();
+        if last.0.as_os_str() == dir && (last.1 || !read) { return true }
+        dir.clone_into(&mut last.0);
+        last.1 = read;
+        false
+    });
+    if repeat { return }
+    let mut touched = touched().lock().expect("touched directories");
+    match touched.get_mut(Path::new(dir)) {
+        Some(was) => *was |= read,
+        None => { touched.insert(PathBuf::from(dir), read); }
+    }
+}
+
+/// A file read: what its directory holds counts, lengths and times too.
+fn touch_parent(path: &Path) {
+    if let Some(dir) = path.parent() { touch(dir, true) }
+}
+
+/// A read that found a file counts its length and time; one that found
+/// nothing only its name (`C:\package.json` missing must not tie a run to
+/// `C:\pagefile.sys`).
+fn touch_read(path: &Path, found: bool) {
+    if found { touch_parent(path) } else { touch_probed(path) }
+}
+
+/// A name probed: only which entries its directory has counts.
+fn touch_probed(path: &Path) {
+    if let Some(dir) = path.parent() { touch(dir, false) }
+}
+
+/// A listed directory: its entries, and whether it is there at all.
+fn touch_listed(dir: &Path) {
+    touch(dir, false);
+    touch_probed(dir);
+}
+
+fn touch_walked(entry: &ignore::DirEntry) {
+    if entry.file_type().is_some_and(|kind| kind.is_dir()) { touch(entry.path(), false) }
+}
+
+/// Records that a caller outside this module read files of `dir` (a walk
+/// of the files to lint, a config's own files).
+pub fn touch_dir(dir: &Path) {
+    touch(dir, true);
+    touch_probed(dir);
+}
+
+/// Records `dir`'s ancestors as listed: a walk from `dir` reads their
+/// ignore files ([`dir_listings`] keeps those files' lengths and times).
+pub fn touch_walk_root(dir: &Path) {
+    for ancestor in dir.ancestors() { touch(ancestor, false) }
+}
+
+/// Records `dir` and every directory below it, files read (the library a
+/// config reads).
+pub fn touch_tree(dir: &Path) {
+    touch_dir(dir);
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|kind| kind.is_dir()) { touch_tree(&entry.path()) }
+    }
+}
+
+/// The directories touched so far, sorted, each with whether a file there
+/// was read.
+pub fn touched_dirs() -> Vec<(PathBuf, bool)> {
+    let mut dirs: Vec<(PathBuf, bool)> = touched().lock().expect("touched directories").iter().map(|(dir, read)| (dir.clone(), *read)).collect();
+    dirs.sort_unstable();
+    dirs
+}
+
+/// One entry of a directory as [`dir_listings`] saw it.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct Listed {
+    pub name: String,
+    pub kind: ListedKind,
+    /// A file's length and modified time (100 ns ticks) in a directory
+    /// whose files were read, else 0; where a link leads, by hash.
+    pub len: u64,
+    pub modified: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ListedKind {
+    File,
+    Directory,
+    Link,
+    /// The directory could not be listed (a file there, no access): the
+    /// one entry, its name the error kind.
+    Unlistable,
+}
+
+/// How each of `dirs` lists now (one listing per directory, no file
+/// opened), sorted by name: entries whose name starts with `skip` don't
+/// count. With them, the newest modified time among the files seen and the
+/// directories themselves (an entry added or removed moves its
+/// directory's) when `times`, and what has it. `None` when a listed entry
+/// can't be read. `dirs` sorted: a directory whose listed parent lacks it
+/// is missing without asking the disk (resolution probes many such).
+pub fn dir_listings(dirs: &[(PathBuf, bool)], skip: &str, times: bool) -> Option<(Vec<Vec<Listed>>, (std::time::SystemTime, PathBuf))> {
+    let mut listings: Vec<Vec<Listed>> = Vec::with_capacity(dirs.len());
+    let mut newest = (std::time::SystemTime::UNIX_EPOCH, PathBuf::new());
+    let missing = || vec![Listed { name: format!("{:?}", std::io::ErrorKind::NotFound), kind: ListedKind::Unlistable, len: 0, modified: 0 }];
+    let mut at: crate::fx_hash::FxHashMap<&Path, usize> = crate::fx_hash::FxHashMap::default();
+    for (dir, read) in dirs {
+        let lacked = dir.parent().zip(dir.file_name()).and_then(|(parent, name)| {
+            let listing = &listings[*at.get(parent)?];
+            let name = name.to_string_lossy().to_lowercase();
+            // No such parent (or a file there): no child; one it may not read: ask.
+            Some(match listing.as_slice() {
+                [Listed { kind: ListedKind::Unlistable, name: why, .. }] => why == "NotFound" || why == "NotADirectory",
+                entries => entries.iter().all(|entry| entry.name.to_lowercase() != name),
+            })
+        }).unwrap_or(false);
+        at.insert(dir, listings.len());
+        if lacked { listings.push(missing()); continue }
+        if times {
+            if let Some(modified) = std::fs::metadata(dir).ok().and_then(|metadata| metadata.modified().ok()) {
+                if modified > newest.0 { newest = (modified, dir.clone()) }
+            }
+        }
+        let listed = match std::fs::read_dir(dir) {
+            Ok(listed) => listed,
+            // A file, a folder this user may not read: what reads there met.
+            Err(error) => {
+                listings.push(vec![Listed { name: format!("{:?}", error.kind()), kind: ListedKind::Unlistable, len: 0, modified: 0 }]);
+                continue;
+            }
+        };
+        let mut entries = Vec::new();
+        for entry in listed {
+            let entry = entry.ok()?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with(skip) { continue }
+            let kind = entry.file_type().ok()?;
+            let ticks = |modified: std::time::SystemTime| modified.duration_since(std::time::UNIX_EPOCH).map_or(0, |since| u64::try_from(since.as_nanos() / 100).unwrap_or(u64::MAX));
+            // An ignore file decides what a walk of the directory finds.
+            let ignores = name == ".gitignore" || name == ".ignore";
+            let (kind, len, modified) = if kind.is_file() && !read && !ignores {
+                (ListedKind::File, 0, 0)
+            } else if kind.is_file() {
+                let metadata = entry.metadata().ok()?;
+                let modified = metadata.modified().ok()?;
+                if modified > newest.0 { newest = (modified, entry.path()) }
+                (ListedKind::File, metadata.len(), ticks(modified))
+            } else if kind.is_symlink() {
+                // Where a link leads, and a file it leads to as for a file.
+                let target = std::fs::read_link(entry.path()).ok()?;
+                let to = hash_bytes(target.as_os_str().as_encoded_bytes());
+                match std::fs::metadata(entry.path()) {
+                    Ok(metadata) if metadata.is_file() => {
+                        let modified = metadata.modified().ok()?;
+                        if modified > newest.0 { newest = (modified, entry.path()) }
+                        (ListedKind::Link, to ^ metadata.len().rotate_left(17), ticks(modified))
+                    }
+                    _ => (ListedKind::Link, to, 0),
+                }
+            } else {
+                (ListedKind::Directory, 0, 0)
+            };
+            entries.push(Listed { name, kind, len, modified });
+        }
+        entries.sort_unstable();
+        listings.push(entries);
+    }
+    Some((listings, newest))
+}
+
+/// Records `dirs` as consulted by this run (a run relying on their being
+/// unchanged since an earlier one depends on them as that one did).
+pub fn touch_again(dirs: &[(PathBuf, bool)]) {
+    for (dir, read) in dirs { touch(dir, *read) }
+}
+
+/// What is at each of `paths` now: kind, and a file's length and modified
+/// time (single files a run depends on outside the directories it lists).
+pub fn paths_stamp(paths: &[PathBuf]) -> u64 {
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    for path in paths {
+        path.hash(&mut hash);
+        match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => (1u8, metadata.len(), metadata.modified().ok()).hash(&mut hash),
+            Ok(_) => 2u8.hash(&mut hash),
+            Err(_) => 0u8.hash(&mut hash),
+        }
+    }
+    hash.finish()
+}
+
 // ---- reading -----------------------------------------------------------------------
 
 fn text(path: &Path) -> Option<Arc<str>> {
     match overlay(path) {
         Overlay::Text(text) => Some(text),
         Overlay::Hidden => None,
-        Overlay::Disk => std::fs::read_to_string(path).ok().map(Into::into),
+        Overlay::Disk => {
+            let text = std::fs::read_to_string(path).ok();
+            touch_read(path, text.is_some());
+            text.map(Into::into)
+        }
     }
 }
 
@@ -948,6 +1164,7 @@ fn content(path: &Path) -> (Option<Arc<str>>, u64) {
         Overlay::Hidden => (None, MISSING),
         Overlay::Disk => {
             let text: Option<Arc<str>> = std::fs::read_to_string(path).ok().map(Into::into);
+            touch_read(path, text.is_some());
             let hash = text.as_deref().map_or(MISSING, |t| hash_bytes(t.as_bytes()));
             (text, hash)
         }
@@ -1034,6 +1251,7 @@ pub enum DiskKind { Missing, File, Directory }
 /// What is at `path`. Module resolution probes thousands of paths: on Windows
 /// `Path::is_file` opens each one, where its attributes are a far cheaper ask.
 fn disk_kind(path: &Path) -> DiskKind {
+    touch_probed(path);
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -1091,10 +1309,13 @@ pub fn stamp_unrecorded(path: &Path) -> Stamp {
     match overlay(path) {
         Overlay::Text(text) => Stamp::Buffer(buffer_hash(&text)),
         Overlay::Hidden => Stamp::Missing,
-        Overlay::Disk => match std::fs::metadata(path) {
-            Ok(metadata) if metadata.is_file() => Stamp::Disk(metadata.len(), metadata.modified().ok()),
-            _ => Stamp::Missing,
-        },
+        Overlay::Disk => {
+            touch_parent(path);
+            match std::fs::metadata(path) {
+                Ok(metadata) if metadata.is_file() => Stamp::Disk(metadata.len(), metadata.modified().ok()),
+                _ => Stamp::Missing,
+            }
+        }
     }
 }
 
@@ -1118,6 +1339,7 @@ pub struct Listing {
 /// `None` when it cannot be read.
 pub fn list_unrecorded(dir: &Path) -> Option<Listing> {
     let mut listing = Listing::default();
+    touch_listed(dir);
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Some(listing),
@@ -1223,6 +1445,7 @@ fn resolve_link(dir: &Path) -> Option<PathBuf> {
     let mut at = dir.to_path_buf();
     let mut followed = false;
     for _ in 0..MAX_HOPS {
+        touch_probed(&at);
         let Ok(target) = std::fs::read_link(&at) else { break };
         // Junctions answer in the verbatim form (`\\?\C:\...`).
         let target = match target.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
@@ -1248,6 +1471,7 @@ fn directory_exists(path: &Path) -> bool {
 }
 
 fn listing(dir: &Path) -> (Vec<String>, u64) {
+    touch_listed(dir);
     let mut names: Vec<String> = std::fs::read_dir(dir)
         .map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
@@ -1333,6 +1557,10 @@ pub fn path_kind(path: &Path) -> PathKind {
 }
 
 fn request_walk_probing(request: &DiscoveryRequest, disk_kind: &dyn Fn(&Path) -> DiskKind) -> Option<(Vec<PathBuf>, u64)> {
+    // What a walk finds depends on every name below the root, and on the
+    // ignore files above it.
+    touch_listed(&request.root);
+    touch_walk_root(&request.root);
     let globs = request_globs(request)?;
     let exclude = globs.1.clone();
     let wanted = |path: &Path| request_wants(request, &globs, path);
@@ -1377,8 +1605,10 @@ fn request_walk_probing(request: &DiscoveryRequest, disk_kind: &dyn Fn(&Path) ->
             }
             walker.overrides(overrides.build().ok()?);
             walker.filter_entry(move |entry| entry.path().strip_prefix(&root).is_ok_and(|rel| !dirs_excluded.matches(rel)));
+            touch_listed(&request.root);
             for entry in walker.build() {
                 let entry = entry.ok()?;
+                touch_walked(&entry);
                 if entry.file_type().is_some_and(|kind| kind.is_file()) && wanted(entry.path()) { found.push(entry.into_path()); }
             }
         }
@@ -1411,14 +1641,18 @@ fn walks() -> &'static RwLock<Walks> {
 
 fn walk(d: &Discovery, dir: &Path, jobs: usize) -> (Vec<PathBuf>, u64) {
     let found_at = |path: &Path| (d.wanted)(path) && text(path).is_some_and(|text| (d.matches)(path, &text));
+    touch_listed(dir);
+    touch_walk_root(dir);
     let mut found = if jobs <= 1 {
         ignore::WalkBuilder::new(dir).build().flatten()
+            .inspect(touch_walked)
             .filter(|entry| found_at(entry.path())).map(|entry| entry.into_path()).collect::<Vec<_>>()
     } else {
         let found = std::sync::Mutex::new(Vec::new());
         ignore::WalkBuilder::new(dir).threads(jobs).build_parallel().run(|| {
             Box::new(|entry| {
                 if let Ok(entry) = entry {
+                    touch_walked(&entry);
                     if found_at(entry.path()) {
                         found.lock().expect("discovered files").push(entry.into_path());
                     }

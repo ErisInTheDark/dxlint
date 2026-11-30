@@ -131,7 +131,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCI";
+const MAGIC: &[u8; 4] = b"ZLCK";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -187,6 +187,55 @@ struct Saved {
     scans: Vec<SavedScan>,
     rule_states: Vec<RuleStates>,
     entries: HashMap<String, Entry>,
+    /// The tables as written, for a save that keeps them ([`Tables::over`]).
+    written: Option<Written>,
+    /// The run-shared module answers the saving run held.
+    answers: Vec<SavedAnswer>,
+}
+
+/// A run-shared module answer as saved: its question under a program, its
+/// targets, and what it read.
+struct SavedAnswer {
+    /// The settings' [`crate::names::Names::settings_place`].
+    place: (u32, u32),
+    program: u64,
+    outside: Option<PathBuf>,
+    question: super::program::StableQuestion,
+    targets: Vec<super::program::StableTarget>,
+    refs: Refs,
+}
+
+impl Saved {
+    /// The share of saved deps some saved result still reaches.
+    fn live_share(&self) -> f64 {
+        if self.deps.is_empty() { return 1.0 }
+        let (mut deps, mut groups, mut scans) = (vec![false; self.deps.len()], vec![false; self.groups.len()], vec![false; self.scans.len()]);
+        let mut stack: Vec<&Refs> = self.entries.values().map(|entry| &entry.refs).collect();
+        while let Some(refs) = stack.pop() {
+            for &dep in &refs.deps { deps[dep as usize] = true }
+            for &group in &refs.groups {
+                if !std::mem::replace(&mut groups[group as usize], true) { stack.push(&self.groups[group as usize]) }
+            }
+            for &scan in &refs.scans {
+                if !std::mem::replace(&mut scans[scan as usize], true) {
+                    let files = self.scans[scan as usize].files as usize;
+                    if !std::mem::replace(&mut groups[files], true) { stack.push(&self.groups[files]) }
+                }
+            }
+        }
+        deps.iter().filter(|&&live| live).count() as f64 / self.deps.len() as f64
+    }
+}
+
+/// A saved file's tables as written: strings in order, and the parts,
+/// deps, groups and scans sections' bytes (counts aside).
+struct Written {
+    strings: Vec<String>,
+    parts: Vec<Arc<crate::parts::FileParts>>,
+    part_bytes: Vec<u8>,
+    dep_bytes: Vec<u8>,
+    group_bytes: Vec<u8>,
+    scan_bytes: Vec<u8>,
 }
 
 pub struct Cache {
@@ -241,6 +290,10 @@ pub struct Cache {
     /// Whether a file moved parse items match still parses as saved, asked
     /// once per run.
     same_shape: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, bool>>,
+    /// Directories unchanged since the run that saved these results.
+    unchanged: Option<Arc<Unchanged>>,
+    /// Saved module answers handed to this run ([`Cache::saved_answers`]).
+    answers_handed: AtomicUsize,
 }
 
 /// Why a run found no saved results it could use.
@@ -362,7 +415,9 @@ impl Cache {
                 for label in removed { eprintln!("relint all: removed {label}") }
             }
         }
-        let saved = saved.unwrap_or_default();
+        let mut saved = saved.unwrap_or_default();
+        let tables = Tables::over(&mut saved, &linter.root)
+            .unwrap_or_else(|| Tables { writer: Writer { root: linter.root.clone(), ..Writer::default() }, ..Tables::default() });
         let mut rules_now: RuleStates = linter.rules.iter().map(|rule| rule.name.clone()).zip(linter.rule_states.iter().copied()).collect();
         rules_now.sort_unstable();
         rules_now.dedup();
@@ -384,7 +439,7 @@ impl Cache {
             current: Default::default(),
             saved,
             fresh: Mutex::default(),
-            tables: Mutex::new(Tables { writer: Writer { root: linter.root.clone(), ..Writer::default() }, ..Tables::default() }),
+            tables: Mutex::new(tables),
             compact: false,
             changed: AtomicBool::new(false),
             hits: AtomicUsize::new(0),
@@ -395,7 +450,16 @@ impl Cache {
             scoped,
             moved,
             same_shape: Default::default(),
+            unchanged: None,
+            answers_handed: AtomicUsize::new(0),
         }
+    }
+
+    /// Takes saved reads in `unchanged`'s directories as holding: they are
+    /// the run's that saved these results ([`Quick::whole`]).
+    pub fn vouched(mut self, unchanged: Option<Arc<Unchanged>>) -> Cache {
+        self.unchanged = unchanged;
+        self
     }
 
     /// The file this cache reads and writes, by name.
@@ -595,6 +659,26 @@ impl Cache {
 
     fn dep_holds(&self, linter: &Linter, i: u32) -> bool {
         *self.dep_holds[i as usize].get_or_init(|| match &self.saved.deps[i as usize] {
+            // As saved, while it parses as saved.
+            dep if self.unchanged.as_ref().is_some_and(|unchanged| unchanged.vouches(dep)) => match dep {
+                Dep::Text(path, _) | Dep::Outside(path, _) => self.reads_as_saved(linter, path, None),
+                Dep::Part(parts, _) => self.reads_as_saved(linter, &parts.path, None),
+                _ => true,
+            },
+            dep if self.unchanged.is_some() && std::env::var_os("DXLINT_QUICK_WHY").is_some() && {
+                static TOLD: AtomicUsize = AtomicUsize::new(0);
+                TOLD.fetch_add(1, Ordering::Relaxed) < 40
+            } => {
+                let path = match dep { Dep::Part(parts, _) => parts.path.to_path_buf(), Dep::Requested(request, _) => request.root.clone(), dep => dep.path().to_path_buf() };
+                eprintln!("checked again: {} of {}", dep_kind(dep), path.display());
+                self.dep_holds_checked(linter, dep)
+            }
+            dep => self.dep_holds_checked(linter, dep),
+        })
+    }
+
+    fn dep_holds_checked(&self, linter: &Linter, dep: &Dep) -> bool {
+        match dep {
             Dep::IsFile(path, found) => self.listed_file(path) == *found,
             // A text read that found nothing still finds nothing while no
             // file is there: its directory's listing answers that.
@@ -606,7 +690,7 @@ impl Cache {
             dep @ Dep::Outside(path, bodies) => self.text_hash(path) == bodies.hash && self.reads_as_saved(linter, path, None) || linter.holds(dep),
             Dep::Requested(request, hash) => super::reads::request_holds(request, *hash, &|path| self.path_kind(path)),
             dep => linter.holds(dep),
-        })
+        }
     }
 
     /// Whether `path` reads as when saved: no moved layer or language
@@ -673,14 +757,67 @@ impl Cache {
             groups: refs.groups.iter().map(|&i| self.group_reads(i)).collect(),
             scans: refs.scans.iter().map(|&i| self.scan_reads[i as usize].get_or_init(|| {
                 let scan = &self.saved.scans[i as usize];
-                Arc::new(Scan { files: self.group_reads(scan.files), test: scan.test.clone() })
+                let scan = Arc::new(Scan { files: self.group_reads(scan.files), test: scan.test.clone() });
+                let mut tables = self.tables.lock().expect("cache tables");
+                if tables.over { tables.scan_by_address.insert(Arc::as_ptr(&scan) as usize, (Arc::downgrade(&scan), i)); }
+                scan
             }).clone()).collect(),
             ..Default::default()
         }
     }
 
+    /// A saved group as reads; over the saved tables ([`Tables::over`]),
+    /// interning it again gives its saved place.
     fn group_reads(&self, i: u32) -> Arc<Reads> {
-        self.group_reads[i as usize].get_or_init(|| Arc::new(self.reads(&self.saved.groups[i as usize]))).clone()
+        self.group_reads[i as usize].get_or_init(|| {
+            let group = Arc::new(self.reads(&self.saved.groups[i as usize]));
+            let mut tables = self.tables.lock().expect("cache tables");
+            if tables.over { tables.by_address.insert(Arc::as_ptr(&group) as usize, (Arc::downgrade(&group), i)); }
+            group
+        }).clone()
+    }
+
+    /// The saved module answers whose reads still hold, as this run's
+    /// ([`super::LintRun::answering_from`]).
+    pub(super) fn saved_answers(&self, linter: &Linter) -> Vec<(super::program::ModuleKey, super::reads::Cached<Arc<[super::program::StableTarget]>>)> {
+        let mut found = Vec::new();
+        let mut known = Vec::new();
+        let why = std::env::var_os("DXLINT_QUICK_WHY").is_some();
+        let mut told = 0;
+        for answer in &self.saved.answers {
+            let Some(settings) = linter.names.settings_by_place(answer.place) else { continue };
+            if !self.holds(linter, &answer.refs) {
+                if why && told < 5 {
+                    told += 1;
+                    eprintln!("saved answer broke: {}", self.broken(linter, &answer.refs).unwrap_or_default());
+                }
+                continue;
+            }
+            let reads = Arc::new(self.reads(&answer.refs));
+            known.push((Arc::as_ptr(&reads) as usize, (Arc::downgrade(&reads), answer.refs.clone())));
+            let key = super::program::ModuleKey { settings: std::ptr::from_ref(settings) as usize, program: answer.program, outside: answer.outside.clone(), question: answer.question.clone() };
+            found.push((key, super::reads::Cached { value: answer.targets.clone().into(), reads }));
+        }
+        let mut tables = self.tables.lock().expect("cache tables");
+        // Their saved refs stand only over the saved tables.
+        if tables.over { tables.known.extend(known) }
+        if why { eprintln!("saved answers: {} kept of {}", found.len(), self.saved.answers.len()) }
+        self.answers_handed.store(found.len(), Ordering::Relaxed);
+        found
+    }
+
+    /// Keeps `answers`, the module answers a run held at its end, for the
+    /// next run; those it was handed and still holds stay as saved.
+    pub(super) fn keep_answers(&self, linter: &Linter, answers: Vec<(super::program::ModuleKey, super::reads::Cached<Arc<[super::program::StableTarget]>>)>) {
+        let mut tables = self.tables.lock().expect("cache tables");
+        let mut handed = 0;
+        for (key, answer) in &answers {
+            let Some(place) = linter.names.settings_place(key.settings) else { continue };
+            handed += usize::from(tables.known.contains_key(&(Arc::as_ptr(&answer.reads) as usize)));
+            tables.answer(place, key, answer);
+        }
+        // New answers, or saved ones gone, are worth a save.
+        if handed != answers.len() || handed != self.answers_handed.load(Ordering::Relaxed) { self.changed.store(true, Ordering::Relaxed) }
     }
 
     /// Remembers this run's result for `rel`, and the shape of its parse when
@@ -704,15 +841,21 @@ impl Cache {
     /// Nothing is written when nothing changed, or when a newer dxlint
     /// wrote the file.
     pub fn save(self, prune: bool) -> io::Result<Save> {
+        self.save_known(prune).map(|(save, _)| save)
+    }
+
+    /// [`Self::save`], with the hash of the file as this run left it when
+    /// it is this run's results ([`Quick::save`]).
+    pub fn save_known(self, prune: bool) -> io::Result<(Save, Option<u64>)> {
         let fresh = self.fresh.into_inner().unwrap_or_default();
         let pruned = prune && self.saved.entries.keys().any(|k| !fresh.contains_key(k));
         if !self.changed.load(Ordering::Relaxed) && !pruned {
-            return Ok(Save::Done);
+            return Ok((Save::Done, self.opened));
         }
         let on_disk = std::fs::read(&self.path).ok();
         let parts = on_disk.as_deref().and_then(sections);
         if let Some(newer) = Build::newer(parts.as_ref().map(|parts| parts.build)) {
-            return Ok(Save::Outranked(newer));
+            return Ok((Save::Outranked(newer), None));
         }
         let newer = if prune { None } else {
             on_disk.as_deref().filter(|bytes| Some(hash_bytes(bytes)) != self.opened)
@@ -734,16 +877,21 @@ impl Cache {
                 Fresh::Interned { content, tree, refs, diags } => (rel, *content, *tree, refs.clone(), diags, 0),
                 Fresh::Kept => {
                     let e = &self.saved.entries[rel];
-                    (rel, e.content, e.tree, tables.saved_refs(&self.saved, &e.refs), &e.diags, 0)
+                    (rel, e.content, e.tree, tables.kept_refs(&self.saved, &e.refs), &e.diags, 0)
                 }
             });
         }
         if !prune {
-            let others = newer.as_ref().unwrap_or(&self.saved);
             tables.reading_another_save();
-            for (rel, e) in others.entries.iter().filter(|(k, _)| !fresh.contains_key(*k)) {
-                let state = others.rule_states.get(e.state as usize).map_or(0, |states| state_id(states, &mut known));
-                entries.push((rel, e.content, e.tree, tables.saved_refs(others, &e.refs), &e.diags, state));
+            for (rel, e) in self.saved.entries.iter().filter(|(k, _)| newer.is_none() && !fresh.contains_key(*k)) {
+                let state = self.saved.rule_states.get(e.state as usize).map_or(0, |states| state_id(states, &mut known));
+                entries.push((rel, e.content, e.tree, tables.kept_refs(&self.saved, &e.refs), &e.diags, state));
+            }
+            // Another run's save meanwhile: its tables are not these.
+            for (rel, e) in newer.iter().flat_map(|newer| newer.entries.iter()).filter(|(k, _)| !fresh.contains_key(*k)) {
+                let newer = newer.as_ref().expect("a newer save");
+                let state = newer.rule_states.get(e.state as usize).map_or(0, |states| state_id(states, &mut known));
+                entries.push((rel, e.content, e.tree, tables.saved_refs(newer, &e.refs), &e.diags, state));
             }
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
@@ -757,16 +905,18 @@ impl Cache {
                 w.out.extend_from_slice(&state.to_le_bytes());
             }
         }
-        w.var(tables.parts.len() as u64);
+        w.var((tables.base_parts.len() + tables.parts.len()) as u64);
+        w.out.extend_from_slice(&tables.part_prefix);
         for parts in &tables.parts {
             w.parts(parts);
         }
         w.var(u64::from(tables.dep_count));
         w.out.append(&mut tables.dep_bytes);
         // Groups name scans and scans name groups: both counts come first.
-        w.var(tables.scans.len() as u64);
+        w.var(u64::from(tables.scan_prefix_count) + tables.scans.len() as u64);
         w.var(u64::from(tables.group_count));
         w.out.append(&mut tables.group_bytes);
+        w.out.extend_from_slice(&tables.scan_prefix);
         for s in &tables.scans {
             w.scan(s);
         }
@@ -782,14 +932,243 @@ impl Cache {
                 w.diag(d);
             }
         }
+        w.var(tables.answer_count);
+        w.out.append(&mut tables.answer_bytes);
         // The newest mappings this build's mapper saved.
         let mapped = parts.filter(|parts| parts.build.hash == Build::this().hash).map(|parts| parts.mapped).unwrap_or_default();
         let mut header = Vec::new();
         let config = encode_config(&self.items.labelled(&self.root), &self.scoped);
-        w.header(&mut header, self.key, &encode_runs(&self.commands.kept_runs()), mapped, &config);
+        // The kept run vouches only for its own results ([`Quick::save`]).
+        w.header(&mut header, self.key, &[], &encode_runs(&self.commands.kept_runs()), mapped, &config);
         write_aside(&self.path, &header, &w.out)?;
         remove_build_files(&self.root);
-        Ok(Save::Done)
+        header.extend_from_slice(&w.out);
+        Ok((Save::Done, Some(hash_bytes(&header))))
+    }
+}
+
+/// The last lint run of a config, kept for the next: every directory it
+/// consulted as it listed then ([`super::reads::dir_listings`]) and the
+/// single files it read outside them, under a key naming this dxlint and
+/// what the run was asked; and, when nothing it printed varies, its output
+/// and exit code to replay while every listing stays as it was. A file whose
+/// length and modified time both stay put counts as unchanged, as for build
+/// tools. Any other save of the results drops it.
+pub struct Quick {
+    pub key: u64,
+    /// Each with whether files there were read ([`super::reads::touched_dirs`]),
+    /// and its listing.
+    pub dirs: Vec<(PathBuf, bool, Vec<super::reads::Listed>)>,
+    pub paths: Vec<PathBuf>,
+    pub paths_stamp: u64,
+    /// Whether the run linted the whole project, so every saved result is
+    /// its own and its unchanged directories vouch for them ([`Unchanged`]).
+    pub whole: bool,
+    /// Exit code, stdout and stderr.
+    pub output: Option<(u8, Vec<u8>, Vec<u8>)>,
+}
+
+impl Quick {
+    /// A key for a run asked `asked`, by this dxlint.
+    pub fn key(asked: &impl std::hash::Hash) -> u64 {
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        std::hash::Hash::hash(&Build::this().hash, &mut hash);
+        asked.hash(&mut hash);
+        std::hash::Hasher::finish(&hash)
+    }
+
+    /// Each of `dirs` as it lists now, with the newest modified time there
+    /// and what has it; `None` when one can't be read.
+    pub fn listings_now(dirs: &[(PathBuf, bool)], times: bool) -> Option<(Vec<Vec<super::reads::Listed>>, (std::time::SystemTime, PathBuf))> {
+        super::reads::dir_listings(dirs, FILE_NAME, times)
+    }
+
+    /// The directories as this run consulted them, for [`Quick::listings_now`].
+    pub fn consulted(&self) -> Vec<(PathBuf, bool)> {
+        self.dirs.iter().map(|(dir, read, _)| (dir.clone(), *read)).collect()
+    }
+
+    /// The run kept beside the config at `root`, reading only the front of
+    /// the file; `None` when there is none from this dxlint.
+    pub fn read(root: &Path) -> Option<Quick> {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path(root)).ok()?;
+        let mut head = [0u8; 28];
+        file.read_exact(&mut head).ok()?;
+        if &head[..4] != MAGIC || u64::from_le_bytes(head[4..12].try_into().ok()?) != Build::this().hash { return None }
+        let len = usize::try_from(u64::from_le_bytes(head[20..28].try_into().ok()?)).ok()?;
+        let mut bytes = vec![0u8; len];
+        file.read_exact(&mut bytes).ok()?;
+        Quick::decode(&bytes)
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Quick> {
+        let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
+        let (key, paths_stamp, whole) = (r.u64()?, r.u64()?, r.u8()? != 0);
+        let path = |r: &mut Reader<'_>| {
+            let len = usize::try_from(r.var()?).ok()?;
+            Some(PathBuf::from(std::str::from_utf8(r.take(len)?).ok()?))
+        };
+        let entry = |r: &mut Reader<'_>| {
+            let len = usize::try_from(r.var()?).ok()?;
+            let name = std::str::from_utf8(r.take(len)?).ok()?.to_owned();
+            let kind = *LISTED_KINDS.get(r.u8()? as usize)?;
+            Some(super::reads::Listed { name, kind, len: r.var()?, modified: r.var()? })
+        };
+        let dirs = (0..r.count()?).map(|_| {
+            let (dir, read) = (path(&mut r)?, r.u8()? != 0);
+            let entries = (0..r.count()?).map(|_| entry(&mut r)).collect::<Option<Vec<_>>>()?;
+            Some((dir, read, entries))
+        }).collect::<Option<Vec<_>>>()?;
+        let paths = (0..r.count()?).map(|_| path(&mut r)).collect::<Option<Vec<_>>>()?;
+        let blob = |r: &mut Reader<'_>| { let len = usize::try_from(r.var()?).ok()?; r.take(len).map(<[u8]>::to_vec) };
+        let output = match r.u8()? {
+            0 => None,
+            _ => Some((r.u8()?, blob(&mut r)?, blob(&mut r)?)),
+        };
+        Some(Quick { key, dirs, paths, paths_stamp, whole, output })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.key.to_le_bytes());
+        out.extend_from_slice(&self.paths_stamp.to_le_bytes());
+        out.push(u8::from(self.whole));
+        let path = |out: &mut Vec<u8>, path: &Path| {
+            let text = path.to_string_lossy();
+            write_var(out, text.len() as u64);
+            out.extend_from_slice(text.as_bytes());
+        };
+        write_var(&mut out, self.dirs.len() as u64);
+        for (dir, read, entries) in &self.dirs {
+            path(&mut out, dir);
+            out.push(u8::from(*read));
+            write_var(&mut out, entries.len() as u64);
+            for entry in entries {
+                write_var(&mut out, entry.name.len() as u64);
+                out.extend_from_slice(entry.name.as_bytes());
+                out.push(LISTED_KINDS.iter().position(|kind| *kind == entry.kind).expect("listed kind") as u8);
+                write_var(&mut out, entry.len);
+                write_var(&mut out, entry.modified);
+            }
+        }
+        write_var(&mut out, self.paths.len() as u64);
+        for file in &self.paths { path(&mut out, file) }
+        match &self.output {
+            None => out.push(0),
+            Some((code, stdout, stderr)) => {
+                out.extend_from_slice(&[1, *code]);
+                for blob in [stdout, stderr] {
+                    write_var(&mut out, blob.len() as u64);
+                    out.extend_from_slice(blob);
+                }
+            }
+        }
+        out
+    }
+
+    /// Keeps this run in the cache file beside the config at `root`, while
+    /// that file is the one its run left (`left`, [`Cache::save_known`]).
+    pub fn save(&self, root: &Path, left: u64) -> io::Result<()> {
+        let path = path(root);
+        let Ok(bytes) = std::fs::read(&path) else { return Ok(()) };
+        if hash_bytes(&bytes) != left { return Ok(()) }
+        let Some(parts) = own_sections(&bytes) else { return Ok(()) };
+        let mut head = Vec::new();
+        Writer::sections(&mut head, &self.encode(), parts.runs, parts.mapped, parts.config);
+        write_aside(&path, &head, parts.rest)
+    }
+}
+
+const LISTED_KINDS: [super::reads::ListedKind; 4] = [super::reads::ListedKind::File, super::reads::ListedKind::Directory, super::reads::ListedKind::Link, super::reads::ListedKind::Unlistable];
+
+/// What changed since the last whole run of a config ([`Quick`]), by
+/// directory: a saved read whose entry, listing or walk is as it was holds
+/// without being looked at.
+pub struct Unchanged {
+    dirs: crate::fx_hash::FxHashMap<PathBuf, DirChange>,
+    /// Directories whose entries' names or kinds changed, and those where
+    /// anything did.
+    renamed: Vec<PathBuf>,
+    changed: Vec<PathBuf>,
+    /// Directories whose ignore files changed: walks below them may find
+    /// other files.
+    reignored: Vec<PathBuf>,
+}
+
+struct DirChange {
+    /// Files there were read: a file's entry tells its length and time.
+    read: bool,
+    /// No entry added, removed or of another kind.
+    names_same: bool,
+    /// Entries that differ, lowercased: a path may name one in another case.
+    entries: crate::fx_hash::FxHashSet<String>,
+}
+
+impl Unchanged {
+    /// From the kept run's directories and their listings now.
+    pub fn between(kept: &Quick, now: &[Vec<super::reads::Listed>]) -> Unchanged {
+        let (mut dirs, mut renamed, mut changed, mut reignored) = (crate::fx_hash::FxHashMap::default(), Vec::new(), Vec::new(), Vec::new());
+        for ((dir, read, then), now) in kept.dirs.iter().zip(now) {
+            let mut entries = crate::fx_hash::FxHashSet::default();
+            let mut names_same = then.len() == now.len();
+            let (mut a, mut b) = (then.iter().peekable(), now.iter().peekable());
+            loop {
+                match (a.peek(), b.peek()) {
+                    (None, None) => break,
+                    (Some(x), Some(y)) if x.name == y.name => {
+                        if x.kind != y.kind { names_same = false }
+                        if x != y { entries.insert(x.name.to_lowercase()); }
+                        a.next(); b.next();
+                    }
+                    (Some(x), Some(y)) if x.name < y.name => { names_same = false; entries.insert(x.name.to_lowercase()); a.next(); }
+                    (Some(x), None) => { names_same = false; entries.insert(x.name.to_lowercase()); a.next(); }
+                    (_, Some(y)) => { names_same = false; entries.insert(y.name.to_lowercase()); b.next(); }
+                }
+            }
+            // An edited ignore file changes what a walk below finds.
+            if entries.contains(".gitignore") || entries.contains(".ignore") {
+                names_same = false;
+                reignored.push(dir.clone());
+            }
+            if !names_same { renamed.push(dir.clone()) }
+            if !entries.is_empty() { changed.push(dir.clone()) }
+            dirs.insert(dir.clone(), DirChange { read: *read, names_same, entries });
+        }
+        Unchanged { dirs, renamed, changed, reignored }
+    }
+
+    /// Whether `path`'s entry in its directory is as it was; with `content`,
+    /// its length and time too.
+    fn entry(&self, path: &Path, content: bool) -> bool {
+        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
+        self.dirs.get(dir).is_some_and(|change| (change.read || !content)
+            && (change.entries.is_empty() || !change.entries.contains(&name.to_string_lossy().to_lowercase())))
+    }
+
+    /// No directory consulted at or below `root` changed (`names`: in its
+    /// entries' names and kinds), nor an ignore file above it.
+    fn tree(&self, root: &Path, names: bool) -> bool {
+        self.dirs.contains_key(root)
+            && !(if names { &self.renamed } else { &self.changed }).iter().any(|dir| dir.starts_with(root))
+            && !self.reignored.iter().any(|dir| root.starts_with(dir))
+    }
+
+    /// Whether `dep` holds because nothing it looked at changed.
+    fn vouches(&self, dep: &Dep) -> bool {
+        match dep {
+            // Nothing there then: nothing there while the entry stays away.
+            Dep::Text(path, super::reads::MISSING) => self.entry(path, false),
+            Dep::Text(path, _) | Dep::Outside(path, _) => self.entry(path, true),
+            Dep::Part(parts, _) => self.entry(&parts.path, true),
+            Dep::IsFile(path, _) | Dep::IsDir(path, _) | Dep::Link(path, _) => self.entry(path, false),
+            Dep::List(dir, _) => self.dirs.get(&**dir).is_some_and(|change| change.names_same),
+            // A walk sees names; a discovery reads what it finds.
+            Dep::Requested(request, _) => self.tree(&request.root, true),
+            Dep::Discovered(found) => self.tree(&found.dir, false),
+            // A module answer is the engine's graph.
+            Dep::Module(..) => false,
+        }
     }
 }
 
@@ -804,11 +1183,14 @@ fn write_aside(path: &Path, head: &[u8], body: &[u8]) -> io::Result<()> {
     })
 }
 
-/// A cache file's parts: the build that wrote it, command runs, mappings and
-/// what the key counts ([`encode_config`]), which outlive its key, then
+/// A cache file's parts: the build that wrote it, the kept unchanged run
+/// ([`Quick`], first so it reads without the rest), command runs, mappings
+/// and what the key counts ([`encode_config`]), which outlive its key, then
 /// lint's key and results.
+#[derive(Clone, Copy)]
 struct Sections<'a> {
     build: Build,
+    quick: &'a [u8],
     runs: &'a [u8],
     mapped: &'a [u8],
     config: &'a [u8],
@@ -816,16 +1198,12 @@ struct Sections<'a> {
 }
 
 fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
+    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
     if r.take(4)? != MAGIC { return None }
     let build = Build { hash: r.u64()?, made: r.u64()? };
-    let len = usize::try_from(r.u64()?).ok()?;
-    let runs = r.take(len)?;
-    let len = usize::try_from(r.u64()?).ok()?;
-    let mapped = r.take(len)?;
-    let len = usize::try_from(r.u64()?).ok()?;
-    let config = r.take(len)?;
-    Some(Sections { build, runs, mapped, config, rest: &bytes[r.at..] })
+    let mut section = || { let len = usize::try_from(r.u64()?).ok()?; r.take(len) };
+    let (quick, runs, mapped, config) = (section()?, section()?, section()?, section()?);
+    Some(Sections { build, quick, runs, mapped, config, rest: &bytes[r.at..] })
 }
 
 /// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped,
@@ -904,13 +1282,13 @@ impl MappedCache {
         // Another build's lint results never pass as this one's; command
         // outputs outlive builds.
         let runs = parts.as_ref().map_or_else(|| encode_runs(&[]), |parts| parts.runs.to_vec());
-        let (config, rest) = match own {
-            Some(parts) => (parts.config, parts.rest),
+        let (quick, config, rest) = match own {
+            Some(parts) => (parts.quick, parts.config, parts.rest),
             // No lint results: a key no run has.
-            None => (&[][..], &[0u8; 8][..]),
+            None => (&[][..], &[][..], &[0u8; 8][..]),
         };
         let mut head = Vec::new();
-        Writer::sections(&mut head, &runs, &mapped, config);
+        Writer::sections(&mut head, quick, &runs, &mapped, config);
         write_aside(&self.path, &head, rest)?;
         Ok(Save::Done)
     }
@@ -955,7 +1333,7 @@ fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
 const PIECE_KINDS: [PieceKind; 4] = [PieceKind::Kept, PieceKind::Copy, PieceKind::Mirror, PieceKind::Renamed];
 
 fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
+    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
     if r.u64()? != key { return None }
     fn text(r: &mut Reader<'_>) -> Option<String> {
         let len = usize::try_from(r.var()?).ok()?;
@@ -1034,7 +1412,7 @@ fn encode_config(items: &[(String, u64)], scoped: &[ScopedItem]) -> Vec<u8> {
 const SCOPED_KINDS: [ScopedKind; 3] = [ScopedKind::Parse, ScopedKind::Ignore, ScopedKind::Layer];
 
 fn decode_config(bytes: &[u8]) -> Option<(Vec<(String, u64)>, Vec<ScopedItem>)> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new() };
+    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
     fn text(r: &mut Reader<'_>) -> Option<String> {
         let len = usize::try_from(r.var()?).ok()?;
         String::from_utf8(r.take(len)?.to_vec()).ok()
@@ -1076,9 +1454,52 @@ struct Tables {
     /// File versions part reads name, by address.
     parts: Vec<Arc<crate::parts::FileParts>>,
     part_ids: HashMap<usize, u32>,
+    /// Over a saved file's tables ([`Tables::over`]): its parts and scans,
+    /// as written, come before this run's, and its refs stand as they are.
+    over: bool,
+    base_parts: Vec<Arc<crate::parts::FileParts>>,
+    part_prefix: Vec<u8>,
+    scan_prefix: Vec<u8>,
+    scan_prefix_count: u32,
+    /// Saved answers' reads handed to this run, by address, with their
+    /// saved refs ([`Cache::saved_answers`]).
+    known: HashMap<usize, (std::sync::Weak<Reads>, Refs)>,
+    answer_bytes: Vec<u8>,
+    answer_count: u64,
 }
 
 impl Tables {
+    /// Tables that keep `saved`'s as written and add this run's after them:
+    /// a run that changes a few results writes the rest without
+    /// re-interning every saved read. `None` when much of what it holds is
+    /// no result's any more (then a save interns afresh, dropping that).
+    fn over(saved: &mut Saved, root: &Path) -> Option<Tables> {
+        if saved.live_share() < 0.5 { return None }
+        let written = saved.written.take()?;
+        let mut writer = Writer { root: root.to_path_buf(), ..Writer::default() };
+        for (id, text) in written.strings.iter().enumerate() { writer.string_ids.insert(text.clone(), id as u32); }
+        writer.strings = written.strings;
+        let part_ids = written.parts.iter().enumerate().map(|(id, parts)| (Arc::as_ptr(parts) as usize, id as u32)).collect();
+        Some(Tables {
+            writer,
+            dep_bytes: written.dep_bytes,
+            dep_count: saved.deps.len() as u32,
+            group_bytes: written.group_bytes,
+            group_count: saved.groups.len() as u32,
+            part_ids,
+            over: true,
+            base_parts: written.parts,
+            part_prefix: written.part_bytes,
+            scan_prefix: written.scan_bytes,
+            scan_prefix_count: saved.scans.len() as u32,
+            ..Tables::default()
+        })
+    }
+
+    /// A saved result's refs in these tables.
+    fn kept_refs(&mut self, saved: &Saved, refs: &Refs) -> Refs {
+        if self.over { refs.clone() } else { self.saved_refs(saved, refs) }
+    }
     /// `reads` of one result, as table entries.
     fn result(&mut self, reads: &Reads) -> Refs {
         // A dead group can't be met again, and its address can go.
@@ -1101,7 +1522,7 @@ impl Tables {
         if let Some(&id) = self.scan_ids.get(&scan) {
             return id;
         }
-        let id = self.scans.len() as u32;
+        let id = self.scan_prefix_count + self.scans.len() as u32;
         self.scans.push(scan.clone());
         self.scan_ids.insert(scan, id);
         id
@@ -1137,7 +1558,7 @@ impl Tables {
         if let Dep::Part(parts, _) = dep {
             let address = Arc::as_ptr(parts) as usize;
             if !self.part_ids.contains_key(&address) {
-                self.part_ids.insert(address, self.parts.len() as u32);
+                self.part_ids.insert(address, (self.base_parts.len() + self.parts.len()) as u32);
                 self.parts.push(parts.clone());
             }
         }
@@ -1160,6 +1581,18 @@ impl Tables {
         writer.into_section(group_bytes, |w| w.refs(&refs));
         self.group_ids.insert(hash, id);
         id
+    }
+
+    /// A module answer of this run, with what it read.
+    fn answer(&mut self, place: (u32, u32), key: &super::program::ModuleKey, answer: &super::reads::Cached<Arc<[super::program::StableTarget]>>) {
+        let address = Arc::as_ptr(&answer.reads) as usize;
+        let refs = match self.known.get(&address) {
+            Some((reads, refs)) if reads.strong_count() > 0 => refs.clone(),
+            _ => self.reads(&answer.reads),
+        };
+        let Tables { writer, answer_bytes, .. } = self;
+        writer.into_section(answer_bytes, |w| w.answer(place, key, &answer.value, &refs));
+        self.answer_count += 1;
     }
 
     fn reads(&mut self, reads: &Reads) -> Refs {
@@ -1245,8 +1678,8 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
 impl Writer {
     /// What goes in front of the body: the sections that outlive the key,
     /// then the key and strings.
-    fn header(&self, header: &mut Vec<u8>, key: u64, runs: &[u8], mapped: &[u8], config: &[u8]) {
-        Writer::sections(header, runs, mapped, config);
+    fn header(&self, header: &mut Vec<u8>, key: u64, quick: &[u8], runs: &[u8], mapped: &[u8], config: &[u8]) {
+        Writer::sections(header, quick, runs, mapped, config);
         header.extend_from_slice(&key.to_le_bytes());
         write_var(header, self.strings.len() as u64);
         for s in &self.strings {
@@ -1255,12 +1688,12 @@ impl Writer {
         }
     }
 
-    fn sections(header: &mut Vec<u8>, runs: &[u8], mapped: &[u8], config: &[u8]) {
+    fn sections(header: &mut Vec<u8>, quick: &[u8], runs: &[u8], mapped: &[u8], config: &[u8]) {
         let build = Build::this();
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(&build.hash.to_le_bytes());
         header.extend_from_slice(&build.made.to_le_bytes());
-        for section in [runs, mapped, config] {
+        for section in [quick, runs, mapped, config] {
             header.extend_from_slice(&(section.len() as u64).to_le_bytes());
             header.extend_from_slice(section);
         }
@@ -1325,6 +1758,44 @@ impl Writer {
         self.ids(&refs.deps);
         self.ids(&refs.groups);
         self.ids(&refs.scans);
+    }
+
+    /// A module answer ([`Reader::answer`]).
+    fn answer(&mut self, place: (u32, u32), key: &super::program::ModuleKey, targets: &[super::program::StableTarget], refs: &Refs) {
+        use super::program::{StableQuestion as Q, StableTarget as T};
+        self.var(u64::from(place.0));
+        self.var(u64::from(place.1));
+        self.out.extend_from_slice(&key.program.to_le_bytes());
+        match &key.outside {
+            None => self.out.push(0),
+            Some(path) => { self.out.push(1); self.path(path) }
+        }
+        let kind = |kind: &crate::names::modules::index::PublicationKind| match kind {
+            crate::names::modules::index::PublicationKind::Exports => 0,
+            crate::names::modules::index::PublicationKind::Globals => 1,
+        };
+        match &key.question {
+            Q::Publication { kind: of, path, scope, name, class } => {
+                self.out.extend_from_slice(&[0, kind(of)]);
+                self.path(path);
+                self.var(u64::from(*scope));
+                self.str(name);
+                self.out.extend_from_slice(&class.to_le_bytes());
+            }
+            Q::Global { name, class } => { self.out.push(1); self.str(name); self.out.extend_from_slice(&class.to_le_bytes()) }
+            Q::Scopes { path, scope } => { self.out.push(2); self.path(path); self.var(u64::from(*scope)) }
+            Q::GlobalReach { path, scope, class } => { self.out.push(3); self.path(path); self.var(u64::from(*scope)); self.out.extend_from_slice(&class.to_le_bytes()) }
+            Q::Resolve { directory, specifier } => { self.out.push(4); self.path(directory); self.str(specifier) }
+            Q::Augmentations { classes } => { self.out.push(5); self.out.extend_from_slice(&classes.to_le_bytes()) }
+        }
+        self.var(targets.len() as u64);
+        for target in targets {
+            let (tag, path, at) = match target { T::Node(path, at) => (0, path, at), T::Scope(path, at) => (1, path, at) };
+            self.out.push(tag);
+            self.path(path);
+            self.var(u64::from(*at));
+        }
+        self.refs(refs);
     }
 
     fn scan(&mut self, s: &SavedScan) {
@@ -1547,7 +2018,7 @@ fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
 }
 
 fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
-    let mut r = Reader { bytes: sections(bytes)?.runs, at: 0, root: Path::new(""), strings: Vec::new() };
+    let mut r = Reader { bytes: sections(bytes)?.runs, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
     fn text(r: &mut Reader<'_>) -> Option<String> {
         let len = usize::try_from(r.var()?).ok()?;
         String::from_utf8(r.take(len)?.to_vec()).ok()
@@ -1565,7 +2036,7 @@ fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
 }
 
 fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
-    let mut r = Reader { bytes: own_sections(bytes)?.rest, at: 0, root, strings: Vec::new() };
+    let mut r = Reader { bytes: own_sections(bytes)?.rest, at: 0, root, strings: Vec::new(), interned: Default::default() };
     if r.u64()? != key {
         return None;
     }
@@ -1575,15 +2046,27 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
         r.strings.push(s);
     }
     let rule_states = (0..r.var()?).map(|_| (0..r.var()?).map(|_| Some((r.str()?, r.u64()?))).collect::<Option<RuleStates>>()).collect::<Option<Vec<_>>>()?;
-    let parts = (0..r.var()?).map(|_| r.parts().map(|parts| Arc::new(parts.lasting()))).collect::<Option<Vec<_>>>()?;
-    let deps = (0..r.var()?).map(|_| r.dep(&parts)).collect::<Option<Vec<_>>>()?;
+    let part_count = r.var()?;
+    let at = r.at;
+    let parts = (0..part_count).map(|_| r.parts().map(|parts| Arc::new(parts.lasting()))).collect::<Option<Vec<_>>>()?;
+    let part_bytes = r.bytes[at..r.at].to_vec();
+    let dep_count = r.var()?;
+    let at = r.at;
+    let deps = (0..dep_count).map(|_| r.dep(&parts)).collect::<Option<Vec<_>>>()?;
+    let dep_bytes = r.bytes[at..r.at].to_vec();
     let scan_count = usize::try_from(r.var()?).ok()?;
     let mut groups = Vec::new();
-    for _ in 0..r.var()? {
+    let group_count = r.var()?;
+    let at = r.at;
+    for _ in 0..group_count {
         let refs = r.refs(deps.len(), groups.len(), scan_count)?;
         groups.push(refs);
     }
+    let group_bytes = r.bytes[at..r.at].to_vec();
+    let at = r.at;
     let scans = (0..scan_count).map(|_| r.scan(&groups)).collect::<Option<Vec<_>>>()?;
+    let scan_bytes = r.bytes[at..r.at].to_vec();
+    let written = Written { strings: r.strings.clone(), parts, part_bytes, dep_bytes, group_bytes, scan_bytes };
     let mut entries = HashMap::new();
     for _ in 0..r.var()? {
         let rel = r.str()?;
@@ -1594,7 +2077,8 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
         let diags = (0..r.var()?).map(|_| r.diag()).collect::<Option<Vec<_>>>()?;
         entries.insert(rel, Entry { content, tree, refs, diags, state });
     }
-    Some(Saved { deps, groups, scans, rule_states, entries })
+    let answers = (0..r.count()?).map(|_| r.answer(deps.len(), groups.len(), scans.len())).collect::<Option<Vec<_>>>()?;
+    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers })
 }
 
 struct Reader<'a> {
@@ -1602,6 +2086,9 @@ struct Reader<'a> {
     at: usize,
     root: &'a Path,
     strings: Vec<String>,
+    /// Interned paths by how they are written (root flag, directory and name
+    /// string ids): most are written many times.
+    interned: crate::fx_hash::FxHashMap<(u8, u64, u64), super::reads::DepPath>,
 }
 
 impl<'a> Reader<'a> {
@@ -1665,7 +2152,7 @@ impl<'a> Reader<'a> {
             1 => Head::Global(self.str()?.into()),
             2 => {
                 let settings = u32::try_from(self.var()?).ok()?;
-                let found = (0..self.count()?).map(|_| Some((super::reads::dep_path(&self.path()?), self.u64()?))).collect::<Option<_>>()?;
+                let found = (0..self.count()?).map(|_| Some((self.dep_path()?, self.u64()?))).collect::<Option<_>>()?;
                 return Some(SavedScan { files, test: ScanTest::Pulls { settings, found } });
             }
             _ => return None,
@@ -1678,18 +2165,24 @@ impl<'a> Reader<'a> {
         Some(SavedScan { files, test })
     }
 
-    fn path(&mut self) -> Option<PathBuf> {
+    /// A written path, interned ([`super::reads::dep_path`]).
+    fn dep_path(&mut self) -> Option<super::reads::DepPath> {
         let flag = self.u8()?;
-        let (dir, name) = (self.str()?, self.str()?);
+        let (dir, name) = (self.var()?, self.var()?);
+        if let Some(found) = self.interned.get(&(flag, dir, name)) { return Some(found.clone()) }
+        let text = |id: u64| self.strings.get(usize::try_from(id).ok()?).map(String::as_str);
         let mut p = match flag {
-            0 => self.root.join(dir),
-            1 => PathBuf::from(dir),
+            0 => self.root.join(text(dir)?),
+            1 => PathBuf::from(text(dir)?),
             _ => return None,
         };
-        if !name.is_empty() {
-            p.push(name);
+        let name_text = text(name)?;
+        if !name_text.is_empty() {
+            p.push(name_text);
         }
-        Some(p)
+        let interned = super::reads::dep_path(&p);
+        self.interned.insert((flag, dir, name), interned.clone());
+        Some(interned)
     }
 
     fn count(&mut self) -> Option<usize> {
@@ -1716,7 +2209,7 @@ impl<'a> Reader<'a> {
     }
 
     fn parts(&mut self) -> Option<crate::parts::FileParts> {
-        let path = super::reads::dep_path(&self.path()?);
+        let path = self.dep_path()?;
         let (hash, outside) = (self.u64()?, self.u64()?);
         let flags = self.u8()?;
         let coarse = if flags & 4 != 0 { Some(Arc::new(self.bodies()?)) } else { None };
@@ -1751,8 +2244,7 @@ impl<'a> Reader<'a> {
 
     fn dep(&mut self, parts: &[Arc<crate::parts::FileParts>]) -> Option<Dep> {
         let tag = self.u8()?;
-        let raw = self.path()?;
-        let path = super::reads::dep_path(&raw);
+        let path = self.dep_path()?;
         if tag == 8 {
             let version = parts.get(usize::try_from(self.var()?).ok()?)?.clone();
             let mut indices = Vec::new();
@@ -1780,7 +2272,7 @@ impl<'a> Reader<'a> {
             // An unknown discovery (another build's front end) drops the entry.
             5 => Dep::Discovered(Arc::new(super::reads::Discovered { name: super::reads::discovery_name(&self.str()?)?, dir: path, hash: a })),
             6 => {
-                let request = crate::names::modules::resolution::DiscoveryRequest { root: raw, include: self.string_list()?, exclude: self.string_list()?, extensions: self.string_list()? };
+                let request = crate::names::modules::resolution::DiscoveryRequest { root: path.to_path_buf(), include: self.string_list()?, exclude: self.string_list()?, extensions: self.string_list()? };
                 Dep::Requested(std::sync::Arc::new(request), a)
             }
             7 => {
@@ -1802,6 +2294,34 @@ impl<'a> Reader<'a> {
             10 => Dep::Link(path, a),
             _ => return None,
         })
+    }
+
+    fn answer(&mut self, deps: usize, groups: usize, scans: usize) -> Option<SavedAnswer> {
+        use super::program::{StableQuestion as Q, StableTarget as T};
+        let place = (u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?);
+        let program = self.u64()?;
+        let outside = match self.u8()? { 0 => None, _ => Some(self.dep_path()?.to_path_buf()) };
+        let kind = |tag: u8| match tag {
+            0 => Some(crate::names::modules::index::PublicationKind::Exports),
+            1 => Some(crate::names::modules::index::PublicationKind::Globals),
+            _ => None,
+        };
+        let question = match self.u8()? {
+            0 => Q::Publication { kind: kind(self.u8()?)?, path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()?, name: self.str()?.into(), class: self.u64()? },
+            1 => Q::Global { name: self.str()?.into(), class: self.u64()? },
+            2 => Q::Scopes { path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()? },
+            3 => Q::GlobalReach { path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()?, class: self.u64()? },
+            4 => Q::Resolve { directory: self.dep_path()?, specifier: self.str()?.into() },
+            5 => Q::Augmentations { classes: self.u64()? },
+            _ => return None,
+        };
+        let targets = (0..self.count()?).map(|_| match self.u8()? {
+            0 => Some(T::Node(self.dep_path()?, u32::try_from(self.var()?).ok()?)),
+            1 => Some(T::Scope(self.dep_path()?, u32::try_from(self.var()?).ok()?)),
+            _ => None,
+        }).collect::<Option<Vec<_>>>()?;
+        let refs = self.refs(deps, groups, scans)?;
+        Some(SavedAnswer { place, program, outside, question, targets, refs })
     }
 
     fn string_list(&mut self) -> Option<Vec<Box<str>>> {
@@ -1864,6 +2384,31 @@ mod tests {
 
     fn store(cache: &Cache, rel: &str) {
         cache.store(plain(), rel, rel, &[], Arc::default());
+    }
+
+    #[test]
+    fn unchanged_directories_vouch_only_for_reads_nothing_they_list_can_have_changed() {
+        use super::super::reads::{Listed, ListedKind};
+        let file = |name: &str, len: u64| Listed { name: name.into(), kind: ListedKind::File, len, modified: 7 };
+        let (top, sub) = (PathBuf::from("/p"), PathBuf::from("/p/sub"));
+        let then = vec![vec![file(".ignore", 8), file("a.ts", 3)], vec![file("g.d.ts", 5), file("h.ts", 2)]];
+        let kept = Quick { key: 0, dirs: vec![(top.clone(), true, then[0].clone()), (sub.clone(), true, then[1].clone())], paths: Vec::new(), paths_stamp: 0, whole: true, output: None };
+        let walk = |root: &Path| Dep::Requested(Arc::new(crate::names::modules::resolution::DiscoveryRequest { root: root.to_path_buf(), include: Vec::new(), exclude: Vec::new(), extensions: Vec::new() }), 1);
+        let text = |path: &str| Dep::Text(super::super::reads::dep_path(Path::new(path)), 1);
+        // One file's length moved: reads of it break, its neighbours' and walks hold.
+        let edited = Unchanged::between(&kept, &[then[0].clone(), vec![file("g.d.ts", 6), file("h.ts", 2)]]);
+        assert!(!edited.vouches(&text("/p/sub/g.d.ts")) && edited.vouches(&text("/p/sub/h.ts")));
+        assert!(edited.vouches(&walk(&top)) && edited.vouches(&walk(&sub)));
+        // Any name in another case counts as the changed one.
+        assert!(!edited.vouches(&text("/p/sub/G.D.TS")));
+        // An ignore file above a walk changes what it finds, names alike.
+        let reignored = Unchanged::between(&kept, &[vec![file(".ignore", 9), file("a.ts", 3)], then[1].clone()]);
+        assert!(!reignored.vouches(&walk(&sub)) && !reignored.vouches(&walk(&top)) && reignored.vouches(&text("/p/sub/h.ts")));
+        // A new entry: walks and listings break, reads of other entries hold.
+        let added = Unchanged::between(&kept, &[then[0].clone(), vec![file("g.d.ts", 5), file("h.ts", 2), file("new.ts", 1)]]);
+        assert!(!added.vouches(&walk(&top)) && added.vouches(&text("/p/sub/h.ts")));
+        // A directory no run consulted vouches for nothing.
+        assert!(!edited.vouches(&text("/q/x.ts")));
     }
 
     #[test]
@@ -2205,7 +2750,7 @@ mod tests {
         for diagnostic in &diagnostics {
             writer.diag(diagnostic);
         }
-        let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings };
+        let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings, interned: Default::default() };
         let cached: Vec<_> = (0..diagnostics.len()).map(|_| reader.diag().expect("cached diagnostic")).collect();
         assert_eq!(crate::engine::apply_fixes("abc", &cached).text, "abX");
     }
@@ -2224,7 +2769,7 @@ mod tests {
         let mut writer = Writer { out: Vec::new(), root: root.to_path_buf(), strings: Vec::new(), string_ids: HashMap::new() };
         writer.parts(&parts);
         writer.dep(&dep, &[(Arc::as_ptr(&parts) as usize, 0)].into_iter().collect());
-        let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings };
+        let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings, interned: Default::default() };
         let version = Arc::new(reader.parts().expect("cached parts"));
         let Some(Dep::Part(back, reads)) = reader.dep(std::slice::from_ref(&version)) else { panic!("a part read") };
         assert_eq!(*reads, *read);
@@ -2245,7 +2790,7 @@ mod tests {
         let (_, reads) = super::super::reads::track(|| super::super::reads::requested(&request));
         let mut writer = Writer { out: Vec::new(), root: root.to_path_buf(), strings: Vec::new(), string_ids: HashMap::new() };
         writer.dep(&reads.deps[0], &HashMap::new());
-        let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings };
+        let mut reader = Reader { bytes: &writer.out, at: 0, root, strings: writer.strings, interned: Default::default() };
         let dep = reader.dep(&[]).expect("cached discovery");
         assert!(dep.holds());
         let added = root.join("src/second.ts");

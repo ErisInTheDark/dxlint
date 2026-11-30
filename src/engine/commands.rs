@@ -225,6 +225,12 @@ impl Commands {
         *self.mode.lock().expect("command mode") = Mode::Background(finished);
     }
 
+    /// Whether the config declares any command (whose output no file stamp
+    /// can vouch for).
+    pub fn declares_any(&self) -> bool {
+        !self.declared.is_empty()
+    }
+
     pub fn disable(&self) {
         *self.mode.lock().expect("command mode") = Mode::Disabled;
     }

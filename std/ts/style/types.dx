@@ -459,7 +459,7 @@ fn type_definition_type(source, n) = {
   value start: if default_export then n.parent.offset else keyword.start
   value heritage: { value n.type_definition_heritage; map (base) " & " base; join "" }
   value suffix: heritage (if default_export then "\nexport default " n.type_definition_name else "")
-  value edits: [...(if default_export then [{ start: start, end: n.offset, text: "" }] else []), 
+  value edits: [...(if default_export then [{ start: start, end: n.offset, text: "" }] else []),
     { start: keyword.start, end: keyword.end, text: "type" },
     { start: header_end, end: open.start, text: " = " },
     { start: close.end_offset, end: close.end_offset, text: suffix }

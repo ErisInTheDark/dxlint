@@ -826,7 +826,9 @@ impl<'a> Files<'a> {
         let cached = super::reads::Cached::compute(|| {
             let Known::Yes(anchor) = program_anchor(selected, &self, &QueryContext::once()) else { return Known::Unknown };
             let context = super::program::Context { anchor, settings: selected as *const Settings as usize };
-            let program = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), &context);
+            // By the settings' place, not address: answers keyed by it outlive the process ([`super::cache`]).
+            let place = self.0.linter.names.settings_place(context.settings);
+            let program = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), (&context.anchor, place));
             let load = || self.0.linter.programs.paths(context.clone(), self.0.revision(), |reads| self.0.linter.reads_hold(reads), || {
                 let question = QueryContext::once();
                 let answer = match program_inputs(selected, &self, &question) {

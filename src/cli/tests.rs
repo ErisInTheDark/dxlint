@@ -745,6 +745,38 @@ fn cache_replays_results_and_relints_exactly_what_changed() {
 }
 
 #[test]
+fn unchanged_runs_print_the_same_and_any_change_is_seen() {
+    let rules = "import .ts\nin ts_identifier rule typed info \"{text}: {if node always number then 'number' else if node always string then 'string' else 'unknown'}\" { when text == \"G\" || reference_kind == \"import\" }\n";
+    let dir = project("cli-unchanged-runs", &[(".dx", rules), ("tsconfig.json", "{}"), ("a/index.ts", "export const x: number = f();\nfunction f() { return 1 }\n"), ("b.ts", "import { x } from \"./a\";\nx;\nG;\n")]);
+    // Without `--stats`, so each run may keep itself for the next.
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--no-workbench-view"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        stdout(&out)
+    };
+    let cold = run();
+    assert!(cold.contains("x: number"), "{cold}");
+    assert_eq!(run(), cold);
+    assert_eq!(run(), cold);
+    // Same length, so only the modified time tells: b reads a's text.
+    std::fs::write(dir.join("a/index.ts"), "export const x: string = f();\nfunction f() { return 1 }\n").expect("write");
+    let edited = run();
+    assert!(edited.contains("x: string"), "{edited}");
+    assert_eq!(run(), edited);
+    // A new file in a folder the walk listed.
+    std::fs::write(dir.join("a/c.ts"), "G;\n").expect("write");
+    assert!(run().contains("a/c.ts"));
+    // Only the folder that changed is looked at again; b still reads a.
+    std::fs::write(dir.join("a/index.ts"), "export const x: number = f();\nfunction f() { return 1 }\n").expect("write");
+    let stats = dxlint(&dir, &["--format", "jsonl", "--no-workbench-view", "--stats"]);
+    assert!(stdout(&stats).contains("x: number") && String::from_utf8_lossy(&stats.stderr).contains("4 files (2 from cache)"), "{}", String::from_utf8_lossy(&stats.stderr));
+    // A config edit.
+    std::fs::write(dir.join(".dx"), rules.replace("{text}: ", "{text} is ")).expect("write");
+    assert!(run().contains("x is number"));
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn config_edits_rerun_only_the_rules_they_reach() {
     let base = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule a warn \"a {text}\"\nin word rule b warn \"b {text}\"\nfn label(t) = \"A {t}\"\noverride in word rule a warn label(text)\nfiles \"one.t\" {\n  rule b info\n}\nfiles \"two.t\" {\n  rule a warn\n}\n";
     let dir = project("cli-cache-config-edits", &[(".dx", base), ("extra.dx", "in word rule c warn \"c {text}\"\n"), ("one.t", "x"), ("two.t", "y")]);

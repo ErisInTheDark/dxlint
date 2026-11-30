@@ -1,7 +1,8 @@
 //! `dxlint [paths]`: walk, lint (and fix) in parallel, report.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc};
 use std::time::Instant;
 
 use ignore::{WalkBuilder, WalkState};
@@ -350,11 +351,15 @@ struct Tally {
     files: usize,
     failed: bool,
     config_ok: bool,
+    /// Whether the run may be kept for the next ([`QuickAsk`]): no command
+    /// ran, and its results were saved, leaving the file with this hash.
+    keepable: bool,
+    left: Option<u64>,
 }
 
 impl Tally {
     fn new() -> Self {
-        Tally { errors: 0, warnings: 0, other: 0, fixable: 0, fixed: 0, files: 0, failed: false, config_ok: true }
+        Tally { errors: 0, warnings: 0, other: 0, fixable: 0, fixed: 0, files: 0, failed: false, config_ok: true, keepable: true, left: None }
     }
 
     /// The summary line, and the exit code: a broken config still lints
@@ -389,6 +394,8 @@ struct Scope<'a> {
     walked: Option<Walked>,
     /// The process ends after this, so what the run holds need not be freed.
     exiting: bool,
+    /// Directories unchanged since the run that saved the cache.
+    unchanged: Option<Arc<cache::Unchanged>>,
 }
 
 /// A config to lint with: its named roots (`None`: its whole project), and
@@ -447,6 +454,7 @@ fn configs(output: &mut Output<'_>, paths: &[PathBuf], arg: &ConfigArg) -> Resul
 
 fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Option<&Sources>) -> u8 {
     let started = Instant::now();
+    let started_wall = std::time::SystemTime::now();
     if std::env::var_os("DXLINT_SYNTAX_PHASES").is_some() {
         crate::grammar::syntax::set_phase_profiling(true);
     }
@@ -462,10 +470,173 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
         Ok(configs) => configs,
         Err(code) => return code,
     };
+    let named: Vec<PathBuf> = args.paths.iter().map(|p| normalize_path(&output.cwd.join(p))).collect();
+    let Some(ask) = QuickAsk::new(output.cwd, &args, &configs, &named, started_wall) else {
+        return lint_configs(output, &args, config, configs, &named, None, started).0;
+    };
+    let mut listed = Listings::default();
+    let unchanged = match ask.replay(output, args.stats, started, &mut listed) {
+        Replay::Done(code) => return code,
+        Replay::Unchanged(unchanged) => Some(Arc::new(unchanged)),
+        Replay::Unknown => None,
+    };
+    let whole = configs.iter().all(|configured| configured.roots.is_none());
+    let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+    let (code, left) = {
+        let mut out = Tee { inner: &mut *output.stdout, kept: &mut stdout };
+        let mut err = Tee { inner: &mut *output.stderr, kept: &mut stderr };
+        let mut teed = Output { cwd: output.cwd, stdout: &mut out, stderr: &mut err };
+        lint_configs(&mut teed, &args, config, configs, &named, unchanged, started)
+    };
+    if let Some(left) = left {
+        // Timings and progress differ run to run: their output isn't kept.
+        let printed = (stderr.is_empty() && !args.stats && args.progress.is_none()).then_some((code, stdout, stderr));
+        ask.keep(left, whole, printed, listed);
+    }
+    code
+}
+
+/// Directories as a run listed them before it read anything, with whether
+/// that listing tells files' lengths and times.
+type Listings = crate::fx_hash::FxHashMap<PathBuf, (bool, Vec<reads::Listed>)>;
+
+/// What a run's kept predecessor offers it.
+enum Replay {
+    /// Its output, printed again: the run's exit code.
+    Done(u8),
+    /// The directories unchanged since it, vouching for its saved results.
+    Unchanged(cache::Unchanged),
+    Unknown,
+}
+
+/// What a run printed, kept as it goes through.
+struct Tee<'a> {
+    inner: &'a mut dyn Write,
+    kept: &'a mut Vec<u8>,
+}
+
+impl Write for Tee<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let written = self.inner.write(bytes)?;
+        self.kept.extend_from_slice(&bytes[..written]);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// A lint run that may print what an earlier, identical one did, while
+/// nothing that run read changed ([`cache::Quick`]): one config, the whole
+/// of it read from disk (no Workbench view, no `--sources`), nothing written.
+struct QuickAsk {
+    root: PathBuf,
+    key: u64,
+    /// Before anything was read: a file modified since may have been read
+    /// before it changed.
+    started: std::time::SystemTime,
+    /// Single files a run depends on outside its directories: ignore files
+    /// and configs above the project, git's global excludes; and their
+    /// stamp before the run read them.
+    paths: Vec<PathBuf>,
+    paths_stamp: u64,
+}
+
+impl QuickAsk {
+    fn new(cwd: &Path, args: &LintArgs, configs: &[Configured], named: &[PathBuf], started: std::time::SystemTime) -> Option<QuickAsk> {
+        let [Configured { config, roots, between }] = configs else { return None };
+        let writes = args.fix || args.fix_preview || args.claimed || args.unclaimed;
+        let unkept = args.no_cache || args.profile || args.semantic_budget.is_some();
+        if writes || unkept || (super::workbench::active() && !args.no_workbench_view) { return None }
+        let root = config.parent()?.to_path_buf();
+        // Diagnostics that only print more leave the results alone.
+        const DIAGNOSTICS: [&str; 7] = ["DXLINT_SAMPLE", "DXLINT_HEAP", "DXLINT_QUICK_WHY", "DXLINT_RELINT_WHY", "DXLINT_WORK", "DXLINT_SYNTAX_PHASES", "DXLINT_CACHE_DIR"];
+        let mut env: Vec<(String, String)> = std::env::vars()
+            .filter(|(name, _)| name.starts_with("DXLINT_") && !DIAGNOSTICS.iter().any(|prefix| name.starts_with(prefix))).collect();
+        env.sort_unstable();
+        let key = cache::Quick::key(&(cwd, config, roots, between, named, args.format == Format::Jsonl, env));
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
+        let mut paths: Vec<PathBuf> = root.ancestors().chain(cwd.ancestors())
+            .flat_map(|dir| [".gitignore", ".ignore", crate::config::CONFIG_NAME, ".git", ".git/info/exclude"].map(|name| dir.join(name)))
+            .chain(home.iter().flat_map(|home| [".gitconfig", ".config/git/ignore", ".config/git/config"].map(|name| home.join(name))))
+            .collect();
+        paths.sort_unstable();
+        paths.dedup();
+        let paths_stamp = reads::paths_stamp(&paths);
+        Some(QuickAsk { root, key, started, paths, paths_stamp })
+    }
+
+    /// Prints the kept run when nothing it consulted changed, else says
+    /// which of its directories still list as it left them.
+    fn replay(&self, output: &mut Output<'_>, stats: bool, started: Instant, listed: &mut Listings) -> Replay {
+        let why = std::env::var_os("DXLINT_QUICK_WHY").is_some();
+        let Some(kept) = cache::Quick::read(&self.root).filter(|kept| kept.key == self.key && kept.paths == self.paths) else { return Replay::Unknown };
+        let consulted = kept.consulted();
+        let Some((now, _)) = cache::Quick::listings_now(&consulted, false) else { return Replay::Unknown };
+        listed.extend(consulted.into_iter().zip(&now).map(|((dir, read), listing)| (dir, (read, listing.clone()))));
+        if self.paths_stamp != kept.paths_stamp {
+            if why { eprintln!("kept run not used: an ignore file or a config above the project changed") }
+            return Replay::Unknown;
+        }
+        let moved = kept.dirs.iter().zip(&now).filter(|((_, _, then), now)| then != *now).count();
+        if let Some((code, stdout, stderr)) = kept.output.as_ref().filter(|_| moved == 0) {
+            if output.stdout.write_all(stdout).and_then(|()| output.stderr.write_all(stderr)).is_ok() {
+                let _ = output.stdout.flush();
+                if stats {
+                    output.err(format_args!("nothing changed since the last run ({} directories listed): its output again, in {:.1} ms", kept.dirs.len(), started.elapsed().as_secs_f64() * 1000.0));
+                }
+                return Replay::Done(*code);
+            }
+        }
+        if why {
+            eprintln!("kept run: {moved} of {} directories changed", kept.dirs.len());
+            for ((dir, read, then), now) in kept.dirs.iter().zip(&now).filter(|((_, _, then), now)| then != *now).take(10) {
+                let gone = then.iter().find(|entry| !now.contains(entry));
+                let came = now.iter().find(|entry| !then.contains(entry));
+                eprintln!("  {} (read {read}): was {gone:?}, now {came:?}", dir.display());
+            }
+        }
+        if !kept.whole { return Replay::Unknown }
+        let unchanged = cache::Unchanged::between(&kept, &now);
+        // This run relies on their entries as the kept one did.
+        reads::touch_again(&kept.consulted());
+        Replay::Unchanged(unchanged)
+    }
+
+    /// Keeps this run, stamped by every directory it consulted: as listed
+    /// before the run read anything where it was (a change since then shows
+    /// next time), else as listed now, unless a file there changed while it
+    /// ran.
+    fn keep(self, left: u64, whole: bool, output: Option<(u8, Vec<u8>, Vec<u8>)>, mut listed: Listings) {
+        let consulted = reads::touched_dirs();
+        let why = std::env::var_os("DXLINT_QUICK_WHY").is_some();
+        // A listing without lengths and times can't stand for a directory read.
+        let before = |(dir, read): &(PathBuf, bool)| listed.get(dir).is_some_and(|(was, _)| *was || !read);
+        let fresh: Vec<(PathBuf, bool)> = consulted.iter().filter(|dir| !before(dir)).cloned().collect();
+        let Some((now, (newest, file))) = cache::Quick::listings_now(&fresh, true) else {
+            if why { eprintln!("run not kept: an entry of a directory it read can't be read") }
+            return;
+        };
+        if newest >= self.started {
+            if why { eprintln!("run not kept: {} changed while it ran", file.display()) }
+            return;
+        }
+        let mut now: crate::fx_hash::FxHashMap<PathBuf, Vec<reads::Listed>> = fresh.into_iter().map(|(dir, _)| dir).zip(now).collect();
+        let dirs = consulted.into_iter().filter_map(|(dir, read)| match now.remove(&dir) {
+            Some(listing) => Some((dir, read, listing)),
+            None => listed.remove(&dir).map(|(was, listing)| (dir, was, listing)),
+        }).collect();
+        let kept = cache::Quick { key: self.key, dirs, paths: self.paths, paths_stamp: self.paths_stamp, whole, output };
+        // Best effort: without it the next run checks its saved results.
+        let _ = kept.save(&self.root, left);
+    }
+}
+
+fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, configs: Vec<Configured>, named: &[PathBuf], unchanged: Option<Arc<cache::Unchanged>>, started: Instant) -> (u8, Option<u64>) {
     if configs.len() == 1 {
         super::building_one_config();
     }
-    let named: Vec<PathBuf> = args.paths.iter().map(|p| normalize_path(&output.cwd.join(p))).collect();
     let jobs = args.jobs.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |n| n.get());
     // In a Workbench agent's shell, read the arc view while configs load.
     let mut view = (super::workbench::active() && !args.no_workbench_view).then(|| super::workbench::start(output.cwd.to_path_buf()));
@@ -520,10 +691,10 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
         // The process ends after the last config: freeing all it holds would
         // only be work. Tests go on running in this process.
         let exiting = !cfg!(test) && remaining == 0;
-        lint_project(output, &args, &mut project, None, Scope { roots, named: &named, whole, walked, exiting }, started, &mut tally);
+        lint_project(output, args, &mut project, None, Scope { roots, named, whole, walked, exiting, unchanged: unchanged.clone() }, started, &mut tally);
         if exiting { std::mem::forget(project) }
     }
-    tally.finish(output, args.format)
+    (tally.finish(output, args.format), tally.left.filter(|_| tally.keepable))
 }
 
 /// A lint worker's place in its pool, given up however the worker ends.
@@ -548,6 +719,11 @@ struct Walked {
 fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs::PathGlobs) -> Walked {
     let found: std::sync::Mutex<Vec<(u64, PathBuf)>> = std::sync::Mutex::default();
     let (folder, ignores) = (base.to_path_buf(), ignores.clone());
+    for root in roots {
+        let dir = if root.is_dir() { root } else { root.parent().unwrap_or(root) };
+        reads::touch_dir(dir);
+        reads::touch_walk_root(dir);
+    }
     walker(roots, jobs, move |entry| {
         entry.depth() == 0 || !entry.file_type().is_some_and(|t| t.is_dir())
             || entry.path().strip_prefix(&folder).map_or(true, |rel| !ignores.matches(rel))
@@ -555,6 +731,7 @@ fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs
         let found = &found;
         Box::new(move |entry| {
             let Ok(entry) = entry else { return WalkState::Continue };
+            if entry.file_type().is_some_and(|t| t.is_dir()) { reads::touch_dir(entry.path()) }
             if entry.file_type().is_some_and(|t| t.is_file()) {
                 let size = entry.metadata().map_or(0, |m| m.len());
                 found.lock().expect("file list").push((size, entry.path().to_path_buf()));
@@ -578,7 +755,7 @@ fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs
 pub(super) fn prepared(output: &mut Output<'_>, args: LintArgs, project: &mut Project, sources: Option<&Sources>, started: Instant) -> u8 {
     let mut tally = Tally::new();
     let roots = vec![project.linter.root.clone()];
-    lint_project(output, &args, project, sources, Scope { roots, named: &[], whole: true, walked: None, exiting: false }, started, &mut tally);
+    lint_project(output, &args, project, sources, Scope { roots, named: &[], whole: true, walked: None, exiting: false, unchanged: None }, started, &mut tally);
     tally.finish(output, args.format)
 }
 
@@ -611,10 +788,10 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     }
     // Profiling measures linting, so it never reads results instead; another
     // budget gives other results than cached ones.
-    let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| Cache::open(&linter).compacting());
+    let Scope { roots, named, whole, walked, exiting, unchanged } = scope;
+    let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| Cache::open(&linter).compacting().vouched(unchanged));
     let cwd = output.cwd;
     let root = linter.root.clone();
-    let Scope { roots, named, whole, walked, exiting } = scope;
     let jobs = args.jobs.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |n| n.get());
     // The whole project relints every file that read a stale command run:
     // start those runs now. A lint of some files may ask none of them.
@@ -666,7 +843,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             linter.set_rule_jobs(jobs / threads);
             let linter = &*linter;
             let preview = args.fix_preview;
-            let run = linter.run().retiring();
+            let run = linter.run().retiring().answering_from(cache);
             let working = std::sync::atomic::AtomicUsize::new(0);
             let done = std::sync::atomic::AtomicUsize::new(0);
             std::thread::scope(|w| {
@@ -711,6 +888,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                 });
             });
             drop(tx);
+            if let Some(cache) = cache { run.keep_answers_in(cache) }
             if exiting { std::mem::forget(run) }
         });
 
@@ -785,12 +963,21 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     }
     let cold = cold.map(ToString::to_string);
     if let Some(prefetch) = prefetch { prefetch.wait() }
+    // A command's output depends on more than the files it names.
+    tally.keepable &= cache.is_some() && !linter.commands.declares_any();
     if let Some(cache) = cache {
         let file = cache.file_name();
-        match cache.save(whole && sources.is_none()) {
-            Ok(cache::Save::Done) => {}
-            Ok(cache::Save::Outranked(newer)) => render::note(output, &newer.to_string()),
-            Err(e) => render::error(output, &format!("cannot write {file}: {e}")),
+        tally.left = match cache.save_known(whole && sources.is_none()) {
+            Ok((cache::Save::Done, left)) => left,
+            Ok((cache::Save::Outranked(newer), _)) => { render::note(output, &newer.to_string()); None }
+            Err(e) => { render::error(output, &format!("cannot write {file}: {e}")); None }
+        };
+        // The config read these outside the engine's reads.
+        for (_, file) in linter.sources.files() {
+            if let Some(dir) = file.path.as_deref().and_then(Path::parent) { reads::touch_dir(dir) }
+        }
+        if let Some(library) = crate::config::std_lib::root() {
+            for dir in ["std", "rules"] { reads::touch_tree(&library.join(dir)) }
         }
     }
     if args.stats {

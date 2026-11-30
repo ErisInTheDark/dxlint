@@ -1423,6 +1423,20 @@ changed`, or the first shared item that changed, as `file:line` and its first
 words (`DXLINT_RELINT_WHY=1` lists them all). `command` outputs stay while the
 command's line and its reported inputs are the same, across new dxlint builds too.
 
+A lint run also keeps how every directory it consulted listed (each
+entry's name and kind, and the length and modified time of files it read
+there, as ESLint's `--cache-strategy metadata` and build tools judge them)
+and what it printed. The next identical run (same dxlint, config, arguments
+and `DXLINT_*` variables) prints that again without building the config
+while nothing listed changed; otherwise a saved read whose entry, listing or
+walk is as listed holds without being looked at, so only what changed is
+checked. Runs with `--fix` or a config with `command`s keep nothing; runs
+with `--stats`, `--progress` or a note on stderr keep only the listings.
+Run-shared answers (module resolution, exports, globals, scopes) are kept
+too, each while what it read holds, so the files a change relints don't
+work them out afresh. `DXLINT_QUICK_WHY=1` says what changed and why a run
+was or wasn't kept.
+
 `--no-cache` lints everything without reading or writing the cache, and
 `--profile` implies it. `--stats` shows how many files came from the cache.
 A run over the whole project forgets files that no longer exist. The editor

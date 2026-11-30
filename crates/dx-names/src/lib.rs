@@ -258,6 +258,25 @@ impl Names {
     pub fn settings_at(&self, index: u32) -> Option<&modules::resolution::Settings> {
         self.module_resolutions.get(index as usize).map(|profile| &profile.settings)
     }
+
+    /// Where the settings at `address` live, exactly: their profile, and 0
+    /// for its own settings or 1 + the mode's place.
+    pub fn settings_place(&self, address: usize) -> Option<(u32, u32)> {
+        let at = |settings: &modules::resolution::Settings| std::ptr::from_ref(settings) as usize == address;
+        self.module_resolutions.iter().enumerate().find_map(|(profile, found)| {
+            let mode = if at(&found.settings) { Some(0) } else { found.modes.iter().position(|mode| at(&mode.settings)).map(|mode| mode + 1) }?;
+            Some((u32::try_from(profile).ok()?, u32::try_from(mode).ok()?))
+        })
+    }
+
+    /// The settings at a [`Names::settings_place`].
+    pub fn settings_by_place(&self, (profile, mode): (u32, u32)) -> Option<&modules::resolution::Settings> {
+        let profile = self.module_resolutions.get(profile as usize)?;
+        match mode {
+            0 => Some(&profile.settings),
+            mode => profile.modes.get(mode as usize - 1).map(|mode| &mode.settings),
+        }
+    }
 }
 
 pub use dx_tree::steps::*;

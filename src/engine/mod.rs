@@ -531,6 +531,21 @@ impl LintRun<'_> {
         self
     }
 
+    /// A run whose shared module answers outlive it in `cache`: those a
+    /// saved run kept that still hold start this one, and this one's, those
+    /// of programs it retired too, are kept for the next ([`cache::Cache::keep_answers`]).
+    pub fn answering_from(mut self, cache: Option<&cache::Cache>) -> Self {
+        let Some(cache) = cache else { return self };
+        self.programs.keep_retired();
+        self.programs.preload_modules(cache.saved_answers(self.linter));
+        self
+    }
+
+    /// Hands `cache` this run's module answers ([`Self::answering_from`]).
+    pub fn keep_answers_in(&self, cache: &cache::Cache) {
+        cache.keep_answers(self.linter, self.programs.module_answers());
+    }
+
     /// Each file on one thread: for background work, where splitting a big
     /// file only duplicates its facts in memory.
     pub fn serial(self) -> Self {

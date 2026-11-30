@@ -439,6 +439,9 @@ pub(super) struct Snapshot {
     /// When set ([`Snapshot::retire_idle`]), each program's last use, in
     /// [`Self::lints`].
     uses: Mutex<Option<FxHashMap<(usize, u64), u64>>>,
+    /// With [`Snapshot::keep_retired`], the module answers of programs
+    /// retired mid-run, for the run's end ([`Snapshot::module_answers`]).
+    retired: Option<Mutex<Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>>>,
 }
 
 /// Lints a program or unit may sit unused before it goes. Too few costs
@@ -836,7 +839,12 @@ impl Snapshot {
     fn forget_program(&self, settings: usize, program: u64) {
         let other = |s: usize, p: u64| s != settings || p != program;
         self.answers.write().expect("run answers").retain(|key, _| other(key.0, key.1));
-        self.modules.write().expect("run modules").retain(|key, _| other(key.settings, key.program));
+        let mut retired = self.retired.as_ref().map(|retired| retired.lock().expect("retired answers"));
+        self.modules.write().expect("run modules").retain(|key, (_, answer)| {
+            let keep = other(key.settings, key.program);
+            if let (false, Some(retired)) = (keep, retired.as_mut()) { retired.push((key.clone(), answer.clone())) }
+            keep
+        });
         self.augmentations.write().expect("run augmentations").retain(|key, _| other(key.settings, key.program));
         self.candidates.lock().expect("run slots").retain(|key, _| other(key.0, key.1));
         self.surveys.lock().expect("run slots").retain(|key, _| other(key.0, key.1));
@@ -847,12 +855,32 @@ impl Snapshot {
         Snapshot { revision, ..Default::default() }
     }
 
+    /// From now on, module answers of retired programs are kept for
+    /// [`Snapshot::module_answers`].
+    pub(super) fn keep_retired(&mut self) {
+        self.retired = Some(Mutex::default());
+    }
+
+    /// Every module answer this run holds or retired.
+    pub(super) fn module_answers(&self) -> Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)> {
+        let mut answers: Vec<_> = self.retired.as_ref().map(|retired| std::mem::take(&mut *retired.lock().expect("retired answers"))).unwrap_or_default();
+        answers.extend(self.modules.read().expect("run modules").iter().map(|(key, (_, answer))| (key.clone(), answer.clone())));
+        answers
+    }
+
+    /// Takes `answers` as this run's, as if it had found them (a saved run's
+    /// answers whose reads still hold).
+    pub(super) fn preload_modules(&self, answers: Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>) {
+        let mut modules = self.modules.write().expect("run modules");
+        for (key, answer) in answers { modules.insert(key, (self.revision, answer)); }
+    }
+
     /// A run at revision `to` starting with this run's answers that still
     /// hold: an editor's next lint after a keystroke redoes only what read
     /// the edited files.
     pub(super) fn carry(self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
         let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, listings, texts, warmer, warmed: _, pulled: _,
-            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _ } = self;
+            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _, retired: _ } = self;
         // A survey holds while its listing does; inputs whose text changed
         // are read again, and what was built from them patched to match.
         let mut patched: FxHashMap<(usize, u64), Vec<usize>> = FxHashMap::default();
@@ -905,6 +933,7 @@ impl Snapshot {
             editor,
             lints: Default::default(),
             uses: Default::default(),
+            retired: None,
         }
     }
 
