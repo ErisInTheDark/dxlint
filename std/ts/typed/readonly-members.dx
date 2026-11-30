@@ -132,11 +132,15 @@ fn readonly_initializer_annotation(initializer) = {
   else readonly_primitive_annotation(initializer)
 }
 
+# A modifier TypeScript doesn't have is a dialect's (`state x`): the dialect
+# says what such a member is, so `readonly` means nothing to it.
+fn readonly_dialect_member(n) = any(n.modifier.nodes, m => !contains(["public", "private", "protected", "static", "readonly", "abstract", "override", "declare", "accessor", "async"], "{m}"))
+
 in ts_class_property rule es-prefer-readonly {
   option onlyInlineLambdas boolean = false "Limit initialised members to direct arrow functions"
   when !onlyInlineLambdas || init == null || init is ts_arrow
   when (contains([...modifier], "private") || key is ts_private_name)
-    && !contains([...modifier], "readonly") && !contains([...modifier], "accessor")
+    && !contains([...modifier], "readonly") && !contains([...modifier], "accessor") && !readonly_dialect_member(node)
     && readonly_member_key(key.node)
   when readonly_writes != null && readonly_member_writes == 0
   report at {start: style_head_offset, end: key.end_offset}

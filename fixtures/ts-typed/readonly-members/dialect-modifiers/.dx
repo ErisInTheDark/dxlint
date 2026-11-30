@@ -1,0 +1,9 @@
+import .ts
+rule es-prefer-readonly
+ignore "node_modules/**"
+
+# A dialect's own member modifier: such a member is the dialect's to define.
+extend parser ts {
+  files "*.ts"
+  production class_modifier |= /state/ same_line peek(accessor_next)
+}
