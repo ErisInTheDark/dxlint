@@ -450,24 +450,26 @@ fn rs_ts_file(file, path) = {
   value body: "export {{}};\n" imports rs_ts_items(ctx, items) rs_ts_scope_exports(ctx, file)
   value if ctx.signatures then rs_ts_ambient(ctx, items, body, imports) else body
 }
-# Items inside fn bodies: TypeScript takes no namespace in a function, so they
-# join the module, by their own name where no other item of the file has it
-# (Rust can't name them from outside, so only collisions could change a
+# Items inside method and proc-macro bodies, and every body's `use`s (a free
+# fn's other items sit in its own namespace, `rs_ts_fn_with_locals`): TypeScript takes no namespace in a function, so
+# they join the module, by their own name where no other item of the file has
+# it (Rust can't name them from outside, so only collisions could change a
 # meaning); impls always. A derive's `const _ = {..}` block keeps its own.
 fn rs_ts_local_items(file, outer) = {
   value found: {
     value file.descendants(rs_block)
     flat_map (b) b.body.nodes ?? []
     filter (i) i is (rs_struct, rs_enum, rs_trait, rs_impl, rs_type_alias, rs_const, rs_static, rs_use) && "{i.name}" != "_"
-      && { value [i.parent.node]; walk (c) if c == null || c is (rs_fn, rs_const, rs_static) then null else c.parent.node; last } is rs_fn
+      && rs_ts_hoisted_owner(rs_ts_item_owner(i), i)
   }
   # A `use` names what its leaves bring in (and moves up with them, so the
   # items that move up still see it); a glob brings in unknown names: stays.
   value named: map(found, i => { item: i, names: if i is rs_impl then [] else if i is rs_use then rs_ts_local_use_names(i) else ["{i.name}"] })
   value moving: flat_map(named, n => n.names ?? [])
   value taken: flat_map(outer, i => if i is rs_use then rs_ts_local_use_names(i) ?? [] else ["{i.name}"])
-  value { value named; filter (n) n.names != null && all(n.names, name => !(name in taken) && count(filter(moving, other => other == name)) == 1); map (n) n.item }
+  value { value named; filter (n) n.names != null && all(n.names, name => !(name in taken) && { value moving; filter (other) other == name; count } == 1); map (n) n.item }
 }
+fn rs_ts_hoisted_owner(owner, item) = owner is rs_fn && (!rs_ts_free_fn(owner) || rs_ts_proc_macro(owner) || item is rs_use)
 fn rs_ts_local_use_names(u) = {
   value leaves: rs_ts_use_leaves(u.tree, [], [])
   value if any(leaves, l => l.glob) then null else map(leaves, l => "{l.alias ?? rs_ts_leaf_name(l)}")
@@ -542,7 +544,14 @@ fn rs_ts_prelude_alias(ctx, item) = {
 fn rs_ts_item_own(ctx, item) = when item is {
   rs_use then rs_ts_use(ctx, item)
   rs_mod then rs_ts_mod(ctx, item)
-  rs_fn then if rs_ts_proc_macro(item) then rs_ts_proc_macro_fn(ctx, item) else "export " (if item.body == null || ctx.signatures then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null && !ctx.signatures then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
+  rs_fn then when {
+    rs_ts_proc_macro(item) then rs_ts_proc_macro_fn(ctx, item)
+    ctx.signatures then rs_ts_fn(ctx, item)
+    else then {
+      value locals: rs_ts_fn_locals(item)
+      value if locals == [] then rs_ts_fn(ctx, item) else rs_ts_fn_with_locals(ctx, item, locals)
+    }
+  }
   rs_struct then rs_ts_struct(ctx, item)
   rs_enum then rs_ts_enum(ctx, item)
   rs_trait then rs_ts_trait(ctx, item)
@@ -641,6 +650,25 @@ fn rs_ts_called_macros(items) = {
 fn rs_ts_value_leaves(ctx, leaves) = {
   value macros: ctx.scope.macros
   value if macros == [] then leaves else filter(leaves, l => l.glob || !(rs_ts_plain("{l.alias ?? last(l.segments)}") in macros))
+}
+fn rs_ts_fn(ctx, item) = "export " (if item.body == null || ctx.signatures then "declare " else "") (if "async" in (item.qualifier ?? []) && item.body != null && !ctx.signatures then "async " else "") "function " rs_ts_name(item.name) rs_ts_signature(ctx, item) rs_ts_fn_body(ctx, item, null)
+# The items a free fn's body declares (its own, not a nested fn's).
+fn rs_ts_fn_locals(f) = if f.body == null || !rs_ts_free_fn(f) then [] else {
+  value f.descendants(rs_block)
+  flat_map (b) b.body.nodes ?? []
+  filter (i) i is (rs_struct, rs_enum, rs_trait, rs_impl, rs_type_alias, rs_const, rs_static) && "{i.name}" != "_" && rs_ts_item_owner(i) == f
+}
+# The fn, const or static an item sits in.
+fn rs_ts_item_owner(i) = { value [i.parent.node]; walk (c) if c == null || c is (rs_fn, rs_const, rs_static) then null else c.parent.node; last }
+# A fn of a file or module (not an impl's or trait's, nor one inside a body).
+fn rs_ts_free_fn(f) = !(f.parent.node is rs_block) && !(f.parent.node is rs_item_list && f.parent.node.parent.node is (rs_impl, rs_trait))
+# TypeScript takes no namespace in a function, so a fn declaring items lowers
+# inside a namespace of its own beside them (`__locals_<fn>`), where its body
+# finds them by their own names; the module names the fn as before.
+fn rs_ts_fn_with_locals(ctx, f, locals) = {
+  value name: rs_ts_plain("{f.name}")
+  value inner: rs_ts_ctx(ctx, ctx.inline, ctx.self_type, rs_ts_scope([...ctx.scope.items, ...locals]), false, null)
+  value "export namespace __locals_{name} {{\n" rs_ts_items(inner, locals) "\n" rs_ts_fn(inner, f) "\n}}\nexport import " mirror(f.name) " = __locals_{name}.{name};"
 }
 # Only `pub` modules export: Rust reaches a private child by its path, which
 # lowers to the child's own module.

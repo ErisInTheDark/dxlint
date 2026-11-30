@@ -104,7 +104,9 @@ fn rs_expansions(metadata, build, server) = {
 # Each macro site of `file` (with `text`) expanded: `{ file, offset, text }`.
 fn rs_expand_file(file, text, table, members, server) = {
   value package: rs_owner(file, members)
-  value flat_map(rs_macro_sites(text, table), site => {
+  value index: rs_mark_index(text)
+  value heads: rs_heads(text, index)
+  value flat_map(rs_macro_sites(text, index, table), site => {
     value macro: find(table, m => m.name == site.macro)
     value answer: ask_server(server, "ExpandMacro", {
       lib: macro.library,
@@ -121,11 +123,30 @@ fn rs_expand_file(file, text, table, members, server) = {
     # An attribute macro gives the item back: only what it adds is new.
     value added: if expanded == null || site.item == null then expanded else rs_added_items(expanded, site.item)
     value when {
-      added != null then [{ file: file, offset: site.offset, text: added }]
+      added != null then [{ file: file, offset: site.offset, text: rs_nested(heads, site.offset, added) }]
       # What went wrong stays readable in the document.
       else then [{ file: file, offset: site.offset, text: ("/* `{site.macro}` gave no expansion: " re_replace(json_string(answer), /\*\//, "* /") " */") }]
     }
   })
+}
+# The `mod`s and `fn`s of `text` with their extents: `{ kind, public, name,
+# offset, end, depth }`.
+fn rs_heads(text, index) = {
+  value re_matches(text, /\b(pub(?:\s*\([^)]*\))?\s+)?(?:(?:async|const|unsafe|extern\s*(?:"[^"]*")?)\s+)*(mod|fn)\s+(?:r#)?([A-Za-z_][A-Za-z0-9_]*)/)
+  filter (m) !rs_quiet_at(index, m.offset)
+  map (m) { kind: m.groups[1], public: m.groups[0] != null, name: m.groups[2], offset: m.offset, end: rs_item_end(index, m.offset), depth: rs_depth_at(index, m.offset) }
+}
+# `expanded` (made for the item at `at`) inside what holds that item, so it
+# lands where the item is: its public inline mods, and the namespace of the
+# free fn whose body declares it (`rs_ts_fn_with_locals` in `.rs/typescript`).
+# Inside a private mod it stays at the file's level.
+fn rs_nested(heads, at, expanded) = {
+  value around: filter(heads, h => h.offset < at && at < h.end)
+  value mods: { value around; take_while (h) h.kind == "mod" }
+  value owner: around[len(mods)]
+  value local: if owner != null && owner.kind == "fn" && owner.depth == len(mods) then ["__locals_{owner.name}"] else []
+  value names: [...map(mods, m => m.name), ...local]
+  value if names == [] || !all(mods, m => m.public) then expanded else { value names; map (n) ("pub mod " n " {{ "); join "" } "\n" expanded "\n" repeat("}} ", len(names))
 }
 # The workspace package holding `file`: `{ dir, name }`.
 fn rs_owner(file, members) = {
@@ -141,8 +162,7 @@ fn rs_owner(file, members) = {
 # body, attributes, item }` (texts; `offset` the item's first byte). Derives
 # and attribute macros by their path's last name; `name! { ... }` /
 # `name!(...);` starting a line, as an item.
-fn rs_macro_sites(text, table) = {
-  value index: rs_mark_index(text)
+fn rs_macro_sites(text, index, table) = {
   value derives: { value re_matches(text, /#\s*\[\s*derive\s*\(([^()]*)\)\s*\]/); filter (m) !rs_quiet_at(index, m.offset); flat_map (m) rs_derive_sites(text, index, m, table) }
   value attributes: { value re_matches(text, /#\s*\[\s*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*(\(|\]|=)/); filter (m) !rs_quiet_at(index, m.offset); flat_map (m) rs_attribute_sites(text, index, m, table) }
   value bangs: { value re_matches(text, /(?m)^[ \t]*((?:[A-Za-z_][A-Za-z0-9_]*\s*::\s*)*([A-Za-z_][A-Za-z0-9_]*))\s*!\s*[({\[]/); filter (m) !rs_quiet_at(index, m.offset); flat_map (m) rs_bang_sites(text, index, m, table) }
