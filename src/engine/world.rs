@@ -1224,7 +1224,7 @@ impl<'a> Files<'a> {
         // Shared answers see every file as the run reads it; a world whose
         // linted text differs (a fix pass, an unsaved edit) keeps its own.
         let (true, Some(key)) = self.timed("modules.resolve.shared.key", || (self.shares(snapshot), self.module_key(question))) else { return compute() };
-        if let Some(shared) = self.timed("modules.resolve.shared.lookup", || snapshot.module_answer(self.0.revision(), &key)) {
+        if let Some(shared) = self.timed("modules.resolve.shared.lookup", || snapshot.module_answer(self.0.linter, self.0.revision(), &key)) {
             if let Some(targets) = self.timed("modules.resolve.shared.targets", || self.local_targets(&shared.value)) {
                 self.timed("modules.resolve.shared.record", || super::reads::note_group(&shared.reads));
                 self.0.program.shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: shared.reads.clone() });
@@ -1542,7 +1542,7 @@ impl<'a> Files<'a> {
             let current_hash = super::reads::hash_bytes(self.0.ctx.source.as_bytes());
             // A catalog read another text of the linted file than this lint's.
             let linted_differs = |dep: &super::reads::Dep| matches!(dep, super::reads::Dep::Text(path, hash) if **path == *self.0.path && *hash != current_hash);
-            let load = || self.0.linter.programs.catalog(key.clone(), self.0.ctx.profile, |reads| reads.holds(
+            let load = || self.0.linter.programs.catalog(key.clone(), self.0.revision(), self.0.ctx.profile, (self.0.path, current_hash), |reads| reads.holds(
                 &mut |dep| !linted_differs(dep) && dep.holds(),
                 &mut |scan| !scan.files.any(&mut |dep| linted_differs(dep)) && self.0.linter.scan_holds(scan),
             ), || match self.0.complete_attribute(|| {

@@ -777,6 +777,29 @@ fn unchanged_runs_print_the_same_and_any_change_is_seen() {
 }
 
 #[test]
+fn kept_program_inputs_and_catalogs_see_new_pulls_and_ambient_modules() {
+    let rules = "import .ts\nin ts_identifier rule typed info \"{text}: {if node always number then 'number' else 'unknown'}\" { when text == \"G\" || text == \"y\" }\n";
+    let dir = project("cli-kept-programs", &[(".dx", rules), ("tsconfig.json", "{ \"files\": [\"a.ts\"] }"),
+        ("a.ts", "import \"./b\";\nimport \"./d\";\nimport { y } from \"m\";\nG;\ny;\n"), ("b.ts", "export {};\n"), ("c.ts", "declare const G: number;\n"), ("d.ts", "export const z = 1;\n")]);
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--no-workbench-view"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        stdout(&out)
+    };
+    let cold = run();
+    assert!(cold.contains("G: unknown") && cold.contains("y: unknown"), "{cold}");
+    assert_eq!(run(), cold);
+    // c joins the program only through b's new import.
+    std::fs::write(dir.join("b.ts"), "import \"./c\";\nexport {};\n").expect("write");
+    assert!(run().contains("G: number"));
+    // d, already an input, now declares the module a imports.
+    std::fs::write(dir.join("d.ts"), "declare module \"m\" { export const y: number }\n").expect("write");
+    let declared = run();
+    assert!(declared.contains("y: number") && declared.contains("G: number"), "{declared}");
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn config_edits_rerun_only_the_rules_they_reach() {
     let base = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule a warn \"a {text}\"\nin word rule b warn \"b {text}\"\nfn label(t) = \"A {t}\"\noverride in word rule a warn label(text)\nfiles \"one.t\" {\n  rule b info\n}\nfiles \"two.t\" {\n  rule a warn\n}\n";
     let dir = project("cli-cache-config-edits", &[(".dx", base), ("extra.dx", "in word rule c warn \"c {text}\"\n"), ("one.t", "x"), ("two.t", "y")]);

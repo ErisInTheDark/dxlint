@@ -531,19 +531,25 @@ impl LintRun<'_> {
         self
     }
 
-    /// A run whose shared module answers outlive it in `cache`: those a
-    /// saved run kept that still hold start this one, and this one's, those
-    /// of programs it retired too, are kept for the next ([`cache::Cache::keep_answers`]).
-    pub fn answering_from(mut self, cache: Option<&cache::Cache>) -> Self {
+    /// A run whose shared answers outlive it in `cache`: a module answer a
+    /// saved run kept is taken when asked and its reads still hold, saved
+    /// input lists and catalogs that hold start the run, and this run's,
+    /// those of programs it retired too, are kept for the next
+    /// ([`Self::keep_answers_in`]).
+    pub fn answering_from(mut self, cache: Option<&std::sync::Arc<cache::Cache>>) -> Self {
         let Some(cache) = cache else { return self };
         self.programs.keep_retired();
-        self.programs.preload_modules(cache.saved_answers(self.linter));
+        self.programs.keep_from(cache.clone());
+        self.linter.programs.preload(cache.saved_programs(self.linter), self.linter.revision());
         self
     }
 
-    /// Hands `cache` this run's module answers ([`Self::answering_from`]).
+    /// Hands `cache` this run's module answers, input lists and catalogs
+    /// ([`Self::answering_from`]), and lets go of it.
     pub fn keep_answers_in(&self, cache: &cache::Cache) {
+        self.programs.drop_kept();
         cache.keep_answers(self.linter, self.programs.module_answers());
+        cache.keep_programs(self.linter, &self.linter.programs.kept());
     }
 
     /// Each file on one thread: for background work, where splitting a big

@@ -131,7 +131,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCK";
+const MAGIC: &[u8; 4] = b"ZLCL";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -189,8 +189,36 @@ struct Saved {
     entries: HashMap<String, Entry>,
     /// The tables as written, for a save that keeps them ([`Tables::over`]).
     written: Option<Written>,
-    /// The run-shared module answers the saving run held.
+    /// The run-shared module answers the saving run held, and their section
+    /// as written ([`SavedAnswer::written`]).
     answers: Vec<SavedAnswer>,
+    answer_bytes: Vec<u8>,
+    /// Saved answers by [`answer_key`].
+    answer_index: crate::fx_hash::FxHashMap<u64, u32>,
+    /// How many answers the last save that checked every one kept
+    /// ([`Cache::keep_answers`]).
+    answers_checked: u64,
+    /// Its programs' input lists and ambient catalogs, each as written too:
+    /// over the saved tables ([`Tables::over`]) a held one is written back
+    /// as it was.
+    programs: Vec<(SavedProgram, Arc<[u8]>)>,
+}
+
+/// A program's input list or ambient catalog as saved, with what it read
+/// ([`super::program::KeptPrograms`]).
+enum SavedProgram {
+    Inputs { place: (u32, u32), anchor: PathBuf, paths: Option<Vec<PathBuf>>, refs: Refs },
+    Catalog { place: (u32, u32), program: u64, classes: u64, declarations: Vec<super::program::Declaration>, texts: Vec<(super::reads::DepPath, u64)>, refs: Refs },
+}
+
+impl SavedProgram {
+    fn place(&self) -> (u32, u32) {
+        match self { SavedProgram::Inputs { place, .. } | SavedProgram::Catalog { place, .. } => *place }
+    }
+
+    fn refs(&self) -> &Refs {
+        match self { SavedProgram::Inputs { refs, .. } | SavedProgram::Catalog { refs, .. } => refs }
+    }
 }
 
 /// A run-shared module answer as saved: its question under a program, its
@@ -203,6 +231,14 @@ struct SavedAnswer {
     question: super::program::StableQuestion,
     targets: Vec<super::program::StableTarget>,
     refs: Refs,
+    /// Its bytes in [`Saved::answer_bytes`].
+    written: std::ops::Range<usize>,
+}
+
+/// A module question's identity across runs: its settings' place for the
+/// settings' address.
+fn answer_key(place: (u32, u32), program: u64, outside: Option<&Path>, question: &super::program::StableQuestion) -> u64 {
+    std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), (place, program, outside, question))
 }
 
 impl Saved {
@@ -292,8 +328,12 @@ pub struct Cache {
     same_shape: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, bool>>,
     /// Directories unchanged since the run that saved these results.
     unchanged: Option<Arc<Unchanged>>,
-    /// Saved module answers handed to this run ([`Cache::saved_answers`]).
+    /// Whether this run asked for each saved module answer, and how many of
+    /// those it was handed, still holding ([`KeptModules`]).
+    answers_asked: Vec<AtomicBool>,
     answers_handed: AtomicUsize,
+    /// Saved input lists and catalogs handed to it ([`Cache::saved_programs`]).
+    programs_handed: AtomicUsize,
 }
 
 /// Why a run found no saved results it could use.
@@ -433,6 +473,7 @@ impl Cache {
             group_reads: saved.groups.iter().map(|_| OnceLock::new()).collect(),
             scan_holds: saved.scans.iter().map(|_| OnceLock::new()).collect(),
             scan_reads: saved.scans.iter().map(|_| OnceLock::new()).collect(),
+            answers_asked: saved.answers.iter().map(|_| AtomicBool::new(false)).collect(),
             listings: Default::default(),
             texts: Default::default(),
             kinds: Default::default(),
@@ -452,6 +493,7 @@ impl Cache {
             same_shape: Default::default(),
             unchanged: None,
             answers_handed: AtomicUsize::new(0),
+            programs_handed: AtomicUsize::new(0),
         }
     }
 
@@ -777,47 +819,110 @@ impl Cache {
         }).clone()
     }
 
-    /// The saved module answers whose reads still hold, as this run's
-    /// ([`super::LintRun::answering_from`]).
-    pub(super) fn saved_answers(&self, linter: &Linter) -> Vec<(super::program::ModuleKey, super::reads::Cached<Arc<[super::program::StableTarget]>>)> {
-        let mut found = Vec::new();
-        let mut known = Vec::new();
-        let why = std::env::var_os("DXLINT_QUICK_WHY").is_some();
-        let mut told = 0;
-        for answer in &self.saved.answers {
-            let Some(settings) = linter.names.settings_by_place(answer.place) else { continue };
-            if !self.holds(linter, &answer.refs) {
-                if why && told < 5 {
-                    told += 1;
-                    eprintln!("saved answer broke: {}", self.broken(linter, &answer.refs).unwrap_or_default());
-                }
-                continue;
-            }
-            let reads = Arc::new(self.reads(&answer.refs));
-            known.push((Arc::as_ptr(&reads) as usize, (Arc::downgrade(&reads), answer.refs.clone())));
-            let key = super::program::ModuleKey { settings: std::ptr::from_ref(settings) as usize, program: answer.program, outside: answer.outside.clone(), question: answer.question.clone() };
-            found.push((key, super::reads::Cached { value: answer.targets.clone().into(), reads }));
-        }
-        let mut tables = self.tables.lock().expect("cache tables");
-        // Their saved refs stand only over the saved tables.
-        if tables.over { tables.known.extend(known) }
-        if why { eprintln!("saved answers: {} kept of {}", found.len(), self.saved.answers.len()) }
-        self.answers_handed.store(found.len(), Ordering::Relaxed);
-        found
-    }
-
     /// Keeps `answers`, the module answers a run held at its end, for the
-    /// next run; those it was handed and still holds stay as saved.
+    /// next run; those it took from the saved ones stay as saved, and saved
+    /// ones it never asked for go back as they were written. Those are
+    /// checked only once there are half as many again as the last check
+    /// kept: an edit leaves a few answers no question asks any more, and
+    /// checking all of them would cost every run what not taking them saves.
     pub(super) fn keep_answers(&self, linter: &Linter, answers: Vec<(super::program::ModuleKey, super::reads::Cached<Arc<[super::program::StableTarget]>>)>) {
+        const UNCHECKED_SLACK: u64 = 1024;
         let mut tables = self.tables.lock().expect("cache tables");
-        let mut handed = 0;
+        let mut new = false;
         for (key, answer) in &answers {
             let Some(place) = linter.names.settings_place(key.settings) else { continue };
-            handed += usize::from(tables.known.contains_key(&(Arc::as_ptr(&answer.reads) as usize)));
-            tables.answer(place, key, answer);
+            new |= !tables.handed(&answer.reads);
+            let refs = tables.answer_refs(&answer.reads);
+            let Tables { writer, answer_bytes, .. } = &mut *tables;
+            writer.into_section(answer_bytes, |w| w.answer(place, key.program, key.outside.as_deref(), &key.question, &answer.value, &refs));
+            tables.answer_count += 1;
         }
+        let unasked: Vec<&SavedAnswer> = self.saved.answers.iter().zip(&self.answers_asked).filter(|(_, asked)| !asked.load(Ordering::Relaxed)).map(|(saved, _)| saved).collect();
+        let check = tables.answer_count + unasked.len() as u64 > self.saved.answers_checked * 3 / 2 + UNCHECKED_SLACK;
+        let mut dropped = false;
+        for saved in unasked {
+            if check && !self.holds(linter, &saved.refs) {
+                dropped = true;
+                continue;
+            }
+            if tables.over {
+                tables.answer_bytes.extend_from_slice(&self.saved.answer_bytes[saved.written.clone()]);
+            } else {
+                let refs = tables.saved_refs(&self.saved, &saved.refs);
+                let Tables { writer, answer_bytes, .. } = &mut *tables;
+                writer.into_section(answer_bytes, |w| w.answer(saved.place, saved.program, saved.outside.as_deref(), &saved.question, &saved.targets, &refs));
+            }
+            tables.answer_count += 1;
+        }
+        tables.answers_checked = if check { tables.answer_count } else { self.saved.answers_checked };
+        let asked = self.answers_asked.iter().filter(|asked| asked.load(Ordering::Relaxed)).count();
         // New answers, or saved ones gone, are worth a save.
-        if handed != answers.len() || handed != self.answers_handed.load(Ordering::Relaxed) { self.changed.store(true, Ordering::Relaxed) }
+        if new || dropped || asked != self.answers_handed.load(Ordering::Relaxed) { self.changed.store(true, Ordering::Relaxed) }
+    }
+
+    /// The saved input lists and catalogs whose reads still hold, as this
+    /// run's ([`super::LintRun::answering_from`]): a run that changed no
+    /// file's imports or ambient declarations walks and parses for neither.
+    pub(super) fn saved_programs(&self, linter: &Linter) -> super::program::KeptPrograms {
+        let mut kept = super::program::KeptPrograms::default();
+        let (mut known, mut written) = (Vec::new(), Vec::new());
+        for (saved, bytes) in &self.saved.programs {
+            let Some(settings) = linter.names.settings_by_place(saved.place()) else { continue };
+            if !self.holds(linter, saved.refs()) { continue }
+            let reads = Arc::new(self.reads(saved.refs()));
+            known.push((Arc::as_ptr(&reads) as usize, (Arc::downgrade(&reads), saved.refs().clone())));
+            written.push((Arc::as_ptr(&reads) as usize, bytes.clone()));
+            let settings = std::ptr::from_ref(settings) as usize;
+            match saved {
+                SavedProgram::Inputs { anchor, paths, .. } => {
+                    let context = super::program::Context { anchor: anchor.clone(), settings };
+                    kept.inputs.push((context, super::reads::Cached { value: paths.clone().map(Arc::new), reads }));
+                }
+                SavedProgram::Catalog { program, classes, declarations, texts, .. } => {
+                    let key = super::program::CatalogKey { settings, program: *program, classes: *classes };
+                    let catalog = super::program::Catalog::new(declarations.clone(), texts.iter().cloned().collect());
+                    kept.catalogs.push((key, super::reads::Cached { value: Arc::new(catalog), reads }));
+                }
+            }
+        }
+        self.programs_handed.store(known.len(), Ordering::Relaxed);
+        let mut tables = self.tables.lock().expect("cache tables");
+        if tables.over {
+            tables.known.extend(known);
+            tables.programs_written.extend(written);
+        }
+        kept
+    }
+
+    /// Keeps the input lists and catalogs a run finished, for the next.
+    pub(super) fn keep_programs(&self, linter: &Linter, kept: &super::program::KeptPrograms) {
+        let mut tables = self.tables.lock().expect("cache tables");
+        let (mut handed, mut count) = (0, 0);
+        // A handed one, unchanged, goes back as it was written.
+        let mut as_written = |tables: &mut Tables, reads: &Arc<Reads>| {
+            count += 1;
+            if !tables.handed(reads) { return false }
+            handed += 1;
+            let Some(bytes) = tables.programs_written.get(&(Arc::as_ptr(reads) as usize)).cloned() else { return false };
+            tables.program_bytes.extend_from_slice(&bytes);
+            true
+        };
+        for (context, answer) in &kept.inputs {
+            let Some(place) = linter.names.settings_place(context.settings) else { continue };
+            if as_written(&mut tables, &answer.reads) { continue }
+            let refs = tables.answer_refs(&answer.reads);
+            let Tables { writer, program_bytes, .. } = &mut *tables;
+            writer.into_section(program_bytes, |w| w.inputs(place, &context.anchor, answer.value.as_deref().map(Vec::as_slice), &refs));
+        }
+        for (key, answer) in &kept.catalogs {
+            let (Some(place), Some((declarations, texts))) = (linter.names.settings_place(key.settings), answer.value.own()) else { continue };
+            if as_written(&mut tables, &answer.reads) { continue }
+            let refs = tables.answer_refs(&answer.reads);
+            let Tables { writer, program_bytes, .. } = &mut *tables;
+            writer.into_section(program_bytes, |w| w.catalog(place, key, declarations, texts, &refs));
+        }
+        tables.program_count += count as u64;
+        if handed != count || handed != self.programs_handed.load(Ordering::Relaxed) { self.changed.store(true, Ordering::Relaxed) }
     }
 
     /// Remembers this run's result for `rel`, and the shape of its parse when
@@ -933,7 +1038,10 @@ impl Cache {
             }
         }
         w.var(tables.answer_count);
+        w.var(tables.answers_checked);
         w.out.append(&mut tables.answer_bytes);
+        w.var(tables.program_count);
+        w.out.append(&mut tables.program_bytes);
         // The newest mappings this build's mapper saved.
         let mapped = parts.filter(|parts| parts.build.hash == Build::this().hash).map(|parts| parts.mapped).unwrap_or_default();
         let mut header = Vec::new();
@@ -944,6 +1052,28 @@ impl Cache {
         remove_build_files(&self.root);
         header.extend_from_slice(&w.out);
         Ok((Save::Done, Some(hash_bytes(&header))))
+    }
+}
+
+impl super::program::KeptModules for Cache {
+    fn module(&self, linter: &Linter, key: &super::program::ModuleKey) -> Option<super::reads::Cached<Arc<[super::program::StableTarget]>>> {
+        let place = linter.names.settings_place(key.settings)?;
+        let at = *self.saved.answer_index.get(&answer_key(place, key.program, key.outside.as_deref(), &key.question))? as usize;
+        let saved = &self.saved.answers[at];
+        if (saved.place, saved.program, &saved.outside, &saved.question) != (place, key.program, &key.outside, &key.question) { return None }
+        let first = !self.answers_asked[at].swap(true, Ordering::Relaxed);
+        if !self.holds(linter, &saved.refs) {
+            if first && std::env::var_os("DXLINT_QUICK_WHY").is_some() {
+                eprintln!("saved answer broke: {}", self.broken(linter, &saved.refs).unwrap_or_default());
+            }
+            return None;
+        }
+        if first { self.answers_handed.fetch_add(1, Ordering::Relaxed); }
+        let reads = Arc::new(self.reads(&saved.refs));
+        let mut tables = self.tables.lock().expect("cache tables");
+        // Its saved refs stand only over the saved tables.
+        if tables.over { tables.known.insert(Arc::as_ptr(&reads) as usize, (Arc::downgrade(&reads), saved.refs.clone())); }
+        Some(super::reads::Cached { value: saved.targets.clone().into(), reads })
     }
 }
 
@@ -1466,6 +1596,11 @@ struct Tables {
     known: HashMap<usize, (std::sync::Weak<Reads>, Refs)>,
     answer_bytes: Vec<u8>,
     answer_count: u64,
+    answers_checked: u64,
+    program_bytes: Vec<u8>,
+    program_count: u64,
+    /// Handed input lists and catalogs as written, by their reads' address.
+    programs_written: HashMap<usize, Arc<[u8]>>,
 }
 
 impl Tables {
@@ -1583,16 +1718,17 @@ impl Tables {
         id
     }
 
-    /// A module answer of this run, with what it read.
-    fn answer(&mut self, place: (u32, u32), key: &super::program::ModuleKey, answer: &super::reads::Cached<Arc<[super::program::StableTarget]>>) {
-        let address = Arc::as_ptr(&answer.reads) as usize;
-        let refs = match self.known.get(&address) {
-            Some((reads, refs)) if reads.strong_count() > 0 => refs.clone(),
-            _ => self.reads(&answer.reads),
-        };
-        let Tables { writer, answer_bytes, .. } = self;
-        writer.into_section(answer_bytes, |w| w.answer(place, key, &answer.value, &refs));
-        self.answer_count += 1;
+    /// Whether `reads` are a saved answer's, handed to this run.
+    fn handed(&self, reads: &Arc<Reads>) -> bool {
+        self.known.contains_key(&(Arc::as_ptr(reads) as usize))
+    }
+
+    /// A run-shared answer's reads as table entries: a handed one's as saved.
+    fn answer_refs(&mut self, reads: &Arc<Reads>) -> Refs {
+        match self.known.get(&(Arc::as_ptr(reads) as usize)) {
+            Some((handed, refs)) if handed.strong_count() > 0 => refs.clone(),
+            _ => self.reads(reads),
+        }
     }
 
     fn reads(&mut self, reads: &Reads) -> Refs {
@@ -1761,12 +1897,12 @@ impl Writer {
     }
 
     /// A module answer ([`Reader::answer`]).
-    fn answer(&mut self, place: (u32, u32), key: &super::program::ModuleKey, targets: &[super::program::StableTarget], refs: &Refs) {
+    fn answer(&mut self, place: (u32, u32), program: u64, outside: Option<&Path>, question: &super::program::StableQuestion, targets: &[super::program::StableTarget], refs: &Refs) {
         use super::program::{StableQuestion as Q, StableTarget as T};
         self.var(u64::from(place.0));
         self.var(u64::from(place.1));
-        self.out.extend_from_slice(&key.program.to_le_bytes());
-        match &key.outside {
+        self.out.extend_from_slice(&program.to_le_bytes());
+        match outside {
             None => self.out.push(0),
             Some(path) => { self.out.push(1); self.path(path) }
         }
@@ -1774,7 +1910,7 @@ impl Writer {
             crate::names::modules::index::PublicationKind::Exports => 0,
             crate::names::modules::index::PublicationKind::Globals => 1,
         };
-        match &key.question {
+        match question {
             Q::Publication { kind: of, path, scope, name, class } => {
                 self.out.extend_from_slice(&[0, kind(of)]);
                 self.path(path);
@@ -1794,6 +1930,51 @@ impl Writer {
             self.out.push(tag);
             self.path(path);
             self.var(u64::from(*at));
+        }
+        self.refs(refs);
+    }
+
+    /// A program's input list ([`Reader::program`]).
+    fn inputs(&mut self, place: (u32, u32), anchor: &Path, paths: Option<&[PathBuf]>, refs: &Refs) {
+        self.out.push(0);
+        self.var(u64::from(place.0));
+        self.var(u64::from(place.1));
+        self.path(anchor);
+        match paths {
+            None => self.out.push(0),
+            Some(paths) => {
+                self.out.push(1);
+                self.var(paths.len() as u64);
+                for path in paths { self.path(path) }
+            }
+        }
+        self.refs(refs);
+    }
+
+    /// A program's ambient catalog ([`Reader::program`]).
+    fn catalog(&mut self, place: (u32, u32), key: &super::program::CatalogKey, declarations: &[super::program::Declaration],
+        texts: &crate::fx_hash::FxHashMap<super::reads::DepPath, u64>, refs: &Refs) {
+        self.out.push(1);
+        self.var(u64::from(place.0));
+        self.var(u64::from(place.1));
+        self.out.extend_from_slice(&key.program.to_le_bytes());
+        self.out.extend_from_slice(&key.classes.to_le_bytes());
+        self.var(declarations.len() as u64);
+        for declaration in declarations {
+            self.path(&declaration.path);
+            self.var(u64::from(declaration.scope));
+            self.var(u64::from(declaration.node));
+            self.out.extend_from_slice(&declaration.classes.to_le_bytes());
+            self.str(&declaration.name);
+            match &declaration.source {
+                None => self.out.push(0),
+                Some(source) => { self.out.push(1); self.str(source) }
+            }
+        }
+        self.var(texts.len() as u64);
+        for (path, hash) in texts {
+            self.path(path);
+            self.out.extend_from_slice(&hash.to_le_bytes());
         }
         self.refs(refs);
     }
@@ -2077,8 +2258,25 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
         let diags = (0..r.var()?).map(|_| r.diag()).collect::<Option<Vec<_>>>()?;
         entries.insert(rel, Entry { content, tree, refs, diags, state });
     }
-    let answers = (0..r.count()?).map(|_| r.answer(deps.len(), groups.len(), scans.len())).collect::<Option<Vec<_>>>()?;
-    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers })
+    let answer_count = r.count()?;
+    let answers_checked = r.var()?;
+    let start = r.at;
+    let mut answers = Vec::with_capacity(answer_count);
+    let mut answer_index = crate::fx_hash::FxHashMap::default();
+    for _ in 0..answer_count {
+        let mut answer = r.answer(deps.len(), groups.len(), scans.len())?;
+        let at = answer.written.start;
+        answer.written = at - start..r.at - start;
+        answer_index.insert(answer_key(answer.place, answer.program, answer.outside.as_deref(), &answer.question), u32::try_from(answers.len()).ok()?);
+        answers.push(answer);
+    }
+    let answer_bytes = r.bytes[start..r.at].to_vec();
+    let programs = (0..r.count()?).map(|_| {
+        let at = r.at;
+        let program = r.program(deps.len(), groups.len(), scans.len())?;
+        Some((program, r.bytes[at..r.at].into()))
+    }).collect::<Option<Vec<_>>>()?;
+    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers, answer_bytes, answer_index, answers_checked, programs })
 }
 
 struct Reader<'a> {
@@ -2298,6 +2496,7 @@ impl<'a> Reader<'a> {
 
     fn answer(&mut self, deps: usize, groups: usize, scans: usize) -> Option<SavedAnswer> {
         use super::program::{StableQuestion as Q, StableTarget as T};
+        let start = self.at;
         let place = (u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?);
         let program = self.u64()?;
         let outside = match self.u8()? { 0 => None, _ => Some(self.dep_path()?.to_path_buf()) };
@@ -2321,7 +2520,36 @@ impl<'a> Reader<'a> {
             _ => None,
         }).collect::<Option<Vec<_>>>()?;
         let refs = self.refs(deps, groups, scans)?;
-        Some(SavedAnswer { place, program, outside, question, targets, refs })
+        Some(SavedAnswer { place, program, outside, question, targets, refs, written: start..self.at })
+    }
+
+    fn program(&mut self, deps: usize, groups: usize, scans: usize) -> Option<SavedProgram> {
+        let tag = self.u8()?;
+        let place = (u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?);
+        Some(match tag {
+            0 => {
+                let anchor = self.dep_path()?.to_path_buf();
+                let paths = match self.u8()? {
+                    0 => None,
+                    _ => Some((0..self.count()?).map(|_| self.dep_path().map(|path| path.to_path_buf())).collect::<Option<Vec<_>>>()?),
+                };
+                SavedProgram::Inputs { place, anchor, paths, refs: self.refs(deps, groups, scans)? }
+            }
+            1 => {
+                let (program, classes) = (self.u64()?, self.u64()?);
+                let declarations = (0..self.count()?).map(|_| Some(super::program::Declaration {
+                    path: self.dep_path()?,
+                    scope: u32::try_from(self.var()?).ok()?,
+                    node: u32::try_from(self.var()?).ok()?,
+                    classes: self.u64()?,
+                    name: self.str()?,
+                    source: match self.u8()? { 0 => None, _ => Some(self.str()?) },
+                })).collect::<Option<Vec<_>>>()?;
+                let texts = (0..self.count()?).map(|_| Some((self.dep_path()?, self.u64()?))).collect::<Option<Vec<_>>>()?;
+                SavedProgram::Catalog { place, program, classes, declarations, texts, refs: self.refs(deps, groups, scans)? }
+            }
+            _ => return None,
+        })
     }
 
     fn string_list(&mut self) -> Option<Vec<Box<str>>> {

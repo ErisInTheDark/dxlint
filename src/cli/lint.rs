@@ -789,7 +789,8 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     // Profiling measures linting, so it never reads results instead; another
     // budget gives other results than cached ones.
     let Scope { roots, named, whole, walked, exiting, unchanged } = scope;
-    let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| Cache::open(&linter).compacting().vouched(unchanged));
+    // Shared with the run, which takes saved module answers as it asks.
+    let cache = (!args.no_cache && !args.profile && !args.fix_preview && args.semantic_budget.is_none()).then(|| std::sync::Arc::new(Cache::open(&linter).compacting().vouched(unchanged)));
     let cwd = output.cwd;
     let root = linter.root.clone();
     let jobs = args.jobs.map_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()), |n| n.get());
@@ -873,7 +874,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                             if lanes.surplus(threads) { break }
                             let Some(&index) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
                             let (_, path) = &queue[index];
-                            if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache, path, fix, preview)))).is_err() {
+                            if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache.map(|cache| &**cache), path, fix, preview)))).is_err() {
                                 break;
                             }
                             done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -954,10 +955,10 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     if args.profile {
         super::info::profile(output, linter, format, &fired);
     }
-    let cached = cache.as_ref().map_or(0, Cache::hits);
-    let (partly, rules_rerun) = cache.as_ref().map_or((0, 0), Cache::partly);
+    let cached = cache.as_deref().map_or(0, Cache::hits);
+    let (partly, rules_rerun) = cache.as_deref().map_or((0, 0), Cache::partly);
     // A slow run should say when it started afresh, and why.
-    let cold = cache.as_ref().and_then(Cache::cold);
+    let cold = cache.as_deref().and_then(Cache::cold);
     if let Some(cold) = cold.filter(|cold| **cold != cache::Cold::Missing) {
         render::note(output, &format!("linted without cached results: {cold}"));
     }
@@ -967,6 +968,8 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     tally.keepable &= cache.is_some() && !linter.commands.declares_any();
     if let Some(cache) = cache {
         let file = cache.file_name();
+        // The run let go of it when it handed back its answers.
+        let cache = std::sync::Arc::into_inner(cache).expect("the run lets go of the cache");
         tally.left = match cache.save_known(whole && sources.is_none()) {
             Ok((cache::Save::Done, left)) => left,
             Ok((cache::Save::Outranked(newer), _)) => { render::note(output, &newer.to_string()); None }

@@ -24,6 +24,7 @@ pub(super) struct CatalogKey {
     pub classes: u64,
 }
 
+#[derive(Clone)]
 pub(super) struct Declaration {
     /// Shared with every other catalog naming the file (a run keeps many
     /// catalogs of the same program).
@@ -66,6 +67,16 @@ impl Catalog {
     /// `base` with `declarations` (of files outside its program) after its own.
     pub fn over(base: Arc<Catalog>, declarations: Vec<Declaration>, texts: FxHashMap<reads::DepPath, u64>) -> Self {
         Self { base: Some(base), ..Self::new(declarations, texts) }
+    }
+
+    /// Its declarations and the texts they came from; `None` over a base.
+    pub fn own(&self) -> Option<(&[Declaration], &FxHashMap<reads::DepPath, u64>)> {
+        self.base.is_none().then_some((&self.declarations, &self.texts))
+    }
+
+    /// Whether it read `path`, if at all, with text `hash`.
+    fn reads_text_as(&self, path: &std::path::Path, hash: u64) -> bool {
+        self.texts.get(&super::reads::dep_path(path)).is_none_or(|&stored| stored == hash)
     }
 
     fn includes_text(&self, path: &std::path::Path, hash: u64) -> bool {
@@ -187,6 +198,17 @@ impl<K: Clone + Eq + Hash, V: Clone> Memo<K, V> {
     fn clear(&mut self) {
         self.entries.get_mut().expect("program cache").clear();
     }
+
+    fn ready(&self) -> Vec<(K, Cached<V>)> {
+        self.entries.lock().expect("program cache").iter()
+            .filter_map(|(key, entry)| match entry { Entry::Ready(answer) => Some((key.clone(), answer.clone())), Entry::Building(_) => None })
+            .collect()
+    }
+
+    /// Takes `answer` for `key` unless one is there already.
+    fn preload(&self, key: K, answer: Cached<V>) {
+        self.entries.lock().expect("program cache").entry(key).or_insert(Entry::Ready(answer));
+    }
 }
 
 impl<K: Eq + Hash, V> Memo<(u64, K), V> {
@@ -289,7 +311,7 @@ impl<K: Eq + Hash, V> Drop for Build<'_, K, V> {
 /// A program's input list; `None` when it cannot be known (a default
 /// library missing, say). Unknown is kept like an answer: every lookup
 /// asking again would redo the whole collection, per file and per name.
-type Inputs = Option<Arc<Vec<PathBuf>>>;
+pub(super) type Inputs = Option<Arc<Vec<PathBuf>>>;
 
 fn inputs(answer: Known<Inputs>) -> Known<Arc<Vec<PathBuf>>> {
     match answer {
@@ -310,9 +332,37 @@ pub(super) struct Programs {
     /// program share one list.
     inputs: Mutex<FxHashMap<u64, Vec<std::sync::Weak<Vec<PathBuf>>>>>,
     catalogs: Memo<CatalogKey, Arc<Catalog>>,
+    /// As `checked`, per catalog.
+    catalogs_checked: Mutex<FxHashMap<CatalogKey, (u64, u64)>>,
+}
+
+/// The input lists and catalogs a run of [`Programs`] finished, as a saved
+/// run hands them to the next ([`super::cache`]).
+#[derive(Default)]
+pub(super) struct KeptPrograms {
+    pub inputs: Vec<(Context, Cached<Inputs>)>,
+    pub catalogs: Vec<(CatalogKey, Cached<Arc<Catalog>>)>,
 }
 
 impl Programs {
+    pub(super) fn kept(&self) -> KeptPrograms {
+        KeptPrograms { inputs: self.paths.ready(), catalogs: self.catalogs.ready() }
+    }
+
+    /// Takes `kept` as found at `revision`: whoever hands them checked that
+    /// their reads hold.
+    pub(super) fn preload(&self, kept: KeptPrograms, revision: u64) {
+        let state = (revision, reads::overlays_changed());
+        for (context, answer) in kept.inputs {
+            self.checked.lock().expect("program checks").insert(context.clone(), state);
+            self.paths.preload(context, answer);
+        }
+        for (key, answer) in kept.catalogs {
+            self.catalogs_checked.lock().expect("catalog checks").insert(key.clone(), state);
+            self.catalogs.preload(key, answer);
+        }
+    }
+
     /// `holds`: whether an answer's reads still hold, asked once per
     /// `revision` of the files and change of their overlays.
     pub fn paths(&self, context: Context, revision: u64, holds: impl Fn(&Reads) -> bool, build: impl FnOnce() -> Known<Vec<PathBuf>>) -> Known<Arc<Vec<PathBuf>>> {
@@ -341,16 +391,27 @@ impl Programs {
         list
     }
 
-    pub fn catalog(&self, key: CatalogKey, profile: Option<&Profile>, holds: impl Fn(&Reads) -> bool, build: impl FnOnce() -> Known<Catalog>) -> Known<Arc<Catalog>> {
-        self.catalogs.get(key, profile, |answer| holds(&answer.reads), || match build() {
+    /// `holds` as for [`Self::paths`]; `linted`, the linted file's path and
+    /// text hash: a catalog that read another text of it is built again,
+    /// checked or not.
+    pub fn catalog(&self, key: CatalogKey, revision: u64, profile: Option<&Profile>, linted: (&std::path::Path, u64), holds: impl Fn(&Reads) -> bool, build: impl FnOnce() -> Known<Catalog>) -> Known<Arc<Catalog>> {
+        let state = (revision, reads::overlays_changed());
+        let checked = self.catalogs_checked.lock().expect("catalog checks").get(&key) == Some(&state);
+        let (path, hash) = linted;
+        let accepts = |answer: &Cached<Arc<Catalog>>| if checked { answer.value.reads_text_as(path, hash) } else { holds(&answer.reads) };
+        let answer = self.catalogs.get(key.clone(), profile, accepts, || match build() {
             Known::Yes(catalog) => Known::Yes(Arc::new(catalog)),
             Known::Unknown => Known::Unknown,
-        })
+        });
+        self.catalogs_checked.lock().expect("catalog checks").insert(key, state);
+        answer
     }
 
     pub fn clear(&mut self) {
         self.paths.clear();
         self.catalogs.clear();
+        self.checked.get_mut().expect("program checks").clear();
+        self.catalogs_checked.get_mut().expect("catalog checks").clear();
     }
 }
 
@@ -442,6 +503,14 @@ pub(super) struct Snapshot {
     /// With [`Snapshot::keep_retired`], the module answers of programs
     /// retired mid-run, for the run's end ([`Snapshot::module_answers`]).
     retired: Option<Mutex<Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>>>,
+    /// A saved run's module answers, taken when asked ([`Snapshot::module_answer`]).
+    kept: RwLock<Option<Arc<dyn KeptModules>>>,
+}
+
+/// Module answers a saved run kept ([`super::cache::Cache`]).
+pub(super) trait KeptModules: Send + Sync {
+    /// `key`'s saved answer, when what it read still holds.
+    fn module(&self, linter: &super::Linter, key: &ModuleKey) -> Option<Cached<Arc<[StableTarget]>>>;
 }
 
 /// Lints a program or unit may sit unused before it goes. Too few costs
@@ -868,11 +937,15 @@ impl Snapshot {
         answers
     }
 
-    /// Takes `answers` as this run's, as if it had found them (a saved run's
-    /// answers whose reads still hold).
-    pub(super) fn preload_modules(&self, answers: Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>) {
-        let mut modules = self.modules.write().expect("run modules");
-        for (key, answer) in answers { modules.insert(key, (self.revision, answer)); }
+    /// From now on, a module question this run has no answer to yet is
+    /// asked of `kept` first.
+    pub(super) fn keep_from(&self, kept: Arc<dyn KeptModules>) {
+        *self.kept.write().expect("kept answers") = Some(kept);
+    }
+
+    /// Lets go of what [`Self::keep_from`] took.
+    pub(super) fn drop_kept(&self) {
+        *self.kept.write().expect("kept answers") = None;
     }
 
     /// A run at revision `to` starting with this run's answers that still
@@ -880,7 +953,7 @@ impl Snapshot {
     /// the edited files.
     pub(super) fn carry(self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
         let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, listings, texts, warmer, warmed: _, pulled: _,
-            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _, retired: _ } = self;
+            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _, retired: _, kept: _ } = self;
         // A survey holds while its listing does; inputs whose text changed
         // are read again, and what was built from them patched to match.
         let mut patched: FxHashMap<(usize, u64), Vec<usize>> = FxHashMap::default();
@@ -934,6 +1007,7 @@ impl Snapshot {
             lints: Default::default(),
             uses: Default::default(),
             retired: None,
+            kept: Default::default(),
         }
     }
 
@@ -1089,8 +1163,12 @@ impl Snapshot {
         self.augmentations.write().expect("run augmentations").insert(key, (revision, answer));
     }
 
-    pub(super) fn module_answer(&self, revision: u64, key: &ModuleKey) -> Option<Cached<Arc<[StableTarget]>>> {
-        self.modules.read().expect("run modules").get(key).filter(|(at, _)| *at == revision).map(|(_, answer)| answer.clone())
+    pub(super) fn module_answer(&self, linter: &super::Linter, revision: u64, key: &ModuleKey) -> Option<Cached<Arc<[StableTarget]>>> {
+        if let Some((_, answer)) = self.modules.read().expect("run modules").get(key).filter(|(at, _)| *at == revision) { return Some(answer.clone()) }
+        let kept = self.kept.read().expect("kept answers").clone()?;
+        let answer = kept.module(linter, key)?;
+        self.keep_module_answer(revision, key.clone(), answer.clone());
+        Some(answer)
     }
 
     pub(super) fn keep_module_answer(&self, revision: u64, key: ModuleKey, answer: Cached<Arc<[StableTarget]>>) {
@@ -1270,7 +1348,7 @@ mod tests {
         let snapshot = Snapshot::default();
         let hash = reads::hash_bytes(b"main");
         let load = |snapshot: &Snapshot, revision| snapshot.catalog(revision, key.clone(), Some((main, hash)), || {
-            programs.catalog(key.clone(), Some(&profile), |reads| !reads.any(&mut |dep| !dep.holds()), || {
+            programs.catalog(key.clone(), revision, Some(&profile), (main, hash), |reads| !reads.any(&mut |dep| !dep.holds()), || {
                 let text = reads::read(library).unwrap();
                 let mut texts = FxHashMap::default();
                 texts.insert(reads::dep_path(main), reads::hash_bytes(reads::read(main).unwrap().as_bytes()));
