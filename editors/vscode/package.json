@@ -2,7 +2,7 @@
   "name": "dxlint",
   "displayName": "dxlint",
   "description": "let you and your agents own your linter",
-  "version": "0.1.2",
+  "version": "0.1.3",
   "publisher": "ErisInTheDark",
   "license": "MIT",
   "repository": {
@@ -51,134 +51,444 @@
       }
     ],
     "semanticTokenTypes": [
-      { "id": "keyword-control", "description": "TextMate scope keyword.control" },
-      { "id": "keyword-control-flow", "description": "TextMate scope keyword.control.flow" },
-      { "id": "keyword-control-import", "description": "TextMate scope keyword.control.import" },
-      { "id": "keyword-control-conditional", "description": "TextMate scope keyword.control.conditional" },
-      { "id": "keyword-control-loop", "description": "TextMate scope keyword.control.loop" },
-      { "id": "keyword-control-trycatch", "description": "TextMate scope keyword.control.trycatch" },
-      { "id": "keyword-control-export", "description": "TextMate scope keyword.control.export" },
-      { "id": "keyword-operator", "description": "TextMate scope keyword.operator" },
-      { "id": "keyword-operator-expression", "description": "TextMate scope keyword.operator.expression" },
-      { "id": "keyword-operator-new", "description": "TextMate scope keyword.operator.new" },
-      { "id": "keyword-operator-assignment", "description": "TextMate scope keyword.operator.assignment" },
-      { "id": "keyword-operator-arithmetic", "description": "TextMate scope keyword.operator.arithmetic" },
-      { "id": "keyword-operator-logical", "description": "TextMate scope keyword.operator.logical" },
-      { "id": "keyword-operator-comparison", "description": "TextMate scope keyword.operator.comparison" },
-      { "id": "keyword-operator-type", "description": "TextMate scope keyword.operator.type" },
-      { "id": "keyword-operator-type-annotation", "description": "TextMate scope keyword.operator.type.annotation" },
-      { "id": "keyword-operator-spread", "description": "TextMate scope keyword.operator.spread" },
-      { "id": "keyword-operator-optional", "description": "TextMate scope keyword.operator.optional" },
-      { "id": "keyword-operator-ternary", "description": "TextMate scope keyword.operator.ternary" },
-      { "id": "keyword-other", "description": "TextMate scope keyword.other" },
-      { "id": "storage-type", "description": "TextMate scope storage.type" },
-      { "id": "storage-type-function", "description": "TextMate scope storage.type.function" },
-      { "id": "storage-type-function-arrow", "description": "TextMate scope storage.type.function.arrow" },
-      { "id": "storage-type-class", "description": "TextMate scope storage.type.class" },
-      { "id": "storage-type-interface", "description": "TextMate scope storage.type.interface" },
-      { "id": "storage-type-type", "description": "TextMate scope storage.type.type" },
-      { "id": "storage-type-enum", "description": "TextMate scope storage.type.enum" },
-      { "id": "storage-type-namespace", "description": "TextMate scope storage.type.namespace" },
-      { "id": "storage-modifier", "description": "TextMate scope storage.modifier" },
-      { "id": "storage-modifier-async", "description": "TextMate scope storage.modifier.async" },
-      { "id": "constant-language", "description": "TextMate scope constant.language" },
-      { "id": "constant-numeric", "description": "TextMate scope constant.numeric" },
-      { "id": "constant-character-escape", "description": "TextMate scope constant.character.escape" },
-      { "id": "constant-other", "description": "TextMate scope constant.other" },
-      { "id": "variable-language", "description": "TextMate scope variable.language" },
-      { "id": "variable-parameter", "description": "TextMate scope variable.parameter" },
-      { "id": "variable-other", "description": "TextMate scope variable.other" },
-      { "id": "variable-other-constant", "description": "TextMate scope variable.other.constant" },
-      { "id": "variable-other-property", "description": "TextMate scope variable.other.property" },
-      { "id": "variable-other-object", "description": "TextMate scope variable.other.object" },
-      { "id": "entity-name-function", "description": "TextMate scope entity.name.function" },
-      { "id": "entity-name-type", "description": "TextMate scope entity.name.type" },
-      { "id": "entity-name-type-class", "description": "TextMate scope entity.name.type.class" },
-      { "id": "entity-name-namespace", "description": "TextMate scope entity.name.namespace" },
-      { "id": "entity-name-tag", "description": "TextMate scope entity.name.tag" },
-      { "id": "entity-other-attribute-name", "description": "TextMate scope entity.other.attribute-name" },
-      { "id": "entity-other-inherited-class", "description": "TextMate scope entity.other.inherited-class" },
-      { "id": "support-type-primitive", "description": "TextMate scope support.type.primitive" },
-      { "id": "string-quoted", "description": "TextMate scope string.quoted" },
-      { "id": "string-template", "description": "TextMate scope string.template" },
-      { "id": "string-regexp", "description": "TextMate scope string.regexp" },
-      { "id": "comment-line", "description": "TextMate scope comment.line" },
-      { "id": "comment-block", "description": "TextMate scope comment.block" },
-      { "id": "comment-block-documentation", "description": "TextMate scope comment.block.documentation" },
-      { "id": "punctuation-definition-block", "description": "TextMate scope punctuation.definition.block" },
-      { "id": "punctuation-definition-typeparameters", "description": "TextMate scope punctuation.definition.typeparameters" },
-      { "id": "punctuation-separator", "description": "TextMate scope punctuation.separator" },
-      { "id": "punctuation-terminator", "description": "TextMate scope punctuation.terminator" },
-      { "id": "punctuation-accessor", "description": "TextMate scope punctuation.accessor" },
-      { "id": "punctuation-decorator", "description": "TextMate scope punctuation.decorator" },
-      { "id": "meta-brace-round", "description": "TextMate scope meta.brace.round" },
-      { "id": "meta-brace-square", "description": "TextMate scope meta.brace.square" }
+      {
+        "id": "keyword-control",
+        "description": "TextMate scope keyword.control"
+      },
+      {
+        "id": "keyword-control-flow",
+        "description": "TextMate scope keyword.control.flow"
+      },
+      {
+        "id": "keyword-control-import",
+        "description": "TextMate scope keyword.control.import"
+      },
+      {
+        "id": "keyword-control-conditional",
+        "description": "TextMate scope keyword.control.conditional"
+      },
+      {
+        "id": "keyword-control-loop",
+        "description": "TextMate scope keyword.control.loop"
+      },
+      {
+        "id": "keyword-control-trycatch",
+        "description": "TextMate scope keyword.control.trycatch"
+      },
+      {
+        "id": "keyword-control-export",
+        "description": "TextMate scope keyword.control.export"
+      },
+      {
+        "id": "keyword-operator",
+        "description": "TextMate scope keyword.operator"
+      },
+      {
+        "id": "keyword-operator-expression",
+        "description": "TextMate scope keyword.operator.expression"
+      },
+      {
+        "id": "keyword-operator-new",
+        "description": "TextMate scope keyword.operator.new"
+      },
+      {
+        "id": "keyword-operator-assignment",
+        "description": "TextMate scope keyword.operator.assignment"
+      },
+      {
+        "id": "keyword-operator-arithmetic",
+        "description": "TextMate scope keyword.operator.arithmetic"
+      },
+      {
+        "id": "keyword-operator-logical",
+        "description": "TextMate scope keyword.operator.logical"
+      },
+      {
+        "id": "keyword-operator-comparison",
+        "description": "TextMate scope keyword.operator.comparison"
+      },
+      {
+        "id": "keyword-operator-type",
+        "description": "TextMate scope keyword.operator.type"
+      },
+      {
+        "id": "keyword-operator-type-annotation",
+        "description": "TextMate scope keyword.operator.type.annotation"
+      },
+      {
+        "id": "keyword-operator-spread",
+        "description": "TextMate scope keyword.operator.spread"
+      },
+      {
+        "id": "keyword-operator-optional",
+        "description": "TextMate scope keyword.operator.optional"
+      },
+      {
+        "id": "keyword-operator-ternary",
+        "description": "TextMate scope keyword.operator.ternary"
+      },
+      {
+        "id": "keyword-other",
+        "description": "TextMate scope keyword.other"
+      },
+      {
+        "id": "storage-type",
+        "description": "TextMate scope storage.type"
+      },
+      {
+        "id": "storage-type-function",
+        "description": "TextMate scope storage.type.function"
+      },
+      {
+        "id": "storage-type-function-arrow",
+        "description": "TextMate scope storage.type.function.arrow"
+      },
+      {
+        "id": "storage-type-class",
+        "description": "TextMate scope storage.type.class"
+      },
+      {
+        "id": "storage-type-interface",
+        "description": "TextMate scope storage.type.interface"
+      },
+      {
+        "id": "storage-type-type",
+        "description": "TextMate scope storage.type.type"
+      },
+      {
+        "id": "storage-type-enum",
+        "description": "TextMate scope storage.type.enum"
+      },
+      {
+        "id": "storage-type-namespace",
+        "description": "TextMate scope storage.type.namespace"
+      },
+      {
+        "id": "storage-modifier",
+        "description": "TextMate scope storage.modifier"
+      },
+      {
+        "id": "storage-modifier-async",
+        "description": "TextMate scope storage.modifier.async"
+      },
+      {
+        "id": "constant-language",
+        "description": "TextMate scope constant.language"
+      },
+      {
+        "id": "constant-numeric",
+        "description": "TextMate scope constant.numeric"
+      },
+      {
+        "id": "constant-character-escape",
+        "description": "TextMate scope constant.character.escape"
+      },
+      {
+        "id": "constant-other",
+        "description": "TextMate scope constant.other"
+      },
+      {
+        "id": "variable-language",
+        "description": "TextMate scope variable.language"
+      },
+      {
+        "id": "variable-parameter",
+        "description": "TextMate scope variable.parameter"
+      },
+      {
+        "id": "variable-other",
+        "description": "TextMate scope variable.other"
+      },
+      {
+        "id": "variable-other-constant",
+        "description": "TextMate scope variable.other.constant"
+      },
+      {
+        "id": "variable-other-property",
+        "description": "TextMate scope variable.other.property"
+      },
+      {
+        "id": "variable-other-object",
+        "description": "TextMate scope variable.other.object"
+      },
+      {
+        "id": "entity-name-function",
+        "description": "TextMate scope entity.name.function"
+      },
+      {
+        "id": "entity-name-type",
+        "description": "TextMate scope entity.name.type"
+      },
+      {
+        "id": "entity-name-type-class",
+        "description": "TextMate scope entity.name.type.class"
+      },
+      {
+        "id": "entity-name-namespace",
+        "description": "TextMate scope entity.name.namespace"
+      },
+      {
+        "id": "entity-name-tag",
+        "description": "TextMate scope entity.name.tag"
+      },
+      {
+        "id": "entity-other-attribute-name",
+        "description": "TextMate scope entity.other.attribute-name"
+      },
+      {
+        "id": "entity-other-inherited-class",
+        "description": "TextMate scope entity.other.inherited-class"
+      },
+      {
+        "id": "support-type-primitive",
+        "description": "TextMate scope support.type.primitive"
+      },
+      {
+        "id": "string-quoted",
+        "description": "TextMate scope string.quoted"
+      },
+      {
+        "id": "string-template",
+        "description": "TextMate scope string.template"
+      },
+      {
+        "id": "string-regexp",
+        "description": "TextMate scope string.regexp"
+      },
+      {
+        "id": "comment-line",
+        "description": "TextMate scope comment.line"
+      },
+      {
+        "id": "comment-block",
+        "description": "TextMate scope comment.block"
+      },
+      {
+        "id": "comment-block-documentation",
+        "description": "TextMate scope comment.block.documentation"
+      },
+      {
+        "id": "punctuation-definition-block",
+        "description": "TextMate scope punctuation.definition.block"
+      },
+      {
+        "id": "punctuation-definition-typeparameters",
+        "description": "TextMate scope punctuation.definition.typeparameters"
+      },
+      {
+        "id": "punctuation-separator",
+        "description": "TextMate scope punctuation.separator"
+      },
+      {
+        "id": "punctuation-terminator",
+        "description": "TextMate scope punctuation.terminator"
+      },
+      {
+        "id": "punctuation-accessor",
+        "description": "TextMate scope punctuation.accessor"
+      },
+      {
+        "id": "punctuation-decorator",
+        "description": "TextMate scope punctuation.decorator"
+      },
+      {
+        "id": "meta-brace-round",
+        "description": "TextMate scope meta.brace.round"
+      },
+      {
+        "id": "meta-brace-square",
+        "description": "TextMate scope meta.brace.square"
+      }
     ],
     "semanticTokenScopes": [
       {
         "scopes": {
-          "keyword-control": ["source keyword.control"],
-          "keyword-control-flow": ["source keyword.control.flow"],
-          "keyword-control-import": ["source keyword.control.import"],
-          "keyword-control-conditional": ["source keyword.control.conditional"],
-          "keyword-control-loop": ["source keyword.control.loop"],
-          "keyword-control-trycatch": ["source keyword.control.trycatch"],
-          "keyword-control-export": ["source keyword.control.export"],
-          "keyword-operator": ["source keyword.operator"],
-          "keyword-operator-expression": ["source keyword.operator.expression"],
-          "keyword-operator-new": ["source keyword.operator.new"],
-          "keyword-operator-assignment": ["source keyword.operator.assignment"],
-          "keyword-operator-arithmetic": ["source keyword.operator.arithmetic"],
-          "keyword-operator-logical": ["source keyword.operator.logical"],
-          "keyword-operator-comparison": ["source keyword.operator.comparison"],
-          "keyword-operator-type": ["source keyword.operator.type"],
-          "keyword-operator-type-annotation": ["source keyword.operator.type.annotation"],
-          "keyword-operator-spread": ["source keyword.operator.spread"],
-          "keyword-operator-optional": ["source keyword.operator.optional"],
-          "keyword-operator-ternary": ["source keyword.operator.ternary"],
-          "keyword-other": ["source keyword.other"],
-          "storage-type": ["source storage.type"],
-          "storage-type-function": ["source storage.type.function"],
-          "storage-type-function-arrow": ["source storage.type.function.arrow"],
-          "storage-type-class": ["source storage.type.class"],
-          "storage-type-interface": ["source storage.type.interface"],
-          "storage-type-type": ["source storage.type.type"],
-          "storage-type-enum": ["source storage.type.enum"],
-          "storage-type-namespace": ["source storage.type.namespace"],
-          "storage-modifier": ["source storage.modifier"],
-          "storage-modifier-async": ["source storage.modifier.async"],
-          "constant-language": ["source constant.language"],
-          "constant-numeric": ["source constant.numeric"],
-          "constant-character-escape": ["source constant.character.escape"],
-          "constant-other": ["source constant.other"],
-          "variable-language": ["source variable.language"],
-          "variable-parameter": ["source variable.parameter"],
-          "variable-other": ["source variable.other"],
-          "variable-other-constant": ["source variable.other.constant"],
-          "variable-other-property": ["source variable.other.property"],
-          "variable-other-object": ["source variable.other.object"],
-          "entity-name-function": ["source entity.name.function"],
-          "entity-name-type": ["source entity.name.type"],
-          "entity-name-type-class": ["source entity.name.type.class"],
-          "entity-name-namespace": ["source entity.name.namespace"],
-          "entity-name-tag": ["source entity.name.tag"],
-          "entity-other-attribute-name": ["source entity.other.attribute-name"],
-          "entity-other-inherited-class": ["source entity.other.inherited-class"],
-          "support-type-primitive": ["source support.type.primitive"],
-          "string-quoted": ["source string.quoted"],
-          "string-template": ["source string.template"],
-          "string-regexp": ["source string.regexp"],
-          "comment-line": ["source comment.line"],
-          "comment-block": ["source comment.block"],
-          "comment-block-documentation": ["source comment.block.documentation"],
-          "punctuation-definition-block": ["source punctuation.definition.block"],
-          "punctuation-definition-typeparameters": ["source punctuation.definition.typeparameters"],
-          "punctuation-separator": ["source punctuation.separator"],
-          "punctuation-terminator": ["source punctuation.terminator"],
-          "punctuation-accessor": ["source punctuation.accessor"],
-          "punctuation-decorator": ["source punctuation.decorator"],
-          "meta-brace-round": ["source meta.brace.round"],
-          "meta-brace-square": ["source meta.brace.square"]
+          "keyword-control": [
+            "source keyword.control"
+          ],
+          "keyword-control-flow": [
+            "source keyword.control.flow"
+          ],
+          "keyword-control-import": [
+            "source keyword.control.import"
+          ],
+          "keyword-control-conditional": [
+            "source keyword.control.conditional"
+          ],
+          "keyword-control-loop": [
+            "source keyword.control.loop"
+          ],
+          "keyword-control-trycatch": [
+            "source keyword.control.trycatch"
+          ],
+          "keyword-control-export": [
+            "source keyword.control.export"
+          ],
+          "keyword-operator": [
+            "source keyword.operator"
+          ],
+          "keyword-operator-expression": [
+            "source keyword.operator.expression"
+          ],
+          "keyword-operator-new": [
+            "source keyword.operator.new"
+          ],
+          "keyword-operator-assignment": [
+            "source keyword.operator.assignment"
+          ],
+          "keyword-operator-arithmetic": [
+            "source keyword.operator.arithmetic"
+          ],
+          "keyword-operator-logical": [
+            "source keyword.operator.logical"
+          ],
+          "keyword-operator-comparison": [
+            "source keyword.operator.comparison"
+          ],
+          "keyword-operator-type": [
+            "source keyword.operator.type"
+          ],
+          "keyword-operator-type-annotation": [
+            "source keyword.operator.type.annotation"
+          ],
+          "keyword-operator-spread": [
+            "source keyword.operator.spread"
+          ],
+          "keyword-operator-optional": [
+            "source keyword.operator.optional"
+          ],
+          "keyword-operator-ternary": [
+            "source keyword.operator.ternary"
+          ],
+          "keyword-other": [
+            "source keyword.other"
+          ],
+          "storage-type": [
+            "source storage.type"
+          ],
+          "storage-type-function": [
+            "source storage.type.function"
+          ],
+          "storage-type-function-arrow": [
+            "source storage.type.function.arrow"
+          ],
+          "storage-type-class": [
+            "source storage.type.class"
+          ],
+          "storage-type-interface": [
+            "source storage.type.interface"
+          ],
+          "storage-type-type": [
+            "source storage.type.type"
+          ],
+          "storage-type-enum": [
+            "source storage.type.enum"
+          ],
+          "storage-type-namespace": [
+            "source storage.type.namespace"
+          ],
+          "storage-modifier": [
+            "source storage.modifier"
+          ],
+          "storage-modifier-async": [
+            "source storage.modifier.async"
+          ],
+          "constant-language": [
+            "source constant.language"
+          ],
+          "constant-numeric": [
+            "source constant.numeric"
+          ],
+          "constant-character-escape": [
+            "source constant.character.escape"
+          ],
+          "constant-other": [
+            "source constant.other"
+          ],
+          "variable-language": [
+            "source variable.language"
+          ],
+          "variable-parameter": [
+            "source variable.parameter"
+          ],
+          "variable-other": [
+            "source variable.other"
+          ],
+          "variable-other-constant": [
+            "source variable.other.constant"
+          ],
+          "variable-other-property": [
+            "source variable.other.property"
+          ],
+          "variable-other-object": [
+            "source variable.other.object"
+          ],
+          "entity-name-function": [
+            "source entity.name.function"
+          ],
+          "entity-name-type": [
+            "source entity.name.type"
+          ],
+          "entity-name-type-class": [
+            "source entity.name.type.class"
+          ],
+          "entity-name-namespace": [
+            "source entity.name.namespace"
+          ],
+          "entity-name-tag": [
+            "source entity.name.tag"
+          ],
+          "entity-other-attribute-name": [
+            "source entity.other.attribute-name"
+          ],
+          "entity-other-inherited-class": [
+            "source entity.other.inherited-class"
+          ],
+          "support-type-primitive": [
+            "source support.type.primitive"
+          ],
+          "string-quoted": [
+            "source string.quoted"
+          ],
+          "string-template": [
+            "source string.template"
+          ],
+          "string-regexp": [
+            "source string.regexp"
+          ],
+          "comment-line": [
+            "source comment.line"
+          ],
+          "comment-block": [
+            "source comment.block"
+          ],
+          "comment-block-documentation": [
+            "source comment.block.documentation"
+          ],
+          "punctuation-definition-block": [
+            "source punctuation.definition.block"
+          ],
+          "punctuation-definition-typeparameters": [
+            "source punctuation.definition.typeparameters"
+          ],
+          "punctuation-separator": [
+            "source punctuation.separator"
+          ],
+          "punctuation-terminator": [
+            "source punctuation.terminator"
+          ],
+          "punctuation-accessor": [
+            "source punctuation.accessor"
+          ],
+          "punctuation-decorator": [
+            "source punctuation.decorator"
+          ],
+          "meta-brace-round": [
+            "source meta.brace.round"
+          ],
+          "meta-brace-square": [
+            "source meta.brace.square"
+          ]
         }
       }
     ],
