@@ -169,6 +169,11 @@ and member chains, generic arguments fixed by an argument (`map(x => ...)`),
   primitives, literals, enums, unions, arrays, tuples, the same generic, and
   small object types property by property). When the arguments cannot pick
   between overloads that return different types, the call is unknown.
+- **Template literal types** relate by their text, as in TypeScript:
+  `"a-b"` and `` `${number}-${number}` `` fit `` `${string}-${string}` ``,
+  a plain `string` or `` `${number}` `` does not fit `` `${bigint}` ``
+  (`spells` in `.ts/values` gives the texts `number`, `bigint` and the rest
+  print as).
 - **Narrowing** is local and lazy: a reference's type is refined by the
   conditions guarding it in the same function (`if`/`else`, `?:`, `&&`,
   `||`, early `return`/`throw`) when they test it with `typeof`,

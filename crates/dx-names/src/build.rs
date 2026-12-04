@@ -106,7 +106,7 @@ impl Names {
     pub fn build(config: &Config, g: &Grammar, errors: &mut Vec<ConfigError>,
         constant: &dx_grammar::Constant) -> Names {
         let mut names = Names { kinds: vec![KindNames::default(); g.matchers.len()], ..Names::default() };
-        if config.names.is_empty() && config.exclusive.is_empty() && config.implications.is_empty() && config.top.is_empty() && config.dynamic.is_empty() && config.key_domains.is_empty() && config.key_truthiness.is_none() && config.skips.is_empty() && config.products.is_empty() && config.apparent.is_empty() {
+        if config.names.is_empty() && config.exclusive.is_empty() && config.implications.is_empty() && config.top.is_empty() && config.dynamic.is_empty() && config.key_domains.is_empty() && config.key_truthiness.is_none() && config.skips.is_empty() && config.products.is_empty() && config.apparent.is_empty() && config.spells.is_empty() {
             return names;
         }
         let mut vocab = Vocabulary::default();
@@ -146,6 +146,17 @@ impl Names {
             if let Some(value) = values::compile::lower_value(&apparent.inherits, &path, &mut vocab, errors, &mut requested_classes) {
                 names.apparent.push((bits, value));
             }
+        }
+        for spells in &config.spells {
+            let Some(bits) = class_bits(&mut vocab.traits, std::slice::from_ref(&spells.name), errors) else { continue };
+            let pattern = match &spells.pattern {
+                Some((source, span)) => match dx_ir::re::Pattern::new(source) {
+                    Ok(pattern) => Some(pattern),
+                    Err(message) => { errors.push(ConfigError::new(*span, message)); continue }
+                },
+                None => None,
+            };
+            names.spells.push((bits, pattern));
         }
         for (item, def) in config.names.iter().enumerate() {
             let targets: Vec<u32> = def
@@ -400,7 +411,7 @@ impl Names {
                         }));
                     }
                 }
-                NameItem::Carries { arguments, value, .. } => {
+                NameItem::Carries { arguments, value, spelled, .. } => {
                     let arguments = match arguments {
                         Some(arguments) => {
                             let Some(arguments) = path(errors, arguments) else { continue };
@@ -416,9 +427,10 @@ impl Names {
                         None => None,
                     };
                     for (&m, &when) in targets.iter().zip(&when) {
-                        let description = names.operand(item, m, 0);
+                        let description = names.operand(item, m, NameItem::CARRIER_DESCRIPTION);
+                        let spelled = spelled.as_ref().map(|_| names.operand(item, m, NameItem::CARRIER_SPELLING));
                         names.add(g, m, |kind| kind.carriers.push(values::CarrierRecipe {
-                            description, arguments: arguments.clone(), value: value.clone(), when,
+                            description, arguments: arguments.clone(), value: value.clone(), spelled, when,
                         }));
                     }
                 }

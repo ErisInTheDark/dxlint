@@ -189,6 +189,7 @@ pub struct Config {
     pub key_truthiness: Option<(Name, Name)>,
     pub products: Vec<values::ProductShape>,
     pub apparent: Vec<values::Apparent>,
+    pub spells: Vec<values::Spells>,
     /// `module_resolution name { ... }`: how module specifiers find files.
     pub module_resolutions: Vec<modules::Definition>,
     /// `schema name T`: option schemas rules share.
@@ -407,7 +408,10 @@ pub enum NameItem {
     Execution(effects::Item),
     /// `fits trait, ...`: the node directly has these traits.
     Fits { traits: Vec<Name>, views: Vec<Name>, open: bool },
-    Carries { description: Expr, arguments: Option<Vec<Name>>, value: Option<Unwrap> },
+    /// `carries [<arguments> [using <value>] [spelled <texts>]] as <description>`:
+    /// `spelled` gives the fixed texts around the arguments, one more than
+    /// there are arguments (a template literal type).
+    Carries { description: Expr, arguments: Option<Vec<Name>>, value: Option<Unwrap>, spelled: Option<Expr> },
     /// `members <scope class>, ... [inherits <value>]`: where `from x at key`
     /// looks on this kind's nodes by default, then in the members of what
     /// `inherits` unwraps to.
@@ -428,6 +432,8 @@ impl NameItem {
     pub const KEY_OPERAND: u8 = 0;
     pub const FILTER_OPERAND: u8 = 1;
     pub const OUTSIDE_OPERAND: u8 = 2;
+    pub const CARRIER_DESCRIPTION: u8 = 0;
+    pub const CARRIER_SPELLING: u8 = 1;
 
     /// Expression `part` the item evaluates on its nodes
     /// (`names::Operand`).
@@ -437,7 +443,8 @@ impl NameItem {
             NameItem::Declares { filter, .. } if part == Self::FILTER_OPERAND => filter.as_ref(),
             NameItem::Resolves { outside, .. } if part == Self::OUTSIDE_OPERAND => outside.as_ref(),
             NameItem::Calls(item) => item.operand(part),
-            NameItem::Carries { description, .. } if part == 0 => Some(description),
+            NameItem::Carries { description, .. } if part == Self::CARRIER_DESCRIPTION => Some(description),
+            NameItem::Carries { spelled, .. } if part == Self::CARRIER_SPELLING => spelled.as_ref(),
             NameItem::Module(item) => item.operand(part),
             _ => None,
         }

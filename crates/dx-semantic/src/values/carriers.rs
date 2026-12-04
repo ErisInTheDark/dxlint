@@ -64,7 +64,19 @@ impl Values<'_> {
                 }
                 None => Vec::new(),
             };
-            let current = Carrier { declaration: node, description, arguments };
+            let spelling = match recipe.spelled {
+                Some(texts) => {
+                    let Known::Yes(dx_ir::value::Value::List(texts)) = self.world.operand(at, texts, self.semantic) else { return Known::Unknown };
+                    let Some(texts) = texts.iter().map(|text| match text {
+                        dx_ir::value::Value::Str(text) => Some(Box::from(&**text)),
+                        _ => None,
+                    }).collect::<Option<Vec<Box<str>>>>() else { return Known::Unknown };
+                    if texts.len() != arguments.len() + 1 { return Known::Unknown }
+                    Some(texts)
+                }
+                None => None,
+            };
+            let current = Carrier { declaration: node, description, arguments, spelling };
             if answer.as_ref().is_some_and(|previous| previous != &current) { return Known::Unknown }
             answer = Some(current);
         }

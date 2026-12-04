@@ -16,6 +16,7 @@ mod infer;
 mod result;
 mod select;
 mod signature_accepts;
+mod spelling;
 
 #[cfg(test)]
 mod tests;

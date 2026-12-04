@@ -54,6 +54,15 @@ pub struct Apparent {
     pub inherits: Unwrap,
 }
 
+/// `spells <trait> [/regex/]`: the texts a value with the trait prints as,
+/// where a spelled value (`carries ... spelled`) holds one in a hole; no
+/// pattern takes any text.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Spells {
+    pub name: Name,
+    pub pattern: Option<(String, Span)>,
+}
+
 /// Declarative value expansion, member projection and truth constraints.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Unwrap {

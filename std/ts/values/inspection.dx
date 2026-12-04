@@ -80,6 +80,7 @@ fn ts_value_print_part(part) = {
   value when {
     carrier.description.kind == "tuple" then (if part.product.readonly then "readonly " else "") "[" joined "]"
     carrier.description.kind == "array" then (if part.product.readonly then "readonly " else "") joined_elements "[]"
+    carrier.description.kind == "template" then ts_value_print_template(carrier.spelling, args)
     carrier.description.kind == "named" then carrier.description.name (if len(args) == 0 then "" else "<" joined ">")
     carrier.description.kind == "parameter" then carrier.description.name
     scalar == "symbol" && part.identity_known && part.identity != null && part.identity.kind != "value" then "unique symbol"
@@ -89,6 +90,8 @@ fn ts_value_print_part(part) = {
     else then scalar ?? "unknown"
   }
 }
+fn ts_value_print_template(texts, holes) = if texts == null then "string"
+  else "`" first(texts) { value zip(holes, slice(texts, 1)); map (pair) "${{" first(pair) "}}" get(pair, 1); join "" } "`"
 fn ts_value_print_arm(arm) = {
   value labels: map(arm, part => {
     value text: ts_value_print_part(part)

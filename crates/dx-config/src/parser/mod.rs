@@ -44,7 +44,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 /// Other words items and clauses start with.
 const ITEM_WORDS: &[&str] = &[
     "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
-    "skip", "keys", "product", "apparent", "module_resolution", "command", "server", "severity", "default", "suggest", "requires", "defer",
+    "skip", "keys", "product", "apparent", "spells", "module_resolution", "command", "server", "severity", "default", "suggest", "requires", "defer",
     "by", "from", "not", "highlight", "transform", "edit", "with", "commands",
 ];
 
@@ -784,6 +784,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "keys") => self.key_domains_item(ctx),
             (Tk::Ident, "product") => self.product_shape_item(ctx),
             (Tk::Ident, "apparent") => self.apparent_item(ctx),
+            (Tk::Ident, "spells") => self.spells_item(ctx),
             (Tk::Ident, "module_resolution") => {
                 self.bump();
                 if let Some(definition) = self.module_resolution() {
@@ -1036,12 +1037,16 @@ impl<'a> Parser<'a> {
                     let Some(value) = self.unwrap_value() else { return };
                     Some(value)
                 } else { None };
+                let spelled = if arguments.is_some() && self.word("spelled") {
+                    let Some(texts) = self.expr() else { return };
+                    Some(texts)
+                } else { None };
                 if arguments.is_some() && !self.word("as") {
-                    self.error_here("expected `carries [<argument path>] as <description>`");
+                    self.error_here("expected `carries [<argument path> [using <value>] [spelled <texts>]] as <description>`");
                     return;
                 }
                 let Some(description) = self.expr() else { return };
-                NameItem::Carries { description, arguments, value }
+                NameItem::Carries { description, arguments, value, spelled }
             }
             "arguments" => {
                 let Some(arguments) = self.name_path("an ordered argument field") else { return };

@@ -244,6 +244,9 @@ pub struct Names {
     /// `apparent <trait> inherits <value>`: the trait's bit and the value
     /// whose members values with it read through.
     pub apparent: Vec<(u64, values::compile::Value)>,
+    /// `spells <trait> [/regex/]`: the trait's bit and the texts its values
+    /// print as (any text without a pattern).
+    pub spells: Vec<(u64, Option<dx_ir::re::Pattern>)>,
     /// `module_resolution` profiles, compiled.
     pub module_resolutions: Vec<modules::compile::Profile>,
     /// Every `let` attribute a semantic recipe path steps through: what

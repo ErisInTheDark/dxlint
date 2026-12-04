@@ -261,7 +261,7 @@ fn nullary_carriers_keep_identity_without_a_self_argument() {
     ] {
         let mut tables = tables();
         tables.kinds[0].carriers.push(CarrierRecipe {
-            description: 0, arguments, value: None, when: None,
+            description: 0, arguments, value: None, spelled: None, when: None,
         });
         let question = QueryContext::default();
         let semantic = Semantic::new(&world, &tables, &question);

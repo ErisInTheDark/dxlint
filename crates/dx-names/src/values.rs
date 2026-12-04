@@ -140,6 +140,8 @@ pub struct CarrierRecipe {
     pub description: u32,
     pub arguments: Option<Vec<u16>>,
     pub value: Option<Value>,
+    /// The operand giving the fixed texts around the arguments.
+    pub spelled: Option<u32>,
     pub when: Option<u32>,
 }
 
@@ -167,4 +169,8 @@ pub struct Carrier {
     pub declaration: NodeRef,
     pub description: dx_ir::value::Value<'static>,
     pub arguments: Vec<NodeValue>,
+    /// A spelled value's texts: its instances are these texts with one
+    /// instance of each argument between each pair (one text more than
+    /// arguments).
+    pub spelling: Option<Vec<Box<str>>>,
 }

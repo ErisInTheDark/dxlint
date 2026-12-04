@@ -63,7 +63,7 @@ impl<'a, 'world> Run<'a, 'world> {
         matches!(value, NodeValue::Alternatives(rows) if matches!(rows.as_slice(), [row] if matches!(row.as_slice(), [leaf] if self.slot(*leaf).is_some())))
     }
 
-    fn slot(&self, leaf: Leaf) -> Option<usize> {
+    pub(super) fn slot(&self, leaf: Leaf) -> Option<usize> {
         match leaf.target { Target::Node(node) => self.positions.get(&node).copied(), _ => None }
     }
 
@@ -415,6 +415,12 @@ impl<'a, 'world> Run<'a, 'world> {
         for &leaf in expected {
             if matches!(leaf.target, Target::Traits(_)) { continue }
             match identity(leaf, actual, values) {
+                Known::Yes(Some(false)) => return Known::Yes(false),
+                Known::Yes(Some(true)) => described = true,
+                Known::Yes(None) => {}
+                Known::Unknown => unknown = true,
+            }
+            match self.spelled(leaf, actual) {
                 Known::Yes(Some(false)) => return Known::Yes(false),
                 Known::Yes(Some(true)) => described = true,
                 Known::Yes(None) => {}

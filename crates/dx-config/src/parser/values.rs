@@ -85,6 +85,34 @@ impl Parser<'_> {
         self.config.apparent.push(crate::ast::values::Apparent { name, inherits });
     }
 
+    pub(super) fn spells_item(&mut self, context: Option<&Context>) {
+        let keyword = self.bump().expect("peeked");
+        let Some(name) = self.ident("a trait") else { return };
+        self.skip(false, true);
+        let pattern = match self.ts.peek_raw(0).cloned() {
+            Some(regex) if regex.kind == crate::lexer::Tk::Regex => {
+                self.ts.next_raw();
+                if let Err(message) = dx_ir::re::compile(&regex.text) {
+                    self.errors.push(ConfigError::new(regex.span, message));
+                    return;
+                }
+                Some((regex.text.to_string(), regex.span))
+            }
+            _ => None,
+        };
+        self.end_of_item();
+        if context.is_some() || !self.conditions.is_empty() {
+            self.errors.push(ConfigError::new(keyword.span, "trait spellings belong at top level"));
+            return;
+        }
+        if let Some(previous) = self.config.spells.iter().find(|spells| spells.name.text == name.text) {
+            self.errors.push(ConfigError::new(name.span, format!("the spelling of `{}` is already defined", name.text))
+                .related(previous.name.span, "first defined here"));
+            return;
+        }
+        self.config.spells.push(crate::ast::values::Spells { name, pattern });
+    }
+
     pub(super) fn select_value(&mut self) -> Option<Unwrap> {
         let check = Box::new(self.unwrap_value()?);
         if !self.word("against") { self.error_here("expected `against <value>`"); return None }

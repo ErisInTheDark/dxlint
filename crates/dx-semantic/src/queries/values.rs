@@ -138,6 +138,7 @@ pub(super) fn project_with(
                         ("node".into(), Value::Num(f64::from(carrier.declaration.node))),
                         ("description".into(), carrier.description),
                         ("arguments".into(), Value::list(arguments)),
+                        ("spelling".into(), carrier.spelling.map_or(Value::Null, |texts| Value::list(texts.into_iter().map(|text| Value::from(String::from(text))).collect()))),
                     ]), true)
                 }
                 Known::Yes(None) => (Value::Null, true),

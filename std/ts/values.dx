@@ -31,6 +31,14 @@ apparent boolean inherits instance "Boolean"
 apparent bigint inherits instance "BigInt"
 apparent symbol inherits instance "Symbol"
 apparent callable inherits instance "Function"
+# What a value prints as in a template literal type's hole: tsc's
+# isValidNumberString (`+s` is finite) and isValidBigIntString.
+spells string
+spells number /^(?:\s+|\s*(?:[+-]?(?:(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)|0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+)\s*)$/
+spells bigint /^-?(?:0|[1-9][0-9]*|0[xX][0-9a-fA-F]+|0[bB][01]+|0[oO][0-7]+)$/
+spells boolean /^(?:true|false)$/
+spells null /^null$/
+spells undefined /^undefined$/
 product ts_tuple items fits truthy, tuple as { kind: "tuple" } inherits instance "Array" of ...items readonly inherits instance "ReadonlyArray" of ...items optional trait undefined, nullable, falsy, nonthenable count "length"
 product ts_array items fits truthy, array as { kind: "array" } inherits instance "Array" of ...items readonly inherits instance "ReadonlyArray" of ...items
 
@@ -1142,9 +1150,15 @@ in ts_type_operator {
   }
   when operator != "readonly" && operator != "keyof" && !(operator == "unique" && type.text == "symbol") { unwraps unknown }
 }
+# tsc reduces `${string}` to `string`.
 in ts_template_type {
-  fits string
-  carries type as { kind: "template" }
+  let ts_value_template_texts = map(quasi.nodes, quasi => ts_value_template_piece(quasi))
+  let ts_value_template_string = ts_value_template_texts == ["", ""] && first(type.nodes) is ts_type_keyword && first(type.nodes).text == "string"
+  when ts_value_template_string { unwraps type }
+  when !ts_value_template_string {
+    fits string
+    carries type spelled ts_value_template_texts as { kind: "template" }
+  }
 }
 in ts_infer { unwraps type_parameter }
 fn ts_value_bare_type(n) = last(walk(n, item => if item is ts_parenthesized_type then item.type.node else null))

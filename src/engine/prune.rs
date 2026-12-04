@@ -258,9 +258,10 @@ fn item_names<'a>(item: &'a NameItem, out: &mut Names<'a>) {
             path_names(traits, out);
             path_names(views, out);
         }
-        NameItem::Carries { description, arguments, value } => {
+        NameItem::Carries { description, arguments, value, spelled } => {
             if let Some(arguments) = arguments { path_names(arguments, out); }
             expr_names(description, out);
+            if let Some(spelled) = spelled { expr_names(spelled, out); }
             if let Some(value) = value { value_names(value, out); }
         }
         NameItem::Indexed { path, mode, value, .. } => {
