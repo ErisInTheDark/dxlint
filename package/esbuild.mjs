@@ -3,7 +3,7 @@
 // in the process, spoken to in its own protocol (`map { path, text, sourceMap }`).
 import { spawn } from "node:child_process";
 import { readFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const launcher = join(dirname(fileURLToPath(import.meta.url)), "bin", "dxlint");
@@ -98,8 +98,14 @@ export function dxlintMapper() {
 			const result = await sharedServer().request("map", { path: fileName, text: content, sourceMap: true });
 			const errors = result.problems.map(problem => ({ text: problem.message, location: location(fileName, content, problem.offset, problem.end_offset) }));
 			if (errors.length > 0) return { errors };
-			const map = Buffer.from(result.sourceMap).toString("base64");
-			return { contents: `${result.text}\n//# sourceMappingURL=data:application/json;base64,${map}`, errors };
+			// esbuild reads an inline map's sources relative to the file: name the
+			// file itself, and carry its text so a debugger needs no fetch.
+			const map = JSON.parse(result.sourceMap);
+			map.sources = map.sources.map(() => basename(fileName));
+			map.sourcesContent = map.sources.map(() => content);
+			delete map.sourceRoot;
+			const inline = Buffer.from(JSON.stringify(map)).toString("base64");
+			return { contents: `${result.text}\n//# sourceMappingURL=data:application/json;base64,${inline}`, errors };
 		},
 		close() {
 			if (!opened) return;
