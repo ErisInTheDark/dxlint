@@ -142,8 +142,9 @@ fn value_names<'a>(value: &'a Unwrap, out: &mut Names<'a>) {
             value_names(from, out);
         }
         Unwrap::Not(value) | Unwrap::Keys { of: value } | Unwrap::Argument { of: value, .. } => value_names(value, out),
-        Unwrap::Excludes { traits, from } => {
+        Unwrap::Excludes { traits, at, from } => {
             path_names(traits, out);
+            if let Some(at) = at { value_names(at, out); }
             if let Some(from) = from { value_names(from, out); }
         }
         Unwrap::Includes { value, from, .. } | Unwrap::Has { key: value, from } => {

@@ -50,7 +50,17 @@ in ts_namespace {
     unwraps scope namespace from it
     fits object, truthy in namespace
   }
-  when !ts_value_namespace_runtime { unwraps unknown }
+  # A namespace holding only types has no value of its own: merged with a
+  # `const` of its name (`namespace path { interface P }` + `const path: P`),
+  # the entity's value is the const's.
+  let ts_value_namespace_partner = if ts_value_namespace_runtime || name not ts_identifier then null else {
+    value parent.body.nodes
+    map (item) if item is ts_export then item.declaration.node else item
+    filter (item) item is ts_variable_declaration
+    map (item) find(item.declaration.nodes, declarator => declarator.name.text == name.text)
+    find (declarator) declarator != null
+  }
+  when !ts_value_namespace_runtime { unwraps ts_value_namespace_partner ?? unknown }
 }
 
 fn ts_value_key(key) = if key is ts_identifier && !contains(key.text, "\\") then key.text else {
@@ -414,6 +424,7 @@ in ts_identifier {
   let ts_value_name_route = when {
     text == "undefined" && scope_declaration == null && contains(name_role_classes(node, "reference"), "value") then "undefined"
     ts_value_missing_name(node, "value") then "unresolved"
+    ts_value_import_assigned then "import member"
     ts_value_pattern_name != null then "pattern"
     text == "arguments" && ts_value_implicit_arguments then "arguments"
     else then "definition"
@@ -434,6 +445,19 @@ in ts_identifier {
     identity { type: "undefined" }
   }
   when ts_value_name_route == "unresolved" { fits any, error open }
+  # A named import the module doesn't export resolves to what it assigns as
+  # a whole (`.ts/modules`): the import is that value's member (`import {
+  # join } from "path"` of `export = path`).
+  let ts_value_import_specifier = (scope_declaration ?? node).parent
+  let ts_value_import_key = ts_module_name(ts_value_import_specifier.imported.node)
+  let ts_value_import_assigned = ts_value_import_specifier is ts_import_specifier
+    && ts_value_import_specifier.kind != "type" && ts_value_import_specifier.parent.kind != "type"
+    && ts_value_import_exported == false
+  let ts_value_import_exported = {
+    value classes: name_classes(node, ts_value_import_key, js_string(ts_value_import_specifier.parent.from.text), ["value"])
+    value if classes == null then null else get(classes, "value")
+  }
+  when ts_value_name_route == "import member" { unwraps definition.[ts_value_import_key] }
   when ts_value_name_route == "pattern" {
     when ts_value_pattern_any { unwraps ts_value_pattern_name.parent }
     when ts_value_pattern_name.parent is ts_array_pattern && !ts_value_pattern_any {
@@ -482,12 +506,14 @@ in ts_declarator {
     fits symbol, truthy
     identity node
   }
+  # A loop variable takes what the iterator yields: the results whose `done`
+  # may be false, never what it returns when done.
   when ts_value_iteration_binding {
     when {
       parent.parent.ts_value_iteration_string then { unwraps type ?? trait string }
       else then {
         calls parent.parent.["next"] with ts_value_iteration_arguments
-        unwraps type ?? result.["value"]
+        unwraps type ?? (excludes truthy at "done" from result).["value"]
       }
     }
   }
@@ -498,7 +524,7 @@ in ts_declarator {
       parent.parent.ts_value_iteration_string then { unwraps trait string }
       else then {
         calls parent.parent.["next"] with ts_value_iteration_arguments
-        unwraps result.["value"]
+        unwraps (excludes truthy at "done" from result).["value"]
       }
     }
   }
@@ -1315,6 +1341,16 @@ in ts_type_keyword {
   when text == "undefined" || text == "void" { identity { type: "undefined" } }
   fits any open when text == "any"
   fits unknown open when text == "unknown"
+  # What built-in iterators return when done: `undefined` under
+  # `strictBuiltinIteratorReturn` (in `strict`), else `any`.
+  let ts_value_builtin_return = text == "intrinsic" && parent is ts_type_alias
+    && parent.name.text == "BuiltinIteratorReturn" && count(parent.type_parameter) == 0
+  let ts_value_builtin_return_strict = ts_compiler_option(node, "strictBuiltinIteratorReturn")
+  when ts_value_builtin_return && ts_value_builtin_return_strict == true {
+    fits nonthenable, undefined, nullable, falsy
+    identity { type: "undefined" }
+  }
+  fits any open when ts_value_builtin_return && ts_value_builtin_return_strict == false
   when text == "never" {
     unwraps ...ts_value_never
   }

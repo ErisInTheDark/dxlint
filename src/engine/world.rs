@@ -2342,7 +2342,18 @@ pub(super) fn module_links<'a>(world: &'a LintWorld<'a>, unit: &'a super::units:
                 Action::Resolves { binding, module, imported, .. } if !forwards && holds(node, item.when) => {
                     if matches!(operand(node, binding), Value::Null) { continue }
                     let Some(source) = name(node, module) else { continue };
-                    match imported.and_then(|imported| name(node, imported)) {
+                    // Several names: the first is the one used; the rest read a
+                    // module that lacks it (one assigning a whole value, read whole).
+                    let used = match imported.map(|imported| operand(node, imported)) {
+                        Some(Value::List(items)) => match items.first() {
+                            Some(Value::Str(text)) => Some((&**text).into()),
+                            Some(Value::Node(_, text)) => Some((&**text).into()),
+                            _ => None,
+                        },
+                        Some(_) => imported.and_then(|imported| name(node, imported)),
+                        None => None,
+                    };
+                    match used {
                         Some(imported) => links.uses.push((source, imported)),
                         None => links.whole.push(source),
                     }

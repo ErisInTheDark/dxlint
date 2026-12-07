@@ -87,7 +87,10 @@ pub enum Unwrap {
     /// Project owned scopes without unwrapping the source nodes.
     Scope { classes: Vec<Name>, from: Box<Unwrap> },
     Not(Box<Unwrap>),
-    Excludes { traits: Vec<Name>, from: Option<Box<Unwrap>> },
+    /// `excludes <traits> [at <key>] from <value>`: the value without the
+    /// alternatives of those traits; with `at`, without the alternatives
+    /// whose member at `key` always has one of them.
+    Excludes { traits: Vec<Name>, at: Option<Box<Unwrap>>, from: Option<Box<Unwrap>> },
     /// `dynamic`: the test also narrows a dynamic top (`any`) to `value`.
     Includes { value: Box<Unwrap>, from: Option<Box<Unwrap>>, dynamic: bool },
     Has { key: Box<Unwrap>, from: Option<Box<Unwrap>> },

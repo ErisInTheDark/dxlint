@@ -228,6 +228,9 @@ pub enum Value {
     Scope { classes: u64, from: Box<Value> },
     Not(Box<Value>),
     Excludes { traits: u64, from: Option<Box<Value>> },
+    /// The alternatives of `from` whose member at `key` is not always of
+    /// one of the traits (`excludes truthy at "done" from result`).
+    ExcludesAt { traits: u64, key: Box<Value>, from: Box<Value> },
     /// `dynamic`: the test also narrows a dynamic top (`any`) to `value`.
     Includes { value: Box<Value>, from: Option<Box<Value>>, dynamic: bool },
     Has { key: Box<Value>, from: Option<Box<Value>> },

@@ -1,0 +1,8 @@
+import .ts
+
+# What calls inferring through index signatures, and overloads after one
+# that may fit, read as.
+in ts_expression_statement rule ts-oracle {
+  warn "value " (ts_value_print_handle(expression.node) ?? "null")
+}
+rule ts-oracle

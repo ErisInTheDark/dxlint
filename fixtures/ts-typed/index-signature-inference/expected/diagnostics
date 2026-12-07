@@ -1,0 +1,8 @@
+input.ts:11:1-11:16 ts-oracle#0 value object[]
+input.ts:12:1-12:17 ts-oracle#0 value boolean[]
+input.ts:13:1-13:15 ts-oracle#0 value (string | number)[]
+input.ts:16:1-16:23 ts-oracle#0 value object[]
+input.ts:17:1-17:21 ts-oracle#0 value string[]
+input.ts:18:1-18:10 ts-oracle#0 value string
+input.ts:21:1-21:21 ts-oracle#0 value number
+input.ts:22:1-22:28 ts-oracle#0 value number

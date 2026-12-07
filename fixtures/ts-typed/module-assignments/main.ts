@@ -36,3 +36,14 @@ Local.make();
 // A package without declarations reads its `@types` package.
 import { typedValue } from "untyped";
 typedValue;
+
+// `export =` of a const: a default import is the const, a named import one
+// of its members, also through a module re-assigning it.
+import path from "path";
+import nodePath from "node:path";
+import { join } from "node:path";
+import eventsDefault from "./events";
+path.join("a");
+nodePath.sep;
+join("a");
+eventsDefault.defaultMaxListeners;

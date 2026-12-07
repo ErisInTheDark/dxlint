@@ -80,10 +80,16 @@ impl<'a> Queries<'a> {
         present().map_or(Known::Unknown, Known::Yes)
     }
 
+    /// Whether the module gives `name` in `class`, as an import of it reads:
+    /// its own exports, then the members of what it assigns as a whole.
     pub fn export_has_class(&self, scope: ScopeRef, name: &str, class: u64) -> Known<bool> {
-        match self.namespace_members(scope, name, class) {
-            Known::Yes(Some(targets)) => Known::Yes(!targets.is_empty()),
-            _ => Known::Unknown,
+        match self.is_publication(scope) {
+            Ok(true) => {}
+            _ => return Known::Unknown,
+        }
+        match self.ask(scope, name, class) {
+            Ok(targets) => Known::Yes(!targets.is_empty()),
+            Err(()) => Known::Unknown,
         }
     }
 
@@ -218,23 +224,31 @@ impl<'a> Queries<'a> {
                     let Some(source) = text(&source) else { continue };
                     let Some(scope) = self.resolve(node, source).known().ok_or(())? else { continue };
                     let imported = imported.map(|operand| self.operand(node, operand)).transpose()?;
-                    let key = if let Some(imported) = imported.as_ref().and_then(text) {
-                        imported.to_owned()
-                    } else {
-                        let node = tree.nodes.get(declaration as usize).ok_or(())?;
-                        let source = world.text(name.file).ok_or(())?.get(node.start as usize..node.end as usize).ok_or(())?;
-                        world.name_key(name.file, source).into_owned()
+                    let keys = match imported.as_ref().map(imported_names) {
+                        Some(keys) if !keys.is_empty() => keys,
+                        _ => {
+                            let node = tree.nodes.get(declaration as usize).ok_or(())?;
+                            let source = world.text(name.file).ok_or(())?.get(node.start as usize..node.end as usize).ok_or(())?;
+                            vec![world.name_key(name.file, source).into_owned()]
+                        }
                     };
-                    if key == "*" {
-                        targets.push(Target::Scope(scope));
-                    } else {
-                        let found = self.ask(scope, &key, self.asks(*asks, class))?;
+                    // Several names: the first the module provides.
+                    for (position, key) in keys.iter().enumerate() {
+                        if key == "*" {
+                            targets.push(Target::Scope(scope));
+                            break;
+                        }
+                        let found = self.ask(scope, key, self.asks(*asks, class))?;
                         // A module that assigns nothing as a whole is its
                         // namespace when imported whole (`import x = require("m")`).
-                        if found.is_empty() && key == ASSIGNED && !self.assigns(scope)? {
+                        if found.is_empty() && position == 0 && key == ASSIGNED && !self.assigns(scope)? {
                             targets.push(Target::Scope(scope));
+                            break;
                         }
-                        targets.extend(found);
+                        if !found.is_empty() {
+                            targets.extend(found);
+                            break;
+                        }
                     }
                 }
                 if at == owner { break }
@@ -670,6 +684,15 @@ impl<'a> Queries<'a> {
 }
 
 fn leaf(node: NodeRef) -> Leaf { Leaf { target: Target::Node(node), frame: FrameId::ROOT } }
+
+/// An imported-name operand's names: one text, or a list of them tried in
+/// order.
+fn imported_names(value: &Value<'_>) -> Vec<String> {
+    match value {
+        Value::List(items) => items.iter().filter_map(text).map(str::to_owned).collect(),
+        _ => text(value).map(str::to_owned).into_iter().collect(),
+    }
+}
 
 fn text<'a>(value: &'a Value<'_>) -> Option<&'a str> {
     match value {

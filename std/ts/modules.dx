@@ -162,13 +162,15 @@ in ts_program {
 }
 in ts_type_query { resolves query name }
 
+# A default import of a module assigning a whole value (`export = x`) is
+# that value (`esModuleInterop`).
 in ts_import {
   when kind != "type" {
-    resolves value, type, query default_import.node in module js_string(from.text) as "default"
+    resolves value, type, query default_import.node in module js_string(from.text) as ["default", "="]
     resolves value, type, query namespace.node in module js_string(from.text) as "*"
   }
   when kind == "type" {
-    resolves type, query default_import.node in module js_string(from.text) as "default" asking all
+    resolves type, query default_import.node in module js_string(from.text) as ["default", "="] asking all
     resolves type, query namespace.node in module js_string(from.text) as "*" asking all
   }
 }
@@ -182,9 +184,13 @@ in ts_import_call {
   let ts_module_dynamic_source = ts_module_dynamic_specifier(node)
   when ts_module_dynamic_source != null { resolves value node in module ts_module_dynamic_source as "*" }
 }
+# A value the module doesn't export by name falls back to what it assigns
+# as a whole; the import then reads that value's member (`import { join }
+# from "path"` of `export = path`, in `.ts/values`).
 in ts_import_specifier {
   when kind != "type" && parent.kind != "type" {
-    resolves value, type, query local.node ?? imported.node in module js_string(parent.from.text) as ts_module_name(imported.node)
+    resolves value local.node ?? imported.node in module js_string(parent.from.text) as [ts_module_name(imported.node), "="]
+    resolves type, query local.node ?? imported.node in module js_string(parent.from.text) as ts_module_name(imported.node)
   }
   when kind == "type" || parent.kind == "type" {
     resolves type, query local.node ?? imported.node in module js_string(parent.from.text) as ts_module_name(imported.node) asking all

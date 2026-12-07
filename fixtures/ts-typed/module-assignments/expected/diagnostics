@@ -10,5 +10,9 @@ main.ts:28:1-28:18 ts-oracle#0 value string
 main.ts:29:1-29:19 ts-oracle#0 value string
 main.ts:34:1-34:14 ts-oracle#0 value string
 main.ts:38:1-38:12 ts-oracle#0 value number
+main.ts:46:1-46:16 ts-oracle#0 value string
+main.ts:47:1-47:14 ts-oracle#0 value string
+main.ts:48:1-48:11 ts-oracle#0 value string
+main.ts:49:1-49:35 ts-oracle#0 value number
 main.ts:8:1-8:13 ts-oracle#0 value 1
 main.ts:9:1-9:18 ts-oracle#0 value number

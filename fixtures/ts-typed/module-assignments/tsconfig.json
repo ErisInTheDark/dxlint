@@ -2,9 +2,10 @@
   "compilerOptions": {
     "strict": true,
     "module": "commonjs",
+    "esModuleInterop": true,
     "noLib": true,
     "lib": [],
     "types": []
   },
-  "files": ["lib.d.ts", "main.ts"]
+  "files": ["lib.d.ts", "paths.d.ts", "main.ts"]
 }

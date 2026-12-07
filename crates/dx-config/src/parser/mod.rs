@@ -1347,7 +1347,7 @@ impl<'a> Parser<'a> {
             if traits.is_empty() {
                 return None;
             }
-            value = Unwrap::Excludes { traits, from: Some(Box::new(value)) };
+            value = Unwrap::Excludes { traits, at: None, from: Some(Box::new(value)) };
         }
         Some(value)
     }
@@ -1515,8 +1515,13 @@ impl<'a> Parser<'a> {
                 if traits.is_empty() {
                     return None;
                 }
+                let at = if self.word("at") { Some(Box::new(self.unwrap_unary()?)) } else { None };
                 let from = if self.word("from") { Some(Box::new(self.unwrap_unary()?)) } else { None };
-                Some(Unwrap::Excludes { traits, from })
+                if at.is_some() && from.is_none() {
+                    self.error_here("`excludes ... at <key>` reads the alternatives of a value: add `from <value>`");
+                    return None;
+                }
+                Some(Unwrap::Excludes { traits, at, from })
             }
             Tk::Ident if t.is_ident("self") => {
                 self.bump();

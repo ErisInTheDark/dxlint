@@ -471,6 +471,16 @@ impl<'a, 'world> Run<'a, 'world> {
                 if answer.exists { answer.value = self.excludes(answer.value, *traits) }
                 self.answers.push(answer);
             }
+            Value::ExcludesAt { traits, key, from } => {
+                let mut answer = Run::new(self.values, vec![Task::Expression(at, from)]).run_answer();
+                if answer.exists {
+                    answer.value = match self.values.key(at, key) {
+                        Known::Yes(key) => self.excludes_at(answer.value, &key, *traits),
+                        Known::Unknown => NodeValue::Unknown,
+                    };
+                }
+                self.answers.push(answer);
+            }
             Value::Modified { source, required, readonly, flags } => {
                 let mut answer = Run::new(self.values, vec![Task::Expression(at, source)]).run_answer();
                 if answer.exists { answer.value = self.values.modify(answer.value, *required, *readonly, flags) }
@@ -670,6 +680,24 @@ impl<'a, 'world> Run<'a, 'world> {
             }
         }
         // Nothing excluded: the value passes on as it was (shared, normalized).
+        if kept.len() == alternatives.len() { return NodeValue::Alternatives(alternatives) }
+        NodeValue::rows(kept)
+    }
+
+    /// The alternatives whose member at `key` is not always of one of
+    /// `traits`. An alternative without the member, or whose member may or
+    /// may not have them, stays.
+    fn excludes_at(&self, value: NodeValue, key: &super::Key, traits: u64) -> NodeValue {
+        let NodeValue::Alternatives(alternatives) = value else { return NodeValue::Unknown };
+        let mut kept = Vec::new();
+        for alternative in &alternatives {
+            if !self.values.question.budget.step() { return NodeValue::Unknown }
+            let member = self.values.member(&NodeValue::rows(vec![alternative.clone()]), key);
+            let absent = matches!(&member, NodeValue::Alternatives(rows) if rows.is_empty());
+            let excluded = !absent && (0..u64::BITS).map(|i| 1u64 << i).filter(|bit| traits & bit != 0)
+                .any(|bit| self.values.always(&member, bit) == Known::Yes(true));
+            if !excluded { kept.push(alternative.clone()) }
+        }
         if kept.len() == alternatives.len() { return NodeValue::Alternatives(alternatives) }
         NodeValue::rows(kept)
     }

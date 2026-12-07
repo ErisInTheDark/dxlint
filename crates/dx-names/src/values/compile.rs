@@ -60,7 +60,7 @@ pub(in crate) fn lower_value(
             Value::Scope { classes: bits, from: Box::new(lower(from, vocabulary, errors)?) }
         }
         Unwrap::Not(value) => Value::Not(Box::new(lower(value, vocabulary, errors)?)),
-        Unwrap::Excludes { traits, from } => {
+        Unwrap::Excludes { traits, at, from } => {
             let mut bits = 0u64;
             for name in traits {
                 let index = intern(&mut vocabulary.traits, &name.text);
@@ -74,7 +74,10 @@ pub(in crate) fn lower_value(
                 Some(value) => Some(Box::new(lower(value, vocabulary, errors)?)),
                 None => None,
             };
-            Value::Excludes { traits: bits, from }
+            match (at, from) {
+                (Some(key), Some(from)) => Value::ExcludesAt { traits: bits, key: Box::new(lower(key, vocabulary, errors)?), from },
+                (_, from) => Value::Excludes { traits: bits, from },
+            }
         }
         Unwrap::Includes { value: part, from, .. } | Unwrap::Has { key: part, from } => {
             let part = Box::new(lower(part, vocabulary, errors)?);

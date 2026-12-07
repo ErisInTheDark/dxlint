@@ -1,0 +1,5 @@
+input.ts:12:24-12:26 ts-oracle#0 value number
+input.ts:15:1-15:27 ts-oracle#0 value string | undefined
+input.ts:7:23-7:26 ts-oracle#0 value string
+input.ts:8:36-8:41 ts-oracle#0 value string
+input.ts:9:26-9:28 ts-oracle#0 value number

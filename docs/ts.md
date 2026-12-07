@@ -167,8 +167,19 @@ and member chains, generic arguments fixed by an argument (`map(x => ...)`),
 
 - **Overloads** are chosen by argument types (a bounded assignability check:
   primitives, literals, enums, unions, arrays, tuples, the same generic, and
-  small object types property by property). When the arguments cannot pick
-  between overloads that return different types, the call is unknown.
+  small object types property by property, index signatures included). When
+  the arguments cannot pick between overloads that return different types,
+  the call is unknown.
+- **Generic arguments** are inferred from members and index signatures
+  alike: `values<T>(o: { [s: string]: T })` called with a
+  `Record<string, Item>` gives `Item[]`.
+- **Iteration**: a `for...of` variable is what the iterator yields (the
+  results whose `done` may be false), never what it returns when done.
+- **`export =` modules** import as TypeScript reads them with
+  `esModuleInterop`: a default import is the assigned value, a named import
+  is a namespace member or a member of the assigned value
+  (`import { join } from "path"`). A namespace holding only types adds no
+  value to a `const` it merges with.
 - **Template literal types** relate by their text, as in TypeScript:
   `"a-b"` and `` `${number}-${number}` `` fit `` `${string}-${string}` ``,
   a plain `string` or `` `${number}` `` does not fit `` `${bigint}` ``

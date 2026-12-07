@@ -393,6 +393,12 @@ impl<'a, 'world> Run<'a, 'world> {
         let actual_value = NodeValue::rows(vec![actual.to_vec()]);
         let mut described = false;
         let mut unknown = false;
+        // A category the target may or may not declare: undecided, unless
+        // the target is a shape its members prove the actual fits (what a
+        // shape declares of itself, `thenable` from a `then` member read
+        // through an index signature, its members already settle).
+        let mut declared_unknown = false;
+        let mut shaped = false;
         let categories = values.tables.exclusive.iter().fold(0, |all, group| all | group);
         for trait_id in 0..64 {
             let bit = 1 << trait_id;
@@ -401,7 +407,7 @@ impl<'a, 'world> Run<'a, 'world> {
             // implies `object` yet takes a primitive with those members.
             match values.always_declared(&expected_value, bit) {
                 Known::Yes(false) => {}
-                Known::Unknown => unknown = true,
+                Known::Unknown => declared_unknown = true,
                 Known::Yes(true) => {
                     described = true;
                     match values.always(&actual_value, bit) {
@@ -436,7 +442,7 @@ impl<'a, 'world> Run<'a, 'world> {
                     match self.members(&NodeValue::leaf(leaf), &actual_value) {
                         Known::Yes(false) => return Known::Yes(false),
                         Known::Unknown => unknown = true,
-                        Known::Yes(true) => {}
+                        Known::Yes(true) => shaped = true,
                     }
                 }
                 Known::Unknown => unknown = true,
@@ -449,6 +455,7 @@ impl<'a, 'world> Run<'a, 'world> {
             Known::Yes(None) => {}
             Known::Unknown => unknown = true,
         }
+        if declared_unknown && !shaped { unknown = true }
         if unknown || !described { Known::Unknown } else { Known::Yes(true) }
     }
 
@@ -612,6 +619,22 @@ impl<'a, 'world> Run<'a, 'world> {
         // through its own indexers below.
         let indexers: Vec<_> = rows.iter().flatten().filter(|member| matches!(member.key, Key::Domain(_))).cloned().collect();
         let actual_rows = if indexers.is_empty() { None } else { self.values.shape_members(actual).known() };
+        if let (Some(actual_rows), NodeValue::Alternatives(actual_leaves)) = (&actual_rows, actual) {
+            // An actual keyed by another domain alone (a list's ordinal
+            // index for a text one) has no index of the expected kind.
+            use dx_config::ast::values::KeyDomain;
+            for indexer in &indexers {
+                let Key::Domain(wanted) = indexer.key else { continue };
+                let covers = |domain: KeyDomain| domain == wanted || (wanted == KeyDomain::Ordinal && domain == KeyDomain::Text);
+                for (row, leaves) in actual_rows.iter().zip(actual_leaves) {
+                    let product = leaves.iter().any(|leaf| matches!(leaf.target, Target::Product(_)));
+                    let mut domains = row.iter().filter_map(|member| match member.key { Key::Domain(domain) => Some(domain), _ => None })
+                        .chain(product.then_some(KeyDomain::Ordinal)).peekable();
+                    if domains.peek().is_some() && !domains.any(covers) { return Known::Yes(false) }
+                }
+            }
+        }
+        let listed = actual_rows.is_some();
         if let Some(actual_rows) = actual_rows {
             for indexer in &indexers {
                 for named in actual_rows.iter().flatten().filter(|named| !matches!(named.key, Key::Domain(_)) && indexer.key.may_alias(&named.key)) {
@@ -632,16 +655,22 @@ impl<'a, 'world> Run<'a, 'world> {
             }
         }
         for member in rows.into_iter().flatten() {
+            // An index signature is never required: the actual's own one (if
+            // any) relates to it, its listed named members did above.
+            let indexer = matches!(member.key, Key::Domain(_));
             let Known::Yes(available) = self.values.keyed_members(actual, &member.key) else { return Known::Unknown };
             for available in available {
                 let Some(available) = available else {
                     match member.required {
+                        _ if indexer && listed => continue,
+                        _ if indexer => { unknown = true; continue }
                         Known::Yes(false) => continue,
                         Known::Yes(true) if self.values.closed(actual) == Known::Yes(true) => return Known::Yes(false),
                         _ => { unknown = true; continue }
                     }
                 };
                 match (member.required, available.required) {
+                    _ if indexer => {}
                     (Known::Yes(true), Known::Yes(false)) => return Known::Yes(false),
                     (Known::Unknown, _) | (Known::Yes(true), Known::Unknown) => unknown = true,
                     _ => {}
