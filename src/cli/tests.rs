@@ -1282,12 +1282,70 @@ search registration "content registrations" from registrations default
     let edited = dxlint(&dir, &["--stats", "search", "branchlet"]);
     assert!(String::from_utf8_lossy(&edited.stderr).contains(", 1 read"), "{}", String::from_utf8_lossy(&edited.stderr));
     assert!(stdout(&edited).starts_with("b.t:3  Branchlet"), "{}", stdout(&edited));
+    // That search kept what it read: the next one reads nothing.
+    let again = dxlint(&dir, &["--stats", "search", "branchlet"]);
+    assert!(String::from_utf8_lossy(&again.stderr).contains(", 0 read"), "{}", String::from_utf8_lossy(&again.stderr));
+    assert_eq!(stdout(&again), stdout(&edited));
     std::fs::write(dir.join("b.t"), files[2].1).expect("b.t");
     assert_eq!(names(&["registration:"]), ["Branch", "Bandage", "Bleeding", "Waterskin", "Branchwork"]);
     assert!(stdout(&dxlint(&dir, &["search"])).contains("registration:  content registrations (from registrations) (default)"));
     // Mapping turns `index` rules off with the rest: its searches are inert there, not errors.
     let mapped = dxlint(&dir, &["map", "a.t"]);
     assert_eq!(mapped.code, 0, "{}", String::from_utf8_lossy(&mapped.stderr));
+}
+
+#[test]
+fn search_leaves_out_stand_ins_only_where_a_fuller_entry_shares_their_key() {
+    let config = r#"
+lang t "*.t"
+in .t match entry /\w+ \w+/
+in entry index registrations by split(text, " ")[0] as { form: split(text, " ")[1] }
+search registration "content registrations" from registrations
+"#;
+    let files = [(".dx", config), ("a.t", "Waterskin name\nBandage name\n"), ("b.t", "Waterskin described\n")];
+    let dir = project("cli-search-yields", &files);
+    let found = |dir: &Path| -> Vec<String> {
+        let out = dxlint(dir, &["search", "registration:"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        let mut found: Vec<String> = stdout(&out).lines().map(|line| line.split("  ").take(2).collect::<Vec<_>>().join(" ")).collect();
+        found.sort();
+        found
+    };
+    assert_eq!(found(&dir), ["a.t:1 Waterskin", "a.t:2 Bandage", "b.t:1 Waterskin"]);
+    // A config marks bare declarations as stand-ins: Waterskin's goes, Bandage's (alone) stays.
+    std::fs::write(dir.join(".dx"), format!("{config}override fn dx_search_yields(asked) = [{{ form: \"name\" }}]\n")).expect(".dx");
+    assert_eq!(found(&dir), ["a.t:2 Bandage", "b.t:1 Waterskin"]);
+}
+
+#[test]
+fn search_data_joins_a_commands_fields_once_and_keeps_its_run() {
+    let config = r#"
+lang t "*.t"
+command fields "node fields.js"
+in .t match entry /\w+ \w+/
+in entry index registrations by split(text, " ")[0] as { kind: split(text, " ")[1], weight: 1 }
+search registration "content registrations" from registrations with map(json_parse(command_text("fields", [])), (row) => { key: row.name, where: { kind: row.kind }, fields: row.fields })
+"#;
+    let rows = r#"[
+        { "name": "Waterskin", "kind": "item", "fields": { "durability": 3, "weight": 9 } },
+        { "name": "Waterskin", "kind": "doodad", "fields": { "durability": 7 } },
+        { "name": "Bandage", "kind": "item", "fields": { "durability": 1 } }
+    ]"#;
+    let script = format!("require('fs').appendFileSync('ran', 'x'); console.log(JSON.stringify({rows}))");
+    let dir = project("cli-search-data", &[(".dx", config), ("fields.js", script.as_str()),("a.t", "Waterskin item\nWaterskin doodad\nBandage item\n")]);
+    let found = |query: &str| -> Vec<String> {
+        let out = dxlint(&dir, &["--format", "jsonl", "search", query]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(!String::from_utf8_lossy(&out.stderr).contains("note:"), "{}", String::from_utf8_lossy(&out.stderr));
+        stdout(&out).lines().map(|line| { let hit: serde_json::Value = serde_json::from_str(line).expect("json"); format!("{}:{}", hit["name"].as_str().expect("name"), hit["line"]) }).collect()
+    };
+    // `where` keeps each record to the entry of its kind.
+    assert_eq!(found("registration: durability>5"), ["Waterskin:2"]);
+    assert_eq!(found("registration: durability<2"), ["Bandage:3"]);
+    // The entry's own fields win: its weight stays 1.
+    assert!(found("registration: weight>5").is_empty());
+    // The command ran once: later searches take its kept run.
+    assert_eq!(std::fs::read_to_string(dir.join("ran")).expect("ran"), "x");
 }
 
 #[test]

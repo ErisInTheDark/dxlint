@@ -38,6 +38,8 @@ pub fn fuzzy_score(pattern: &str, text: &str) -> Option<u32> {
         at += 1;
     }
     if at < wanted.len() { return None }
+    // Abbreviations keep the last letter (`wt`, `qty`).
+    if wanted.len() > 1 && last == Some(chars.len() - 1) { score += 2 }
     let lower = text.to_lowercase();
     let pattern: String = wanted.iter().collect();
     Some(score + if lower == pattern { 20 } else if lower.starts_with(&pattern) { 10 } else { 0 })
@@ -1234,6 +1236,16 @@ mod tests {
             assert_eq!(call("lines", &[text("a\n")]), Value::list(vec!["a".into()]));
             assert_eq!(call("lines", &[text("")]), Value::list(vec![]));
         }
+    }
+
+    #[test]
+    fn fuzzy_ranks_word_starts_runs_and_kept_last_letters() {
+        let score = |pattern: &str, text: &str| fuzzy_score(pattern, text);
+        assert_eq!(score("xz", "weight"), None);
+        assert!(score("bran", "Branch") > score("bran", "BrassRing"));
+        // An abbreviation's last letter ending the word: `wt` is `weight`, not `worth`.
+        assert!(score("wt", "weight") > score("wt", "worth"));
+        assert!(score("weight", "weight") > score("weight", "weightMin"));
     }
 
     #[test]

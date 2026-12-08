@@ -374,6 +374,11 @@ impl Server {
             return;
         }
         let linters = self.projects.linters();
+        // A file a search data command read: that data is worked out again.
+        for linter in linters.all().filter(|l| changed.iter().any(|path| l.search_data_reads(path))) {
+            let linter = linter.clone();
+            std::thread::spawn(move || linter.work_out_search_data());
+        }
         let changed = self.relevant(changed, &appeared, &linters);
         if changed.is_empty() && typed.is_empty() {
             return;

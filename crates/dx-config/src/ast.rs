@@ -44,6 +44,15 @@ pub struct SearchDef {
     pub indexes: Vec<Name>,
     /// `... default`: the search editors open on when nothing else is asked.
     pub default: bool,
+    /// `... with <expr>`: the `fn` working out join records merged into the
+    /// filings' labels, worked out outside lint (it may run commands).
+    pub data: Option<String>,
+}
+
+impl SearchDef {
+    pub fn data_function_name(prefix: &str) -> String {
+        format!("search:{prefix}:data")
+    }
 }
 
 /// `server name { ... }`: a language server editors run for the project.

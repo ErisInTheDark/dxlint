@@ -655,6 +655,14 @@ impl Scan {
         // still clears what earlier configs reported.
         let runs = Runs::background(self.linters.all().map(|l| &**l));
         let mut reindexed = 0;
+        // The searches' data (their commands) is worked out beside the index.
+        let data: Vec<std::thread::JoinHandle<()>> = self.linters.all().filter(|l| l.searches.iter().any(|s| s.data.is_some())).map(|linter| {
+            let linter = linter.clone();
+            std::thread::spawn(move || {
+                crate::engine::cache::restore_runs(&linter);
+                linter.work_out_search_data();
+            })
+        }).collect();
         if !self.linters.is_empty() {
             if self.full {
                 self.drain(&[], &runs);
@@ -663,11 +671,16 @@ impl Scan {
             let stale = self.seed(&files);
             reindexed = stale.len();
             self.reindex(&stale, &runs);
+            if !self.full && data.iter().any(|run| !run.is_finished()) {
+                self.begin("gathering search data");
+                self.report("gathering search data".to_owned(), 0, 0);
+            }
             if self.full {
                 self.total.store(files.len(), Ordering::Relaxed);
                 self.drain(&files, &runs);
             }
         }
+        for run in data { let _ = run.join(); }
         // Files the editor owns were skipped, so nothing is pruned.
         self.caches.lock().expect("lock").save();
         runs.finish();

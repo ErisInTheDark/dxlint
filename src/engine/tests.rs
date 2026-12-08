@@ -703,11 +703,14 @@ fn overridden_rules_forget_old_severity_settings() {
         @macro twice(x) x x
         override in word rule shout info "new {@twice(text)}"
         override @macro twice(x) x "+" x
-        in word rule echo warn "{@twice(text)}"
+        fn tag(x) = upper(x)
+        in word rule echo warn "{tag(text)}"
+        override fn tag(x) = replace(x, "a", "n")
         override in .t match word /\b[a-z]{2}\b/
     "#);
     let diags = lint(&l, "ab abc");
-    assert_eq!(diags[1].severity, Severity::Info);
+    assert!(diags.iter().any(|d| d.rule == "shout" && d.severity == Severity::Info), "{diags:?}");
+    assert!(diags.iter().any(|d| d.rule == "echo" && d.message == "nb"), "{diags:?}");
 }
 
 #[test]
@@ -719,8 +722,12 @@ fn redefinitions_need_override() {
         @macro m 1
         @macro m 2
         override in word rule ghost warn "z"
+        fn f() = 1
+        fn f() = 2
+        override fn phantom() = 3
     "#);
     let all = errs.join("\n");
+    assert!(all.contains("function `f` is defined twice") && all.contains("nothing to override: no function `phantom`"), "{all}");
     assert!(all.contains("rule `r` is defined twice") && all.contains("override in <layer> rule r"), "{all}");
     assert!(all.contains("macro `m` is defined twice"), "{all}");
     assert!(all.contains("nothing to override: no rule `ghost`"), "{all}");

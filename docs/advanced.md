@@ -835,6 +835,7 @@ import ../rules/ts-problems
 
 override in ts_call rule es-no-eval error "eval is banned here" { when callee == "eval" }
 override @macro newline "\n"
+override fn dx_search_yields(asked) = [{ form: "name" }]
 drop rule es-no-console                     # the name is free again
 drop rule es-semi:*                         # rule names take globs
 drop in ts_call let operators            # one layer's definition
@@ -1895,8 +1896,38 @@ How a query reads and how each match shows is std `.dx`, the
 `dxlint_search` protocol in std/dx/search.dx: `search/plan` turns the text
 into terms (each a list of alternatives the engine scores against every
 entry), `search/row` gives a match's `label`, `description`, `detail` and
-`icon` (a VS Code codicon). A config may `override` its fns. `fuzzy(pattern,
-text)` is the score both use (null when the letters aren't there).
+`icon` (a VS Code codicon). A config may `override fn` any of them.
+`fuzzy(pattern, text)` is the score both use (null when the letters aren't
+there).
+
+Where one name is filed twice, a stand-in (a bare declaration) can step
+aside for the fuller entry (its description elsewhere):
+
+```dx
+override fn dx_search_yields(asked) = [{ form: "name" }]
+```
+
+An entry whose fields hold every field of one of these records is left out
+when another entry of the same index and key isn't one; a stand-in alone
+still shows.
+
+Fields text can't show (worked out when the program runs, say) come from a
+[command](#commands): `with <expression>` on a search is worked out outside
+lint, like a server's `document ... as`, so it may call `command_text`, and
+gives join records `{ key, index, where, fields }` (`index` and `where`
+optional):
+
+```dx
+command registration_fields "node scripts/registration-fields.mjs"
+search registration "content registrations" from registration with registration_joins(json_parse(command_text("registration_fields", [])))
+```
+
+An entry filed under `key` (in `index`, its fields holding every `where`
+field) gets `fields` added; its own fields win. `dxlint search` works the
+expression out beside bringing the index up to date, the editor beside each
+index pass and again when a file the command read changes. Its run is kept
+in `.dxcache` like any command's, so it runs again only when those files
+change. A failing command or expression shows as a note with the results.
 
 ## Editor and tooling
 

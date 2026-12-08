@@ -1407,6 +1407,40 @@ fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
     Some(Sections { build, quick, runs, mapped, config, kept, index, rest: &bytes[r.at..] })
 }
 
+/// Takes back the command runs kept beside `linter`'s config, without the
+/// rest of the cache (what [`Cache::open`] does with them too).
+pub fn restore_runs(linter: &super::Linter) {
+    if let Some(runs) = std::fs::read(path(&linter.root)).ok().as_deref().and_then(decode_runs) { linter.commands.restore(runs) }
+}
+
+/// What a search keeps beside the config at `root`: `commands`' finished
+/// runs and, when given, a new `index` section ([`super::kept_index::Keeping`])
+/// and compiled config ([`super::kept_build`]); every other section as the
+/// file has it. Nothing is written when a newer dxlint wrote the file.
+pub fn save_search(root: &Path, commands: &super::commands::Commands, index: Option<&[u8]>, kept: Option<&[u8]>) -> io::Result<Save> {
+    let path = path(root);
+    let bytes = std::fs::read(&path).ok();
+    let parts = bytes.as_deref().and_then(sections);
+    if let Some(newer) = Build::newer(parts.as_ref().map(|parts| parts.build)) { return Ok(Save::Outranked(newer)) }
+    let runs = encode_runs(&commands.kept_runs());
+    let index = index.or(parts.as_ref().map(|parts| parts.index)).unwrap_or_default();
+    let mut head = Vec::new();
+    match parts.as_ref().filter(|parts| parts.build.hash == Build::this().hash) {
+        Some(own) => {
+            Writer::sections(&mut head, own.quick, &runs, own.mapped, own.config, kept.unwrap_or(own.kept), index);
+            write_aside(&path, &head, own.rest)?;
+        }
+        // Another build's lint results never pass as this one's; mappings and
+        // the index outlive builds.
+        None => {
+            let mapped = parts.as_ref().map_or(&[][..], |parts| parts.mapped);
+            Writer::sections(&mut head, &[], &runs, mapped, &[], kept.unwrap_or_default(), index);
+            write_aside(&path, &head, &[0u8; 8])?;
+        }
+    }
+    Ok(Save::Done)
+}
+
 /// What `index` rules filed, kept beside the config at `root` by any build
 /// ([`super::kept_index`], whose key says whom it answers): read without
 /// the rest of the file.

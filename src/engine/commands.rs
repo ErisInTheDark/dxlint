@@ -336,6 +336,17 @@ impl Commands {
     /// on stderr (what a slow program says it is on). `reads`: more files a
     /// command declaring `reads` reruns for, named where it is asked.
     pub fn answer_telling(self: &Arc<Self>, name: &str, args: &[String], reads: &[String], news: Option<News>) -> Answer {
+        self.answer_with(name, args, reads, news, false)
+    }
+
+    /// [`Self::answer_telling`] run to the end here even where runs go to the
+    /// background (the language server): for work outside lints, which can
+    /// wait for it.
+    pub fn answer_waiting(self: &Arc<Self>, name: &str, args: &[String], reads: &[String]) -> Answer {
+        self.answer_with(name, args, reads, None, true)
+    }
+
+    fn answer_with(self: &Arc<Self>, name: &str, args: &[String], reads: &[String], news: Option<News>, wait: bool) -> Answer {
         let _timed = super::timing::enter(super::timing::Phase::Commands);
         let Some(declared) = self.declared.get(name) else {
             return Answer::Failed(format!("no command `{name}` in the root config").into());
@@ -345,8 +356,8 @@ impl Commands {
             widened = Declared { argv: declared.argv.clone(), batch: declared.batch, reads: declared.reads.iter().chain(reads).cloned().collect() };
             &widened
         };
-        if !declared.batch { return self.run_answer(name, declared, args, news) }
-        match self.run_answer(name, declared, &[], news) {
+        if !declared.batch { return self.run_answer(name, declared, args, news, wait) }
+        match self.run_answer(name, declared, &[], news, wait) {
             Answer::Ready(payload) => section(&payload, &args.join(" "))
                 .unwrap_or_else(|| Answer::Failed(format!("`{name}` printed no section for `{}`", args.join(" ")).into())),
             other => other,
@@ -355,11 +366,12 @@ impl Commands {
 
     /// The run of `declared` plus `args` (named `name`), recording what it
     /// depends on.
-    fn run_answer(self: &Arc<Self>, name: &str, declared: &Declared, args: &[String], news: Option<News>) -> Answer {
+    fn run_answer(self: &Arc<Self>, name: &str, declared: &Declared, args: &[String], news: Option<News>, wait: bool) -> Answer {
         let key: Key = (name.to_owned(), args.to_vec());
         let marker = self.marker(&key);
         let mode = match &*self.mode.lock().expect("command mode") {
             Mode::Inline => None,
+            Mode::Background(_) if wait => None,
             Mode::Background(finished) => Some(finished.clone()),
             Mode::Disabled => return Answer::Disabled,
         };

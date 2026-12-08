@@ -14,6 +14,8 @@
 #   `{ compare: field, op, number, weight }`: that field (null: any) is a
 #     number and `op` (`>`, `>=`, `<`, `<=`, `=`) holds (scores `weight`)
 #   `{ not: terms, weight }`: the entry fails those terms (scores `weight`)
+# A plan's `yields` (records) mark stand-ins: an entry whose fields hold every
+# field of one is left out when another entry of its index and key isn't one.
 # `search/row`: `{ name, index, fields, path, line, column }` gives how a
 # match shows: `{ label, description, detail, icon }` (a VS Code codicon).
 protocol dxlint_search {
@@ -49,7 +51,12 @@ fn dx_search_compare_terms(asked, word, op, number) = if dx_search_negated(word)
 fn dx_search_plan(asked) = {
   terms: dx_search_terms(asked, dx_search_tokens(asked, asked.query)),
   notes: dx_search_notes(asked, dx_search_tokens(asked, asked.query)),
+  yields: dx_search_yields(asked),
 }
+
+# Which entries stand in for a fuller one under the same key, eg
+# `[{ form: "name" }]` for declarations a description elsewhere completes.
+fn dx_search_yields(asked) = []
 
 fn dx_search_terms(asked, tokens) = {
   value tokens
@@ -90,7 +97,12 @@ fn dx_search_pair(asked, head, rest) = dx_search_pair_in(asked, asked.searches |
 
 fn dx_search_pair_in(asked, search, head, rest) = if search != null then [[{ in: search.indexes, weight: 10 }], ...(if rest == "" then [] else [dx_search_loose(asked, rest)])] else if rest == "" then [dx_search_loose(asked, head)] else [dx_search_field_value(asked, head, rest)]
 
-fn dx_search_field_value(asked, field, text) = dx_search_or(asked.fields |> filter (name) fuzzy(field, name) != null |> map (name) { value: text, field: name, weight: fuzzy(field, name) }, [{ value: text, field: field, weight: 1 }])
+fn dx_search_field_value(asked, field, text) = dx_search_or(dx_search_best_fields(asked, field) |> map (name) { value: text, field: name, weight: fuzzy(field, name) }, [{ value: text, field: field, weight: 1 }])
+
+# The indexed fields `field` names best (`wt`: `weight` over `worth`); ties all count.
+fn dx_search_best_fields(asked, field) = dx_search_top(field, asked.fields |> filter (name) fuzzy(field, name) != null)
+
+fn dx_search_top(field, names) = names |> filter (name) fuzzy(field, name) == max(names |> map (other) fuzzy(field, other))
 
 # A word on its own: a prefix it starts, the name, or any field's value.
 fn dx_search_loose(asked, word) = [
@@ -99,10 +111,10 @@ fn dx_search_loose(asked, word) = [
   { value: word, field: null, weight: 1 },
 ]
 
-# `field op number`: the fields `field` fuzzily names, else any field, with
+# `field op number`: the fields `field` names best, else any field, with
 # `field` read as a word of its own.
 fn dx_search_compare(asked, field, op, number) = if field == null then [[{ compare: null, op: op, number: number, weight: 1 }]] else dx_search_or(
-  [asked.fields |> filter (name) fuzzy(field, name) != null |> map (name) { compare: name, op: op, number: number, weight: fuzzy(field, name) }] |> filter (term) term != [],
+  [dx_search_best_fields(asked, field) |> map (name) { compare: name, op: op, number: number, weight: fuzzy(field, name) }] |> filter (term) term != [],
   [...dx_search_word(asked, field), [{ compare: null, op: op, number: number, weight: 1 }]],
 )
 

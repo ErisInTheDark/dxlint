@@ -2086,7 +2086,9 @@ impl<'a> Parser<'a> {
 
     /// `fn name(a, b) = body`. The parameters touch the name, as a call's
     /// arguments do.
+    /// `fn name(a, b) = expr`; `override fn` replaces an earlier one in place.
     fn fn_def(&mut self) {
+        let overriding = self.overriding.take();
         self.bump();
         let Some(name) = self.ident("a function name") else { return };
         let mut params = Vec::new();
@@ -2109,7 +2111,12 @@ impl<'a> Parser<'a> {
             return;
         }
         let Some(body) = self.expr() else { return };
-        self.config.functions.push(FnDef { name, params, body: body.into(), mentions: Default::default() }.into());
+        let def = FnDef { name, params, body: body.into(), mentions: Default::default() };
+        match overriding.map(|_| self.config.functions.iter().position(|f| f.name.text == def.name.text)) {
+            Some(Some(i)) => self.config.functions[i] = def.into(),
+            Some(None) => self.errors.push(ConfigError::new(def.name.span, format!("nothing to override: no function `{}`", def.name.text))),
+            None => self.config.functions.push(def.into()),
+        }
         self.end_of_item();
     }
 
@@ -2781,7 +2788,7 @@ impl<'a> Parser<'a> {
         // [`Parser::item`] already counted it as what it overrides.
         self.any_item(ctx);
         if self.overriding.take().is_some() {
-            self.errors.push(ConfigError::new(kw.span, "`override` goes before a definition: `rule`, `match`, `let`, `macro`, `group` or `schema`"));
+            self.errors.push(ConfigError::new(kw.span, "`override` goes before a definition: `rule`, `match`, `let`, `fn`, `macro`, `group` or `schema`"));
         }
     }
 
@@ -3445,7 +3452,7 @@ impl<'a> Parser<'a> {
         self.config.servers.push(server);
     }
 
-    /// `search prefix "title" from index, ... [default]`.
+    /// `search prefix "title" from index, ... [default] [with <expr>]`.
     fn search(&mut self) {
         self.bump();
         let Some(prefix) = self.ident("the search's prefix (what a query starts `prefix:` with)") else { return };
@@ -3467,6 +3474,16 @@ impl<'a> Parser<'a> {
         self.skip(false, true);
         let default = self.ts.peek_raw(0).is_some_and(|t| t.is_ident("default"));
         if default { self.ts.next_raw(); }
+        self.skip(false, true);
+        let data = match self.ts.peek_raw(0).filter(|t| t.is_ident("with")).cloned() {
+            Some(with) => {
+                self.ts.next_raw();
+                let function = SearchDef::data_function_name(&prefix.text);
+                if self.computed(function.clone(), with.span).is_none() { return }
+                Some(function)
+            }
+            None => None,
+        };
         if let Some(first) = self.config.searches.iter().find(|s| s.prefix.text == prefix.text) {
             self.errors.push(ConfigError::new(prefix.span, format!("search `{}` is already declared", prefix.text)).related(first.prefix.span, "first declared here"));
             return;
@@ -3475,7 +3492,7 @@ impl<'a> Parser<'a> {
             self.errors.push(ConfigError::new(prefix.span, "only one search is the default").related(first.prefix.span, "the default already"));
             return;
         }
-        self.config.searches.push(SearchDef { prefix, title, indexes, default });
+        self.config.searches.push(SearchDef { prefix, title, indexes, default, data });
         self.end_of_item();
     }
 

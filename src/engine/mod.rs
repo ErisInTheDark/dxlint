@@ -363,6 +363,8 @@ pub struct Linter {
     pub root: PathBuf,
     /// Programs the root config declares, which rules may run.
     pub commands: std::sync::Arc<commands::Commands>,
+    /// What the searches' `with` expressions last gave.
+    pub(crate) search_data: search::SearchData,
     /// Set by [`Linter::enable_profile`].
     pub profile: Option<Profile>,
     /// Files at least this big run their rules in groups on several threads.
@@ -830,6 +832,7 @@ impl Linter {
             sources,
             root,
             commands,
+            search_data: Default::default(),
             profile: None,
             split_at: 128 * 1024,
             rule_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),

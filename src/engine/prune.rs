@@ -471,6 +471,8 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
         needed.extend(server.document_sets.iter().map(|(function, _)| function.as_str()));
         needed.extend(server.run_computed.iter().map(|(function, _)| function.as_str()));
     }
+    // Search data answers searches.
+    needed.extend(config.searches.iter().filter_map(|search| search.data.as_deref()));
     // Option values are checked while the config builds.
     for schema in &config.schemas {
         if let crate::config::schema::Schema::Checked(_, check) = &schema.schema { needed.insert(&check.text); }

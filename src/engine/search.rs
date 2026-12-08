@@ -7,9 +7,13 @@
 //! `search/row` says how each match shows. Editors (`dxlint/search`) and
 //! `dxlint search` both go through [`Linter::search`].
 
-use std::path::Path;
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{Diagnostic, Linter};
 use crate::config::ast::{Protocol, Severity};
@@ -122,38 +126,72 @@ impl Linter {
         let searches = self.searches_json();
         if query.trim().is_empty() { return Ok(Found { searches, notes: Vec::new(), rows: Vec::new() }) }
         let searched: Vec<&str> = self.searches.iter().flat_map(|search| search.indexes.iter().map(|index| index.text.as_str())).collect();
-        let mut fields: Vec<&str> = files.iter()
-            .flat_map(|file| file.filed.iter())
-            .filter(|filed| searched.contains(&filed.index.as_str()))
-            .filter_map(|filed| filed.label.as_object())
+        let joins = self.search_data.current();
+        // Each searched filing, with what the search data adds to its label.
+        let entries: Vec<(&Filings<'_>, &Filed, Cow<'_, Value>)> = files.iter()
+            .flat_map(|file| file.filed.iter().filter(|filed| searched.contains(&filed.index.as_str())).map(move |filed| (file, filed)))
+            .map(|(file, filed)| (file, filed, joins.label(filed)))
+            .collect();
+        let mut fields: Vec<&str> = entries.iter()
+            .filter_map(|(_, _, label)| label.as_object())
             .flat_map(|label| label.keys().map(String::as_str))
             .collect();
         fields.sort_unstable();
         fields.dedup();
         let asked = json!({ "query": query, "searches": searches, "fields": fields });
         let answer = self.protocol("search/plan", asked)?;
-        let (plan, notes) = (Plan::read(&answer)?, Plan::notes(&answer));
-        let mut hits: Vec<(f64, &Filings<'_>, &Filed, &str)> = Vec::new();
-        for file in files {
-            for filed in file.filed.iter().filter(|filed| searched.contains(&filed.index.as_str())) {
-                for key in &filed.keys {
-                    if let Some(score) = plan.score(&filed.index, key, &filed.label) { hits.push((score, file, filed, key)) }
-                }
+        let (plan, yields) = (Plan::read(&answer)?, Yields::read(&answer)?);
+        let notes = joins.errors.iter().map(|error| format!("search data: {error}")).chain(Plan::notes(&answer)).collect();
+        let full: std::collections::HashSet<(&str, &str)> = if yields.0.is_empty() { Default::default() } else {
+            entries.iter().filter(|(_, filed, _)| !yields.holds(&filed.label)).flat_map(|(_, filed, _)| filed.keys.iter().map(|key| (filed.index.as_str(), key.as_str()))).collect()
+        };
+        let mut hits: Vec<(f64, &Filings<'_>, &Filed, &Value, &str)> = Vec::new();
+        for (file, filed, label) in &entries {
+            let stands_in = !full.is_empty() && yields.holds(&filed.label);
+            for key in &filed.keys {
+                if stands_in && full.contains(&(filed.index.as_str(), key.as_str())) { continue }
+                if let Some(score) = plan.score(&filed.index, key, label) { hits.push((score, file, filed, label.as_ref(), key)) }
             }
         }
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.3.len().cmp(&b.3.len())).then(a.3.cmp(b.3)).then(a.1.path.cmp(b.1.path)).then(a.2.start.cmp(&b.2.start)));
+        hits.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.4.len().cmp(&b.4.len())).then(a.4.cmp(b.4)).then(a.1.path.cmp(b.1.path)).then(a.2.start.cmp(&b.2.start)));
         if limit > 0 { hits.truncate(limit) }
         let mut texts: std::collections::HashMap<&Path, Option<(T, crate::line_index::LineIndex)>> = std::collections::HashMap::new();
-        let rows = hits.into_iter().map(|(_, file, filed, key)| {
+        let rows = hits.into_iter().map(|(_, file, filed, label, key)| {
             let (line, column) = match texts.entry(file.path).or_insert_with(|| text_of(file.path).map(|text| { let lines = crate::line_index::LineIndex::new(text.as_ref()); (text, lines) })) {
                 Some((text, lines)) => lines.line_col(text.as_ref(), filed.start.min(text.as_ref().len())),
                 None => (0, 0),
             };
             let path = file.path.strip_prefix(root).unwrap_or(file.path).to_string_lossy().replace('\\', "/");
-            let hit = json!({ "name": key, "index": filed.index, "fields": filed.label, "path": path, "line": line + 1, "column": column + 1 });
+            let hit = json!({ "name": key, "index": filed.index, "fields": label, "path": path, "line": line + 1, "column": column + 1 });
             Ok(Row { path: file.path.to_path_buf(), start: filed.start, end: filed.end, shown: self.protocol("search/row", hit.clone())?, hit })
         }).collect::<Result<Vec<_>, String>>()?;
         Ok(Found { searches, notes, rows })
+    }
+
+    /// Works out every search's `with` expression again (running the commands
+    /// it asks for to the end), for searches from now on.
+    pub fn work_out_search_data(&self) {
+        let functions: Vec<&str> = self.searches.iter().filter_map(|search| search.data.as_deref()).collect();
+        if functions.is_empty() { return }
+        let ran: Rc<RefCell<Vec<(String, Vec<String>)>>> = Rc::default();
+        let failed: Rc<RefCell<Vec<String>>> = Rc::default();
+        let mut joins = Joins::default();
+        {
+            let _host = crate::expr::protocol::install(Box::new(DataHost { commands: self.commands.clone(), ran: ran.clone(), failed: failed.clone() }));
+            for function in functions {
+                let given = crate::expr::Ctx::call_static(&self.grammar, function, Vec::new()).map(|value| crate::expr::json::to_json(&value));
+                if let Err(error) = given.and_then(|given| joins.add(&given)) { joins.errors.push(error) }
+            }
+        }
+        joins.errors.extend(failed.take());
+        joins.reads = ran.take().iter().flat_map(|(name, args)| self.commands.inputs(name, args)).collect();
+        *self.search_data.joins.lock().expect("search data") = Arc::new(joins);
+    }
+
+    /// Whether `path` is a file the search data's commands read: a change to
+    /// it calls for [`Linter::work_out_search_data`].
+    pub fn search_data_reads(&self, path: &Path) -> bool {
+        self.search_data.current().reads.iter().any(|read| read == path)
     }
 
     fn protocol(&self, method: &str, asked: Value) -> Result<Value, String> {
@@ -208,6 +246,128 @@ impl Plan {
             let best = term.iter().filter_map(|alternative| alternative.score(index, key, label)).max_by(f64::total_cmp)?;
             Some(total + best)
         })
+    }
+}
+
+/// What the searches' `with` expressions last gave ([`Linter::work_out_search_data`]).
+#[derive(Default)]
+pub struct SearchData {
+    joins: Mutex<Arc<Joins>>,
+}
+
+impl SearchData {
+    fn current(&self) -> Arc<Joins> {
+        self.joins.lock().expect("search data").clone()
+    }
+}
+
+/// Join records by key, and what working them out read and said.
+#[derive(Default)]
+struct Joins {
+    by_key: std::collections::HashMap<String, Vec<Join>>,
+    reads: Vec<PathBuf>,
+    errors: Vec<String>,
+}
+
+/// `{ key, index?, where?, fields }`: `fields` join the label of a filing
+/// under `key` (in `index`, its label holding every `where` field).
+struct Join {
+    index: Option<String>,
+    when: Map<String, Value>,
+    fields: Map<String, Value>,
+}
+
+impl Joins {
+    fn add(&mut self, given: &Value) -> Result<(), String> {
+        let shape = "search data is a list of `{ key, index, where, fields }`";
+        for record in given.as_array().ok_or_else(|| format!("{shape}, not {given}"))? {
+            let key = record["key"].as_str().map(str::to_owned).or_else(|| record["key"].as_f64().map(|n| n.to_string()));
+            let (Some(key), Some(fields)) = (key, record["fields"].as_object()) else { return Err(format!("{shape}, not {record}")) };
+            let when = match &record["where"] {
+                Value::Null => Map::new(),
+                Value::Object(when) => when.clone(),
+                other => return Err(format!("a search data record's `where` is a record, not {other}")),
+            };
+            self.by_key.entry(key).or_default().push(Join { index: record["index"].as_str().map(str::to_owned), when, fields: fields.clone() });
+        }
+        Ok(())
+    }
+
+    /// `filed`'s label with what joins it added (its own fields win).
+    fn label<'f>(&self, filed: &'f Filed) -> Cow<'f, Value> {
+        if self.by_key.is_empty() { return Cow::Borrowed(&filed.label) }
+        let own = filed.label.as_object();
+        let joined = filed.keys.iter().filter_map(|key| self.by_key.get(key)).flatten().filter(|join| {
+            join.index.as_deref().is_none_or(|index| index == filed.index)
+                && join.when.iter().all(|(field, value)| own.and_then(|own| own.get(field)) == Some(value))
+        });
+        let mut merged: Option<Map<String, Value>> = None;
+        for join in joined {
+            let merged = merged.get_or_insert_with(|| own.cloned().unwrap_or_default());
+            for (field, value) in &join.fields {
+                merged.entry(field.clone()).or_insert_with(|| value.clone());
+            }
+        }
+        merged.map_or(Cow::Borrowed(&filed.label), |merged| Cow::Owned(Value::Object(merged)))
+    }
+}
+
+/// What a `with` expression reaches: the root config's commands, waited for.
+struct DataHost {
+    commands: Arc<super::commands::Commands>,
+    ran: Rc<RefCell<Vec<(String, Vec<String>)>>>,
+    failed: Rc<RefCell<Vec<String>>>,
+}
+
+impl crate::expr::protocol::Host for DataHost {
+    fn map_file(&mut self, _: &str, _: &str) -> Result<crate::expr::Value<'static>, String> {
+        Err(DATA_ONLY.to_owned())
+    }
+
+    fn config_identity(&mut self, _: &str) -> Result<crate::expr::Value<'static>, String> {
+        Err(DATA_ONLY.to_owned())
+    }
+
+    fn config_files(&mut self, _: &str) -> Result<crate::expr::Value<'static>, String> {
+        Err(DATA_ONLY.to_owned())
+    }
+
+    fn command_text(&mut self, name: &str, args: Vec<String>, reads: Vec<String>) -> Result<crate::expr::Value<'static>, String> {
+        let answer = self.commands.answer_waiting(name, &args, &reads);
+        self.ran.borrow_mut().push((name.to_owned(), args));
+        let why = match answer {
+            super::commands::Answer::Ready(text) => return Ok(crate::expr::Value::from(text.to_string())),
+            super::commands::Answer::Failed(why) => why.to_string(),
+            super::commands::Answer::Disabled => "commands don't run in an untrusted workspace".to_owned(),
+            super::commands::Answer::Pending | super::commands::Answer::Unknown => "no answer".to_owned(),
+        };
+        self.failed.borrow_mut().push(format!("command `{name}`: {why}"));
+        Ok(crate::expr::Value::Null)
+    }
+}
+
+const DATA_ONLY: &str = "a search's `with` expression reaches only `command_text`";
+
+/// `search/plan`'s `yields`: records marking stand-in entries, left out when
+/// their index and key also file an entry that isn't one.
+struct Yields(Vec<serde_json::Map<String, Value>>);
+
+impl Yields {
+    fn read(plan: &Value) -> Result<Yields, String> {
+        match &plan["yields"] {
+            Value::Null => Ok(Yields(Vec::new())),
+            Value::Array(records) => records.iter()
+                .map(|record| record.as_object().cloned().ok_or_else(|| format!("`yields` holds records, not {record}")))
+                .collect::<Result<_, _>>()
+                .map(Yields),
+            other => Err(format!("`yields` is a list of records, not {other}")),
+        }
+    }
+
+    /// Whether `label` holds every field of one record.
+    fn holds(&self, label: &Value) -> bool {
+        let Some(label) = label.as_object() else { return false };
+        self.0.iter().any(|record| record.iter().all(|(field, value)| label.get(field) == Some(value)))
     }
 }
 

@@ -11,7 +11,8 @@ use std::time::Instant;
 use super::{render, ConfigArg, Output};
 use crate::config;
 use crate::config::source::{normalize_path, Disk};
-use crate::engine::kept_index::{Current, KeptIndex};
+use crate::engine::cache;
+use crate::engine::kept_index::{Current, KeptIndex, Keeping};
 use crate::engine::search::Filings;
 use crate::engine::{Filed, Linter, Purpose};
 
@@ -47,7 +48,7 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
         walked = Some(found);
         nested
     }, None, Purpose::Lint);
-    let Ok((project, folded)) = loaded else { return 2 };
+    let Ok((mut project, folded)) = loaded else { return 2 };
     let linter = &project.linter;
     if linter.searches.is_empty() {
         render::error(output, "this config declares no `search` (`search prefix \"title\" from <index rules>`)");
@@ -65,13 +66,29 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
     walked.folded = folded;
     let stamps = std::mem::take(&mut walked.stamps);
     let files: Vec<PathBuf> = super::lint::lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect();
-    let index = request.cache.then(|| KeptIndex::read(linter)).flatten();
-    let Current { mut filed, kept, stale } = match &index {
-        Some(index) => index.current(&linter.root, &files, |path| stamps.get(path).copied()),
-        None => Current { stale: files, ..Current::default() },
-    };
-    let read = stale.len();
-    let texts = read_stale(linter, stale, &mut filed);
+    // The searches' data (their commands, kept in `.dxcache`) is worked out
+    // beside the index.
+    if request.cache { cache::restore_runs(linter) }
+    // What the files read again file is kept for the next search.
+    let keeping = request.cache.then(|| Keeping::of(linter, cache::index_section(&linter.root).as_deref())).flatten();
+    let (kept, read, filed, texts, refiled) = std::thread::scope(|scope| {
+        let data = scope.spawn(|| linter.work_out_search_data());
+        let index = request.cache.then(|| KeptIndex::read(linter)).flatten();
+        let Current { mut filed, kept, stale } = match &index {
+            Some(index) => index.current(&linter.root, &files, |path| stamps.get(path).copied()),
+            None => Current { stale: files, ..Current::default() },
+        };
+        let read = stale.len();
+        let (texts, refiled) = read_stale(linter, stale, &mut filed);
+        if data.join().is_err() { render::error(output, "working out the search data failed") }
+        (kept, read, filed, texts, refiled)
+    });
+    let index = keeping.filter(|_| !refiled.is_empty()).map(|keeping| keeping.section(&linter.root, std::iter::empty(), &refiled));
+    // A config this run compiled is kept too, as a lint keeps it.
+    let build = request.cache.then(|| project.kept.take()).flatten().and_then(|pending| pending.encode(linter, &Disk));
+    if request.cache && (index.is_some() || build.is_some() || !linter.commands.run_times().is_empty()) {
+        if let Err(error) = cache::save_search(&linter.root, &linter.commands, index.as_deref(), build.as_deref()) { output.err(format_args!("note: could not keep the search index: {error}")) }
+    }
     let filings: Vec<Filings<'_>> = filed.iter().map(|(path, filed)| Filings { path, filed }).collect();
     let text_of = |path: &std::path::Path| texts.get(path).cloned().or_else(|| std::fs::read_to_string(path).ok());
     let found = match linter.search(request.query, &filings, output.cwd, request.limit, text_of) {
@@ -105,19 +122,23 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
 }
 
 /// Runs only the `index` rules of files the kept index can't answer, adding
-/// what they file to `filed`; their texts, for placing rows.
-fn read_stale(linter: &Linter, stale: Vec<PathBuf>, filed: &mut Vec<(PathBuf, Vec<Filed>)>) -> HashMap<PathBuf, String> {
-    let mut texts = HashMap::new();
-    if stale.is_empty() { return texts }
+/// what they file to `filed`. Gives the texts of those filing something (for
+/// placing rows) and, by relative path, each file's text hash and filings
+/// (for the kept index).
+fn read_stale(linter: &Linter, stale: Vec<PathBuf>, filed: &mut Vec<(PathBuf, Vec<Filed>)>) -> (HashMap<PathBuf, String>, HashMap<String, (u64, Vec<Filed>)>) {
+    let (mut texts, mut refiled) = (HashMap::new(), HashMap::new());
+    if stale.is_empty() { return (texts, refiled) }
     let only: Vec<bool> = linter.rules.iter().map(|rule| rule.files()).collect();
     let run = linter.run();
     for path in stale {
         let Ok(text) = std::fs::read_to_string(&path) else { continue };
         let found = linter.split(run.lint_only(&path, &text, &only)).filed;
+        let rel = linter.relative(&path).to_string_lossy().replace('\\', "/");
+        refiled.insert(rel, (crate::engine::reads::hash_bytes(text.as_bytes()), found.clone()));
         if !found.is_empty() {
             filed.push((path.clone(), found));
             texts.insert(path, text);
         }
     }
-    texts
+    (texts, refiled)
 }
