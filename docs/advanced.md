@@ -1830,10 +1830,12 @@ A part is a text, or `{ text, at?, peek? }`: `at` a place a click goes to,
 `peek` a list of places a click lists, each `{ file, offset, end }`.
 
 `in A index name by <keys> [as <label>]` files `A`'s nodes under each key
-(a text or a list of them) with their label; `indexed(name, key)` gives what
-every file of the project filed there, as `[{ file, offset, end, label }]`.
-It answers only in lenses, inlays and hovers (what an editor asks for), never
-while linting:
+(a text or a list of them) with their label. Index rules run with a file's
+lint and their filings are kept in `.dxcache` beside its problems (never
+shown as problems, never suppressed), so give them a `requires` when few
+files hold what they file. `indexed(name, key)` gives what every file of the
+project filed there, as `[{ file, offset, end, label }]`. It answers only in
+lenses, inlays and hovers (what an editor asks for), never while linting:
 
 ```dx
 # `@tags ore metal` files its line under `ore` and `metal`; a `@related ore`
@@ -1852,6 +1854,49 @@ entry, or past 7 the first 5 and a part listing the rest. Which line a lens
 sits on is the `dxlint_editor` protocol's `lens/line` method (std/dx/editor.dx,
 told the editor's name): VS Code draws a lens above its line, so `after` goes
 on the next one there.
+
+`search prefix "title" from index, ...` lets people and agents search what
+those indexes filed: the editor's **dxlint: Search** and `dxlint search`.
+Words need no syntax: each one counts as whatever it fuzzily matches (its
+letters in order, case aside, so `wtrskn` finds `Waterskin`): a search's
+prefix, the key, or any field's value (a list field when any item does). A
+word before `>`, `>=`, `<`, `<=` or `=` and a number names the field compared,
+however it is spaced (`wt>7`, `wt > 7`). `prefix:` and `field:value` say
+which outright, and `-word` or `!word` (`!kind:doodad`, `-wt>7`) leaves out
+what the word would match. Every word must match; the best matches come
+first. A word naming a field nothing indexes gets a note listing the fields.
+
+```dx
+in ts_call index registration by registered_name(node) as {
+  type: registered_type(node),
+  group: registered_groups(node),
+  durability: registered_number(node, "durability"),
+} {
+  requires /\.define\(|register\./
+}
+search registration "content registrations" from registration
+```
+
+`reg it cntnr dur > 100 wtr` then finds `Waterskin` (a registration whose
+type is `item`, in a container group, durability over 100), as does the
+precise `registration:wtr type:item group:cntnr durability>100`. No query
+lists the searches. Every lint keeps what `index` rules filed in
+`.dxcache`, with each file's length and modified time, across dxlint
+upgrades: `dxlint search` and the editor (as soon as it starts, workspace
+scanning on or off) answer from there, running just the `index` rules of
+files whose length or time changed ("rebuilding search index" in the
+status bar). A filing that reads other files, or that a dxlint upgrade
+would change, catches up when its file is linted again. Editing a `search` line re-lints nothing. A trailing
+`default` (`search registration "..." from registration default`, one per
+config) is the prefix the editor's search opens with, so everyone on the
+project gets it from the same key (VS Code: `ctrl+'`).
+
+How a query reads and how each match shows is std `.dx`, the
+`dxlint_search` protocol in std/dx/search.dx: `search/plan` turns the text
+into terms (each a list of alternatives the engine scores against every
+entry), `search/row` gives a match's `label`, `description`, `detail` and
+`icon` (a VS Code codicon). A config may `override` its fns. `fuzzy(pattern,
+text)` is the score both use (null when the letters aren't there).
 
 ## Editor and tooling
 

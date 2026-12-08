@@ -43,3 +43,4 @@ in dx_code match dx_regex /(?<![\w)\]"'][ \t])\/|\/(?![ \t])/ until /\/|$/ {
 
 import .dx/style
 import .dx/editor
+import .dx/search

@@ -9,6 +9,7 @@ mod info;
 mod lint;
 mod map;
 mod render;
+mod search;
 mod suggest;
 mod workbench;
 mod writes;
@@ -274,6 +275,18 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
+    /// Search what the config's `index` rules file, as its `search` items
+    /// say, reading the words as the config's `dxlint_search` protocol does
+    /// (std: as loosely as it can, `reg it bran`, `it wt > 7`); with no
+    /// query, list the searches. Answers from what lints kept in
+    /// `.dxcache`, reading again only files whose length or time changed
+    Search {
+        /// Words; `!word` (or `-word` after `--`) leaves out what `word` matches
+        query: Vec<String>,
+        /// Show at most this many matches (0: all)
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// List the functions available in rule expressions
     Functions,
     /// Lint isolated packed projects from JSONL requests on stdin
@@ -500,6 +513,9 @@ where
             }),
             Err(code) => code,
         },
+        Some(Command::Search { query, limit }) => search::run(&mut output, config, &search::Request {
+            query: &query.join(" "), limit, jsonl: cli.lint.format == Format::Jsonl, cache: !cli.lint.no_cache, stats: cli.lint.stats,
+        }),
         Some(Command::Functions) => info::functions(&mut output),
         Some(Command::Conformance) => unreachable!("conformance owns its input"),
         Some(Command::Map(_)) => unreachable!("map owns its streams"),

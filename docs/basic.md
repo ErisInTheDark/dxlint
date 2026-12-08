@@ -138,6 +138,7 @@ These rules need no extra configuration. Where dxlint cannot tell a type for cer
 | `dxlint --progress 15` | every 15 s, how many files are done (stderr), for long runs whose output comes at the end |
 | `dxlint -c other.dx` | use another config |
 | `dxlint describe <name>` | explain a rule, option, layer or other name |
+| `dxlint search "reg it wt > 7" [--limit 0]` | search what the config's `index` rules file, through its `search` prefixes, words as loose as you like (advanced.md, "Lenses, inlay hints and indexes"); no query lists the searches; `dxlint --format jsonl search ...` for scripts and agents |
 
 Exit codes: `0` no errors, `1` errors found, `2` broken config or input.
 
@@ -211,4 +212,4 @@ language .js {
 
 ## Editors
 
-The VS Code extension (`editors/vscode`) runs the project's own `@inthedark/dxlint` as a language server: diagnostics as you type from the unsaved buffer, quick fixes and suggestions (renaming any name a suggestion leaves to choose), fix-all on save, and background linting of the rest of the workspace. In `.dx` files it adds highlighting, hover, go to definition, references, completion and an outline. Any editor with LSP support can run `dxlint lsp` over stdio.
+The VS Code extension (`editors/vscode`) runs the project's own `@inthedark/dxlint` as a language server: diagnostics as you type from the unsaved buffer, quick fixes and suggestions (renaming any name a suggestion leaves to choose), fix-all on save, and background linting of the rest of the workspace. In `.dx` files it adds highlighting, hover, go to definition, references, completion and an outline. **dxlint: Search** (`ctrl+'`) searches what the config's `index` rules file, like `dxlint search`, opening on the config's `default` search; your own keybinding can open it with another prefix typed: `{ "key": "ctrl+alt+r", "command": "dxlint.search", "args": "registration:" }`. Any editor with LSP support can run `dxlint lsp` over stdio.

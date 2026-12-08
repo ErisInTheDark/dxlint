@@ -89,7 +89,7 @@ mod tests {
         let hash = reads::read_unrecorded(&read).1;
         let opened = Cache::open(&linter);
         let ((), reading) = reads::track(|| reads::note(Dep::Text(reads::dep_path(&read), hash)));
-        opened.store(&linter, "a.t", "text", &[], Arc::new(reading));
+        opened.store(&linter, "a.t", "text", &crate::engine::Linted::default(), Arc::new(reading));
         opened.save(false).expect("save");
 
         let mut live = LiveCaches::default();
@@ -105,7 +105,7 @@ mod tests {
         let linter = crate::engine::tests::linter_at(&root, "");
         let start = Instant::now();
         let mut live = LiveCaches::default();
-        live.of_at(&linter, start).store(&linter, "a.t", "text", &[], Arc::default());
+        live.of_at(&linter, start).store(&linter, "a.t", "text", &crate::engine::Linted::default(), Arc::default());
         let saved = |linter: &Linter| Cache::open(linter).lookup(linter, "a.t", "text").is_some();
         live.of_at(&linter, start);
         assert!(!saved(&linter));

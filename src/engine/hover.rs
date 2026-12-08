@@ -1,10 +1,10 @@
 //! Rules that run on request, never as linting, like highlights: `hover`
 //! (what editors show for a node, hovering it or a use of it: an editor
-//! finds the declaration and asks about it), `lens` and `inlay` (parts
-//! editors show beside or inside a node's line), and `index` (what they
-//! look up across files, `indexed`). Their message is what they show. They
-//! run on the asking thread, where the asker installs what `indexed` reads
-//! (`crate::expr::protocol::install`).
+//! finds the declaration and asks about it), and `lens` and `inlay` (parts
+//! editors show beside or inside a node's line). Their message is what they
+//! show. They run on the asking thread, where the asker installs what
+//! `indexed` reads (`crate::expr::protocol::install`): the `index` rules'
+//! filings ([`super::search`]).
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -57,42 +57,5 @@ impl Linter {
         })).collect();
         shown.sort_by_key(|s| (s.start, s.end));
         shown
-    }
-
-    /// Whether any `index` rule is on: else nothing need be filed.
-    pub fn indexes(&self) -> bool {
-        self.rules.iter().any(|rule| matches!(rule.kind, RuleKind::Index))
-    }
-
-    /// What this file's `index` rules file, in text order.
-    pub fn filed(&self, path: &Path, text: &str) -> Vec<Filed> {
-        let only: Vec<bool> = self.rules.iter().map(|rule| matches!(rule.kind, RuleKind::Index)).collect();
-        if !only.contains(&true) { return Vec::new() }
-        self.run().serial().lint_only(path, text, &only).into_iter().map(|found| {
-            let message: serde_json::Value = serde_json::from_str(&found.message).unwrap_or_default();
-            let keys = match &message[0] {
-                serde_json::Value::Array(keys) => keys.iter().filter_map(key_text).collect(),
-                one => key_text(one).into_iter().collect(),
-            };
-            Filed { index: found.rule, keys, label: message[1].clone(), start: found.start, end: found.end }
-        }).collect()
-    }
-}
-
-/// One node an `index` rule filed under `keys`.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Filed {
-    pub index: String,
-    pub keys: Vec<String>,
-    pub label: serde_json::Value,
-    pub start: usize,
-    pub end: usize,
-}
-
-fn key_text(key: &serde_json::Value) -> Option<String> {
-    match key {
-        serde_json::Value::String(text) => Some(text.clone()),
-        serde_json::Value::Null => None,
-        other => Some(other.to_string()),
     }
 }

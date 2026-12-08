@@ -84,15 +84,15 @@ impl Lint<'_> {
     fn diagnostics(&self, path: &Path, text: &str) -> Vec<Diagnostic> {
         let rel = self.linter.relative(path).to_string_lossy().replace('\\', "/");
         if let Some(saved) = self.cache.and_then(|cache| cache.result(&self.run, self.linter, &rel, path, text)) {
-            return saved;
+            return saved.diags;
         }
         match (self.only, self.cache) {
             // Some rules' reports are no file's result: never stored.
             (Some(only), _) => self.run.lint_only(path, text, only),
             (None, Some(cache)) => {
-                let (diags, reads) = self.run.lint_tracked(path, text);
-                cache.store(self.run.linter(), &rel, text, &diags, reads.into());
-                diags
+                let (linted, reads) = self.run.lint_tracked(path, text);
+                cache.store(self.run.linter(), &rel, text, &linted, reads.into());
+                linted.diags
             }
             (None, None) => self.run.lint(path, text),
         }

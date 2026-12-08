@@ -35,6 +35,17 @@ pub struct CommandDef {
     pub span: Span,
 }
 
+/// `search prefix "title" from a, b`: what a search starting `prefix:`
+/// looks through, the entries `index` rules `a` and `b` file.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct SearchDef {
+    pub prefix: Name,
+    pub title: String,
+    pub indexes: Vec<Name>,
+    /// `... default`: the search editors open on when nothing else is asked.
+    pub default: bool,
+}
+
 /// `server name { ... }`: a language server editors run for the project.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ServerDef {
@@ -154,6 +165,9 @@ pub struct Config {
     /// `server name { ... }`: language servers editors run, declared where
     /// `command`s may be.
     pub servers: Vec<ServerDef>,
+    /// `search prefix "title" from ...`: searches editors and `dxlint search`
+    /// offer; no lint reads them.
+    pub searches: Vec<SearchDef>,
     /// `import with commands path`: each such line, letting its file declare
     /// commands and servers, with the path as written.
     pub command_imports: Vec<(Span, String)>,

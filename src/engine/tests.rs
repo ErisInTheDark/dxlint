@@ -138,7 +138,7 @@ fn indexed_reads_what_the_asker_filed_and_nothing_while_linting() {
         in word rule linting warn "{all_words()}"
     "#);
     let other = Path::new("/root/other.t");
-    let filed = l.filed(other, "abc def");
+    let filed = l.run().linted(other, "abc def").filed;
     assert_eq!(filed.iter().map(|f| (f.keys.clone(), f.label.clone(), f.start)).collect::<Vec<_>>(), [
         (vec!["abc".to_string(), "all".to_string()], serde_json::json!("w:abc"), 0),
         (vec!["def".to_string(), "all".to_string()], serde_json::json!("w:def"), 4),
@@ -152,6 +152,43 @@ fn indexed_reads_what_the_asker_filed_and_nothing_while_linting() {
     drop(_host);
     let linted = lint(&l, "abc");
     assert!(linted.iter().any(|d| d.rule == "linting" && d.message.contains("never while linting")), "{linted:?}");
+    assert!(!linted.iter().any(|d| d.rule == "words"), "filings are never problems: {linted:?}");
+}
+
+#[test]
+fn searches_name_index_rules_that_are_on_once_each() {
+    let index = "in .t match word /\\b[a-z]+\\b/\nin word index words by text\n";
+    let fine = errors(&format!("{index}search w \"words\" from words\n"));
+    assert!(fine.is_empty(), "{fine:?}");
+    assert!(errors(&format!("{index}search w \"words\" from nope\n")).iter().any(|e| e.contains("no `index` rule `nope` is on")));
+    assert!(errors(&format!("{index}search w \"a\" from words\nsearch w \"b\" from words\n")).iter().any(|e| e.contains("search `w` is already declared")));
+    assert!(errors(&format!("{index}search w \"a\" from words default\nsearch v \"b\" from words\n")).is_empty());
+    assert!(errors(&format!("{index}search w \"a\" from words default\nsearch v \"b\" from words default\n")).iter().any(|e| e.contains("only one search is the default")));
+}
+
+#[test]
+fn filings_outlive_suppressions_and_the_cache() {
+    let root = std::env::temp_dir().join("dxlint-engine-tests").join("filings");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).expect("tmp dir");
+    let l = linter_at(&root, r#"
+        in .t match word /\b[a-z]+\b/
+        in word index words by text as { size: len(text) }
+        in word rule loud warn "word"
+    "#);
+    let path = root.join("a.t");
+    let text = "// dxlint-ignore-file\nabc";
+    let (linted, reads) = l.lint_tracked(&path, text);
+    assert!(linted.diags.is_empty(), "the file suppresses its problems: {:?}", linted.diags);
+    let keys = |filed: &[super::Filed]| filed.iter().flat_map(|f| f.keys.clone()).collect::<Vec<_>>();
+    assert!(keys(&linted.filed).contains(&"abc".to_string()), "{:?}", linted.filed);
+    let cache = super::cache::Cache::open(&l);
+    cache.store(&l, "a.t", text, &linted, reads.into());
+    cache.save(false).expect("save");
+    let saved = super::cache::Cache::open(&l).lookup(&l, "a.t", text).expect("kept");
+    assert_eq!(keys(&saved.filed), keys(&linted.filed));
+    assert_eq!(saved.filed.iter().find(|f| f.keys == ["abc"]).map(|f| f.label.clone()), Some(serde_json::json!({ "size": 3 })));
+    assert!(saved.diags.is_empty());
 }
 
 #[test]
@@ -281,8 +318,8 @@ fn importers_stay_valid_while_edits_stay_inside_annotated_bodies() {
     let importers = [(signature, "import { f } from \"./opaque-a\";\nf();\n"), (inferred, "import { g } from \"./opaque-a\";\ng();\n")];
     for (path, text) in importers { set_buffer(path, text) }
     let reads: Vec<_> = importers.iter().map(|&(path, text)| {
-        let (diags, reads) = l.lint_tracked(path, text);
-        assert_eq!(diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["number"], "{}", path.display());
+        let (linted, reads) = l.lint_tracked(path, text);
+        assert_eq!(linted.diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["number"], "{}", path.display());
         reads
     }).collect();
     // `f`'s body is behind its declared return type: nobody read it.
@@ -324,8 +361,8 @@ fn new_files_break_only_lookups_they_could_answer() {
     set_buffer(config, r#"{ "compilerOptions": { "lib": [] } }"#);
     let text = "export const y = g();\n";
     set_buffer(user, text);
-    let (diags, reads) = l.lint_tracked(user, text);
-    assert_eq!(diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["other"]);
+    let (linted, reads) = l.lint_tracked(user, text);
+    assert_eq!(linted.diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["other"]);
     // A new module joins the program but declares no global `g`.
     set_buffer(module, "export const unrelated = 1;\n");
     assert!(!l.is_stale(&l.invalidate(&[module.to_owned()]), &reads));
@@ -388,8 +425,8 @@ fn global_lookups_read_only_the_name_they_found() {
     set_buffer(script, "declare function g(): number;\n");
     // Declares a `g` too, but as a module: not a global.
     set_buffer(module, "export const first = 1;\nexport function g(): string { return \"\"; }\n");
-    let (diags, reads) = l.lint_tracked(user, text);
-    assert_eq!(diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["number"]);
+    let (linted, reads) = l.lint_tracked(user, text);
+    assert_eq!(linted.diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(), ["number"]);
     // Anything else the module gains changes nothing the lookup read.
     set_buffer(module, "export const first = 1;\nexport function g(): string { return \"\"; }\nexport const other = 1;\n");
     assert!(!l.is_stale(&l.invalidate(&[module.to_owned()]), &reads));

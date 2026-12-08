@@ -44,7 +44,7 @@ const NAME_ITEMS: &[&str] = &["scope", "declares", "resolves", "targets", "unwra
 /// Other words items and clauses start with.
 const ITEM_WORDS: &[&str] = &[
     "fn", "@macro", "@each", "protocol", "method", "parser", "extend", "production", "token", "pair", "exclusive", "trait", "top", "dynamic",
-    "skip", "keys", "product", "apparent", "spells", "module_resolution", "command", "server", "severity", "default", "suggest", "requires", "defer",
+    "skip", "keys", "product", "apparent", "spells", "module_resolution", "command", "server", "search", "severity", "default", "suggest", "requires", "defer",
     "by", "from", "not", "highlight", "transform", "edit", "with", "commands",
 ];
 
@@ -468,6 +468,7 @@ impl<'a> Parser<'a> {
         }
         if first.as_ref().is_some_and(|token| token.is_ident("files")) && self.defining == 0 { return self.files_item(ctx) }
         if first.as_ref().is_some_and(|token| token.is_ident("ignore")) { return self.ignore_item(ctx) }
+        if first.as_ref().is_some_and(|token| token.is_ident("search")) { return self.search_item(ctx) }
         if !self.at_rule_item() { return self.shared_item(ctx) }
         self.rule_item(ctx)
     }
@@ -500,6 +501,14 @@ impl<'a> Parser<'a> {
         } else {
             self.config.scoped_items.push(ScopedItem { kind: ScopedKind::Ignore, globs, hash });
         }
+    }
+
+    /// `search ...`: no lint or mapping reads it, so the fingerprint leaves
+    /// it out (the kept build still holds it: its sources' texts).
+    fn search_item(&mut self, ctx: Option<&Context>) {
+        let outer = self.ts.apart();
+        self.any_item(ctx);
+        self.ts.rejoin(outer, false);
     }
 
     /// `files "glob" { ... }`: its rule lines carry its globs, so a block of
@@ -806,6 +815,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "ignore") => self.ignore(),
             (Tk::Ident, "command") if ctx.is_none() => self.command(),
             (Tk::Ident, "server") if ctx.is_none() => self.server(),
+            (Tk::Ident, "search") if ctx.is_none() => self.search(),
             (Tk::Ident, "severity") if ctx.is_none() => self.severity_item(),
             (Tk::Ident, "files") if ctx.is_none() && self.defining == 0 => self.files_block(),
             (Tk::Ident, "drop") => self.drop_item(),
@@ -821,7 +831,7 @@ impl<'a> Parser<'a> {
             _ => {
                 self.errors.push(
                     ConfigError::new(t.span, format!("expected an item, found {}", t.describe())).note(
-                        "items are: lang, language, group, match, in ..., rule, indent, let, fn, @macro, schema, import, ignore, command, server, files, native, define, drop, override",
+                        "items are: lang, language, group, match, in ..., rule, indent, let, fn, @macro, schema, import, ignore, command, server, search, files, native, define, drop, override",
                     ),
                 );
                 self.bump();
@@ -2532,7 +2542,9 @@ impl<'a> Parser<'a> {
             }
             self.skip(false, true);
             let Some(keys) = self.expr() else { return };
-            let label = if self.peek().is_some_and(|t| t.is_ident("as")) {
+            // `as` on the same line: the next line is the next item.
+            self.skip(false, true);
+            let label = if self.ts.peek_raw(0).is_some_and(|t| t.is_ident("as")) {
                 self.bump();
                 self.skip(false, true);
                 let Some(label) = self.expr() else { return };
@@ -3431,6 +3443,40 @@ impl<'a> Parser<'a> {
             return;
         }
         self.config.servers.push(server);
+    }
+
+    /// `search prefix "title" from index, ... [default]`.
+    fn search(&mut self) {
+        self.bump();
+        let Some(prefix) = self.ident("the search's prefix (what a query starts `prefix:` with)") else { return };
+        self.skip(false, true);
+        let Some((title, _)) = self.string("what it finds, as editors list it") else { return };
+        self.skip(false, true);
+        let Some(from) = self.ident("`from`") else { return };
+        if from.text != "from" {
+            self.errors.push(ConfigError::new(from.span, "a search is `search prefix \"title\" from index, ...`"));
+            return;
+        }
+        let mut indexes = Vec::new();
+        loop {
+            self.skip(false, true);
+            let Some(index) = self.ident("an `index` rule's name") else { return };
+            indexes.push(index);
+            if !self.eat_comma() { break }
+        }
+        self.skip(false, true);
+        let default = self.ts.peek_raw(0).is_some_and(|t| t.is_ident("default"));
+        if default { self.ts.next_raw(); }
+        if let Some(first) = self.config.searches.iter().find(|s| s.prefix.text == prefix.text) {
+            self.errors.push(ConfigError::new(prefix.span, format!("search `{}` is already declared", prefix.text)).related(first.prefix.span, "first declared here"));
+            return;
+        }
+        if let Some(first) = self.config.searches.iter().find(|s| default && s.default) {
+            self.errors.push(ConfigError::new(prefix.span, "only one search is the default").related(first.prefix.span, "the default already"));
+            return;
+        }
+        self.config.searches.push(SearchDef { prefix, title, indexes, default });
+        self.end_of_item();
     }
 
     /// One line of a `server` block.

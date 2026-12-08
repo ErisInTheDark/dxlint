@@ -92,17 +92,17 @@ impl LintRun<'_> {
     /// [`LintRun::lint`] that also runs the file's highlights over the same
     /// tree: an editor's lint has just parsed the text the editor colours next.
     /// No highlights (`None`) when the config defines none.
-    pub fn lint_highlighting(&self, path: &Path, text: &str) -> (Vec<Diagnostic>, Option<Vec<Highlight>>) {
-        if !self.linter.highlights_anything() { return (self.lint(path, text), None) }
-        let only: Vec<bool> = self.linter.rules.iter().map(|rule| rule.checks() || is_highlight(rule)).collect();
+    pub fn lint_highlighting(&self, path: &Path, text: &str) -> (super::Linted, Option<Vec<Highlight>>) {
+        if !self.linter.highlights_anything() { return (self.linted(path, text), None) }
+        let only: Vec<bool> = self.linter.rules.iter().map(|rule| rule.lints() || is_highlight(rule)).collect();
         let found = crate::parts::linting(path, || {
             let found = self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(&only), None);
             self.programs.lint_ended(&self.linter.units);
             found
         });
         let colouring: std::collections::HashSet<&str> = self.linter.rules.iter().filter(|rule| is_highlight(rule)).map(|rule| rule.name.as_str()).collect();
-        let (highlights, diagnostics): (Vec<Diagnostic>, Vec<Diagnostic>) = found.into_iter().partition(|d| colouring.contains(d.rule.as_str()));
-        (diagnostics, Some(ordered(&self.linter.rules, highlights)))
+        let (highlights, found): (Vec<Diagnostic>, Vec<Diagnostic>) = found.into_iter().partition(|d| colouring.contains(d.rule.as_str()));
+        (self.linter.split(found), Some(ordered(&self.linter.rules, highlights)))
     }
 }
 

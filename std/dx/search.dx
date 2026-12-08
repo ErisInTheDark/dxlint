@@ -1,0 +1,121 @@
+# How `dxlint search` and editors' searches (`dxlint/search`) read a query:
+# every config has it (std/dx.dx is the prelude), so any config may
+# `override` its fns. The engine runs the plan over what `index` rules filed.
+#
+# `search/plan`: `{ query, searches: [{ prefix, title, indexes, default }],
+# fields: [the field names the searched indexes' labels use] }` gives
+# `{ terms, notes }` (or the terms alone): notes are texts shown with the
+# results; terms each a list of alternatives. An entry matches when every term has an
+# alternative it meets; its score is the sum of each term's best:
+#   `{ in: [indexes], weight }`: the entry is in one of them (scores `weight`)
+#   `{ name: text, weight }`: `fuzzy(text, key)` times `weight`
+#   `{ value: text, field, weight }`: fuzzy on that field's value (any item
+#     of a list), or with `field` null on any field's, times `weight`
+#   `{ compare: field, op, number, weight }`: that field (null: any) is a
+#     number and `op` (`>`, `>=`, `<`, `<=`, `=`) holds (scores `weight`)
+#   `{ not: terms, weight }`: the entry fails those terms (scores `weight`)
+# `search/row`: `{ name, index, fields, path, line, column }` gives how a
+# match shows: `{ label, description, detail, icon }` (a VS Code codicon).
+protocol dxlint_search {
+  method "search/plan" (asked) = dx_search_plan(asked)
+  method "search/row" (hit) = dx_search_row(hit)
+}
+
+# Words, and operators apart from them: `wt>7`, `wt> 7` and `wt > 7` read
+# alike; a search's `prefix:` is a word of its own, typed with a space or not.
+fn dx_search_tokens(asked, query) = fold(re_matches(query, ">=|<=|[<>=]|[^\\s<>=]+"), [], (out, found) => [...out, ...dx_search_split_prefix(asked, found.text, first(split(found.text, ":")))])
+
+fn dx_search_split_prefix(asked, token, head) = if contains(token, ":") && len(token) > len(head) + 1 && dx_search_is_prefix(asked, head) then [slice(token, 0, len(head) + 1), slice(token, len(head) + 1)] else [token]
+
+fn dx_search_is_prefix(asked, head) = any(asked.searches, search => lower(search.prefix) == lower(head))
+
+fn dx_search_is_op(token) = contains([">", ">=", "<", "<=", "="], token)
+
+fn dx_search_is_number(token) = re_test(token, "^-?\\d+(?:\\.\\d+)?$")
+
+# `-word` or `!word`: entries it would match are left out.
+fn dx_search_negated(token) = token != null && re_test(token, "^[-!].") && dx_search_is_number(token) == false
+
+fn dx_search_bare(token) = if dx_search_negated(token) then slice(token, 1) else token
+
+fn dx_search_not(terms) = [[{ not: terms, weight: 0 }]]
+
+fn dx_search_word_terms(asked, word) = if dx_search_negated(word) then dx_search_not(dx_search_word(asked, dx_search_bare(word))) else dx_search_word(asked, word)
+
+fn dx_search_compare_terms(asked, word, op, number) = if dx_search_negated(word) then dx_search_not(dx_search_compare(asked, dx_search_bare(word), op, number)) else dx_search_compare(asked, word, op, number)
+
+# Each word may be a search's prefix, the name, a field's value or (before an
+# operator) a field's name; `prefix:` and `field:value` say which outright.
+fn dx_search_plan(asked) = {
+  terms: dx_search_terms(asked, dx_search_tokens(asked, asked.query)),
+  notes: dx_search_notes(asked, dx_search_tokens(asked, asked.query)),
+}
+
+fn dx_search_terms(asked, tokens) = {
+  value tokens
+  fold { terms: [], word: null, op: null } (acc, token) dx_search_step(asked, acc, token)
+  then (acc) if acc.word == null then acc.terms else [...acc.terms, ...dx_search_word_terms(asked, acc.word)]
+}
+
+# Words that name a field (before an operator, or `field:`) when no indexed
+# field is like them: shown with the results, which can't match on them.
+fn dx_search_notes(asked, tokens) = fold(tokens, { prev: null, notes: [] }, (acc, token) => {
+  prev: token,
+  notes: [...acc.notes, ...dx_search_token_notes(asked, acc.prev, token)],
+}).notes
+
+fn dx_search_token_notes(asked, prev, token) = if dx_search_is_op(token) && prev != null && dx_search_is_op(prev) == false && dx_search_is_number(prev) == false then dx_search_field_note(asked, dx_search_bare(prev)) else if contains(token, ":") then dx_search_head_note(asked, first(split(dx_search_bare(token), ":"))) else []
+
+fn dx_search_head_note(asked, head) = if dx_search_is_prefix(asked, head) then [] else dx_search_field_note(asked, head)
+
+fn dx_search_field_note(asked, field) = if any(asked.fields, name => fuzzy(field, name) != null) then [] else if asked.fields == [] then ["no indexed field like `{field}` (these searches index no fields)"] else ["no indexed field like `{field}` (fields: {dx_search_names(asked.fields)})"]
+
+fn dx_search_names(names) = join(names, ", ")
+
+# `word` waits for the next token: an operator makes it a field's name.
+fn dx_search_step(asked, acc, token) = if dx_search_is_op(token) then { ...acc, op: token } else if acc.op != null && dx_search_is_number(token) then {
+  terms: [...acc.terms, ...dx_search_compare_terms(asked, acc.word, acc.op, parse_number(token))],
+  word: null,
+  op: null,
+} else {
+  terms: if acc.word == null then acc.terms else [...acc.terms, ...dx_search_word_terms(asked, acc.word)],
+  word: token,
+  op: null,
+}
+
+fn dx_search_word(asked, word) = if contains(word, ":") then dx_search_pair(asked, first(split(word, ":")), join(drop(split(word, ":"), 1), ":")) else [dx_search_loose(asked, word)]
+
+# `prefix:rest` or `field:value`.
+fn dx_search_pair(asked, head, rest) = dx_search_pair_in(asked, asked.searches |> find (search) lower(search.prefix) == lower(head), head, rest)
+
+fn dx_search_pair_in(asked, search, head, rest) = if search != null then [[{ in: search.indexes, weight: 10 }], ...(if rest == "" then [] else [dx_search_loose(asked, rest)])] else if rest == "" then [dx_search_loose(asked, head)] else [dx_search_field_value(asked, head, rest)]
+
+fn dx_search_field_value(asked, field, text) = dx_search_or(asked.fields |> filter (name) fuzzy(field, name) != null |> map (name) { value: text, field: name, weight: fuzzy(field, name) }, [{ value: text, field: field, weight: 1 }])
+
+# A word on its own: a prefix it starts, the name, or any field's value.
+fn dx_search_loose(asked, word) = [
+  ...(asked.searches |> filter (search) starts_with(lower(search.prefix), lower(word)) |> map (search) { in: search.indexes, weight: 5 + len(word) }),
+  { name: word, weight: 2 },
+  { value: word, field: null, weight: 1 },
+]
+
+# `field op number`: the fields `field` fuzzily names, else any field, with
+# `field` read as a word of its own.
+fn dx_search_compare(asked, field, op, number) = if field == null then [[{ compare: null, op: op, number: number, weight: 1 }]] else dx_search_or(
+  [asked.fields |> filter (name) fuzzy(field, name) != null |> map (name) { compare: name, op: op, number: number, weight: fuzzy(field, name) }] |> filter (term) term != [],
+  [...dx_search_word(asked, field), [{ compare: null, op: op, number: number, weight: 1 }]],
+)
+
+fn dx_search_or(found, otherwise) = if found == [] then otherwise else found
+
+fn dx_search_row(hit) = {
+  label: hit.name,
+  description: "{hit.index}  {dx_search_fields_text(hit.fields)}",
+  detail: "{hit.path}:{hit.line}",
+  icon: "symbol-field",
+}
+
+# Fields with a value: an empty text or list says nothing.
+fn dx_search_fields_text(fields) = if type_of(fields) == "record" then join(map(filter(keys(fields), key => contains([null, "", []], get(fields, key)) == false), key => "{key}={dx_search_value_text(get(fields, key))}"), "  ") else if fields == null then "" else str(fields)
+
+fn dx_search_value_text(value) = if type_of(value) == "list" then join(map(value, item => str(item)), ", ") else str(value)

@@ -1234,6 +1234,63 @@ fn map_reads_configs_and_files_as_the_workbench_view_has_them() {
 }
 
 #[test]
+fn search_reads_loose_words_and_answers_the_same_from_the_cache() {
+    let config = r#"
+lang t "*.t"
+in .t match entry /\w+ \w+ \d+/
+in entry index registrations by split(text, " ")[0] as { type: split(text, " ")[1], weight: parse_number(split(text, " ")[2]) }
+in entry rule noisy warn "entry"
+search registration "content registrations" from registrations default
+"#;
+    let files =[(".dx", config), ("a.t", "Branch item 2\nBranchwork doodad 40\nWaterskin item 9\n"), ("b.t", "Bandage item 5\nBleeding status 0\n")];
+    let dir = project("cli-search", &files);
+    let names = |args: &[&str]| -> Vec<String> {
+        let out = dxlint(&dir, &[&["--format", "jsonl", "search"][..], args].concat());
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        stdout(&out).lines().map(|line| serde_json::from_str::<serde_json::Value>(line).expect("json")["name"].as_str().expect("name").to_owned()).collect()
+    };
+    // Each word finds what it can be: `reg` the search, `it` the type, `bran` the name.
+    let cold = dxlint(&dir, &["search", "reg", "it", "bran"]);
+    assert_eq!(cold.code, 0, "{}", String::from_utf8_lossy(&cold.stderr));
+    assert!(stdout(&cold).trim().starts_with("a.t:1  Branch  registrations") && stdout(&cold).lines().count() == 1, "{}", stdout(&cold));
+    // `wt` names the field an operator compares, however it is spaced.
+    for query in [&["it", "wt", ">7"][..], &["it", "wt>", "7"], &["it", "wt", ">", "7"], &["it wt>7"]] {
+        assert_eq!(names(query), ["Waterskin"], "{query:?}");
+    }
+    // `-word` / `!field op n` leave out what they would match.
+    let sorted = |mut names: Vec<String>| { names.sort(); names };
+    assert_eq!(sorted(names(&["--", "registration:", "-bran"])), ["Bandage", "Bleeding", "Waterskin"]);
+    assert_eq!(sorted(names(&["it", "!wt", ">", "6"])), ["Bandage", "Branch"]);
+    // Typing straight after a search's `prefix:` reads as after a space.
+    for glued in ["registration:-bran", "registration:!bran"] {
+        assert_eq!(sorted(names(&["--", glued])), ["Bandage", "Bleeding", "Waterskin"], "{glued}");
+    }
+    let glued = dxlint(&dir, &["--format", "jsonl", "search", "registration:wt>6"]);
+    assert!(!String::from_utf8_lossy(&glued.stderr).contains("note:"), "{}", String::from_utf8_lossy(&glued.stderr));
+    assert_eq!(stdout(&glued).lines().count(), 2, "{}", stdout(&glued));
+    // A field nothing indexes says so instead of finding nothing silently.
+    let unknown = dxlint(&dir, &["search", "it", "zz>3"]);
+    assert!(String::from_utf8_lossy(&unknown.stderr).contains("no indexed field like `zz` (fields: type, weight)"), "{}", String::from_utf8_lossy(&unknown.stderr));
+    assert!(!String::from_utf8_lossy(&cold.stderr).contains("note:"));
+    // A lint keeps the filings in `.dxcache`'s index: the next search opens no file it lists.
+    assert_eq!(dxlint(&dir, &[]).code, 0);
+    let warm = dxlint(&dir, &["--stats", "search", "reg", "it", "bran"]);
+    assert_eq!(stdout(&warm), stdout(&cold));
+    assert!(String::from_utf8_lossy(&warm.stderr).contains(" from the index, 0 read"), "{}", String::from_utf8_lossy(&warm.stderr));
+    // An edited file is read again, alone.
+    std::fs::write(dir.join("b.t"), "Bandage item 5\nBleeding status 0\nBranchlet item 1\n").expect("b.t");
+    let edited = dxlint(&dir, &["--stats", "search", "branchlet"]);
+    assert!(String::from_utf8_lossy(&edited.stderr).contains(", 1 read"), "{}", String::from_utf8_lossy(&edited.stderr));
+    assert!(stdout(&edited).starts_with("b.t:3  Branchlet"), "{}", stdout(&edited));
+    std::fs::write(dir.join("b.t"), files[2].1).expect("b.t");
+    assert_eq!(names(&["registration:"]), ["Branch", "Bandage", "Bleeding", "Waterskin", "Branchwork"]);
+    assert!(stdout(&dxlint(&dir, &["search"])).contains("registration:  content registrations (from registrations) (default)"));
+    // Mapping turns `index` rules off with the rest: its searches are inert there, not errors.
+    let mapped = dxlint(&dir, &["map", "a.t"]);
+    assert_eq!(mapped.code, 0, "{}", String::from_utf8_lossy(&mapped.stderr));
+}
+
+#[test]
 fn suggest_serves_many_files_from_one_run_the_cache_and_only_the_asked_rule() {
     let config = r#"
 lang t "*.t"

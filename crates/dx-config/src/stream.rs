@@ -200,6 +200,12 @@ impl Stream {
         let frame = self.frames.last_mut()?;
         let tok = frame.tokens[frame.pos].clone();
         frame.pos += 1;
+        // `name: value` (a record's or schema's key) names nothing: glued
+        // `rule:part` names still count.
+        let key = tok.kind == Tk::Ident && match (frame.tokens.get(frame.pos), frame.tokens.get(frame.pos + 1)) {
+            (Some(colon), after) => colon.kind == Tk::Colon && tok.touches(colon) && !after.is_some_and(|after| colon.touches(after)),
+            (None, _) => false,
+        };
         self.last_span = Some(tok.span);
         // `;` and a line break mean the same.
         let line_end = tok.kind == Tk::Newline;
@@ -212,7 +218,7 @@ impl Stream {
                 self.seen.write(tok.text.as_bytes());
             }
             self.seen.write_u8(0xff);
-            if !line_end { self.note_words(&tok.text) }
+            if !line_end && !key { self.note_words(&tok.text) }
         }
         self.at_line_end = line_end;
         Some(tok)

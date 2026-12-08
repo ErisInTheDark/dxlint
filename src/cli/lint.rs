@@ -243,17 +243,17 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
         let _timed = crate::engine::timing::enter(crate::engine::timing::Phase::Cache);
         cache.and_then(|c| if fix { c.lookup(linter, &rel, &text) } else { c.result(run, linter, &rel, path, &text) })
     };
-    if let Some(diags) = saved {
-        if !fix || diags.iter().all(|d| d.fix.is_none()) {
-            return Msg::File(result(text, diags));
+    if let Some(saved) = saved {
+        if !fix || saved.diags.iter().all(|d| d.fix.is_none()) {
+            return Msg::File(result(text, saved.diags));
         }
     }
     if !fix {
         let diags = match cache {
             Some(cache) => {
-                let (diags, reads) = run.lint_tracked(path, &text);
-                cache.store(run.linter(), &rel, &text, &diags, reads.into());
-                diags
+                let (linted, reads) = run.lint_tracked(path, &text);
+                cache.store(run.linter(), &rel, &text, &linted, reads.into());
+                linted.diags
             }
             None => run.lint(path, &text),
         };
@@ -708,16 +708,37 @@ impl Drop for Lane<'_> {
 
 /// What a walk found before any config was built: every file (with its
 /// size) and the nested configs, and after loading, which of them folded.
-struct Walked {
+pub(super) struct Walked {
     files: Vec<(u64, PathBuf)>,
-    nested: Vec<PathBuf>,
-    folded: Vec<PathBuf>,
+    /// Each file's length and modified time as the walk listed it
+    /// ([`crate::engine::kept_index::ticks`]).
+    pub(super) stamps: crate::fx_hash::FxHashMap<PathBuf, (u64, u64)>,
+    pub(super) nested: Vec<PathBuf>,
+    pub(super) folded: Vec<PathBuf>,
+}
+
+/// The walked files `linter` lints, and the outermost folders skipped as
+/// projects of their own.
+pub(super) fn lintable(linter: &Linter, walked: Walked, explicit: &[PathBuf]) -> (Vec<(u64, PathBuf)>, Vec<PathBuf>) {
+    let Walked { files, nested, folded, .. } = walked;
+    // A folder with its own `.dx` below a root is another project, unless
+    // that config folded into this one.
+    let apart: Vec<&Path> = nested.iter().filter(|c| !folded.contains(c)).filter_map(|c| c.parent()).collect();
+    let outermost: Vec<PathBuf> = apart.iter().filter(|dir| !apart.iter().any(|other| other != *dir && dir.starts_with(other))).map(|dir| dir.to_path_buf()).collect();
+    let files = files.into_iter().filter(|(_, path)| {
+        // Explicitly named files are linted even if ignored by git; files a
+        // Workbench view lacks are not there at all.
+        !apart.iter().any(|dir| path.starts_with(dir))
+            && !matches!(reads::overlaid(&normalize_path(path)), Some(None))
+            && (linter.wants(path) || (explicit.iter().any(|e| e == path) && !linter.is_ignored(path)))
+    }).collect();
+    (files, outermost)
 }
 
 /// Every file under `roots`, minus folders the config at `base` ignores
 /// (named roots are walked whatever it ignores).
-fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs::PathGlobs) -> Walked {
-    let found: std::sync::Mutex<Vec<(u64, PathBuf)>> = std::sync::Mutex::default();
+pub(super) fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs::PathGlobs) -> Walked {
+    let found: std::sync::Mutex<Vec<(u64, u64, PathBuf)>> = std::sync::Mutex::default();
     let (folder, ignores) = (base.to_path_buf(), ignores.clone());
     for root in roots {
         let dir = if root.is_dir() { root } else { root.parent().unwrap_or(root) };
@@ -733,22 +754,26 @@ fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate::path_globs
             let Ok(entry) = entry else { return WalkState::Continue };
             if entry.file_type().is_some_and(|t| t.is_dir()) { reads::touch_dir(entry.path()) }
             if entry.file_type().is_some_and(|t| t.is_file()) {
-                let size = entry.metadata().map_or(0, |m| m.len());
-                found.lock().expect("file list").push((size, entry.path().to_path_buf()));
+                let metadata = entry.metadata().ok();
+                let size = metadata.as_ref().map_or(0, std::fs::Metadata::len);
+                let modified = metadata.and_then(|m| m.modified().ok()).map_or(0, crate::engine::kept_index::ticks);
+                found.lock().expect("file list").push((size, modified, entry.path().to_path_buf()));
             }
             WalkState::Continue
         })
     });
     // Named roots may lie inside each other (`dxlint . sub`): each file once.
-    let mut files = found.into_inner().expect("file list");
-    files.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-    files.dedup_by(|a, b| a.1 == b.1);
+    let mut found = found.into_inner().expect("file list");
+    found.sort_unstable_by(|a, b| a.2.cmp(&b.2));
+    found.dedup_by(|a, b| a.2 == b.2);
+    let stamps = found.iter().map(|(size, modified, path)| (path.clone(), (*size, *modified))).collect();
+    let files: Vec<(u64, PathBuf)> = found.into_iter().map(|(size, _, path)| (size, path)).collect();
     let mut nested: Vec<PathBuf> = files.iter().map(|(_, path)| path)
         .filter(|path| path.file_name().is_some_and(|n| n == crate::config::CONFIG_NAME) && path.parent().is_some_and(|dir| dir != base && !roots.iter().any(|r| r == dir)))
         .map(|path| normalize_path(path))
         .collect();
     nested.sort();
-    Walked { files, nested, folded: Vec::new() }
+    Walked { files, stamps, nested, folded: Vec::new() }
 }
 
 /// One built project over its own root (conformance's packed sources).
@@ -823,19 +848,10 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             let mut queue = if let Some(queue) = packed {
                 queue
             } else {
-                let Walked { files, nested, folded } = walked.unwrap_or_else(|| walk(&roots, jobs, &linter.root, &crate::path_globs::PathGlobs::default()));
-                // A folder with its own `.dx` below a root is another project,
-                // unless that config folded into this one.
-                let apart: Vec<&Path> = nested.iter().filter(|c| !folded.contains(c)).filter_map(|c| c.parent()).collect();
-                let mut outermost: Vec<PathBuf> = apart.iter().filter(|dir| !apart.iter().any(|other| other != *dir && dir.starts_with(other))).map(|dir| dir.to_path_buf()).collect();
+                let walked = walked.unwrap_or_else(|| walk(&roots, jobs, &linter.root, &crate::path_globs::PathGlobs::default()));
+                let (files, mut outermost) = lintable(&linter, walked, &explicit);
                 skipping.lock().expect("skipped folders").append(&mut outermost);
-                files.into_iter().filter(|(_, path)| {
-                    // Explicitly named files are linted even if ignored by git;
-                    // files a Workbench view lacks are not there at all.
-                    !apart.iter().any(|dir| path.starts_with(dir))
-                        && !matches!(reads::overlaid(&normalize_path(path)), Some(None))
-                        && (linter.wants(path) || (explicit.iter().any(|e| e == path) && !linter.is_ignored(path)))
-                }).collect()
+                files
             };
             // In path order, a program's files lie together: its answers can
             // go once they are done ([`crate::engine::LintRun::retiring`]).

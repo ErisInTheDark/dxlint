@@ -110,15 +110,9 @@ struct Server {
     /// Hover in source files shows the layers and facts at the cursor
     /// (`dxlint.inspectHover`).
     inspect_hover: bool,
-    /// What `index` rules filed, for lenses and inlay hints (`shown.rs`).
-    filings: shown::Filings,
     /// The editor's name for itself (`clientInfo.name`): where it draws a
     /// lens is `.dx`'s to say.
     client: String,
-    /// The editor asks again for every file's lenses and inlay hints when
-    /// told to (`workspace/*/refresh`): what `index` rules filed in one file
-    /// shows in others.
-    refreshes: bool,
     warned_no_config: bool,
     /// Open documents whose diagnostics are out of date.
     dirty: HashSet<PathBuf>,
@@ -206,9 +200,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
         progress: false,
         renames: false,
         inspect_hover: false,
-        filings: shown::Filings::default(),
         client: String::new(),
-        refreshes: false,
         warned_no_config: false,
         dirty: HashSet::new(),
         rediscover: false,
@@ -310,6 +302,7 @@ impl Server {
                     "textDocument/inlayHint" => self.out.respond(id, self.inlay_hints(params)),
                     "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
                     "dxlint/servers" => self.out.respond(id, self.servers()),
+                    "dxlint/search" => self.out.respond(id, self.search(params)),
                     "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
                     "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
                     "textDocument/documentSymbol" => self.out.respond(id, self.in_config(params, |c| c.outline())),
@@ -345,9 +338,12 @@ impl Server {
             self.arm_settle();
         }
         self.publish_dirty();
-        if rescan && self.scan_workspace {
+        // Without workspace scans, what `index` rules file is still kept up
+        // to date (cheaply: only those rules, only on changed files).
+        let indexes = || self.projects.linters().all().any(|linter| linter.indexes());
+        if rescan && (self.scan_workspace || indexes()) {
             let roots = if self.roots.is_empty() { self.projects.dirs() } else { self.roots.clone() };
-            scan::start(self.projects.linters(), roots, self.tabs.clone(), self.shared.clone(), self.out.clone(), self.progress);
+            scan::start(self.projects.linters(), roots, self.tabs.clone(), self.shared.clone(), self.out.clone(), self.progress, self.scan_workspace);
         }
     }
 
@@ -634,7 +630,8 @@ impl Server {
         self.inspect_hover = params["initializationOptions"]["inspectHover"].as_bool().unwrap_or(false);
         self.client = params["clientInfo"]["name"].as_str().unwrap_or_default().to_owned();
         let workspace = &params["capabilities"]["workspace"];
-        self.refreshes = workspace["codeLens"]["refreshSupport"].as_bool().unwrap_or(false) || workspace["inlayHint"]["refreshSupport"].as_bool().unwrap_or(false);
+        let refreshes = workspace["codeLens"]["refreshSupport"].as_bool().unwrap_or(false) || workspace["inlayHint"]["refreshSupport"].as_bool().unwrap_or(false);
+        self.shared.refresh_shown.store(refreshes, std::sync::atomic::Ordering::Relaxed);
         // Clients turn commands off in workspaces they do not trust.
         if params["initializationOptions"]["runCommands"].as_bool().unwrap_or(true) {
             let inbox = std::sync::Mutex::new(self.inject.clone());
@@ -785,6 +782,7 @@ impl Server {
         {
             self.settle(vec![path.to_path_buf()]);
         } else {
+            self.shared.forget_filed(path);
             self.shared.publish(&self.out, u, None, json!([]));
         }
     }
@@ -837,17 +835,7 @@ impl Server {
             self.config_touched(&path);
         } else {
             self.buffer_changed(&path);
-            self.refresh_shown(&path);
             self.dirty.insert(path);
-        }
-    }
-
-    /// After `path` changed: other files' lenses and inlay hints may list
-    /// what its `index` rules file, so the editor asks for them again.
-    fn refresh_shown(&self, path: &Path) {
-        if !self.refreshes || !self.projects.linter_for(path).is_some_and(|linter| linter.indexes()) { return }
-        for method in ["workspace/codeLens/refresh", "workspace/inlayHint/refresh"] {
-            self.out.request(&format!("dxlint-{method}"), method, Value::Null);
         }
     }
 
@@ -857,7 +845,6 @@ impl Server {
         self.retry_failed_commands();
         if self.docs.contains_key(&path) && !self.projects.is_config(&path) {
             self.source_changed(&path);
-            self.refresh_shown(&path);
         }
     }
 
@@ -931,6 +918,7 @@ impl Server {
                 }
                 if kind == Some(3) {
                     self.shared.reads.lock().expect("lock").remove(&path);
+                    self.shared.forget_filed(&path);
                     self.shared.publish(&self.out, u, None, json!([]));
                 } else {
                     self.publish_disk(&path, u);

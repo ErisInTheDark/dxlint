@@ -527,6 +527,16 @@
       {
         "command": "dxlint.serverCommand",
         "title": "dxlint: Run a server command"
+      },
+      {
+        "command": "dxlint.search",
+        "title": "dxlint: Search"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "dxlint.search",
+        "key": "ctrl+'"
       }
     ]
   },

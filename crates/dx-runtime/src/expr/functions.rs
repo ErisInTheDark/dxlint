@@ -19,6 +19,30 @@ fn text<'a>(v: &'a Value<'_>) -> Cow<'a, str> {
     v.text()
 }
 
+/// How well `pattern` matches `text` as a subsequence, case aside: each
+/// matched letter counts, more where it follows the last or starts a word
+/// (after a non-letter, or lower to upper case), most for a prefix or the
+/// whole text. None when it isn't one; Some(0) for an empty pattern.
+pub fn fuzzy_score(pattern: &str, text: &str) -> Option<u32> {
+    let wanted: Vec<char> = pattern.chars().flat_map(char::to_lowercase).collect();
+    if wanted.is_empty() { return Some(0) }
+    let chars: Vec<char> = text.chars().collect();
+    let (mut at, mut score, mut last) = (0, 0u32, None);
+    for (i, &c) in chars.iter().enumerate() {
+        if at == wanted.len() { break }
+        if !c.to_lowercase().eq(std::iter::once(wanted[at])) { continue }
+        score += 1;
+        if i > 0 && last == Some(i - 1) { score += 3 }
+        if i == 0 || !chars[i - 1].is_alphanumeric() || chars[i - 1].is_lowercase() && c.is_uppercase() { score += 4 }
+        last = Some(i);
+        at += 1;
+    }
+    if at < wanted.len() { return None }
+    let lower = text.to_lowercase();
+    let pattern: String = wanted.iter().collect();
+    Some(score + if lower == pattern { 20 } else if lower.starts_with(&pattern) { 10 } else { 0 })
+}
+
 fn count(v: &Value) -> Result<usize, String> {
     let n = v.num()?;
     if !n.is_finite() || n < 0.0 || n.fract() != 0.0 {
@@ -762,6 +786,14 @@ pub static FUNCTIONS: &[Function] = &[
         min: 2,
         max: 3,
         call: |a| pad(a, false),
+    },
+    Function {
+        name: "fuzzy",
+        signature: "fuzzy(pattern, text)",
+        doc: "how well pattern's letters appear in text in order, case aside (more for runs, word starts, a prefix); null when they don't",
+        min: 2,
+        max: 2,
+        call: |a| Ok(fuzzy_score(&a[0].text(), &a[1].text()).map_or(Value::Null, |score| Value::Num(f64::from(score)))),
     },
     Function {
         name: "starts_with",

@@ -5,22 +5,18 @@
 //! them through the extension's `dxlint.showLocations`. Which line a lens
 //! sits on is `.dx`'s: the `dxlint_editor` protocol's `lens/line` method,
 //! told the editor's name (std's knows where VS Code draws lenses).
+//!
+//! `indexed` and `dxlint/search` read what `index` rules filed in each
+//! file's latest lint ([`super::scan::Shared::filed`]).
 
-use std::cell::RefCell;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use serde_json::{json, Value};
 
 use super::{convert, uri, Server};
-use crate::engine::{Filed, Linter};
+use crate::engine::Linter;
 use crate::line_index::LineIndex;
-
-/// What each project file's `index` rules filed, kept while the file stays
-/// the same (its editor text, else its size and time on disk).
-#[derive(Default)]
-pub(super) struct Filings(RefCell<HashMap<PathBuf, (u64, Vec<Filed>)>>);
 
 /// `indexed` for one request: every entry by (index, key).
 struct Index(HashMap<(String, String), Vec<Value>>);
@@ -56,23 +52,13 @@ impl Server {
         linter.shown(path, text, lens)
     }
 
-    /// Every entry `linter`'s `index` rules file in the files of its
-    /// project, refiling only files that changed since last asked.
+    /// Every entry `linter`'s `index` rules filed in the files of its
+    /// project, as their latest lints left them.
     fn index_of(&self, linter: &Linter) -> HashMap<(String, String), Vec<Value>> {
         let mut out: HashMap<(String, String), Vec<Value>> = HashMap::new();
-        let Some(walk) = super::scan::walker(&[linter.root.clone()], |_| true) else { return out };
-        let mut filings = self.filings.0.borrow_mut();
-        for entry in walk.build().flatten() {
-            let path = entry.path();
-            if !entry.file_type().is_some_and(|t| t.is_file()) || !linter.wants(path) { continue }
-            // A reloaded config is another linter: everything files afresh.
-            let Some(stamp) = self.stamp(path).map(|stamp| stamp ^ (linter as *const Linter as u64)) else { continue };
-            if filings.get(path).is_none_or(|(kept, _)| *kept != stamp) {
-                let Some(text) = self.text_of(path) else { continue };
-                let filed = linter.filed(path, &text);
-                filings.insert(path.to_path_buf(), (stamp, filed));
-            }
-            for f in &filings[path].1 {
+        for (path, filed) in self.shared.filed.lock().expect("lock").iter() {
+            if !self.serves(linter, path) { continue }
+            for f in filed.iter() {
                 for key in &f.keys {
                     out.entry((f.index.clone(), key.clone())).or_default()
                         .push(json!({ "file": path.to_string_lossy(), "offset": f.start, "end": f.end, "label": f.label }));
@@ -82,18 +68,41 @@ impl Server {
         out
     }
 
-    /// What says a file is unchanged: its editor text, else its size and
-    /// time on disk.
-    fn stamp(&self, path: &Path) -> Option<u64> {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        match self.docs.get(path) {
-            Some(doc) => doc.text.hash(&mut hasher),
-            None => {
-                let meta = std::fs::metadata(path).ok()?;
-                (meta.len(), meta.modified().ok()).hash(&mut hasher);
-            }
+    /// `dxlint/search { query, limit? }`: the searches the configs declare,
+    /// what the query finds, best first, and `.dx`'s notes on the query.
+    pub(super) fn search(&self, params: &Value) -> Value {
+        let query = params["query"].as_str().unwrap_or_default();
+        let limit = params["limit"].as_u64().map_or(200, |n| n as usize);
+        let (mut prefixes, mut items, mut errors, mut notes) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let filed = self.shared.filed.lock().expect("lock");
+        for linter in self.projects.linters().all() {
+            let files: Vec<crate::engine::search::Filings<'_>> = filed.iter()
+                .filter(|(path, _)| self.serves(linter, path))
+                .map(|(path, filed)| crate::engine::search::Filings { path, filed })
+                .collect();
+            let found = match linter.search(query, &files, &linter.root, limit, |path| self.text_of(path)) {
+                Ok(found) => found,
+                Err(error) => {
+                    errors.push(error);
+                    continue;
+                }
+            };
+            prefixes.extend(found.searches);
+            notes.extend(found.notes);
+            items.extend(found.rows.into_iter().filter_map(|row| {
+                let text = self.text_of(&row.path)?;
+                let lines = LineIndex::new(&text);
+                let (start, end) = (row.start.min(text.len()), row.end.min(text.len()));
+                Some(json!({ "row": row.shown, "hit": row.hit, "uri": uri::from_path(&row.path), "range": convert::range(&text, &lines, start, end) }))
+            }));
         }
-        Some(hasher.finish())
+        notes.dedup();
+        json!({ "prefixes": prefixes, "items": items, "errors": errors, "notes": notes })
+    }
+
+    /// Whether `linter` is the one linting `path`.
+    fn serves(&self, linter: &Linter, path: &Path) -> bool {
+        self.projects.linter_for(path).is_some_and(|l| std::ptr::eq(&**l, linter))
     }
 
     pub(super) fn code_lenses(&self, params: &Value) -> Value {

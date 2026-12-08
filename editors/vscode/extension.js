@@ -339,6 +339,71 @@ async function serverCommand() {
   }
 }
 
+// `dxlint: Search`: what `.dx` `index` rules filed, through the searches the
+// configs declare (`prefix:` first). The server matches and ranks; `text` (a
+// keybinding's `args`) fills the box at first, else the config's `default`
+// search's prefix: `.dx` says what the shared key opens on.
+async function search(text) {
+  if (!client?.isRunning()) {
+    vscode.window.showInformationMessage("dxlint: the language server isn't running");
+    return;
+  }
+  const pick = vscode.window.createQuickPick();
+  pick.placeholder = "words, as loose as you like: reg it bran, it wt > 7";
+  let asked = 0;
+  const ask = async () => {
+    const mine = ++asked;
+    pick.busy = true;
+    const answer = await client.sendRequest("dxlint/search", { query: pick.value, limit: 200 }).catch(() => undefined);
+    if (mine !== asked) {
+      return;
+    }
+    pick.busy = false;
+    const items = answer?.items ?? [];
+    const errors = (answer?.errors ?? []).map((error) => ({ label: `$(error) ${error}`, alwaysShow: true }))
+      .concat((answer?.notes ?? []).map((note) => ({ label: `$(info) ${note}`, alwaysShow: true })));
+    // Rows look as the config's `search/row` says; nothing asked yet: the
+    // searches to start from.
+    pick.items = errors.concat(items.length || pick.value.trim()
+      ? items.map((item) => ({
+        label: `${item.row?.icon ? `$(${item.row.icon}) ` : ""}${item.row?.label ?? ""}`,
+        description: item.row?.description,
+        detail: item.row?.detail,
+        alwaysShow: true,
+        item,
+      }))
+      : (answer?.prefixes ?? []).map(({ prefix, title }) => ({ label: `${prefix}:`, description: title, alwaysShow: true, prefix })));
+  };
+  pick.onDidChangeValue(ask);
+  pick.onDidAccept(async () => {
+    const [chosen] = pick.selectedItems;
+    if (chosen?.prefix) {
+      pick.value = `${chosen.prefix}:`;
+      ask();
+      return;
+    }
+    if (!chosen?.item) {
+      return;
+    }
+    pick.hide();
+    const { start, end } = chosen.item.range;
+    const document = await vscode.workspace.openTextDocument(vscode.Uri.parse(chosen.item.uri));
+    await vscode.window.showTextDocument(document, { selection: new vscode.Range(start.line, start.character, end.line, end.character) });
+  });
+  pick.onDidHide(() => pick.dispose());
+  // A quick pick selects text it opens with (it has no `valueSelection`):
+  // filled in once open, it gets the cursor after it instead.
+  pick.show();
+  if (typeof text !== "string") {
+    const answer = await client.sendRequest("dxlint/search", { query: "", limit: 0 }).catch(() => undefined);
+    const fallback = answer?.prefixes?.find((prefix) => prefix.default);
+    text = fallback ? `${fallback.prefix}:` : "";
+  }
+  // Typing that began meanwhile wins.
+  if (!pick.value) pick.value = text;
+  ask();
+}
+
 // VS Code uses the answer of the newest among equally matching providers
 // (another server's registration for the file's pattern matches as well), so
 // dxlint registers again whenever another provider came first.
@@ -458,6 +523,7 @@ async function activate(context) {
     vscode.commands.registerCommand("dxlint.restart", restart),
     vscode.commands.registerCommand("dxlint.renamePlaceholder", renamePlaceholder),
     vscode.commands.registerCommand("dxlint.serverCommand", serverCommand),
+    vscode.commands.registerCommand("dxlint.search", search),
     vscode.commands.registerCommand("dxlint.restartServers", () => hosted.restart()),
     vscode.commands.registerCommand("dxlint.showLocations", (uri, position, locations) => servers.showLocations(vscode, uri, position, locations)),
     vscode.workspace.onDidChangeConfiguration(async (e) => {

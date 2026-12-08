@@ -28,7 +28,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use super::{Diagnostic, Edit, Fix, Linter, MapKeys, Suggestion};
+use super::{Diagnostic, Edit, Fix, Linted, Linter, MapKeys, Suggestion};
 use super::transform::{Mapped, Piece, PieceKind, Problem};
 use crate::config::ast::{ScopedItem, ScopedKind, Severity};
 use super::fronts::Moved;
@@ -343,6 +343,11 @@ pub struct Cache {
     programs_handed: AtomicUsize,
     /// The compiled config this run built, to keep ([`super::kept_build`]).
     kept: Option<Vec<u8>>,
+    /// What saves need to keep the `index` section, when an `index` rule is on.
+    keeping: Option<super::kept_index::Keeping>,
+    /// What runs of only the `index` rules filed, by file: its text hash and
+    /// filings ([`Cache::keep_filed`]).
+    filed_only: Mutex<HashMap<String, (u64, Vec<super::Filed>)>>,
 }
 
 /// Why a run found no saved results it could use.
@@ -453,6 +458,7 @@ impl Cache {
         let scoped = linter.fronts.items().to_vec();
         let then = saved.as_ref().and_then(|_| decode_config(sections(bytes.as_deref()?)?.config)).map(|(_, scoped)| scoped).unwrap_or_default();
         let moved = Moved::between(&then, &scoped);
+        let keeping = super::kept_index::Keeping::of(linter, bytes.as_deref().and_then(sections).map(|parts| parts.index));
         let cold = match (&bytes, &saved) {
             (_, Some(_)) => None,
             (None, None) => Some(Cold::Missing),
@@ -504,7 +510,17 @@ impl Cache {
             answers_handed: AtomicUsize::new(0),
             programs_handed: AtomicUsize::new(0),
             kept: None,
+            keeping,
+            filed_only: Mutex::default(),
         }
+    }
+
+    /// Keeps what a run of only `rel`'s `index` rules filed for `text`: the
+    /// next save's index has it, though nothing else of a lint is kept.
+    pub fn keep_filed(&self, rel: &str, text: &str, filed: &[super::Filed]) {
+        if self.keeping.is_none() { return }
+        self.filed_only.lock().expect("cache lock").insert(rel.to_owned(), (hash_bytes(text.as_bytes()), filed.to_vec()));
+        self.changed.store(true, Ordering::Relaxed);
     }
 
     /// Keeps `kept`, a compiled config this run built ([`super::kept_build`]):
@@ -562,28 +578,29 @@ impl Cache {
 
     /// The saved result for `rel` (a path relative to the config, `/`
     /// separated), if `text` and everything its lint read are unchanged.
-    pub fn lookup(&self, linter: &Linter, rel: &str, text: &str) -> Option<Vec<Diagnostic>> {
+    pub fn lookup(&self, linter: &Linter, rel: &str, text: &str) -> Option<Linted> {
         match self.find(linter, rel, text)? {
-            Found::Whole(diags) => Some(diags),
+            Found::Whole(found) => Some(linter.split(found)),
             Found::Partly { .. } => None,
         }
     }
 
     /// `path`'s result: saved, or for rules changed since it was saved,
     /// running only those.
-    pub fn result(&self, run: &super::LintRun<'_>, linter: &Linter, rel: &str, path: &Path, text: &str) -> Option<Vec<Diagnostic>> {
+    pub fn result(&self, run: &super::LintRun<'_>, linter: &Linter, rel: &str, path: &Path, text: &str) -> Option<Linted> {
         match self.find(linter, rel, text)? {
-            Found::Whole(diags) => Some(diags),
+            Found::Whole(found) => Some(linter.split(found)),
             Found::Partly { kept, rerun } => {
                 self.partly.fetch_add(1, Ordering::Relaxed);
                 self.rules_rerun.fetch_add(rerun.iter().filter(|&&again| again).count(), Ordering::Relaxed);
-                let (mut diags, reads) = run.lint_rules_tracked(path, text, &rerun);
-                diags.extend(kept);
-                Diagnostic::dedup(&mut diags);
+                let (mut found, reads) = run.lint_rules_tracked(path, text, &rerun);
+                found.extend(kept);
+                Diagnostic::dedup(&mut found);
                 let earlier = self.saved_reads(rel)?;
                 let both = Reads { groups: vec![Arc::new(earlier), Arc::new(reads)], ..Default::default() };
-                self.store(linter, rel, text, &diags, Arc::new(both));
-                Some(diags)
+                let linted = linter.split(found);
+                self.store(linter, rel, text, &linted, Arc::new(both));
+                Some(linted)
             }
         }
     }
@@ -615,7 +632,7 @@ impl Cache {
             // Reports of no rule are the file's own: they don't change.
             old == new
         }).cloned().collect();
-        let rerun = linter.rules.iter().zip(&linter.rule_states).map(|(rule, state)| rule.checks() && was(&rule.name) != Some(*state)).collect();
+        let rerun = linter.rules.iter().zip(&linter.rule_states).map(|(rule, state)| rule.lints() && was(&rule.name) != Some(*state)).collect();
         Some(Found::Partly { kept, rerun })
     }
 
@@ -971,14 +988,15 @@ impl Cache {
 
     /// Remembers this run's result for `rel`, and the shape of its parse when
     /// a front item shapes it ([`Entry::tree`]).
-    pub fn store(&self, linter: &Linter, rel: &str, text: &str, diags: &[Diagnostic], reads: Arc<Reads>) {
+    pub fn store(&self, linter: &Linter, rel: &str, text: &str, linted: &Linted, reads: Arc<Reads>) {
         let content = hash_bytes(text.as_bytes());
         let path = self.root.join(rel);
         let tree = if linter.front_state(&path) == 0 { 0 } else { linter.tree_shape(&path, text) };
+        let diags = linted.found();
         let fresh = if self.compact {
-            Fresh::Interned { content, tree, refs: self.tables.lock().expect("cache tables").result(&reads), diags: diags.to_vec() }
+            Fresh::Interned { content, tree, refs: self.tables.lock().expect("cache tables").result(&reads), diags }
         } else {
-            Fresh::New { content, tree, reads, diags: diags.to_vec() }
+            Fresh::New { content, tree, reads, diags }
         };
         self.fresh.lock().expect("cache lock").insert(rel.to_string(), fresh);
         self.changed.store(true, Ordering::Relaxed);
@@ -1044,6 +1062,10 @@ impl Cache {
             }
         }
         entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let only = self.filed_only.into_inner().unwrap_or_default();
+        let index = self.keeping.as_ref()
+            .map(|keeping| keeping.section(&self.root, entries.iter().map(|e| (e.0, e.1, e.4, fresh.contains_key(e.0))), &only))
+            .unwrap_or_default();
 
         let mut w = std::mem::take(&mut tables.writer);
         w.var(known.len() as u64);
@@ -1093,7 +1115,7 @@ impl Cache {
         let mut header = Vec::new();
         let config = encode_config(&self.items.labelled(&self.root), &self.scoped);
         // The kept run vouches only for its own results ([`Quick::save`]).
-        w.header(&mut header, self.key, &[], &encode_runs(&self.commands.kept_runs()), mapped, &config, kept);
+        w.header(&mut header, self.key, &[], &encode_runs(&self.commands.kept_runs()), mapped, &config, kept, &index);
         write_aside(&self.path, &header, &w.out)?;
         remove_build_files(&self.root);
         header.extend_from_slice(&w.out);
@@ -1251,7 +1273,7 @@ impl Quick {
         if hash_bytes(&bytes) != left { return Ok(()) }
         let Some(parts) = own_sections(&bytes) else { return Ok(()) };
         let mut head = Vec::new();
-        Writer::sections(&mut head, &self.encode(), parts.runs, parts.mapped, parts.config, parts.kept);
+        Writer::sections(&mut head, &self.encode(), parts.runs, parts.mapped, parts.config, parts.kept, parts.index);
         write_aside(&path, &head, parts.rest)
     }
 }
@@ -1362,8 +1384,8 @@ fn write_aside(path: &Path, head: &[u8], body: &[u8]) -> io::Result<()> {
 /// A cache file's parts: the build that wrote it, the kept unchanged run
 /// ([`Quick`], first so it reads without the rest), command runs, mappings,
 /// what the key counts ([`encode_config`]) and the compiled config kept
-/// ([`super::kept_build`]), which outlive its key, then lint's key and
-/// results.
+/// ([`super::kept_build`]), which outlive its key, what `index` rules filed
+/// ([`super::kept_index`]), then lint's key and results.
 #[derive(Clone, Copy)]
 struct Sections<'a> {
     build: Build,
@@ -1372,6 +1394,7 @@ struct Sections<'a> {
     mapped: &'a [u8],
     config: &'a [u8],
     kept: &'a [u8],
+    index: &'a [u8],
     rest: &'a [u8],
 }
 
@@ -1380,8 +1403,29 @@ fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
     if r.take(4)? != MAGIC { return None }
     let build = Build { hash: r.u64()?, made: r.u64()? };
     let mut section = || { let len = usize::try_from(r.u64()?).ok()?; r.take(len) };
-    let (quick, runs, mapped, config, kept) = (section()?, section()?, section()?, section()?, section()?);
-    Some(Sections { build, quick, runs, mapped, config, kept, rest: &bytes[r.at..] })
+    let (quick, runs, mapped, config, kept, index) = (section()?, section()?, section()?, section()?, section()?, section()?);
+    Some(Sections { build, quick, runs, mapped, config, kept, index, rest: &bytes[r.at..] })
+}
+
+/// What `index` rules filed, kept beside the config at `root` by any build
+/// ([`super::kept_index`], whose key says whom it answers): read without
+/// the rest of the file.
+pub fn index_section(root: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path(root)).ok()?;
+    let mut head = [0u8; 20];
+    file.read_exact(&mut head).ok()?;
+    if head[..4] != *MAGIC { return None }
+    let mut len = [0u8; 8];
+    // Past the quick run, command runs, mappings, config items and kept build.
+    for _ in 0..5 {
+        file.read_exact(&mut len).ok()?;
+        file.seek(SeekFrom::Current(i64::try_from(u64::from_le_bytes(len)).ok()?)).ok()?;
+    }
+    file.read_exact(&mut len).ok()?;
+    let mut index = vec![0; usize::try_from(u64::from_le_bytes(len)).ok()?];
+    file.read_exact(&mut index).ok()?;
+    (!index.is_empty()).then_some(index)
 }
 
 /// The compiled config kept beside the config at `root`, when this build
@@ -1487,8 +1531,10 @@ impl MappedCache {
             // No lint results: a key no run has.
             None => (&[][..], &[][..], &[][..], &[0u8; 8][..]),
         };
+        // What `index` rules filed outlives builds, as mappings do.
+        let index = parts.as_ref().map_or(&[][..], |parts| parts.index);
         let mut head = Vec::new();
-        Writer::sections(&mut head, quick, &runs, &mapped, config, kept);
+        Writer::sections(&mut head, quick, &runs, &mapped, config, kept, index);
         write_aside(&self.path, &head, rest)?;
         Ok(Save::Done)
     }
@@ -1560,7 +1606,7 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>>
 }
 
 /// The rule state the cache belongs to.
-fn key(fingerprint: u64) -> u64 {
+pub(crate) fn key(fingerprint: u64) -> u64 {
     hash_bytes(&[MAGIC.as_slice(), &fingerprint.to_le_bytes()].concat())
 }
 
@@ -1885,8 +1931,9 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
 impl Writer {
     /// What goes in front of the body: the sections that outlive the key,
     /// then the key and strings.
-    fn header(&self, header: &mut Vec<u8>, key: u64, quick: &[u8], runs: &[u8], mapped: &[u8], config: &[u8], kept: &[u8]) {
-        Writer::sections(header, quick, runs, mapped, config, kept);
+    #[allow(clippy::too_many_arguments)]
+    fn header(&self, header: &mut Vec<u8>, key: u64, quick: &[u8], runs: &[u8], mapped: &[u8], config: &[u8], kept: &[u8], index: &[u8]) {
+        Writer::sections(header, quick, runs, mapped, config, kept, index);
         header.extend_from_slice(&key.to_le_bytes());
         write_var(header, self.strings.len() as u64);
         for s in &self.strings {
@@ -1895,12 +1942,12 @@ impl Writer {
         }
     }
 
-    fn sections(header: &mut Vec<u8>, quick: &[u8], runs: &[u8], mapped: &[u8], config: &[u8], kept: &[u8]) {
+    fn sections(header: &mut Vec<u8>, quick: &[u8], runs: &[u8], mapped: &[u8], config: &[u8], kept: &[u8], index: &[u8]) {
         let build = Build::this();
         header.extend_from_slice(MAGIC);
         header.extend_from_slice(&build.hash.to_le_bytes());
         header.extend_from_slice(&build.made.to_le_bytes());
-        for section in [quick, runs, mapped, config, kept] {
+        for section in [quick, runs, mapped, config, kept, index] {
             header.extend_from_slice(&(section.len() as u64).to_le_bytes());
             header.extend_from_slice(section);
         }
@@ -2691,7 +2738,7 @@ mod tests {
     }
 
     fn store(cache: &Cache, rel: &str) {
-        cache.store(plain(), rel, rel, &[], Arc::default());
+        cache.store(plain(), rel, rel, &Linted::default(), Arc::default());
     }
 
     #[test]
@@ -2915,7 +2962,7 @@ mod tests {
             (linter, cache)
         };
         let (linter, first) = open(&config(".", ""));
-        for (rel, text) in files { first.store(&linter, rel, text, &[], Arc::default()) }
+        for (rel, text) in files { first.store(&linter, rel, text, &Linted::default(), Arc::default()) }
         first.save(false).expect("save");
         let kept = |linter: &Linter, cache: &Cache| files.map(|(rel, text)| cache.lookup(linter, rel, text).is_some());
         let (linter, edited) = open(&config("?.", ""));
@@ -2938,7 +2985,7 @@ mod tests {
             (linter, cache)
         };
         let (linter, first) = open(&config("ts_dot_a", "ts_dot_b"));
-        first.store(&linter, "uses.wts", "f(.x);\n", &[], Arc::default());
+        first.store(&linter, "uses.wts", "f(.x);\n", &Linted::default(), Arc::default());
         first.save(false).expect("save");
         // The later `|=` is tried first: swapped, `.x` reads as the other node.
         let (linter, swapped) = open(&config("ts_dot_b", "ts_dot_a"));
@@ -2958,7 +3005,7 @@ mod tests {
         };
         let files = ["a.t", "b.q"];
         let (linter, first) = open(&config("[a-z]+", "\"*.q\""));
-        for rel in files { first.store(&linter, rel, rel, &[], Arc::default()) }
+        for rel in files { first.store(&linter, rel, rel, &Linted::default(), Arc::default()) }
         first.save(false).expect("save");
         let kept = |text: &str| {
             let (linter, cache) = open(text);
@@ -2980,7 +3027,7 @@ mod tests {
             (linter, cache)
         };
         let (linter, first) = open("ignore \"gen/**\"\n");
-        for rel in ["gen/a.t", "src/b.t", "src/c.t"] { first.store(&linter, rel, rel, &[], Arc::default()) }
+        for rel in ["gen/a.t", "src/b.t", "src/c.t"] { first.store(&linter, rel, rel, &Linted::default(), Arc::default()) }
         first.save(false).expect("save");
         let (linter, edited) = open("ignore \"src/c.t\"\n");
         assert_eq!(edited.cold(), None);
@@ -2997,7 +3044,7 @@ mod tests {
         // Groups die between results, and their addresses may come back.
         for rel in ["a", "b"] {
             let group = Arc::new(Reads { deps: vec![read(rel)], ..Default::default() });
-            compact.store(plain(), rel, rel, &[], Arc::new(Reads { groups: vec![group], ..Default::default() }));
+            compact.store(plain(), rel, rel, &Linted::default(), Arc::new(Reads { groups: vec![group], ..Default::default() }));
         }
         compact.save(true).expect("save");
         let saved = Cache::open(&linter);
@@ -3022,7 +3069,7 @@ mod tests {
             test: ScanTest::Global { name: "g".into(), hints: Box::default() },
         });
         let first = Cache::open(&linter);
-        first.store(plain(), "user.ts", "g();", &[], Arc::new(Reads { scans: vec![scan], ..Default::default() }));
+        first.store(plain(), "user.ts", "g();", &Linted::default(), Arc::new(Reads { scans: vec![scan], ..Default::default() }));
         first.save(false).expect("save");
         assert!(Cache::open(&linter).lookup(&linter, "user.ts", "g();").is_some());
         std::fs::write(&added, "declare function g(): void;").expect("added");

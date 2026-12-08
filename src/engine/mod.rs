@@ -11,6 +11,7 @@ pub mod diagnostic;
 mod fix;
 pub mod fronts;
 pub mod kept_build;
+pub mod kept_index;
 mod map_keys;
 pub use dx_grammar::frontend;
 mod inspect;
@@ -18,7 +19,9 @@ pub(crate) use dx_runtime::language_options;
 pub mod transform;
 pub mod highlight;
 mod hover;
-pub use hover::{Filed, Shown};
+pub use hover::Shown;
+pub mod search;
+pub use search::{Filed, Linted};
 mod message;
 mod module_graph;
 pub(crate) mod profile;
@@ -164,6 +167,17 @@ impl Rule {
         matches!(self.kind, crate::config::ast::RuleKind::Check)
     }
 
+    /// Whether a lint runs it: rules proper, and `index` rules, whose
+    /// filings a lint's result keeps beside its problems ([`Linted`]).
+    pub fn lints(&self) -> bool {
+        matches!(self.kind, crate::config::ast::RuleKind::Check | crate::config::ast::RuleKind::Index)
+    }
+
+    /// Whether it is an `index` rule: its findings are filings.
+    pub fn files(&self) -> bool {
+        matches!(self.kind, crate::config::ast::RuleKind::Index)
+    }
+
     /// The final configuration used to specialise this rule's expressions.
     pub fn options(&self) -> &[OptionSlot] {
         &self.options
@@ -297,6 +311,8 @@ pub struct Compiled {
     ignores: PathGlobs,
     /// `server` items: language servers editors run from the root's folder.
     pub servers: Vec<crate::config::ast::ServerDef>,
+    /// `search` items: what `dxlint search` and editors' searches look through.
+    pub searches: Vec<crate::config::ast::SearchDef>,
     /// See [`Grammar::reach`].
     reach: Vec<Vec<bool>>,
     /// See [`Grammar::occurs`]: per language.
@@ -563,12 +579,19 @@ impl LintRun<'_> {
         LintRun { rule_jobs: 1, ..self }
     }
 
+    /// The problems `text` of `path` has.
     pub fn lint(&self, path: &Path, text: &str) -> Vec<Diagnostic> {
-        crate::parts::linting(path, || self.linter.lint_in(&self.programs, self.rule_jobs, path, text))
+        self.linted(path, text).diags
     }
 
-    pub fn lint_tracked(&self, path: &Path, text: &str) -> (Vec<Diagnostic>, Reads) {
-        reads::track(|| self.lint(path, text))
+    /// Its problems and what its `index` rules filed.
+    pub fn linted(&self, path: &Path, text: &str) -> Linted {
+        let found = crate::parts::linting(path, || self.linter.lint_in(&self.programs, self.rule_jobs, path, text));
+        self.linter.split(found)
+    }
+
+    pub fn lint_tracked(&self, path: &Path, text: &str) -> (Linted, Reads) {
+        reads::track(|| self.linted(path, text))
     }
 
     /// [`Self::lint`] with only the rules `only` marks.
@@ -854,8 +877,8 @@ impl Linter {
     /// [`Linter::lint`], plus what the lint read besides `text` (other
     /// files' texts, module resolution, tsconfigs): the result stays
     /// right while every dep holds ([`Linter::holds`]).
-    pub fn lint_tracked(&self, path: &Path, text: &str) -> (Vec<Diagnostic>, Reads) {
-        reads::track(|| self.lint(path, text))
+    pub fn lint_tracked(&self, path: &Path, text: &str) -> (Linted, Reads) {
+        self.run().lint_tracked(path, text)
     }
 
     /// Whether `dep` still holds; a file read outside its bodies is checked
@@ -1117,7 +1140,7 @@ impl Linter {
         let occurs = &self.occurs[lang];
         let active: Vec<bool> = self.rules.iter().enumerate()
             .map(|(i, f)| {
-                let on = only.map_or(f.checks(), |only| only[i]) && f.applies_to(&rel, lang, occurs, severity(i));
+                let on = only.map_or(f.lints(), |only| only[i]) && f.applies_to(&rel, lang, occurs, severity(i));
                 let passes = f.requires.iter().all(|regex| regex.is_match(text));
                 gated |= on && !passes;
                 on && passes
@@ -1339,7 +1362,9 @@ impl Linter {
         }
         let suppressions = Suppressions::parse(text, &lines);
         if !suppressions.is_empty() {
-            out.retain(|d| suppressions.allows(d, &lines));
+            // A filing is no problem: suppressions never drop one.
+            let filing: Vec<&str> = self.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();
+            out.retain(|d| filing.contains(&d.rule.as_str()) || suppressions.allows(d, &lines));
         }
         self.defer(&mut out);
         Diagnostic::dedup(&mut out);

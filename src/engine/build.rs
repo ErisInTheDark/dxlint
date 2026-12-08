@@ -216,6 +216,8 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
             rule.configured = Some(Severity::Off);
             rule.scoped_on = false;
         }
+        // Their `index` rules are off with the rest: nothing to search.
+        config.searches.clear();
     }
     if tooling {
         super::prune::prune(&mut config);
@@ -545,6 +547,12 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         .chain(config.command_imports.iter().map(|(span, path)| ConfigError::new(*span,
             format!("lets `{path}` declare commands and servers, which run programs"))))
         .collect();
+    for index in config.searches.iter().flat_map(|search| &search.indexes) {
+        if !rules.iter().any(|rule| rule.name == index.text && matches!(rule.kind, RuleKind::Index)) {
+            errors.push(ConfigError::new(index.span, format!("no `index` rule `{}` is on", index.text))
+                .note("a search looks through what `in <layer> index name by <keys>` rules file"));
+        }
+    }
     let commands = commands(&config, root.clone());
     let rule_states = rules.iter().map(|rule| rule_state(&rule.name, &config)).collect();
     let (layers, unplaced) = scope_layers(&config, &grammar, &occurs);
@@ -579,6 +587,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         inert,
         ignores,
         servers: config.servers.clone(),
+        searches: config.searches.clone(),
         by_matcher,
         by_field,
         by_selection,

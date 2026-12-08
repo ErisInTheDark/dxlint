@@ -26,7 +26,7 @@ use super::transport::Outbox;
 use super::{convert, uri};
 use super::live_cache::LiveCaches;
 use crate::engine::cache::Cache;
-use crate::engine::{Carried, LintRun, Linter};
+use crate::engine::{Carried, Filed, LintRun, Linted, Linter};
 use crate::engine::reads::Reads;
 
 /// State shared between the request loop and scans.
@@ -59,6 +59,13 @@ pub struct Shared {
     /// Each editor file's fixable problems as last shown, with the text they
     /// fit: fixing on save applies these and never lints.
     pub shown: Mutex<HashMap<PathBuf, (String, Vec<crate::engine::Diagnostic>)>>,
+    /// What each file's `index` rules filed in its latest lint (editor text
+    /// for editor files): what `indexed` and searches read.
+    pub filed: Mutex<HashMap<PathBuf, Arc<[Filed]>>>,
+    /// The editor asks again for every file's lenses and inlay hints when
+    /// told to (`workspace/*/refresh`).
+    pub refresh_shown: AtomicBool,
+    filed_changed: AtomicBool,
 }
 
 /// `DXLINT_RELINT_CHECK=1`: files on disk an edit's dependency check let
@@ -206,13 +213,38 @@ impl Shared {
 
     /// Lints an editor file's `text` in `run`, keeping what the lint read and
     /// the file's highlights.
-    fn lint_editor(&self, run: &LintRun<'_>, path: &Path, text: &str) -> Vec<crate::engine::Diagnostic> {
-        let ((diags, highlights), reads) = crate::engine::reads::track(|| run.lint_highlighting(path, text));
+    fn lint_editor(&self, run: &LintRun<'_>, path: &Path, text: &str) -> Linted {
+        let ((linted, highlights), reads) = crate::engine::reads::track(|| run.lint_highlighting(path, text));
         self.reads.lock().expect("lock").insert(path.to_path_buf(), crate::engine::reads::kept(reads));
         if let Some(highlights) = highlights {
             self.highlights.lock().expect("lock").insert(path.to_path_buf(), (convert::text_stamp(text), highlights));
         }
-        diags
+        linted
+    }
+
+    /// Keeps what `path`'s latest lint filed; its problems are the caller's.
+    fn keep_filed(&self, path: &Path, linted: Linted) -> Vec<crate::engine::Diagnostic> {
+        let mut filed = self.filed.lock().expect("lock");
+        let before = if linted.filed.is_empty() { filed.remove(path) } else { filed.insert(path.to_path_buf(), linted.filed.into()) };
+        if before.as_deref().unwrap_or_default() != filed.get(path).map_or(&[][..], |now| &now[..]) {
+            self.filed_changed.store(true, Ordering::Relaxed);
+        }
+        linted.diags
+    }
+
+    /// At the end of a batch whose lints changed some filings: other files'
+    /// lenses and inlay hints may list them, so the editor asks again.
+    fn refresh_shown(&self, out: &Outbox) {
+        if self.filed_changed.swap(false, Ordering::Relaxed) && self.refresh_shown.load(Ordering::Relaxed) {
+            for method in ["workspace/codeLens/refresh", "workspace/inlayHint/refresh"] {
+                out.request(&format!("dxlint-{method}"), method, serde_json::Value::Null);
+            }
+        }
+    }
+
+    /// A file gone from disk files nothing any more.
+    pub fn forget_filed(&self, path: &Path) {
+        self.filed.lock().expect("lock").remove(path);
     }
 }
 
@@ -304,6 +336,7 @@ pub fn relint(linters: Linters, files: Vec<PathBuf>, shared: Arc<Shared>, out: O
             publish_disk(linter, run, caches.of(linter), &shared, &out, &path, current);
             crate::alloc::trim();
         }
+        shared.refresh_shown(&out);
         caches.save();
         runs.finish();
     });
@@ -352,7 +385,7 @@ pub fn edit(shared: &Arc<Shared>, out: &Outbox, lint: EditorLint) {
                 Some(text) => {
                     let saved = lint.unedited.then(|| Cache::open(&lint.linter))
                         .and_then(|cache| saved_result(&cache, &lint.linter, &lint.path, text, &shared));
-                    let found = saved.unwrap_or_else(|| shared.lint_editor(run, &lint.path, text));
+                    let found = shared.keep_filed(&lint.path, saved.unwrap_or_else(|| shared.lint_editor(run, &lint.path, text)));
                     if std::env::var_os("DXLINT_EDITOR_CHECK").is_some() {
                         check_against_fresh(&lint.linter, &lint.path, text, &found);
                     }
@@ -372,6 +405,7 @@ pub fn edit(shared: &Arc<Shared>, out: &Outbox, lint: EditorLint) {
             }
             crate::alloc::trim();
         }
+        shared.refresh_shown(&out);
         // Runs of linters a reload replaced have nobody left to serve.
         carried.retain(|(linter, _)| Arc::strong_count(linter) > 1);
         for (linter, run) in runs.0 {
@@ -400,11 +434,11 @@ fn check_against_fresh(linter: &Linter, path: &Path, text: &str, found: &[crate:
 }
 
 /// `path`'s result for `text` from `cache`, if it holds, keeping what it read.
-fn saved_result(cache: &Cache, linter: &Linter, path: &Path, text: &str, shared: &Shared) -> Option<Vec<crate::engine::Diagnostic>> {
+fn saved_result(cache: &Cache, linter: &Linter, path: &Path, text: &str, shared: &Shared) -> Option<Linted> {
     let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
-    let (diags, reads) = cache.lookup(linter, &rel, text).zip(cache.saved_reads(&rel))?;
+    let (linted, reads) = cache.lookup(linter, &rel, text).zip(cache.saved_reads(&rel))?;
     shared.reads.lock().expect("lock").insert(path.to_path_buf(), crate::engine::reads::kept(reads));
-    Some(diags)
+    Some(linted)
 }
 
 /// Lints a file on disk (from `cache` when it can) and publishes the
@@ -416,21 +450,23 @@ fn publish_disk(linter: &Linter, run: &LintRun<'_>, cache: &Cache, shared: &Shar
     }
     let text = std::fs::read_to_string(path).ok()?;
     let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
-    let diags = match cache.result(run, linter, &rel, path, &text) {
-        Some(diags) => {
+    let linted = match cache.result(run, linter, &rel, path, &text) {
+        Some(linted) => {
             if let Some(reads) = cache.reads_of(&rel) {
                 shared.reads.lock().expect("lock").insert(path.to_path_buf(), crate::engine::reads::kept(reads));
             }
-            diags
+            linted
         }
         None => {
-            let (diags, reads) = run.lint_tracked(path, &text);
+            let (linted, reads) = run.lint_tracked(path, &text);
             let reads = crate::engine::reads::kept(reads);
-            cache.store(run.linter(), &rel, &text, &diags, reads.clone());
+            cache.store(run.linter(), &rel, &text, &linted, reads.clone());
             shared.reads.lock().expect("lock").insert(path.to_path_buf(), reads);
-            diags
+            linted
         }
     };
+    // The editor may own the file by now: its buffer's lint files for it.
+    let diags = if open() { linted.diags } else { shared.keep_filed(path, linted) };
     if relint_check() {
         shared.checked.lock().expect("lock").insert(path.to_path_buf(), problem_keys(&diags));
     }
@@ -505,12 +541,14 @@ fn worth_walking(linters: &Linters, dir: &Path) -> bool {
     }
 }
 
-/// Scans `roots`, linting `tabs` first, then every other file in path order,
-/// each with its nearest config.
-pub fn start(linters: Linters, roots: Vec<PathBuf>, tabs: Vec<PathBuf>, shared: Arc<Shared>, out: Outbox, progress: bool) {
+/// Scans `roots`: brings what `index` rules filed up to date first (running
+/// only them, on files the kept index can't answer), then, when `full`,
+/// lints `tabs`, then every other file in path order, each with its nearest
+/// config.
+pub fn start(linters: Linters, roots: Vec<PathBuf>, tabs: Vec<PathBuf>, shared: Arc<Shared>, out: Outbox, progress: bool, full: bool) {
     let generation = shared.generation.fetch_add(1, Ordering::SeqCst) + 1;
     *shared.priority.lock().expect("lock") = Priority { generation, queue: tabs.into() };
-    lint_thread(true, move || Scan::new(linters, shared, out, progress, generation).run(&roots));
+    lint_thread(true, move || Scan::new(linters, shared, out, progress, generation, full).run(&roots));
 }
 
 /// A thread that lints: worker-sized stack, as deep questions need, and an
@@ -578,14 +616,21 @@ struct Scan {
     /// Known once the walk is done.
     total: AtomicUsize,
     caches: Mutex<LiveCaches>,
+    /// Whether it lints every file, else only brings filings up to date.
+    full: bool,
+    /// Whether its progress began (an index-only scan shows none while the
+    /// kept index is current).
+    begun: std::sync::atomic::AtomicBool,
 }
 
 impl Scan {
-    fn new(linters: Linters, shared: Arc<Shared>, out: Outbox, progress: bool, generation: u64) -> Scan {
+    fn new(linters: Linters, shared: Arc<Shared>, out: Outbox, progress: bool, generation: u64, full: bool) -> Scan {
         Scan {
             linters,
             progress,
             generation,
+            full,
+            begun: std::sync::atomic::AtomicBool::new(false),
             token: format!("dxlint-scan-{generation}"),
             done: Mutex::default(),
             touched: Mutex::default(),
@@ -603,31 +648,91 @@ impl Scan {
     }
 
     fn run(self, roots: &[PathBuf]) {
-        let (token, generation) = (&self.token, self.generation);
-        if self.progress {
-            self.out.request(&format!("progress-{generation}"), "window/workDoneProgress/create", json!({ "token": token }));
-            let value = json!({ "kind": "begin", "title": "dxlint", "message": "scanning workspace", "cancellable": false, "percentage": 0 });
-            self.out.notify("$/progress", json!({ "token": token, "value": value }));
+        if self.full {
+            self.begin("scanning workspace");
         }
         // With no configs there is nothing to lint; the stale sweep below
         // still clears what earlier configs reported.
         let runs = Runs::background(self.linters.all().map(|l| &**l));
+        let mut reindexed = 0;
         if !self.linters.is_empty() {
-            self.drain(&[], &runs);
+            if self.full {
+                self.drain(&[], &runs);
+            }
             let files = self.collect(roots);
-            self.total.store(files.len(), Ordering::Relaxed);
-            self.drain(&files, &runs);
+            let stale = self.seed(&files);
+            reindexed = stale.len();
+            self.reindex(&stale, &runs);
+            if self.full {
+                self.total.store(files.len(), Ordering::Relaxed);
+                self.drain(&files, &runs);
+            }
         }
         // Files the editor owns were skipped, so nothing is pruned.
         self.caches.lock().expect("lock").save();
         runs.finish();
-        if self.current() {
+        if self.full && self.current() {
             self.sweep();
         }
-        if self.progress {
-            let message = format!("{} files, {} problems", self.files.load(Ordering::Relaxed), self.problems.load(Ordering::Relaxed));
-            self.out.notify("$/progress", json!({ "token": token, "value": { "kind": "end", "message": message } }));
+        self.shared.refresh_shown(&self.out);
+        let message = if self.full {
+            format!("{} files, {} problems", self.files.load(Ordering::Relaxed), self.problems.load(Ordering::Relaxed))
+        } else {
+            format!("search index: {reindexed} files brought up to date")
+        };
+        self.report_end(&message);
+    }
+
+    fn begin(&self, message: &str) {
+        if !self.progress || self.begun.swap(true, Ordering::Relaxed) { return }
+        let (token, generation) = (&self.token, self.generation);
+        self.out.request(&format!("progress-{generation}"), "window/workDoneProgress/create", json!({ "token": token }));
+        let value = json!({ "kind": "begin", "title": "dxlint", "message": message, "cancellable": false, "percentage": 0 });
+        self.out.notify("$/progress", json!({ "token": token, "value": value }));
+    }
+
+    fn report(&self, message: String, done: usize, total: usize) {
+        if !self.begun.load(Ordering::Relaxed) { return }
+        let value = if total == 0 {
+            json!({ "kind": "report", "message": message })
+        } else {
+            json!({ "kind": "report", "message": message, "percentage": (done * 100 / total).min(100) })
+        };
+        self.out.notify("$/progress", json!({ "token": self.token, "value": value }));
+    }
+
+    fn report_end(&self, message: &str) {
+        if !self.begun.load(Ordering::Relaxed) { return }
+        self.out.notify("$/progress", json!({ "token": self.token, "value": { "kind": "end", "message": message } }));
+    }
+
+    /// Runs only the `index` rules of `stale` files (no full lint: most
+    /// never parse, their rules' `requires` turn them away), keeping what
+    /// they file in the table and the cache's index.
+    fn reindex(&self, stale: &[PathBuf], runs: &Runs<'_>) {
+        if stale.is_empty() { return }
+        self.begin("rebuilding search index");
+        let editor = self.shared.editor.lock().expect("lock").clone();
+        for (done, path) in stale.iter().enumerate() {
+            if !self.current() { return }
+            if done.is_multiple_of(50) {
+                self.report(format!("rebuilding search index {done}/{}", stale.len()), done, stale.len());
+            }
+            // The editor's buffer files for files it owns.
+            if editor.contains(path) { continue }
+            let Some(linter) = self.linters.for_path(path).filter(|l| l.wants(path)) else { continue };
+            let Some(run) = runs.of(linter) else { continue };
+            let Ok(text) = std::fs::read_to_string(path) else { continue };
+            let only: Vec<bool> = linter.rules.iter().map(|rule| rule.files()).collect();
+            let filed = linter.split(run.lint_only(path, &text, &only)).filed;
+            let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+            self.caches.lock().expect("lock").of(linter).keep_filed(&rel, &text, &filed);
+            self.shared.keep_filed(path, crate::engine::Linted { diags: Vec::new(), filed });
+            crate::alloc::trim();
         }
+        self.shared.refresh_shown(&self.out);
+        // A restart before the scan ends still finds it.
+        self.caches.lock().expect("lock").save();
     }
 
     /// Every file some config wants, in path order: a program's files lie
@@ -656,6 +761,30 @@ impl Scan {
         found
     }
 
+    /// Fills the table of filings from each config's kept index for the
+    /// files whose listing stayed put: searches and lenses answer before the
+    /// scan reaches them (it refreshes each as it goes).
+    /// Returns the files the index can't answer, for configs with `index` rules.
+    fn seed(&self, files: &[PathBuf]) -> Vec<PathBuf> {
+        let mut stale = Vec::new();
+        for linter in self.linters.all().filter(|linter| linter.indexes()) {
+            let own: Vec<PathBuf> = files.iter().filter(|path| self.linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, &**linter))).cloned().collect();
+            let Some(index) = crate::engine::kept_index::KeptIndex::read(linter) else {
+                stale.extend(own);
+                continue;
+            };
+            let current = index.current(&linter.root, &own, crate::engine::kept_index::listed_stamps(&own));
+            let mut filed = self.shared.filed.lock().expect("lock");
+            for (path, found) in current.filed {
+                filed.entry(path).or_insert_with(|| found.into());
+            }
+            stale.extend(current.stale);
+            self.shared.filed_changed.store(true, Ordering::Relaxed);
+        }
+        self.shared.refresh_shown(&self.out);
+        stale
+    }
+
     /// Lints priority files, then `files` in order, one at a time: the
     /// editor and the rest of the machine stay responsive, and the server
     /// never holds more than one file's lint (`.dxcache` makes most scans
@@ -681,6 +810,9 @@ impl Scan {
         self.problems.fetch_add(problems, Ordering::Relaxed);
         self.touched.lock().expect("lock").insert(uri::from_path(path));
         let n = self.files.fetch_add(1, Ordering::Relaxed) + 1;
+        if n.is_multiple_of(100) {
+            self.shared.refresh_shown(&self.out);
+        }
         if self.progress && n.is_multiple_of(100) {
             let total = self.total.load(Ordering::Relaxed);
             let value = if total == 0 {
@@ -704,5 +836,6 @@ impl Scan {
         for u in stale {
             self.shared.publish(&self.out, &u, None, json!([]));
         }
+        self.shared.filed.lock().expect("lock").retain(|path, _| editor.contains(path) || touched.contains(&uri::from_path(path)));
     }
 }
