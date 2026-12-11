@@ -25,4 +25,8 @@ pub trait TypeWorld<'a> {
     fn mark_unknown(&'a self);
     fn complete_value(&'a self, run: &mut dyn FnMut() -> Option<V>) -> Known<Option<V>>;
     fn complete_unit(&'a self, run: &mut dyn FnMut()) -> bool;
+    /// [`Self::complete_unit`] for work every world of the run shares (a
+    /// run unit's names): run where no linted file is seen whole, so its
+    /// answer never depends on which world asked first.
+    fn complete_shared_unit(&'a self, run: &mut dyn FnMut()) -> bool;
 }

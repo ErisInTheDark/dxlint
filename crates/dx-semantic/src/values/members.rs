@@ -192,7 +192,7 @@ impl Values<'_> {
         self.memoized(&self.semantic.values.member_closed, at, || self.flag_across_files(super::super::question::FactKey::Closed(at), || self.direct_closed(at)))
     }
 
-    fn direct_closed(&self, at: Leaf) -> Known<bool> {
+    pub(super) fn direct_closed(&self, at: Leaf) -> Known<bool> {
         let Some(_nested) = self.question.budget.nest() else { return Known::Unknown };
         if let Some(source) = self.modified_source(at) { return self.closed_leaf(source) }
         if matches!(at.target, Target::Product(_)) {

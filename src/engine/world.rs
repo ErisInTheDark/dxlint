@@ -86,6 +86,14 @@ pub struct LintWorld<'a> {
     views: super::arena::Arena<'a>,
     files: RefCell<crate::fx_hash::FxHashMap<PathBuf, u32>>,
     program: ProgramMemo<'a>,
+    /// Working out an answer the run shares ([`LintWorld::in_neutral`]):
+    /// the linted file is only its run unit, as every other world sees it.
+    neutral: Cell<bool>,
+    /// The semantic session and program answers of [`Self::neutral`] work,
+    /// apart from this world's own: nothing in them saw the linted file
+    /// whole.
+    neutral_semantic: crate::semantic::semantic::Session,
+    neutral_program: ProgramMemo<'a>,
     snapshot: Option<&'a super::program::Snapshot>,
     /// File 0 outside any rule (no locals, no indents).
     ctx: Ctx<'a>,
@@ -103,18 +111,24 @@ impl<'a> LintWorld<'a> {
         self.linter.invalidation.load(std::sync::atomic::Ordering::Acquire)
     }
 
+    /// The program answers of the work in progress: this world's own, or
+    /// those of [`LintWorld::in_neutral`] work.
+    fn program(&self) -> &ProgramMemo<'a> {
+        if self.neutral.get() { &self.neutral_program } else { &self.program }
+    }
+
     fn note_linted_read(&self) {
-        self.program.linted_reads.set(self.program.linted_reads.get() + 1);
+        self.program().linted_reads.set(self.program().linted_reads.get() + 1);
     }
 
     fn linted_hash(&self) -> u64 {
-        *self.program.linted_hash.get_or_init(|| super::reads::hash_bytes(self.ctx.source.as_bytes()))
+        *self.program().linted_hash.get_or_init(|| super::reads::hash_bytes(self.ctx.source.as_bytes()))
     }
 
     /// The run's unit for the linted file when it holds the linted text: its
     /// bodies are the linted file's.
     fn linted_unit(&self) -> Option<&Arc<super::units::Unit>> {
-        self.program.linted_unit.get_or_init(|| {
+        self.program().linted_unit.get_or_init(|| {
             let (hash, unit) = self.linter.unit_quiet(self.path, Some(self.snapshot?));
             unit.filter(|_| hash == self.linted_hash())
         }).as_ref()
@@ -129,10 +143,42 @@ impl<'a> LintWorld<'a> {
         }
     }
 
+    /// Runs `ask` where the run's shared answers are made: a session apart
+    /// from this world's own, where the linted file is only its run unit
+    /// and file 0 is out of reach. Nothing made there saw any linted file
+    /// whole, and every fact has its own allowance, so what it shares is
+    /// what any world would have: never which world asked first. Answers
+    /// `ask` leads to are published as it goes; its own reads are not this
+    /// work's (the published answers carry theirs).
+    fn in_neutral(&'a self, at: Leaf, ask: impl FnOnce(&Semantic<'_>)) {
+        if self.neutral.get() { return }
+        let Some(snapshot) = self.snapshot else { return };
+        if !Files(self).shares(snapshot) { return }
+        struct Leave<'c> { neutral: &'c Cell<bool>, quiet: &'c Cell<bool>, quiet_before: bool, evaluation: &'c Cell<*const ()>, before: *const () }
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.neutral.set(false);
+                self.quiet.set(self.quiet_before);
+                self.evaluation.set(self.before);
+            }
+        }
+        self.neutral.set(true);
+        let _leave = Leave {
+            neutral: &self.neutral,
+            quiet: &self.quiet_entering, quiet_before: self.quiet_entering.replace(false),
+            evaluation: &self.evaluation, before: self.evaluation.replace(std::ptr::null()),
+        };
+        let files = Files(self);
+        let _ = super::reads::track(|| self.neutral_semantic.run(&files, &self.ctx.names, |semantic| {
+            self.evaluating(Some(ActiveQuestion { semantic, at }), Uncertainty::Explicit, || { ask(semantic); Known::Yes(()) })
+        }));
+    }
+
     pub fn new(linter: &'a super::Linter, path: &'a Path, ctx: Ctx<'a>) -> Self {
         LintWorld {
             linter, path, views: super::arena::Arena::new(linter), files: Default::default(),
-            program: Default::default(), snapshot: None, ctx: Ctx { node: ctx.tree.root, ..ctx },
+            program: Default::default(), neutral: Cell::new(false), neutral_semantic: Default::default(), neutral_program: Default::default(),
+            snapshot: None, ctx: Ctx { node: ctx.tree.root, ..ctx },
             evaluation: Cell::new(std::ptr::null()), semantic: Default::default(), conditions: Default::default(), quiet_entering: Cell::new(false),
         }
     }
@@ -206,7 +252,7 @@ impl<'a> LintWorld<'a> {
     /// the parts it reads ([`crate::parts`]); a file that does not parse is
     /// read whole.
     fn file(&'a self, path: &Path) -> Option<u32> {
-        if path == self.path { return Some(0); }
+        if path == self.path && !self.neutral.get() { return Some(0); }
         let (file, read) = self.load(path);
         if file.is_none() { super::reads::note(read) }
         file
@@ -244,7 +290,7 @@ impl<'a> LintWorld<'a> {
     /// [`LintWorld::file`] unrecorded, for scans (which record a
     /// [`super::reads::Scan`]) and work that records the file itself.
     fn file_quiet(&'a self, path: &Path) -> Option<u32> {
-        if path == self.path { return Some(0); }
+        if path == self.path && !self.neutral.get() { return Some(0); }
         self.load(path).0
     }
 
@@ -349,6 +395,7 @@ impl<'a> LintWorld<'a> {
     /// File 0's context on `node`, able to reach this world.
     fn on(&'a self, file: u32, node: u32) -> Option<Ctx<'a>> {
         if file == 0 {
+            if self.neutral.get() { return None }
             self.ctx.tree.nodes.get(node as usize)?;
             return Some(Ctx { node, world: Some(self), ..self.ctx });
         }
@@ -698,6 +745,13 @@ impl<'a> crate::expr::TypeWorld<'a> for LintWorld<'a> {
     fn complete_unit(&'a self, run: &mut dyn FnMut()) -> bool {
         matches!(self.complete_attribute(run), Known::Yes(()))
     }
+
+    fn complete_shared_unit(&'a self, run: &mut dyn FnMut()) -> bool {
+        let mut complete = None;
+        let at = Leaf { target: Target::Traits(0), frame: FrameId::ROOT };
+        self.in_neutral(at, |_| complete = Some(self.complete_unit(&mut *run)));
+        complete.unwrap_or_else(|| self.complete_unit(run))
+    }
 }
 
 /// [`World`] over a lint's files, borrowed for the whole lint (conditions
@@ -767,7 +821,7 @@ impl<'a> Files<'a> {
         let Some(ctx) = self.0.here(at) else { return Known::Unknown };
         let Known::Yes(Some(settings)) = self.program_selected() else { return Known::Unknown };
         let key = (ctx.file_id, settings as *const Settings);
-        if let Some(found) = self.0.program.contexts.borrow().get(&key) {
+        if let Some(found) = self.0.program().contexts.borrow().get(&key) {
             super::reads::note_group(&found.reads);
             return Known::Yes(found.value.clone());
         }
@@ -777,14 +831,14 @@ impl<'a> Files<'a> {
             .unwrap_or(Known::Unknown));
         super::reads::note_group(&answer.reads);
         if let Known::Yes(value) = &answer.value {
-            self.0.program.contexts.borrow_mut().insert(key, super::reads::Cached { value: value.clone(), reads: answer.reads.clone() });
+            self.0.program().contexts.borrow_mut().insert(key, super::reads::Cached { value: value.clone(), reads: answer.reads.clone() });
         }
         answer.value
     }
 
     fn program_selected(self) -> Known<Option<&'a Settings>> {
         {
-            let mut selected = self.0.program.selected.borrow_mut();
+            let mut selected = self.0.program().selected.borrow_mut();
             match &*selected {
                 Selection::Ready(cached) => return Known::Yes(cached.get()),
                 Selection::Busy => {
@@ -814,13 +868,13 @@ impl<'a> Files<'a> {
             Known::Yes(selected) => Selection::Ready(super::reads::Cached { value: *selected, reads: cached.reads }),
             Known::Unknown => Selection::Vacant,
         };
-        self.0.program.selected.replace(next);
+        self.0.program().selected.replace(next);
         answer
     }
 
     fn input_paths(self, selected: &Settings) -> Known<Inputs> {
         let key = selected as *const Settings;
-        if let Some(cached) = self.0.program.inputs.borrow().get(&key) { return cached.get().map_or(Known::Unknown, Known::Yes) }
+        if let Some(cached) = self.0.program().inputs.borrow().get(&key) { return cached.get().map_or(Known::Unknown, Known::Yes) }
         let _timed = super::timing::enter(super::timing::Phase::Program);
         let reentries = super::program::reentries();
         let cached = super::reads::Cached::compute(|| {
@@ -860,7 +914,7 @@ impl<'a> Files<'a> {
         if super::program::reentries() != reentries {
             self.0.note_cycle();
         } else {
-            self.0.program.inputs.borrow_mut().insert(key, super::reads::Cached { value: answer.clone().known(), reads: cached.reads });
+            self.0.program().inputs.borrow_mut().insert(key, super::reads::Cached { value: answer.clone().known(), reads: cached.reads });
         }
         answer
     }
@@ -948,7 +1002,7 @@ impl<'a> Files<'a> {
     fn roots(self, selected: &Settings, name: &str) -> Known<Vec<ScopeRef>> {
         let hinted = !selected.globals.name_hints.is_empty();
         let key = (selected as *const Settings, if hinted { Box::from(name) } else { Box::from("") });
-        if let Some(cached) = self.0.program.roots.borrow().get(&key) { return cached.get() }
+        if let Some(cached) = self.0.program().roots.borrow().get(&key) { return cached.get() }
         let _timed = super::timing::enter(super::timing::Phase::Program);
         let cached = super::reads::Cached::compute(|| {
             let question = QueryContext::once();
@@ -1013,14 +1067,14 @@ impl<'a> Files<'a> {
                             // A survey position's file, once per world: thousands
                             // of names share these candidates.
                             let key = selected as *const Settings;
-                            let mut files = self.0.program.survey_files.borrow_mut().remove(&key).unwrap_or_else(|| vec![0; sources.len()]);
+                            let mut files = self.0.program().survey_files.borrow_mut().remove(&key).unwrap_or_else(|| vec![0; sources.len()]);
                             for &at in positions.iter() {
                                 if !question.budget.step() { return None }
                                 let slot = &mut files[at as usize];
                                 if *slot == 0 { *slot = self.0.file_quiet(&sources[at as usize].0)? + 1 }
                                 if seen.insert(*slot - 1) { roots.push(ScopeRef { file: *slot - 1, scope: 0 }); }
                             }
-                            self.0.program.survey_files.borrow_mut().insert(key, files);
+                            self.0.program().survey_files.borrow_mut().insert(key, files);
                         }
                         Candidates::Listed(paths) => for path in paths {
                             if !question.budget.step() { return None }
@@ -1043,7 +1097,7 @@ impl<'a> Files<'a> {
             roots
         });
         let roots = cached.get();
-        self.0.program.roots.borrow_mut().insert(key, cached);
+        self.0.program().roots.borrow_mut().insert(key, cached);
         roots
     }
 
@@ -1126,7 +1180,7 @@ impl<'a> Files<'a> {
     fn augmentations(self, selected: &Settings, classes: u64, catalog: &super::program::Catalog, semantic: &Semantic<'_>)
         -> Known<Option<Arc<super::program::Augmentations>>> {
         let key = (selected as *const Settings, classes);
-        if let Some(known) = self.0.program.augmentations.borrow().get(&key) {
+        if let Some(known) = self.0.program().augmentations.borrow().get(&key) {
             return Known::Yes(known.as_ref().map(super::reads::Cached::get));
         }
         let Some(snapshot) = self.0.snapshot else { return Known::Yes(None) };
@@ -1150,7 +1204,7 @@ impl<'a> Files<'a> {
                 }
             }
         };
-        self.0.program.augmentations.borrow_mut().insert(key, shared.clone());
+        self.0.program().augmentations.borrow_mut().insert(key, shared.clone());
         Known::Yes(shared.as_ref().map(super::reads::Cached::get))
     }
 
@@ -1179,7 +1233,7 @@ impl<'a> Files<'a> {
     /// text is what the run reads for its path.
     fn shares(self, snapshot: &super::program::Snapshot) -> bool {
         let linted = self.linted_hash();
-        *self.0.program.shares.get_or_init(|| snapshot.text(self.0.revision(), self.0.path).1 == linted)
+        *self.0.program().shares.get_or_init(|| snapshot.text(self.0.revision(), self.0.path).1 == linted)
     }
 
     fn linted_hash(self) -> u64 {
@@ -1209,38 +1263,51 @@ impl<'a> Files<'a> {
         Some(self.0.views.get(file.checked_sub(1)?)?.unit.path.clone())
     }
 
-    /// The run-shared answer to `question` under this world's program,
-    /// computing (and sharing) it on a miss ([`World::shared_modules`]).
-    fn shared(self, question: super::program::StableQuestion, compute: &mut dyn FnMut() -> Known<Vec<Target>>) -> Known<Vec<Target>> {
+    /// The run-shared answer to `question` under this world's program. A
+    /// miss is asked again where shared answers are made (`ask`, run by
+    /// [`LintWorld::in_neutral`], which publishes it); one the run can't
+    /// keep (pointing into the linted file) `compute`s here, for this world
+    /// alone ([`World::shared_modules`]).
+    fn shared(self, question: super::program::StableQuestion, ask: &dyn Fn(&Semantic<'_>), compute: &mut dyn FnMut() -> Known<Vec<Target>>) -> Known<Vec<Target>> {
         let Some(snapshot) = self.0.snapshot else { return compute() };
         // This world's own copy of every shared answer it used: a repeat
         // (the same global asked a million times a run) skips the program
         // key, the run-wide lookup and the path-to-file mapping.
         let local = (self.0.revision(), question.clone());
-        if let Some(found) = self.0.program.shared_local.borrow().get(&local) {
+        if let Some(found) = self.0.program().shared_local.borrow().get(&local) {
             super::reads::note_group(&found.reads);
             return Known::Yes(found.value.clone());
         }
         // Shared answers see every file as the run reads it; a world whose
         // linted text differs (a fix pass, an unsaved edit) keeps its own.
         let (true, Some(key)) = self.timed("modules.resolve.shared.key", || (self.shares(snapshot), self.module_key(question))) else { return compute() };
-        if let Some(shared) = self.timed("modules.resolve.shared.lookup", || snapshot.module_answer(self.0.linter, self.0.revision(), &key)) {
-            if let Some(targets) = self.timed("modules.resolve.shared.targets", || self.local_targets(&shared.value)) {
-                self.timed("modules.resolve.shared.record", || super::reads::note_group(&shared.reads));
-                self.0.program.shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: shared.reads.clone() });
-                return Known::Yes(targets);
+        let found = || {
+            let shared = self.timed("modules.resolve.shared.lookup", || snapshot.module_answer(self.0.linter, self.0.revision(), &key))?;
+            let targets = self.timed("modules.resolve.shared.targets", || self.local_targets(&shared.value))?;
+            self.timed("modules.resolve.shared.record", || super::reads::note_group(&shared.reads));
+            Some(super::reads::Cached { value: targets, reads: shared.reads })
+        };
+        if !self.0.neutral.get() {
+            let found = found().or_else(|| {
+                self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, ask);
+                found()
+            });
+            if let Some(found) = found {
+                self.0.program().shared_local.borrow_mut().insert(local, found.clone());
+                return Known::Yes(found.value);
             }
+            let answer = super::reads::Cached::compute(|| compute());
+            super::reads::note_group(&answer.reads);
+            if let Known::Yes(targets) = &answer.value {
+                self.0.program().shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: answer.reads.clone() });
+            }
+            return answer.value;
         }
-        // Every other input is read as a run unit, which records its read;
-        // the linted file's own tree only counts when the answer read it.
-        let mut answer = super::reads::Cached::compute(|| {
-            let before = self.0.program.linted_reads.get();
-            let value = compute();
-            if self.0.program.linted_reads.get() != before {
-                super::reads::note(self.0.linted_read());
-            }
-            value
-        });
+        if let Some(found) = found() {
+            self.0.program().shared_local.borrow_mut().insert(local, found.clone());
+            return Known::Yes(found.value);
+        }
+        let mut answer = super::reads::Cached::compute(|| compute());
         answer.reads = super::reads::shared(answer.reads);
         self.timed("modules.resolve.shared.record", || super::reads::note_group(&answer.reads));
         if let Known::Yes(targets) = &answer.value {
@@ -1262,7 +1329,7 @@ impl<'a> Files<'a> {
                     snapshot.keep_module_answer(self.0.revision(), key, super::reads::Cached { value: stable, reads: answer.reads.clone() });
                 }
             });
-            self.0.program.shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: answer.reads.clone() });
+            self.0.program().shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: answer.reads.clone() });
         }
         answer.value
     }
@@ -1292,7 +1359,7 @@ impl<'a> Files<'a> {
     /// the identity outlives files coming and going, and so do the answers
     /// they leave standing.
     fn program_identity(self, selected: &Settings) -> Known<(u64, Option<PathBuf>)> {
-        if let Some(known) = self.0.program.outside.borrow().get(&(selected as *const Settings)) {
+        if let Some(known) = self.0.program().outside.borrow().get(&(selected as *const Settings)) {
             return Known::Yes(known.clone());
         }
         let Known::Yes((paths, _, program)) = self.timed("modules.identity.inputs", || self.input_paths(selected)) else { return Known::Unknown };
@@ -1302,7 +1369,7 @@ impl<'a> Files<'a> {
         });
         let outside = (!input).then(|| self.0.path.to_owned());
         if let Some(snapshot) = self.0.snapshot { snapshot.using_program(selected as *const Settings as usize, program) }
-        self.0.program.outside.borrow_mut().insert(selected as *const Settings, (program, outside.clone()));
+        self.0.program().outside.borrow_mut().insert(selected as *const Settings, (program, outside.clone()));
         Known::Yes((program, outside))
     }
 
@@ -1341,10 +1408,10 @@ impl<'a> Files<'a> {
     fn program_answers(self, snapshot: &super::program::Snapshot) -> Option<Arc<super::program::ProgramAnswers>> {
         let Known::Yes(Some(selected)) = self.program_selected() else { return None };
         let key = selected as *const Settings;
-        if let Some(found) = self.0.program.answers.borrow().get(&key) { return Some(found.clone()) }
+        if let Some(found) = self.0.program().answers.borrow().get(&key) { return Some(found.clone()) }
         let Known::Yes((program, outside)) = self.program_identity(selected) else { return None };
         let answers = snapshot.answers(key as usize, program, &outside);
-        self.0.program.answers.borrow_mut().insert(key, answers.clone());
+        self.0.program().answers.borrow_mut().insert(key, answers.clone());
         Some(answers)
     }
 
@@ -1519,6 +1586,71 @@ impl<'a> Files<'a> {
         })
     }
 
+    /// `compute`s the value kept at `key`, in a session where shared
+    /// answers are made, and publishes it when every world would have it;
+    /// with that answer, when it is one.
+    fn make_shared_value(self, answers: &super::program::ProgramAnswers, key: super::program::ValueKey, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> NodeValue)
+        -> (NodeValue, Option<super::reads::Cached<Option<super::program::StableValue>>>) {
+        let profile = self.0.ctx.profile;
+        let started = profile.map(|_| super::Profile::thread_steps());
+        let values = semantic.values();
+        let mark = values.cycle_mark();
+        let answer = super::reads::Cached::compute(|| compute());
+        super::reads::note_group(&answer.reads);
+        // An unknown value is every world's too, unless it rests on
+        // something still undecided (as in
+        // [`crate::names::values::Values::memoized`]).
+        let stable = if semantic.question.budget.limited() { Err(4) }
+            else if answer.value == NodeValue::Unknown { if values.cycled_since(mark) { Err(2) } else { Ok(None) } }
+            else { self.stable_value(&answer.value, semantic).map(Some).ok_or(5) };
+        let kept = match stable {
+            Ok(stable) => {
+                if let Some(profile) = profile { super::Profile::add(&profile.shared_value_publishes, 1) }
+                let kept = super::reads::Cached { value: stable, reads: super::reads::shared(answer.reads.clone()) };
+                answers.keep_value(key, kept.clone());
+                Some(kept)
+            }
+            Err(reason) => {
+                if let (Some(profile), Some(started)) = (profile, started) {
+                    super::Profile::add(&profile.shared_value_skips[reason], super::Profile::thread_steps() - started);
+                }
+                None
+            }
+        };
+        (answer.value, kept)
+    }
+
+    /// `compute`s fact `key` in a session where shared answers are made,
+    /// and publishes it when every world would derive it.
+    fn make_shared_fact(self, answers: &super::program::ProgramAnswers, key: super::program::RunFactKey, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> Option<Fact>)
+        -> (Option<Fact>, Option<super::reads::Cached<super::program::StableFact>>) {
+        let values = semantic.values();
+        let mark = values.cycle_mark();
+        let answer = super::reads::Cached::compute(|| compute());
+        super::reads::note_group(&answer.reads);
+        let mut kept = None;
+        if !semantic.question.budget.limited() && !values.cycled_since(mark) {
+            if let Some(fact) = answer.value.as_ref().and_then(|fact| self.stable_fact(fact, semantic)) {
+                let fact = super::reads::Cached { value: fact, reads: super::reads::shared(answer.reads.clone()) };
+                answers.keep_fact(key, fact.clone());
+                kept = Some(fact);
+            }
+        }
+        (answer.value, kept)
+    }
+
+    fn local_fact_key(self, key: &super::program::StableFactKey, semantic: &Semantic<'_>) -> Option<FactKey> {
+        use super::program::StableFactKey as Stable;
+        Some(match key {
+            Stable::Trait(leaf, id) => FactKey::Trait(self.local_leaf(leaf, semantic)?, *id),
+            Stable::Optional(leaf) => FactKey::Optional(self.local_leaf(leaf, semantic)?),
+            Stable::Closed(leaf) => FactKey::Closed(self.local_leaf(leaf, semantic)?),
+            Stable::MemberKey(leaf, member) => FactKey::MemberKey(self.local_leaf(leaf, semantic)?, self.local_key(member)?),
+            Stable::Members(leaf) => FactKey::Members(self.local_leaf(leaf, semantic)?),
+            Stable::Accepts(expected, actual) => FactKey::Accepts(self.local_value(expected, semantic)?, self.local_value(actual, semantic)?),
+        })
+    }
+
     fn local_fact(self, fact: &super::program::StableFact, semantic: &Semantic<'_>) -> Option<Fact> {
         use super::program::StableFact as Stable;
         Some(match fact {
@@ -1531,7 +1663,7 @@ impl<'a> Files<'a> {
 
     fn catalog(self, selected: &Settings, classes: u64, semantic: &Semantic<'_>) -> Known<Arc<super::program::Catalog>> {
         let key = (selected as *const Settings, classes);
-        if let Some(cached) = self.0.program.catalogs.borrow().get(&key) { return Known::Yes(cached.get()) }
+        if let Some(cached) = self.0.program().catalogs.borrow().get(&key) { return Known::Yes(cached.get()) }
         let reentries = super::program::reentries();
         let cached = super::reads::Cached::compute(|| {
             let Known::Yes((program, outside)) = self.program_identity(selected) else { return Known::Unknown };
@@ -1566,7 +1698,7 @@ impl<'a> Files<'a> {
         });
         let answer = cached.get();
         if let Known::Yes(catalog) = &answer {
-            self.0.program.catalogs.borrow_mut().insert(key, super::reads::Cached { value: catalog.clone(), reads: cached.reads });
+            self.0.program().catalogs.borrow_mut().insert(key, super::reads::Cached { value: catalog.clone(), reads: cached.reads });
         }
         // Unknown because the catalog was still being built: a cycle.
         if super::program::reentries() != reentries { self.0.note_cycle() }
@@ -1729,17 +1861,25 @@ impl World for Files<'_> {
     }
 
     fn path(&self, file: u32) -> Option<&Path> {
-        if file == 0 { return Some(self.0.path); }
+        if file == 0 { return (!self.0.neutral.get()).then_some(self.0.path); }
         Some(&self.0.views.get(file.checked_sub(1)?)?.unit.path)
     }
 
     fn tree(&self, file: u32) -> Option<&Tree> {
-        if file == 0 { self.0.note_linted_read(); return Some(self.0.ctx.tree); }
+        if file == 0 {
+            if self.0.neutral.get() { return None }
+            self.0.note_linted_read();
+            return Some(self.0.ctx.tree);
+        }
         Some(&self.0.views.get(file.checked_sub(1)?)?.unit.parsed.tree)
     }
 
     fn text(&self, file: u32) -> Option<&str> {
-        if file == 0 { self.0.note_linted_read(); return Some(self.0.ctx.source); }
+        if file == 0 {
+            if self.0.neutral.get() { return None }
+            self.0.note_linted_read();
+            return Some(self.0.ctx.source);
+        }
         Some(&self.0.views.get(file.checked_sub(1)?)?.unit.text)
     }
 
@@ -1780,7 +1920,7 @@ impl World for Files<'_> {
     }
 
     fn linted_reads(&self) -> u64 {
-        self.0.program.linted_reads.get()
+        self.0.program().linted_reads.get()
     }
 
     fn note_entered(&self, at: Leaf) {
@@ -1834,7 +1974,7 @@ impl World for Files<'_> {
         let key = (ctx.file_id, selected as *const Settings);
         let revision = self.0.revision();
         {
-            let modules = self.0.program.modules.borrow();
+            let modules = self.0.program().modules.borrow();
             match modules.get(&key).and_then(|answers| answers.get(specifier)) {
                 Some(ModuleAnswer::Ready(version, answer)) if *version == revision => return Known::Yes(answer.get()),
                 Some(ModuleAnswer::Busy(version)) if *version == revision => {
@@ -1844,7 +1984,7 @@ impl World for Files<'_> {
                 _ => {}
             }
         }
-        self.0.program.modules.borrow_mut().entry(key).or_default().insert(specifier.into(), ModuleAnswer::Busy(revision));
+        self.0.program().modules.borrow_mut().entry(key).or_default().insert(specifier.into(), ModuleAnswer::Busy(revision));
         // Resolution depends only on the importer's directory (not its tree
         // or name), so imports are shared by directory, the linted file's too.
         let resolve = || self.timed("modules.resolve.search", || semantic.question.budget.sized(crate::names::question::Budget::DEFAULT,
@@ -1853,7 +1993,14 @@ impl World for Files<'_> {
         let answer = super::reads::Cached::compute(|| match World::path(self, ctx.file_id).and_then(Path::parent) {
             Some(directory) => {
                 let question = super::program::StableQuestion::Resolve { directory: super::reads::dep_path(directory), specifier: specifier.into() };
-                let shared = self.timed("modules.resolve.shared", || self.shared(question, &mut || match resolve() {
+                // Asked again from the importer's run unit (the linted file's too).
+                let importer = ctx.file_id;
+                let ask = |neutral: &Semantic<'_>| {
+                    let file = if importer == 0 { self.0.file(self.0.path) } else { Some(importer) };
+                    let Some(root) = file.and_then(|file| Some((file, World::tree(self, file)?.root))) else { return };
+                    let _ = World::module(self, Leaf { target: Target::Node(NodeRef { file: root.0, node: root.1 }), frame: FrameId::ROOT }, specifier, neutral);
+                };
+                let shared = self.timed("modules.resolve.shared", || self.shared(question, &ask, &mut || match resolve() {
                     Known::Yes(scope) => Known::Yes(scope.into_iter().map(Target::Scope).collect()),
                     Known::Unknown => Known::Unknown,
                 }));
@@ -1869,7 +2016,7 @@ impl World for Files<'_> {
             None => resolve(),
         });
         let result = answer.get();
-        let mut modules = self.0.program.modules.borrow_mut();
+        let mut modules = self.0.program().modules.borrow_mut();
         let answers = modules.entry(key).or_default();
         match result {
             Known::Yes(value) => {
@@ -1936,6 +2083,8 @@ impl World for Files<'_> {
     /// or pointing into the linted file stay in this world: its tree is
     /// parsed for linting, so its node ids are not the run unit's.
     fn shared_modules(&self, question: SharedQuestion<'_>, compute: &mut dyn FnMut() -> Known<Vec<Target>>) -> Known<Vec<Target>> {
+        // Other files keep their ids where shared answers are made.
+        let ask = |neutral: &Semantic<'_>| neutral.modules().ask_shared(question);
         let question = match question {
             SharedQuestion::Publication { kind, scope, name, class } => {
                 let Some(path) = self.shared_path(scope.file) else { return compute() };
@@ -1949,25 +2098,26 @@ impl World for Files<'_> {
                 // The hottest module question (a million a run): repeats are
                 // found by the borrowed name, building no key.
                 let revision = self.0.revision();
-                if let Some(found) = self.0.program.shared_globals.borrow().get(&(revision, class)).and_then(|names| names.get(name)) {
+                if let Some(found) = self.0.program().shared_globals.borrow().get(&(revision, class)).and_then(|names| names.get(name)) {
                     super::reads::note_group(&found.reads);
                     return Known::Yes(found.value.clone());
                 }
                 let question = super::program::StableQuestion::Global { name: name.into(), class };
-                let answer = self.shared(question.clone(), compute);
-                if let Some(found) = self.0.program.shared_local.borrow().get(&(revision, question)) {
-                    self.0.program.shared_globals.borrow_mut().entry((revision, class)).or_default().insert(name.into(), found.clone());
+                let answer = self.shared(question.clone(), &ask, compute);
+                if let Some(found) = self.0.program().shared_local.borrow().get(&(revision, question)) {
+                    self.0.program().shared_globals.borrow_mut().entry((revision, class)).or_default().insert(name.into(), found.clone());
                 }
                 return answer;
             }
         };
-        self.shared(question, compute)
+        self.shared(question, &ask, compute)
     }
 
     fn module_scopes(&self, scope: ScopeRef, semantic: &Semantic<'_>) -> Known<Vec<ScopeRef>> {
         let Some(path) = self.shared_path(scope.file) else { return self.merged_scopes(scope, semantic) };
         let question = super::program::StableQuestion::Scopes { path, scope: scope.scope };
-        let shared = self.shared(question, &mut || match self.merged_scopes(scope, semantic) {
+        let ask = |neutral: &Semantic<'_>| { let _ = World::module_scopes(self, scope, neutral); };
+        let shared = self.shared(question, &ask, &mut || match self.merged_scopes(scope, semantic) {
             Known::Yes(scopes) => Known::Yes(scopes.into_iter().map(Target::Scope).collect()),
             Known::Unknown => Known::Unknown,
         });
@@ -1996,27 +2146,30 @@ impl World for Files<'_> {
             return value;
         };
         if let Some(value) = self.taken_value(&answers, &key, semantic) { return value }
-        let values = semantic.values();
-        let before = values.root_reads();
-        let mark = values.cycle_mark();
-        let answer = super::reads::Cached::compute(|| compute());
-        super::reads::note_group(&answer.reads);
-        // Only a value no step of which read the linted file is every
-        // linted file's (a global augmentation there would change it). An
-        // unknown one is too, unless it rests on something still undecided
-        // (as in [`crate::names::values::Values::memoized`]).
-        let stable = if values.root_reads() != before { Err(3) }
-            else if semantic.question.budget.limited() { Err(4) }
-            else if answer.value == NodeValue::Unknown { if values.cycled_since(mark) { Err(2) } else { Ok(None) } }
-            else { self.stable_value(&answer.value, semantic).map(Some).ok_or(5) };
-        match stable {
-            Ok(stable) => {
-                if let Some(profile) = profile { super::Profile::add(&profile.shared_value_publishes, 1) }
-                answers.keep_value(key, super::reads::Cached { value: stable, reads: super::reads::shared(answer.reads.clone()) });
+        if self.0.neutral.get() { return self.make_shared_value(&answers, key, semantic, compute).0 }
+        // Made where every world would make it, under this very key; one
+        // the run can't keep is this world's own.
+        let mut made = None;
+        self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, |neutral| {
+            let Some(leaf) = self.local_leaf(&key.1, neutral) else { return };
+            made = self.make_shared_value(&answers, key.clone(), neutral, &mut || neutral.values().evaluate_unshared(leaf)).1;
+        });
+        if let Some(value) = self.taken_value(&answers, &key, semantic) { return value }
+        // The run keeps an answer from its second asking on: the first
+        // asker takes it as made.
+        if let Some(made) = made {
+            let value = match &made.value {
+                Some(value) => self.local_value(value, semantic),
+                None => Some(NodeValue::Unknown),
+            };
+            if let Some(value) = value {
+                super::reads::note_group(&made.reads);
+                return value;
             }
-            Err(reason) => skip(reason),
         }
-        answer.value
+        let value = compute();
+        skip(3);
+        value
     }
 
     fn shared_tested_roots(&self, file: u32, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> Option<Vec<(NodeRef, Vec<u32>)>>) -> Option<Vec<(NodeRef, Vec<u32>)>> {
@@ -2025,22 +2178,31 @@ impl World for Files<'_> {
         let Known::Yes(Some(selected)) = self.program_selected() else { return compute() };
         // A file's own syntax and names: no program changes them.
         let key = (self.0.revision(), selected as *const Settings as usize, path);
-        if let Some(found) = snapshot.tested_answer(&key) {
-            // A root in this world's linted file has other ids here: scan.
-            let local: Option<Vec<_>> = found.value.iter().map(|(path, node, owners)| {
+        // A root in this world's linted file has other ids here: scan.
+        let taken = || {
+            let found = snapshot.tested_answer(&key)?;
+            let local: Vec<_> = found.value.iter().map(|(path, node, owners)| {
                 let file = self.0.file(path).filter(|&file| file != 0)?;
                 Some((NodeRef { file, node: *node }, owners.clone()))
-            }).collect();
-            if local.is_some() {
-                super::reads::note_group(&found.reads);
-                return local;
+            }).collect::<Option<_>>()?;
+            super::reads::note_group(&found.reads);
+            Some(local)
+        };
+        if let Some(local) = taken() { return Some(local) }
+        if !self.0.neutral.get() {
+            // Made where every world would make it; one the run can't keep
+            // is this world's own.
+            if snapshot.tested_answer(&key).is_none() {
+                self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, |neutral| neutral.narrowing().ask_tested_roots(file));
+                if let Some(local) = taken() { return Some(local) }
             }
+            return compute();
         }
         let values = semantic.values();
-        let (before, mark) = (values.root_reads(), values.cycle_mark());
+        let mark = values.cycle_mark();
         let answer = super::reads::Cached::compute(|| compute());
         super::reads::note_group(&answer.reads);
-        if values.root_reads() == before && !semantic.question.budget.limited() && !values.cycled_since(mark) {
+        if !semantic.question.budget.limited() && !values.cycled_since(mark) {
             let stable: Option<Vec<_>> = answer.value.as_ref().and_then(|roots| roots.iter()
                 .map(|(root, owners)| Some((self.shared_path(root.file)?, root.node, owners.clone()))).collect());
             if let Some(stable) = stable {
@@ -2052,22 +2214,31 @@ impl World for Files<'_> {
 
     fn shared_fact(&self, key: &FactKey, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> Option<Fact>) -> Option<Fact> {
         let Some((answers, stable)) = self.run_fact_key(key, semantic) else { return compute() };
-        if let Some(found) = answers.fact_answer(&stable) {
-            if let Some(fact) = self.local_fact(&found.value, semantic) {
-                super::reads::note_group(&found.reads);
-                return Some(fact);
-            }
+        let found = || {
+            let found = answers.fact_answer(&stable)?;
+            let fact = self.local_fact(&found.value, semantic)?;
+            super::reads::note_group(&found.reads);
+            Some(fact)
+        };
+        if let Some(fact) = found() { return Some(fact) }
+        if self.0.neutral.get() { return self.make_shared_fact(&answers, stable, semantic, compute).0 }
+        // Made where every world would make it, under this very key; one
+        // the run can't keep is this world's own.
+        if answers.fact_answer(&stable).is_none() {
+            let mut made = None;
+            self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, |neutral| {
+                let Some(key) = self.local_fact_key(&stable.1, neutral) else { return };
+                made = self.make_shared_fact(&answers, stable.clone(), neutral, &mut || neutral.values().derive_fact(&key)).1;
+            });
+            if let Some(fact) = found() { return Some(fact) }
+            // Kept from its second asking on: the first asker takes it as made.
+            if let Some(fact) = made.and_then(|made| {
+                let fact = self.local_fact(&made.value, semantic)?;
+                super::reads::note_group(&made.reads);
+                Some(fact)
+            }) { return Some(fact) }
         }
-        let values = semantic.values();
-        let (before, mark) = (values.root_reads(), values.cycle_mark());
-        let answer = super::reads::Cached::compute(|| compute());
-        super::reads::note_group(&answer.reads);
-        if values.root_reads() == before && !semantic.question.budget.limited() && !values.cycled_since(mark) {
-            if let Some(fact) = answer.value.as_ref().and_then(|fact| self.stable_fact(fact, semantic)) {
-                answers.keep_fact(stable, super::reads::Cached { value: fact, reads: super::reads::shared(answer.reads.clone()) });
-            }
-        }
-        answer.value
+        compute()
     }
 
     fn module_star_excludes(&self, scope: ScopeRef, name: &str, _semantic: &Semantic<'_>) -> Known<bool> {
@@ -2127,7 +2298,9 @@ impl World for Files<'_> {
 
 impl Host for Files<'_> {
     fn program(&self) -> Known<u32> {
-        Known::Yes(0)
+        // Where shared answers are made, the linted file is its run unit.
+        if !self.0.neutral.get() { return Known::Yes(0) }
+        self.0.file(self.0.path).map_or(Known::Unknown, Known::Yes)
     }
 
     fn path(&self, file: u32) -> Known<PathBuf> {

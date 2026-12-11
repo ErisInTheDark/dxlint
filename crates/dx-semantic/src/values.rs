@@ -32,8 +32,6 @@ pub(crate) struct State {
     /// Each also keeps what the work around it had read
     /// ([`dx_tree::footprint::begin`]): a leaf's value records only its own reads.
     evaluating: std::cell::RefCell<Vec<(Leaf, u64, super::question::Asker, dx_tree::footprint::Reading)>>,
-    /// Leaves of the linted file read ([`Values::root_reads`]).
-    root_reads: std::cell::Cell<u64>,
     /// Reads of a leaf still being evaluated (its seed). An unknown value
     /// computed after such a read may only reflect the unfinished cycle, so
     /// it is not kept.
@@ -152,12 +150,7 @@ impl Values<'_> {
             _ => None,
         };
         let foreign = matches!(leaf.target, Target::Node(NodeRef { file, .. }) | Target::Scope(ScopeRef { file, .. }) if file != 0);
-        if !foreign {
-            if matches!(leaf.target, Target::Node(_) | Target::Scope(_)) {
-                self.semantic.values.root_reads.set(self.semantic.values.root_reads.get() + 1);
-            }
-            return eval::values(self, leaf);
-        }
+        if !foreign { return eval::values(self, leaf) }
         if !share_values() { return eval::values(self, leaf) }
         let Known::Yes(leaf) = self.semantic.leaf(leaf) else { return NodeValue::Unknown };
         if let Some(value) = eval::kept_value(self, leaf) { return value }
@@ -170,10 +163,10 @@ impl Values<'_> {
         value
     }
 
-    /// Steps into the linted file's own nodes so far: a value computed
-    /// without any is the same for every linted file.
-    pub fn root_reads(&self) -> u64 {
-        self.semantic.values.root_reads.get()
+    /// `leaf`'s value worked out in this session, past the memo and the
+    /// run's shared store: for a world making the shared answer itself.
+    pub fn evaluate_unshared(&self, leaf: Leaf) -> NodeValue {
+        eval::values(self, leaf)
     }
 
     /// Value questions asked so far (values, recipes, syntax followed
@@ -397,6 +390,23 @@ impl Values<'_> {
     pub(super) fn members_across_files(&self, at: Leaf, compute: impl Fn() -> Known<Vec<Member>>) -> Known<Vec<Member>> {
         use super::question::{Fact, FactKey};
         self.across_files(FactKey::Members(at), Fact::Members, |fact| match fact { Fact::Members(members) => Some(members), _ => None }, compute)
+    }
+
+    /// Fact `key` worked out in this session, past the memos and the run's
+    /// shared store: for a world making the shared answer itself
+    /// ([`super::question::World::shared_fact`]). `None`: unknown.
+    pub fn derive_fact(&self, key: &super::question::FactKey) -> Option<super::question::Fact> {
+        use super::question::{Fact, FactKey};
+        use indexed::MemberRequest;
+        match key {
+            FactKey::Trait(leaf, id) => self.direct_trait(*leaf, *id).known().map(Fact::Flag),
+            FactKey::Optional(leaf) => self.direct_optional(*leaf).known().map(Fact::Flag),
+            FactKey::Closed(leaf) => self.direct_closed(*leaf).known().map(Fact::Flag),
+            FactKey::MemberKey(leaf, member) => self.direct_members(*leaf, MemberRequest::Key(member)).known().map(|mut members| Fact::Member(members.pop())),
+            FactKey::Members(leaf) => self.direct_members(*leaf, MemberRequest::Listing).known().map(Fact::Members),
+            // Comparisons nest in an outer one's search: asked as any asker does.
+            FactKey::Accepts(expected, actual) => self.semantic.calls().accepts(expected, actual).known().map(Fact::Flag),
+        }
     }
 
     /// Whether `memo`'s answer for `key` is being computed right now (an

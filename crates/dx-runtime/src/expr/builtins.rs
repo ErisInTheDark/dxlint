@@ -217,7 +217,10 @@ impl<'a> Ctx<'a> {
                     });
                 };
                 // Readers record the entries they read, not the whole build.
+                // A run unit's names are every world's: worked out where no
+                // linted file is seen whole.
                 let complete = crate::footprint::quiet(|| match self.world {
+                    Some(world) if world.name_cache(self.file_id).is_some() => world.complete_shared_unit(&mut run),
                     Some(world) => world.complete_unit(&mut run),
                     None => { run(); true }
                 });

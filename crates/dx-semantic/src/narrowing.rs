@@ -254,6 +254,13 @@ impl Narrowing<'_> {
         guards
     }
 
+    /// Scans `file`'s tested roots the way any reader does, so the answer
+    /// reaches [`super::question::World::shared_tested_roots`] from this
+    /// session.
+    pub fn ask_tested_roots(&self, file: u32) {
+        let _ = self.tested_roots(file);
+    }
+
     /// The lexical binding roots any guard in `file` can test, with the
     /// guards: the roots of every name inside the sites `propagates` proofs
     /// read, found once per file from syntax and names. `None` when a proof

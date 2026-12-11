@@ -233,9 +233,6 @@ impl<'a, 'world> Run<'a, 'world> {
         };
         let state = &self.values.semantic.values;
         let root = matches!(leaf.target, Target::Node(super::NodeRef { file: 0, .. }) | Target::Scope(super::ScopeRef { file: 0, .. }));
-        if root {
-            state.root_reads.set(state.root_reads.get() + 1);
-        }
         if let Some(value) = kept(self.values, leaf) {
             self.answers.push(Answer { exists: true, value });
             return;

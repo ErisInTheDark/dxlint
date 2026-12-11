@@ -6,7 +6,7 @@ impl Values<'_> {
         self.memoized(&self.semantic.values.optional, at, || self.flag_across_files(super::super::question::FactKey::Optional(at), || self.direct_optional(at)))
     }
 
-    fn direct_optional(&self, at: Leaf) -> Known<bool> {
+    pub(super) fn direct_optional(&self, at: Leaf) -> Known<bool> {
         let Some(_nested) = self.question.budget.nest() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Yes(false) };
         let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };

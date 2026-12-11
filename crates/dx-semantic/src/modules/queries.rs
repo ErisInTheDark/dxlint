@@ -296,6 +296,18 @@ impl<'a> Queries<'a> {
         self.publication(scope, key, class)
     }
 
+    /// Asks `question` the way any asker does, so its answer reaches
+    /// [`crate::question::World::shared_modules`] from this session. The
+    /// program's globals are the same from every importer.
+    pub fn ask_shared(&self, question: SharedQuestion<'_>) {
+        match question {
+            SharedQuestion::Global { name, class } => { let _ = self.global(0, name, class); }
+            SharedQuestion::GlobalReach { scope, class } => { let _ = self.global_reach(scope, class); }
+            SharedQuestion::Publication { kind: PublicationKind::Exports, scope, name, class } => { let _ = self.publication(scope, name, class); }
+            SharedQuestion::Publication { kind: PublicationKind::Globals, scope, name, class } => { let _ = self.global_scope(scope, name, class); }
+        }
+    }
+
     pub fn global(&self, importer: u32, name: &str, class: u64) -> Known<Vec<Target>> {
         self.profiled("modules.global", || self.semantic.world.shared_modules(
             SharedQuestion::Global { name, class },
