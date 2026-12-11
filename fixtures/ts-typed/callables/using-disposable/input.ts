@@ -67,3 +67,9 @@ declare const server: Server;
 server.listen();
 const same = server.listen();
 server.fork();
+declare function defer(run: () => void): void;
+declare function channel(): Disposable & { on(event: string, listener: () => void): void; write(text: string): void };
+function captured() { const a = open(); defer(() => a[Symbol.dispose]()); }
+function listened() { const a = channel(); a.on("data", () => {}); }
+function passedToMethod(this: { keep(held: Disposable): void }) { const a = open(); this.keep(a); }
+function written() { const a = channel(); a.write("x"); }

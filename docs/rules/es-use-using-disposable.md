@@ -52,9 +52,10 @@ A value counts as disposable when it has a `[Symbol.dispose]` or `[Symbol.asyncD
 
 `es-use-using-disposable:declare` also leaves out:
 
-- a binding whose value is returned, yielded, passed to `new`, or stored on a member or in an object literal, including through casts, conditionals, arrays, aliases and concise arrow functions, because `using` would dispose a resource that is still live
+- a binding whose value is returned, yielded, passed to a function or `new`, or stored on a member or in an object literal, including through casts, conditionals, arrays, aliases and concise arrow functions, because `using` would dispose a resource that is still live
+- a binding read inside a nested function, or handed a callback (`channel.on("data", () => ...)`): the resource is used after its scope ends
 - iterators whose dispose comes only from the library's `Disposable` or `AsyncDisposable`, such as what `map.values()` returns
 
 Destructuring a disposable value is reported with its own message: `using` can't bind a pattern, and destructuring drops the resource, so hold it first.
 
-`es-use-using-disposable:hold` leaves out an assignment that stores the value on a member or in a variable left out as above. Passing a value to a function still reports: the caller keeps ownership.
+`es-use-using-disposable:hold` leaves out an assignment that stores the value on a member or in a variable left out as above.

@@ -42,15 +42,19 @@ fn using_disposable_inherited_by_iterator(n, key) = value_has_member(n, "next", 
   value lookup != null && all(lookup.alternatives, alternative => all(alternative.sources, source =>
     source.site != null && contains(["Disposable", "AsyncDisposable"], site_parent(n, source.site).name)))
 }
-# Ownership moves when the value leaves the function or goes into something
-# that outlives it, so `using` would dispose a live resource. An argument stays
-# borrowed: only `new` takes ownership.
+# `using` suits a resource only its own scope uses: one that leaves the
+# function, goes into something that may keep it (a member, an object, any
+# call or `new`), is captured by a closure or is handed a callback would be
+# disposed while still live.
 fn using_disposable_carriers(read) = {
   value read
   walk (current) if current.parent is (ts_parenthesized, ts_as, ts_satisfies, ts_non_null, ts_type_assertion, ts_logical, ts_array) || (current.parent is ts_conditional && current.parent.test.node != current) then current.parent.node else null
 }
 fn using_disposable_leaves(carrier) = when {
   carrier.parent is (ts_new, ts_return, ts_yield, ts_property) then true
+  carrier is ts_call.argument then true
+  carrier is ts_member.object && carrier.parent.node is ts_call.callee then
+    any(carrier.parent.node.parent.node.argument.nodes, argument => unparenthesised_node(argument) is (ts_arrow, ts_function))
   carrier.parent is ts_arrow then carrier.parent.body.node == carrier
   carrier.parent is ts_assignment then carrier.parent.right.node == carrier && carrier.parent.left is ts_member
   else then false
@@ -65,10 +69,19 @@ fn using_disposable_aliases(binding) = {
   }
   filter (alias) alias != null
 }
+fn using_disposable_owner(n) = {
+  value n.parent.node
+  walk (current) current.parent.node
+  find (current) current is (ts_function, ts_arrow, ts_method)
+}
 fn using_disposable_escapes(binding) = binding != null && {
   value binding
   walk (current) using_disposable_aliases(current)
-  any (current) any(current.references, read => any(using_disposable_carriers(read), carrier => using_disposable_leaves(carrier)))
+  any (current) {
+    value owner: using_disposable_owner(current)
+    value any(current.references, read => using_disposable_owner(read) != owner
+      || any(using_disposable_carriers(read), carrier => using_disposable_leaves(carrier)))
+  }
 }
 fn using_disposable_stored(assignment) = assignment.left is ts_member || using_disposable_escapes(assignment.left.declaration)
 fn using_disposable_declared(initializer) = {
