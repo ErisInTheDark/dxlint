@@ -223,9 +223,6 @@ pub struct Config {
     /// across dropped and newly-allocated `Config`s at the same address.
     #[serde(skip, default = "next_runtime_epoch")]
     runtime_epoch: std::sync::atomic::AtomicU64,
-    /// Compiled flat bytecode for each `fn` body, indexed densely by `fn` id.
-    #[serde(skip)]
-    fn_programs: std::sync::OnceLock<Box<[Option<super::Program>]>>,
 }
 
 impl Default for Config {
@@ -240,7 +237,6 @@ impl Default for Config {
             function_errors: Default::default(),
             runtime_shapes: Default::default(),
             runtime_epoch: next_runtime_epoch(),
-            fn_programs: std::sync::OnceLock::new(),
         }
     }
 }
@@ -504,21 +500,6 @@ impl Config {
         self.functions.get(&i)?.as_ref()
     }
 
-    /// `fn` `i`'s compiled flat bytecode, built lazily once per config.
-    pub(super) fn function_program(&self, i: u32) -> Option<&super::Program> {
-        let table = self.fn_programs.get_or_init(|| {
-            let max = self.functions.keys().copied().max().map_or(0, |m| m as usize + 1);
-            let mut progs: Vec<Option<super::Program>> = (0..max).map(|_| None).collect();
-            for (&id, body) in &self.functions {
-                if let Some(expr) = body {
-                    progs[id as usize] = super::Program::compile(expr);
-                }
-            }
-            progs.into_boxed_slice()
-        });
-        table.get(i as usize).and_then(Option::as_ref)
-    }
-
     /// A shape's keys.
     pub(super) fn shape_keys(&self, shape: u16) -> Keys<'_> {
         if shape < RUNTIME_SHAPE {
@@ -690,6 +671,16 @@ impl View<'_> {
             }),
             V::Text(handle) => super::text_fingerprint(self.pooled(handle, source)),
             scalar => scalar.fingerprint(tree, source),
+        }
+    }
+
+    pub fn contains(&self, value: V, target: V) -> bool {
+        if value == target { return true; }
+        match value {
+            V::List(handle) | V::Record(_, handle) => {
+                (0..self.len(handle)).any(|at| self.contains(self.item(handle, at), target))
+            }
+            _ => false,
         }
     }
 

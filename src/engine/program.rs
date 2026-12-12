@@ -453,8 +453,8 @@ pub(super) struct Snapshot {
     /// Each listed program's inputs as a set: every world asks whether its
     /// linted file is one.
     input_sets: RwLock<FxHashMap<(u64, u64), Arc<crate::fx_hash::FxHashSet<OsString>>>>,
-    /// Which needles each text (by hash) spells.
-    mentions: RwLock<FxHashMap<u64, Vec<(Box<str>, bool)>>>,
+    /// Which needles each text (by path and hash) spells, sharing one `Arc<TextMention>`.
+    mentions: RwLock<FxHashMap<(reads::DepPath, u64), Vec<Arc<reads::TextMention>>>>,
     pub(super) text_holds: TextHolds,
     /// [`Snapshot::listed_inputs`] by (revision, program).
     listed: RwLock<FxHashMap<(u64, u64), (Arc<Vec<PathBuf>>, Arc<Reads>, Arc<Reads>)>>,
@@ -510,11 +510,6 @@ pub(super) struct Snapshot {
     retired: Option<Mutex<Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>>>,
     /// A saved run's module answers, taken when asked ([`Snapshot::module_answer`]).
     kept: RwLock<Option<Arc<dyn KeptModules>>>,
-    /// Files still queued to be linted in this run: unit parses of them stash
-    /// their full native `Parsed` before stripping opaque bodies so linting
-    /// pops and reuses it without parsing twice.
-    pending_lints: RwLock<crate::fx_hash::FxHashSet<OsString>>,
-    pending_parses: RwLock<FxHashMap<OsString, (u64, crate::grammar::frontend::Parsed)>>,
 }
 
 /// Module answers a saved run kept ([`super::cache::Cache`]).
@@ -525,10 +520,10 @@ pub(super) trait KeptModules: Send + Sync {
 
 /// Lints a program or unit may sit unused before it goes. Too few costs
 /// computing it again, never a different answer.
-const PROGRAM_IDLE_LINTS: u64 = 512;
-const UNIT_IDLE_LINTS: u64 = 2048;
+const PROGRAM_IDLE_LINTS: u64 = 32;
+const UNIT_IDLE_LINTS: u64 = 512;
 /// Lints between sweeps of the run's units.
-const UNIT_SWEEP_LINTS: u64 = 64;
+const UNIT_SWEEP_LINTS: u64 = 16;
 
 /// A leaf by file path: the same node in another world's file ids.
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -565,12 +560,15 @@ pub(super) type StableValue = (Arc<[Box<[StableLeaf]>]>, crate::names::question:
 type ProgramKey = (usize, u64, Option<PathBuf>);
 
 /// Shards per [`ProgramAnswers`] table: reduces `RwLock` contention across
-/// lint workers while keeping per-program retirement cheap.
-const ANSWER_SHARDS: usize = 16;
+/// lint workers while keeping per-program memory and retirement cheap.
+const ANSWER_SHARDS: usize = 4;
 
-fn shard_of(key: &impl std::hash::Hash) -> usize {
-    let h = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), key);
-    ((h >> 32) as usize) & (ANSWER_SHARDS - 1)
+fn key_hash(key: &impl std::hash::Hash) -> u64 {
+    std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), key)
+}
+
+fn shard_for(hash: u64) -> usize {
+    ((hash >> 32) as usize) & (ANSWER_SHARDS - 1)
 }
 
 /// What every linted file of one program derives alike. A table per program
@@ -580,23 +578,37 @@ pub(super) struct ProgramAnswers {
     values: [RwLock<FxHashMap<ValueKey, Cached<Option<StableValue>>>>; ANSWER_SHARDS],
     /// Facts derived from those values, the same way.
     facts: [RwLock<FxHashMap<RunFactKey, Cached<StableFact>>>; ANSWER_SHARDS],
+    /// Hashes of keys answered once (sharded alongside values/facts): an answer
+    /// is kept from its second asking on, so what only one file asks is never held.
+    asked: [Mutex<crate::fx_hash::FxHashSet<u64>>; ANSWER_SHARDS],
 }
 
 impl ProgramAnswers {
+    /// Whether an answer for `hash` is worth keeping: it was asked before.
+    fn asked_again(&self, hash: u64, shard: usize) -> bool {
+        !self.asked[shard].lock().expect("run asks").insert(hash)
+    }
+
     pub(super) fn value_answer(&self, key: &ValueKey) -> Option<Cached<Option<StableValue>>> {
-        self.values[shard_of(key)].read().expect("run values").get(key).cloned()
+        self.values[shard_for(key_hash(key))].read().expect("run values").get(key).cloned()
     }
 
     pub(super) fn keep_value(&self, key: ValueKey, answer: Cached<Option<StableValue>>) {
-        self.values[shard_of(&key)].write().expect("run values").insert(key, answer);
+        let hash = key_hash(&key);
+        let shard = shard_for(hash);
+        if !self.asked_again(hash, shard) { return }
+        self.values[shard].write().expect("run values").insert(key, answer);
     }
 
     pub(super) fn fact_answer(&self, key: &RunFactKey) -> Option<Cached<StableFact>> {
-        self.facts[shard_of(key)].read().expect("run facts").get(key).cloned()
+        self.facts[shard_for(key_hash(key))].read().expect("run facts").get(key).cloned()
     }
 
     pub(super) fn keep_fact(&self, key: RunFactKey, answer: Cached<StableFact>) {
-        self.facts[shard_of(&key)].write().expect("run facts").insert(key, answer);
+        let hash = key_hash(&key);
+        let shard = shard_for(hash);
+        if !self.asked_again(hash, shard) { return }
+        self.facts[shard].write().expect("run facts").insert(key, answer);
     }
 
     fn carry(&self, to: u64, keep: &mut Keep<'_>) -> ProgramAnswers {
@@ -605,7 +617,8 @@ impl ProgramAnswers {
             for ((at, leaf), answer) in shard.read().expect("run values").iter() {
                 if keep(*at, Some(&answer.reads), None) {
                     let key = (to, leaf.clone());
-                    out.values[shard_of(&key)].get_mut().expect("run values").insert(key, answer.clone());
+                    let shard = shard_for(key_hash(&key));
+                    out.values[shard].get_mut().expect("run values").insert(key, answer.clone());
                 }
             }
         }
@@ -914,6 +927,12 @@ impl Snapshot {
         };
         if !retired.is_empty() {
             for (settings, program) in retired { self.forget_program(settings, program) }
+            // Drop raw text/mention/scan scratch caches from retired programs
+            // (active units and surveys already keep their own `Arc<str>`).
+            self.texts.write().expect("run texts").clear();
+            self.pulled.write().expect("run pulled").clear();
+            self.tested.write().expect("run tested").clear();
+            self.mentions.write().expect("run mentions").clear();
             // A program's worth of pages went free: the system can have them.
             crate::alloc::trim();
             crate::alloc::release();
@@ -944,6 +963,8 @@ impl Snapshot {
         self.candidates.lock().expect("run slots").retain(|key, _| other(key.0, key.1));
         self.surveys.lock().expect("run slots").retain(|key, _| other(key.0, key.1));
         self.words.lock().expect("run slots").retain(|key, _| other(key.0, key.1));
+        self.input_sets.write().expect("run input sets").retain(|key, _| key.1 != program);
+        self.listed.write().expect("run listed").retain(|key, _| key.1 != program);
     }
 
     pub(super) fn new(revision: u64) -> Snapshot {
@@ -974,36 +995,12 @@ impl Snapshot {
         *self.kept.write().expect("kept answers") = None;
     }
 
-    pub(super) fn register_pending_lints<'a>(&self, paths: impl IntoIterator<Item = &'a std::path::Path>) {
-        let mut set = self.pending_lints.write().expect("pending lints");
-        for path in paths {
-            set.insert(path.as_os_str().to_os_string());
-        }
-    }
-
-    pub(super) fn wants_pending_parse(&self, path: &std::path::Path) -> bool {
-        self.pending_lints.read().expect("pending lints").contains(path.as_os_str())
-    }
-
-    pub(super) fn store_pending_parse(&self, path: &std::path::Path, hash: u64, parsed: crate::grammar::frontend::Parsed) {
-        self.pending_parses.write().expect("pending parses").insert(path.as_os_str().to_os_string(), (hash, parsed));
-    }
-
-    pub(super) fn take_pending_parse(&self, path: &std::path::Path, hash: u64) -> Option<crate::grammar::frontend::Parsed> {
-        let key = path.as_os_str();
-        if self.pending_lints.read().expect("pending lints").contains(key) {
-            self.pending_lints.write().expect("pending lints").remove(key);
-        }
-        let found = self.pending_parses.write().expect("pending parses").remove(key)?;
-        (found.0 == hash).then_some(found.1)
-    }
-
     /// A run at revision `to` starting with this run's answers that still
     /// hold: an editor's next lint after a keystroke redoes only what read
     /// the edited files.
     pub(super) fn carry(self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
             let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, anchors, listings, links, texts, warmer, warmed: _, pulled: _,
-            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _, retired: _, kept: _, pending_lints: _, pending_parses: _ } = self;
+            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _, retired: _, kept: _ } = self;
         // A survey holds while its listing does; inputs whose text changed
         // are read again, and what was built from them patched to match.
         let mut patched: FxHashMap<(usize, u64), Vec<usize>> = FxHashMap::default();
@@ -1057,8 +1054,6 @@ impl Snapshot {
             uses: Default::default(),
             retired: None,
             kept: Default::default(),
-            pending_lints: Default::default(),
-            pending_parses: Default::default(),
         }
     }
 
@@ -1151,9 +1146,32 @@ impl Snapshot {
         if let Some((at, text, hash)) = self.texts.read().expect("run texts").get(key) {
             if *at == revision { return (text.clone(), *hash) }
         }
+        if let Some(unit) = self.units.read().expect("run units").get(key)
+            .filter(|(at, _)| *at == revision)
+            .and_then(|(_, slot)| slot.loaded.get())
+            .and_then(|(_, unit)| unit.as_ref()) {
+            return (Some(unit.text.clone()), unit.hash);
+        }
         let (text, hash) = reads::read_unrecorded(path);
         self.texts.write().expect("run texts").insert(key.to_os_string(), (revision, text.clone(), hash));
         (text, hash)
+    }
+
+    /// Reads `path`'s text reusing any already-cached text or unit, without
+    /// inserting a new entry into `self.texts` (for whole-program scans that
+    /// touch thousands of files only once).
+    pub(super) fn text_peek(&self, revision: u64, path: &std::path::Path) -> (Option<Arc<str>>, u64) {
+        let key = path.as_os_str();
+        if let Some((at, text, hash)) = self.texts.read().expect("run texts").get(key) {
+            if *at == revision { return (text.clone(), *hash) }
+        }
+        if let Some(unit) = self.units.read().expect("run units").get(key)
+            .filter(|(at, _)| *at == revision)
+            .and_then(|(_, slot)| slot.loaded.get())
+            .and_then(|(_, unit)| unit.as_ref()) {
+            return (Some(unit.text.clone()), unit.hash);
+        }
+        reads::read_unrecorded(path)
     }
 
     /// A program configuration, loaded once per run (`load` records its
@@ -1202,13 +1220,17 @@ impl Snapshot {
     /// Runs `load` once per program for this run; concurrent callers wait
     /// for it instead of loading the same files in the same order.
     /// Whether the text hashing to `hash` spells `needle`, searched once.
-    pub(super) fn text_mentions(&self, hash: u64, needle: &str, find: impl FnOnce() -> bool) -> bool {
-        if let Some(needles) = self.mentions.read().expect("run mentions").get(&hash) {
-            if let Some((_, found)) = needles.iter().find(|(known, _)| &**known == needle) { return *found }
+    /// Whether `path`'s text (hashing `hash`) contains `needle`, sharing one
+    /// [`reads::TextMention`] across every caller in this run.
+    pub(super) fn text_mentions(&self, path: &reads::DepPath, hash: u64, needle: &str, find: impl FnOnce() -> bool) -> Arc<reads::TextMention> {
+        let key = (path.clone(), hash);
+        if let Some(needles) = self.mentions.read().expect("run mentions").get(&key) {
+            if let Some(known) = needles.iter().find(|known| &*known.needle == needle) { return known.clone() }
         }
         let found = find();
-        self.mentions.write().expect("run mentions").entry(hash).or_default().push((needle.into(), found));
-        found
+        let mention = Arc::new(reads::TextMention { path: path.clone(), hash, needle: needle.into(), found });
+        self.mentions.write().expect("run mentions").entry(key).or_default().push(mention.clone());
+        mention
     }
 
     /// Whether `path` is one of the inputs listed under `key`.

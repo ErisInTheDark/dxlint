@@ -34,17 +34,6 @@ struct CompiledAttr {
     /// Each definition's typed form ([`vm::lower`] is total).
     lowered: Vec<Lowered>,
     routes: Vec<Route>,
-    /// Flat bytecode per definition, compiled lazily once per attribute.
-    #[serde(skip)]
-    compiled: std::sync::OnceLock<Box<[Option<vm::Program>]>>,
-}
-
-impl Lowered {
-    fn expr(&self) -> &VExpr {
-        match self {
-            Lowered::Direct(e) | Lowered::Semantic(e) | Lowered::Cached(e) => e,
-        }
-    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -144,7 +133,6 @@ impl Attributes {
                 defs: bodies,
                 lowered,
                 routes,
-                compiled: std::sync::OnceLock::new(),
             }
         }).collect();
         let layout = vec![0; grammar.matchers.len()];
@@ -635,16 +623,12 @@ impl<'a> Ctx<'a> {
             (key, key, self.attrs.name_of(attr).to_owned())
         });
         let compiled_attr = &self.attrs.attrs[attr as usize];
-        let code = compiled_attr.compiled
-            .get_or_init(|| compiled_attr.lowered.iter().map(|l| vm::Program::compile(l.expr())).collect())
-            .get(index as usize)
-            .and_then(Option::as_ref);
         let (lowered, world) = match &compiled_attr.lowered[index as usize] {
-            Lowered::Direct(body) => return vm::eval_persist_code(self, node, body, code, &self.memo.vm),
+            Lowered::Direct(body) => return vm::eval_persist(self, node, body, &self.memo.vm),
             Lowered::Semantic(body) => match self.world.filter(|world| world.cache_attribute(&self.memo.vm)) {
                 Some(world) => (body, Some(world)),
                 None => return self.memo.vm.uncached(node, attr, || if let Some(world) = self.world { world.note_cycle() }, || {
-                    let mut compute = || vm::eval_persist_code(self, node, body, code, &self.memo.vm);
+                    let mut compute = || vm::eval_persist(self, node, body, &self.memo.vm);
                     match self.world {
                         Some(world) => world.semantic_attribute(self.file_id, node, attr, &mut compute),
                         None => compute(),
@@ -672,7 +656,7 @@ impl<'a> Ctx<'a> {
                 (key, u64::from(attr), self.attrs.name_of(attr).to_owned())
             });
             let mut run = || {
-                evaluated = vm::eval_persist_code(self, node, lowered, code, &self.memo.vm);
+                evaluated = vm::eval_persist(self, node, lowered, &self.memo.vm);
                 evaluated
             };
             let answer = match world {

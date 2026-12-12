@@ -7,10 +7,8 @@ use crate::expr::{Builtin, CExpr, Each, FactOf, IsTest, NodeSel, Position, Relat
 use crate::grammar::{FieldOne, Grammar, Tree, UserFn, ROOT, TEXT};
 use std::sync::OnceLock;
 
-mod bytecode;
 mod records;
 mod values;
-pub use bytecode::Program;
 pub use records::{Begin, FileVm};
 pub use records::wall_atom;
 pub use values::Config as Values;
@@ -689,8 +687,9 @@ struct Runtime<'h, H> {
     /// The rule's node, where its `let`s are read.
     home: u32,
     locals: &'h [VExpr],
-    locals_code: &'h [Option<Program>],
     calls: std::cell::Cell<u32>,
+    watch: std::cell::Cell<Option<(V, &'static str)>>,
+    watch_hit: std::cell::Cell<bool>,
     spare: Option<Box<Spare>>,
 }
 
@@ -720,26 +719,18 @@ pub(crate) struct Spare {
 
 impl<'h, H: Host> Session<'h, H> {
     pub fn new(host: &'h H, node: u32, locals: &'h [VExpr]) -> Self {
-        Self::with_locals_code(host, node, locals, &[])
-    }
-
-    pub fn with_locals_code(host: &'h H, node: u32, locals: &'h [VExpr], locals_code: &'h [Option<Program>]) -> Self {
         let spare = host.file_vm().and_then(|vm| vm.spare.borrow_mut().pop()).unwrap_or_default();
-        Session { runtime: Runtime::with_spare(host, node, locals, locals_code, spare) }
+        Session { runtime: Runtime::with_spare(host, node, locals, spare) }
     }
 
     /// `e` on the rule's node with the rule's `each` item (if any) in frame
     /// slot 0.
     fn run(&self, e: &VExpr, item: Option<V>) -> Option<V> {
-        self.run_code(e, None, item)
-    }
-
-    fn run_code(&self, e: &VExpr, code: Option<&Program>, item: Option<V>) -> Option<V> {
         if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
         let mut f = self.runtime.spare().frame.borrow_mut();
         f.clear();
         if let Some(item) = item { f.push(item); }
-        ev_code(&self.runtime, self.runtime.home, e, code, &mut f)
+        ev(&self.runtime, self.runtime.home, e, &mut f)
     }
 
     /// Whether `e` holds on the rule's node, with the rule's `each` item (if
@@ -749,24 +740,15 @@ impl<'h, H: Host> Session<'h, H> {
         Some(self.runtime.truthy(v))
     }
 
-    pub fn holds_code(&self, e: &VExpr, code: Option<&Program>, item: Option<V>) -> Option<bool> {
-        let v = self.run_code(e, code, item)?;
-        Some(self.runtime.truthy(v))
-    }
-
     /// Whether `e` holds on `node`, for one session serving many nodes
     /// (name conditions): its scratch is cleared after each.
     pub fn holds_on(&self, node: u32, e: &VExpr) -> Option<bool> {
-        self.holds_on_code(node, e, None)
-    }
-
-    pub fn holds_on_code(&self, node: u32, e: &VExpr, code: Option<&Program>) -> Option<bool> {
         if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
         let spare = self.runtime.spare();
         let held = {
             let mut f = spare.frame.borrow_mut();
             f.clear();
-            ev_code(&self.runtime, node, e, code, &mut f).map(|v| self.runtime.truthy(v))
+            ev(&self.runtime, node, e, &mut f).map(|v| self.runtime.truthy(v))
         };
         let mut scratch = spare.scratch.borrow_mut();
         if !scratch.is_empty() { scratch.clear(); }
@@ -805,11 +787,7 @@ impl<'h, H: Host> Session<'h, H> {
 
     /// `e`'s value on the rule's node.
     pub fn value(&self, e: &VExpr, item: Option<V>) -> Option<Value<'_>> {
-        self.value_code(e, None, item)
-    }
-
-    pub fn value_code(&self, e: &VExpr, code: Option<&Program>, item: Option<V>) -> Option<Value<'_>> {
-        let v = self.run_code(e, code, item)?;
+        let v = self.run(e, item)?;
         Some(self.runtime.unpack(v))
     }
 
@@ -820,6 +798,22 @@ impl<'h, H: Host> Session<'h, H> {
 
     pub fn holds_with(&self, e: &VExpr, item: &Value) -> Option<bool> {
         self.holds(e, Some(self.import_item(item)?))
+    }
+
+    /// Evaluates `e` with `item` while watching whether `key` of `item` (or
+    /// `item` itself via reflection/unpack/equality) is read. Returns `Err(())`
+    /// when `key` was needed so the caller can populate it lazily and re-run.
+    pub fn holds_with_watch(&self, e: &VExpr, item: &Value, key: &'static str) -> Result<Option<bool>, ()> {
+        let Some(v) = self.import_item(item) else { return Ok(None) };
+        self.runtime.watch_hit.set(false);
+        self.runtime.watch.set(Some((v, key)));
+        let held = self.holds(e, Some(v));
+        self.runtime.watch.set(None);
+        if self.runtime.watch_hit.replace(false) {
+            if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
+            return Err(());
+        }
+        Ok(held)
     }
 
     pub fn value_with(&self, e: &VExpr, item: &Value) -> Option<Value<'_>> {
@@ -878,19 +872,26 @@ impl<'h, H: Host> Runtime<'h, H> {
         &self.spare().scratch
     }
 
-    fn with_spare(host: &'h H, home: u32, locals: &'h [VExpr], locals_code: &'h [Option<Program>], spare: Box<Spare>) -> Self {
-        Runtime { host, home, locals, locals_code, calls: Default::default(), spare: Some(spare) }
+    fn with_spare(host: &'h H, home: u32, locals: &'h [VExpr], spare: Box<Spare>) -> Self {
+        Runtime {
+            host,
+            home,
+            locals,
+            calls: Default::default(),
+            watch: Default::default(),
+            watch_hit: Default::default(),
+            spare: Some(spare),
+        }
     }
 
     fn new(host: &'h H, home: u32, locals: &'h [VExpr]) -> Self {
-        Self::with_spare(host, home, locals, &[], Box::default())
+        Self::with_spare(host, home, locals, Box::default())
     }
 
     /// `fn` `i` on `args`, bounded by [`MAX_CALL_DEPTH`].
     fn call(&self, node: u32, i: u32, args: &[VExpr], f: &mut Vec<V>) -> Option<V> {
         if let Some(vm) = self.host.file_vm() { vm.note_function(i) }
-        let code = self.values().function_program(i);
-        let body = if code.is_some() { None } else { Some(self.values().function(i)?) };
+        let body = self.values().function(i)?;
         let spare = self.spare();
         let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
         frame.clear();
@@ -901,11 +902,7 @@ impl<'h, H: Host> Runtime<'h, H> {
             } else {
                 self.calls.set(self.calls.get() + 1);
                 let timed = self.host.profile().and_then(|profile| profile.begin_function(i as usize));
-                result = match (code, body) {
-                    #[cfg(not(feature = "work"))]
-                    (Some(prog), _) => bytecode::exec(self, node, prog, &mut frame),
-                    _ => ev(self, node, body.or_else(|| self.values().function(i))?, &mut frame),
-                };
+                result = ev(self, node, body, &mut frame);
                 drop(timed);
                 self.calls.set(self.calls.get() - 1);
             }
@@ -914,36 +911,10 @@ impl<'h, H: Host> Runtime<'h, H> {
         result
     }
 
-    /// `fn` `i` on already-evaluated `args`, bounded by [`MAX_CALL_DEPTH`].
-    pub(super) fn call_values(&self, node: u32, i: u32, args: &[V]) -> Option<V> {
-        if let Some(vm) = self.host.file_vm() { vm.note_function(i) }
-        let code = self.values().function_program(i);
-        let body = if code.is_some() { None } else { Some(self.values().function(i)?) };
-        if self.calls.get() >= MAX_CALL_DEPTH {
-            return self.fail(format!("`{}` calls itself too deeply", self.grammar().functions[i as usize].name));
-        }
-        let spare = self.spare();
-        let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
-        frame.clear();
-        frame.extend_from_slice(args);
-        self.calls.set(self.calls.get() + 1);
-        let timed = self.host.profile().and_then(|profile| profile.begin_function(i as usize));
-        let result = match (code, body) {
-            #[cfg(not(feature = "work"))]
-            (Some(prog), _) => bytecode::exec(self, node, prog, &mut frame),
-            _ => ev(self, node, body.or_else(|| self.values().function(i))?, &mut frame),
-        };
-        drop(timed);
-        self.calls.set(self.calls.get() - 1);
-        spare.frames.borrow_mut().push(frame);
-        result
-    }
-
     /// A rule `let`, computed on first read.
     fn local(&self, local: u16) -> Option<V> {
         let at = local as usize;
         let body = self.locals.get(at)?;
-        let code = self.locals_code.get(at).and_then(Option::as_ref);
         let spare = self.spare();
         {
             let mut slots = spare.local_values.borrow_mut();
@@ -960,7 +931,7 @@ impl<'h, H: Host> Runtime<'h, H> {
         spare.local_values.borrow_mut()[at] = LocalSlot::Busy;
         let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
         frame.clear();
-        let v = ev_code(self, self.home, body, code, &mut frame);
+        let v = ev(self, self.home, body, &mut frame);
         spare.frames.borrow_mut().push(frame);
         spare.local_values.borrow_mut()[at] = v.map_or_else(|| LocalSlot::Failed(
             self.host.file_vm().map_or_else(|| "expression evaluation failed".into(), FileVm::error).into()
@@ -991,13 +962,38 @@ impl<'h, H: Host> Runtime<'h, H> {
     }
     #[cold]
     #[inline(never)]
+    fn note_watched(&self, value: V) {
+        let Some((target, _)) = self.watch.get() else { return };
+        if self.watch_hit.get() { return; }
+        if value == target {
+            self.watch_hit.set(true);
+            return;
+        }
+        if matches!(value, V::List(_) | V::Record(..)) {
+            with_view(self.host, &self.scratch().borrow(), |view| {
+                if view.contains(value, target) {
+                    self.watch_hit.set(true);
+                }
+            });
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
     fn equal_arena(&self, a: V, b: V) -> bool {
+        if self.watch.get().is_some() {
+            self.note_watched(a);
+            self.note_watched(b);
+        }
         with_view(self.host, &self.scratch().borrow(), |view| view.equal(a, b, self.tree(), self.source()))
     }
     /// A hash values [`Self::equal`] calls equal share.
     fn fingerprint(&self, value: V) -> u64 {
         match value {
             V::List(_) | V::Record(..) | V::Text(_) => {
+                if self.watch.get().is_some() {
+                    self.note_watched(value);
+                }
                 with_view(self.host, &self.scratch().borrow(), |view| view.fingerprint(value, self.tree(), self.source()))
             }
             scalar => scalar.fingerprint(self.tree(), self.source()),
@@ -1042,6 +1038,11 @@ impl<'h, H: Host> Runtime<'h, H> {
     }
     fn key(&self, value: V, key: &str) -> V {
         let V::Record(shape, handle) = value else { return V::Null };
+        if let Some((target, watch_key)) = self.watch.get() {
+            if value == target && key == watch_key {
+                self.watch_hit.set(true);
+            }
+        }
         let config = self.values();
         let Some(at) = config.shape_keys(shape).iter().position(|k| &**k == key) else { return V::Null };
         match handle.region() {
@@ -1059,7 +1060,12 @@ impl<'h, H: Host> Runtime<'h, H> {
     /// A value for shared value functions.
     fn unpack(&self, value: V) -> Value<'_> {
         match value {
-            V::List(_) | V::Record(..) | V::Text(_) => with_view(self.host, &self.scratch().borrow(), |view| view.value(value, self.tree(), self.source())),
+            V::List(_) | V::Record(..) | V::Text(_) => {
+                if self.watch.get().is_some() {
+                    self.note_watched(value);
+                }
+                with_view(self.host, &self.scratch().borrow(), |view| view.value(value, self.tree(), self.source()))
+            }
             scalar => scalar.value(self.tree(), self.source()),
         }
     }
@@ -1096,17 +1102,12 @@ pub fn eval(h: &impl Host, node: u32, e: &VExpr) -> Option<Evaluated> {
 /// Evaluates `e` on `node` using `file`'s pooled session buffers and promotes
 /// any compound result into `file`'s arena before returning the buffers.
 pub fn eval_persist(h: &impl Host, node: u32, e: &VExpr, file: &FileVm) -> Option<V> {
-    eval_persist_code(h, node, e, None, file)
-}
-
-/// Like [`eval_persist`], running compiled flat bytecode when available.
-pub fn eval_persist_code(h: &impl Host, node: u32, e: &VExpr, code: Option<&Program>, file: &FileVm) -> Option<V> {
     let session = Session::new(h, node, &[]);
     let spare = session.runtime.spare();
     let value = {
         let mut f = spare.frame.borrow_mut();
         f.clear();
-        ev_code(&session.runtime, node, e, code, &mut f)?
+        ev(&session.runtime, node, e, &mut f)?
     };
     match value {
         V::List(handle) | V::Record(_, handle) if handle.region() == values::Region::Scratch => {
@@ -1117,17 +1118,6 @@ pub fn eval_persist_code(h: &impl Host, node: u32, e: &VExpr, code: Option<&Prog
         }
         value => Some(value),
     }
-}
-
-#[inline(always)]
-fn ev_code<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, code: Option<&Program>, f: &mut Vec<V>) -> Option<V> {
-    #[cfg(not(feature = "work"))]
-    if let Some(prog) = code {
-        return bytecode::exec(h, node, prog, f);
-    }
-    #[cfg(feature = "work")]
-    let _ = code;
-    ev(h, node, e, f)
 }
 
 /// Calls `each` with the items of `s` until it returns `false`; whether
@@ -1765,7 +1755,12 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
                     h.query_handle(handle, *handle_id, args)?
                 }
             };
-            match h.file_vm() {
+            let shared = match &value {
+                Value::List(items) => std::sync::Arc::strong_count(items) > 1,
+                Value::Record(entries) => std::sync::Arc::strong_count(entries) > 1,
+                _ => false,
+            };
+            match h.file_vm().filter(|_| shared) {
                 Some(file) => file.shared_query(&value, h.values(), h.source())?,
                 None => h.pack(&value)?,
             }
@@ -2357,5 +2352,89 @@ mod tests {
         assert_eq!(run(0, remainder(Value::from("invalid"), Value::Num(2.0))), None);
         assert_eq!(run(0, CExpr::Binary(BinOp::And, Box::new(CExpr::Const(Value::Bool(false))),
             Box::new(remainder(Value::Num(1.0), Value::Num(0.0))))), Some(V::Bool(false)));
+    }
+
+    #[test]
+    fn holds_with_watch_detects_direct_computed_and_reflection_reads() {
+        use crate::grammar::Node;
+        struct TestHost {
+            tree: Tree,
+            lines: crate::line_index::LineIndex,
+            values: Values,
+        }
+        impl Host for TestHost {
+            fn tree(&self) -> &Tree { &self.tree }
+            fn grammar(&self) -> &Grammar { panic!("no grammar queries") }
+            fn source(&self) -> &str { "" }
+            fn lines(&self) -> &crate::line_index::LineIndex { &self.lines }
+            fn attr(&self, _: u32, _: u16) -> Option<V> { None }
+            fn fact(&self, _: u32, _: usize, _: FactOf) -> Option<V> { None }
+            fn values(&self) -> &Values { &self.values }
+        }
+        let mut values = Values::default();
+        let config_only = lower_condition(
+            &CExpr::Binary(
+                BinOp::Eq,
+                Box::new(CExpr::Key(Box::new(CExpr::Key(Box::new(CExpr::Param(0)), "config".into())), "module".into())),
+                Box::new(CExpr::Const(Value::from("esnext"))),
+            ),
+            &[],
+            &[],
+            &mut values,
+            true,
+        );
+        let direct_pkg = lower_condition(
+            &CExpr::Key(Box::new(CExpr::Param(0)), "package".into()),
+            &[],
+            &[],
+            &mut values,
+            true,
+        );
+        let computed_pkg = lower_condition(
+            &CExpr::Call(
+                crate::expr::functions::lookup("get").expect("registered"),
+                vec![
+                    CExpr::Param(0),
+                    CExpr::Template(vec![CExpr::Const(Value::from("pack")), CExpr::Const(Value::from("age"))]),
+                ],
+            ),
+            &[],
+            &[],
+            &mut values,
+            true,
+        );
+        let keys_reflect = lower_condition(
+            &CExpr::Call(crate::expr::functions::lookup("keys").expect("registered"), vec![CExpr::Param(0)]),
+            &[],
+            &[],
+            &mut values,
+            true,
+        );
+        let short_circuit = lower_condition(
+            &CExpr::Binary(
+                BinOp::And,
+                Box::new(CExpr::Const(Value::Bool(false))),
+                Box::new(CExpr::Key(Box::new(CExpr::Param(0)), "package".into())),
+            ),
+            &[],
+            &[],
+            &mut values,
+            true,
+        );
+        let host = TestHost {
+            lines: crate::line_index::LineIndex::new(""),
+            tree: Tree::from_native(vec![Node { matcher: ROOT, start: 0, end: 0, children: vec![] }], 0),
+            values,
+        };
+        let base = Value::record(vec![
+            ("config".into(), Value::record(vec![("module".into(), Value::from("esnext"))])),
+            ("package".into(), Value::Null),
+        ]);
+        let session = Session::new(&host, 0, &[]);
+        assert_eq!(session.holds_with_watch(&config_only, &base, "package"), Ok(Some(true)));
+        assert_eq!(session.holds_with_watch(&short_circuit, &base, "package"), Ok(Some(false)));
+        assert_eq!(session.holds_with_watch(&direct_pkg, &base, "package"), Err(()));
+        assert_eq!(session.holds_with_watch(&computed_pkg, &base, "package"), Err(()));
+        assert_eq!(session.holds_with_watch(&keys_reflect, &base, "package"), Err(()));
     }
 }

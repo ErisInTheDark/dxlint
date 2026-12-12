@@ -893,11 +893,17 @@ fn index_project(linter: &Linter, cache: Option<&Cache>, jobs: usize, project: O
         (lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect(), stamps)
     });
     let kept = cache.and_then(|_| crate::engine::kept_index::KeptIndex::read(linter));
-    let indexed = linter.index_now(files, kept.as_ref(), |path| stamps.get(path).copied());
-    if let Some(cache) = cache {
-        for (rel, (content, filed)) in &indexed.refiled { cache.keep_filed(rel, *content, filed) }
-    }
-    linter.set_index(crate::engine::index_answers::IndexAnswers::of(&linter.root, indexed.filed.iter().map(|(path, filed)| (path.as_path(), filed.as_slice()))));
+    let mut builder = crate::engine::index_answers::Builder::new(&linter.root);
+    linter.index_stream(
+        files,
+        kept.as_ref(),
+        |path| stamps.get(path).copied(),
+        |path, filed| builder.add(path, filed),
+        |rel, content, filed| {
+            if let Some(cache) = cache { cache.keep_filed(rel, content, filed) }
+        },
+    );
+    linter.set_index(builder.finish());
 }
 
 /// One built project over its own root (conformance's packed sources).
@@ -982,22 +988,23 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             // In path order, a program's files lie together: its answers can
             // go once they are done ([`crate::engine::LintRun::retiring`]).
             queue.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            if linter.reads_index {
-                let project = stamps.map(|stamps| (queue.iter().map(|(_, path)| path.clone()).collect(), stamps));
-                index_project(linter, cache.map(|cache| &**cache), jobs, project);
-            }
             let next = std::sync::atomic::AtomicUsize::new(0);
             let threads = jobs.min(queue.len().max(1));
             let order = lint_order(&queue, threads);
             // File and rule workers share one budget, rather than multiplying it.
             linter.set_rule_jobs(jobs / threads);
             linter.set_graph_jobs(jobs);
+            if linter.reads_index {
+                {
+                    let _pool = crate::alloc::own_pool();
+                    let project = stamps.map(|stamps| (queue.iter().map(|(_, path)| path.clone()).collect(), stamps));
+                    index_project(linter, cache.map(|cache| &**cache), jobs, project);
+                }
+                crate::alloc::release();
+            }
             let linter = &*linter;
             let preview = args.fix_preview;
             let run = linter.run().retiring().answering_from(cache);
-            if cache.is_none_or(|c| c.is_empty()) {
-                run.expect_lints(queue.iter().map(|(_, p)| p.as_path()));
-            }
             let working = std::sync::atomic::AtomicUsize::new(0);
             let done = std::sync::atomic::AtomicUsize::new(0);
             let two_phase = cache.filter(|c| !c.is_empty()).filter(|_| !fix && !preview);
@@ -1060,9 +1067,6 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                         let rj = (jobs / miss_threads).max(1);
                         linter.set_rule_jobs_live(rj);
                         run.set_rule_jobs(rj);
-                        if misses.len() >= 16 {
-                            run.expect_lints(misses.iter().map(|(_, _, _, p, _)| p.as_path()));
-                        }
                         const GIANT: u64 = 256 * 1024;
                         let mut miss_order: Vec<usize> = (0..misses.len()).collect();
                         if miss_threads == 1 {

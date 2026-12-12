@@ -153,6 +153,9 @@ pub trait Frontend: Send + Sync {
     fn shape(&self, parsed: &Parsed) -> u64;
     /// Adds token nodes of the `wanted` kinds (by kind number).
     fn attach_tokens(&self, text: &str, parsed: &mut Parsed, wanted: &[bool]);
+    /// Compacts `state` for a kept foreign unit (after `attach_tokens`),
+    /// dropping any spans strictly inside `opaque_ranges`.
+    fn compact_state(&self, _state: &mut Option<Arc<dyn Any + Send + Sync>>, _opaque_ranges: &[(u32, u32)]) {}
     /// The object of one parsed file.
     fn file<'t>(&'t self, input: FileInput<'t, '_>) -> Box<dyn Native + 't>;
 }

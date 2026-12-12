@@ -15,8 +15,22 @@ use dx_core::fx_hash::FxHashMap;
 /// A walled memo ([`Walled`]) hands its readers one atom per entry instead:
 /// an entry the edit reached is computed again ([`Memo::take_suspects`])
 /// and changes its readers only when its answer does.
+enum Entries<K, V> {
+    /// No entry carries a footprint (every CLI run, or before any tracked
+    /// read is stored): zero bytes of footprint storage per entry.
+    Plain(FxHashMap<K, V>),
+    /// Tracked mode (editor): each entry keeps what computing it read.
+    Tracked(FxHashMap<K, (V, Footprint)>),
+}
+
+impl<K, V> Default for Entries<K, V> {
+    fn default() -> Self {
+        Self::Plain(FxHashMap::default())
+    }
+}
+
 pub(super) struct Memo<K, V> {
-    entries: RefCell<FxHashMap<K, (V, Footprint)>>,
+    entries: RefCell<Entries<K, V>>,
     /// The table naming each entry's atom, when walled.
     wall: Option<u8>,
     /// Entries an edit reached, with their answers before it.
@@ -32,33 +46,60 @@ impl<K, V> Default for Memo<K, V> {
 impl<K: Eq + Hash, V: Clone> Memo<K, V> {
     pub(super) fn get(&self, key: &K) -> Option<V> {
         let entries = self.entries.borrow();
-        let (value, read) = entries.get(key)?;
-        match self.wall {
-            Some(table) if !read.is_none() => footprint::enter_atom(Self::atom(table, key)),
-            Some(_) => {}
-            None => footprint::enter(read),
+        match &*entries {
+            Entries::Plain(map) => map.get(key).cloned(),
+            Entries::Tracked(map) => {
+                let (value, read) = map.get(key)?;
+                match self.wall {
+                    Some(table) if !read.is_none() => footprint::enter_atom(Self::atom(table, key)),
+                    Some(_) => {}
+                    None => footprint::enter(read),
+                }
+                Some(value.clone())
+            }
         }
-        Some(value.clone())
     }
 
     /// The entry's answer, its reading unrecorded.
     pub(super) fn peek(&self, key: &K) -> Option<V> {
-        self.entries.borrow().get(key).map(|(value, _)| value.clone())
+        match &*self.entries.borrow() {
+            Entries::Plain(map) => map.get(key).cloned(),
+            Entries::Tracked(map) => map.get(key).map(|(value, _)| value.clone()),
+        }
     }
 
     /// Kept with what the computation it answers read so far (and, unless
     /// it began its own, what the work around it read).
     pub(super) fn insert(&self, key: K, value: V) {
-        self.entries.borrow_mut().insert(key, (value, footprint::current()));
+        self.insert_read(key, value, footprint::current());
     }
 
     /// Kept with `read`: what computing it read.
     pub(super) fn insert_read(&self, key: K, value: V, read: Footprint) {
-        self.entries.borrow_mut().insert(key, (value, read));
+        let mut entries = self.entries.borrow_mut();
+        match &mut *entries {
+            Entries::Plain(map) if read.is_none() => {
+                map.insert(key, value);
+            }
+            Entries::Plain(map) => {
+                let mut tracked = FxHashMap::with_capacity_and_hasher(map.len() + 1, Default::default());
+                for (k, v) in map.drain() {
+                    tracked.insert(k, (v, Footprint::NONE));
+                }
+                tracked.insert(key, (value, read));
+                *entries = Entries::Tracked(tracked);
+            }
+            Entries::Tracked(map) => {
+                map.insert(key, (value, read));
+            }
+        }
     }
 
     pub(super) fn remove(&self, key: &K) {
-        self.entries.borrow_mut().remove(key);
+        match &mut *self.entries.borrow_mut() {
+            Entries::Plain(map) => { map.remove(key); }
+            Entries::Tracked(map) => { map.remove(key); }
+        }
     }
 
     /// The atom readers of `key`'s entry record in a memo walled by `table`.
@@ -88,14 +129,21 @@ impl<K, V> Memo<K, V> {
     /// [`Memo::forget`], also dropping the values `keep` refuses.
     pub(super) fn forget_unless(&self, dirty: &Dirty, keep: impl Fn(&V) -> bool) where K: Eq + Hash {
         let mut entries = self.entries.borrow_mut();
-        let mut suspects = self.suspects.borrow_mut();
-        let walled = self.wall.is_some();
-        for (key, (value, _)) in entries.extract_if(|_, (value, read)| {
-            let stays = !read.meets(dirty) && keep(value);
-            if stays { read.shift(dirty) }
-            !stays
-        }) {
-            if walled && keep(&value) { suspects.push((key, value)) }
+        match &mut *entries {
+            Entries::Plain(map) => {
+                map.retain(|_, value| keep(value));
+            }
+            Entries::Tracked(map) => {
+                let mut suspects = self.suspects.borrow_mut();
+                let walled = self.wall.is_some();
+                for (key, (value, _)) in map.extract_if(|_, (value, read)| {
+                    let stays = !read.meets(dirty) && keep(value);
+                    if stays { read.shift(dirty) }
+                    !stays
+                }) {
+                    if walled && keep(&value) { suspects.push((key, value)) }
+                }
+            }
         }
     }
 

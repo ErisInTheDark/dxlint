@@ -18,8 +18,6 @@ pub trait TypeWorld<'a> {
     fn query_handle(&'a self, file: u32, handle: Handle, query: HandleId, args: &[Value<'static>]) -> Value<'static>;
     /// What a query function is, for displays and census labels.
     fn query_spec(&self, _query: QueryId) -> Option<&'static QuerySpec> { None }
-    /// Compiled flat bytecode for name/semantic condition `condition`, if any.
-    fn condition_code(&'a self, _condition: u32) -> Option<&'a crate::vm::Program> { None }
     fn name_cache(&'a self, file: u32) -> Option<&'a OnceLock<Cached<Arc<Resolved>>>>;
     fn cache_attribute(&'a self, memo: &FileVm) -> bool;
     fn note_cycle(&'a self);

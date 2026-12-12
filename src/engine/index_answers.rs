@@ -6,10 +6,11 @@
 //! when what it read changes, as module answers do.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
 
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use super::reads::{self, Dep, IndexRead};
 use super::search::Filed;
@@ -19,46 +20,91 @@ use crate::expr::protocol;
 /// Every filing, by (index, key): entries in path and offset order.
 #[derive(Default)]
 pub struct IndexAnswers {
+    /// Interned file paths (`file` field of each entry), shared by index.
+    files: Box<[Arc<str>]>,
     by: HashMap<(String, String), Answer>,
 }
 
+struct Entry {
+    file: u32,
+    offset: usize,
+    end: usize,
+    /// `None` when the filing's label is `Value::Null`.
+    label: Option<Value>,
+}
+
 struct Answer {
-    entries: Arc<[Value]>,
+    entries: Box<[Entry]>,
     hash: u64,
+}
+
+/// Incrementally builds [`IndexAnswers`] one file at a time so large projects
+/// never hold a second copy of every file's [`Filed`] list alongside it.
+pub struct Builder<'a> {
+    root: &'a Path,
+    files: Vec<Arc<str>>,
+    rels: Vec<String>,
+    grouped: HashMap<(String, String), Vec<Entry>>,
+}
+
+impl<'a> Builder<'a> {
+    pub fn new(root: &'a Path) -> Self {
+        Self { root, files: Vec::new(), rels: Vec::new(), grouped: HashMap::new() }
+    }
+
+    pub fn add(&mut self, path: &Path, filed: &[Filed]) {
+        if filed.is_empty() { return }
+        let file = self.files.len() as u32;
+        self.files.push(Arc::from(path.to_string_lossy().as_ref()));
+        self.rels.push(path.strip_prefix(self.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+        for f in filed {
+            let label = (!f.label.is_null()).then(|| f.label.clone());
+            for key in &f.keys {
+                self.grouped.entry((f.index.clone(), key.clone())).or_default().push(Entry {
+                    file,
+                    offset: f.start,
+                    end: f.end,
+                    label: label.clone(),
+                });
+            }
+        }
+    }
+
+    pub fn finish(self) -> IndexAnswers {
+        let rels = self.rels;
+        let mut hashed = String::new();
+        let by = self.grouped.into_iter().map(|(at, mut found)| {
+            found.sort_by(|a, b| (&rels[a.file as usize], a.offset, a.end).cmp(&(&rels[b.file as usize], b.offset, b.end)));
+            hashed.clear();
+            for e in &found {
+                let rel = &rels[e.file as usize];
+                match &e.label {
+                    Some(label) => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0{label}", e.offset, e.end); }
+                    None => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0null", e.offset, e.end); }
+                }
+            }
+            (at, Answer { entries: found.into_boxed_slice(), hash: reads::hash_bytes(hashed.as_bytes()) })
+        }).collect();
+        IndexAnswers { files: self.files.into_boxed_slice(), by }
+    }
 }
 
 impl IndexAnswers {
     /// From each file's filings. Hashes use paths relative to `root`, so a
     /// cache keeps them across checkouts.
     pub fn of<'a>(root: &Path, files: impl IntoIterator<Item = (&'a Path, &'a [Filed])>) -> IndexAnswers {
-        let mut grouped: HashMap<(String, String), Vec<(&Path, String, &Filed)>> = HashMap::new();
+        let mut builder = Builder::new(root);
         for (path, filed) in files {
-            let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().replace('\\', "/");
-            for f in filed {
-                for key in &f.keys {
-                    grouped.entry((f.index.clone(), key.clone())).or_default().push((path, rel.clone(), f));
-                }
-            }
+            builder.add(path, filed);
         }
-        let by = grouped.into_iter().map(|(at, mut found)| {
-            found.sort_by(|a, b| (&a.1, a.2.start, a.2.end).cmp(&(&b.1, b.2.start, b.2.end)));
-            let mut hashed = String::new();
-            for (_, rel, f) in &found {
-                hashed.push_str(&format!("{rel}\0{}\0{}\0{}\n", f.start, f.end, f.label));
-            }
-            let entries = found.iter()
-                .map(|(path, _, f)| json!({ "file": path.to_string_lossy(), "offset": f.start, "end": f.end, "label": f.label }))
-                .collect();
-            (at, Answer { entries, hash: reads::hash_bytes(hashed.as_bytes()) })
-        }).collect();
-        IndexAnswers { by }
+        builder.finish()
     }
 
     /// What `index` filed under `key`, and its hash.
-    fn answer(&self, index: &str, key: &str) -> (Arc<[Value]>, u64) {
+    fn answer(&self, index: &str, key: &str) -> (&[Entry], u64) {
         match self.by.get(&(index.to_owned(), key.to_owned())) {
-            Some(answer) => (answer.entries.clone(), answer.hash),
-            None => (Arc::from([]), reads::hash_bytes(b"")),
+            Some(answer) => (&answer.entries, answer.hash),
+            None => (&[], reads::hash_bytes(b"")),
         }
     }
 }
@@ -126,6 +172,15 @@ impl protocol::Host for Reading {
     fn indexed(&mut self, name: &str, key: &str) -> Result<crate::expr::Value<'static>, String> {
         let (entries, hash) = self.answers.answer(name, key);
         reads::note(Dep::Indexed(Arc::new(IndexRead { root: self.root.clone(), index: name.into(), key: key.into(), hash })));
-        Ok(crate::expr::json::from_json(&Value::Array(entries.to_vec())))
+        let list = entries.iter().map(|e| crate::expr::Value::record(vec![
+            ("end".into(), crate::expr::Value::Num(e.end as f64)),
+            ("file".into(), crate::expr::Value::Str(dx_ir::value::Text::Shared(self.answers.files[e.file as usize].clone()))),
+            ("label".into(), match &e.label {
+                Some(label) => crate::expr::json::from_json(label),
+                None => crate::expr::Value::Null,
+            }),
+            ("offset".into(), crate::expr::Value::Num(e.offset as f64)),
+        ])).collect();
+        Ok(crate::expr::Value::list(list))
     }
 }

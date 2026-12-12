@@ -48,6 +48,22 @@ struct Spans {
     trivia: Box<[TriviaSpan]>,
 }
 
+const LINES_BIT: u32 = 1 << 31;
+const END_MASK: u32 = !LINES_BIT;
+
+/// Compact form of [`Spans`] kept on a foreign unit after `attach_tokens`:
+/// stores `(start, end | lines_bit)` in 8 bytes per span and omits spans
+/// strictly inside opaque bodies.
+struct CompactSpans {
+    tokens: Box<[(u32, u32)]>,
+    trivia: Box<[(u32, u32)]>,
+}
+
+enum FileSpans {
+    Full(Arc<Spans>),
+    Compact(Arc<CompactSpans>),
+}
+
 /// What a failed parse expected, as a message.
 fn expected(labels: &[String]) -> String {
     if labels.is_empty() { "unreadable syntax".into() } else { format!("expected {}", labels.join(" or ")) }
@@ -273,14 +289,64 @@ impl Frontend for DeclaredFrontend {
         }
     }
 
+    fn compact_state(&self, state: &mut Option<Arc<dyn Any + Send + Sync>>, opaque_ranges: &[(u32, u32)]) {
+        let Some(spans) = state.as_ref().and_then(|state| state.downcast_ref::<Spans>()) else { return };
+        if spans.tokens.last().is_some_and(|t| t.end >= LINES_BIT) || spans.trivia.last().is_some_and(|t| t.end >= LINES_BIT) {
+            return;
+        }
+        let mut merged: Vec<(u32, u32)> = opaque_ranges.to_vec();
+        merged.sort_unstable_by_key(|&(start, end)| (start, std::cmp::Reverse(end)));
+        let mut disjoint: Vec<(u32, u32)> = Vec::with_capacity(merged.len());
+        for (start, end) in merged {
+            if let Some(last) = disjoint.last_mut() {
+                if start <= last.1 {
+                    last.1 = last.1.max(end);
+                    continue;
+                }
+            }
+            disjoint.push((start, end));
+        }
+        let mut r = 0usize;
+        let mut tokens = Vec::with_capacity(spans.tokens.len());
+        for token in &spans.tokens {
+            while r < disjoint.len() && disjoint[r].1 <= token.start { r += 1; }
+            if r < disjoint.len() && token.start > disjoint[r].0 && token.end < disjoint[r].1 {
+                continue;
+            }
+            let lines = self.token_lines.get(usize::from(token.token)).copied().unwrap_or(false);
+            tokens.push((token.start, token.end | if lines { LINES_BIT } else { 0 }));
+        }
+        r = 0;
+        let mut trivia = Vec::with_capacity(spans.trivia.len());
+        for gap in &spans.trivia {
+            while r < disjoint.len() && disjoint[r].1 <= gap.start { r += 1; }
+            if r < disjoint.len() && gap.start > disjoint[r].0 && gap.end < disjoint[r].1 {
+                continue;
+            }
+            trivia.push((gap.start, gap.end));
+        }
+        *state = Some(Arc::new(CompactSpans {
+            tokens: tokens.into_boxed_slice(),
+            trivia: trivia.into_boxed_slice(),
+        }));
+    }
+
     fn file<'t>(&'t self, input: FileInput<'t, '_>) -> Box<dyn Native + 't> {
-        let spans = input.state.clone().and_then(|state| state.downcast::<Spans>().ok());
+        let spans = input.state.as_ref().and_then(|state| {
+            if let Ok(full) = state.clone().downcast::<Spans>() {
+                Some(FileSpans::Full(full))
+            } else if let Ok(compact) = state.clone().downcast::<CompactSpans>() {
+                Some(FileSpans::Compact(compact))
+            } else {
+                None
+            }
+        });
         Box::new(DeclaredFile { spans, name_escapes: &self.name_escapes, token_lines: &self.token_lines, tokens: Default::default() })
     }
 }
 
 struct DeclaredFile<'t> {
-    spans: Option<Arc<Spans>>,
+    spans: Option<FileSpans>,
     token_lines: &'t [bool],
     name_escapes: &'t [dx_ir::re::Pattern],
     /// The code tokens as `token(...)` reads them, built on first use.
@@ -315,18 +381,34 @@ impl Native for DeclaredFile<'_> {
     fn inside_token(&self, at: usize) -> bool {
         let Some(spans) = &self.spans else { return false };
         let at = at as u32;
-        let token = spans.tokens.partition_point(|token| token.start < at).checked_sub(1)
-            .map(|index| &spans.tokens[index])
-            .is_some_and(|token| token.end > at && !self.token_lines.get(usize::from(token.token)).copied().unwrap_or(false));
-        token || spans.trivia.partition_point(|trivia| trivia.start < at).checked_sub(1)
-            .map(|index| &spans.trivia[index])
-            .is_some_and(|trivia| trivia.end > at)
+        match spans {
+            FileSpans::Full(spans) => {
+                let token = spans.tokens.partition_point(|token| token.start < at).checked_sub(1)
+                    .map(|index| &spans.tokens[index])
+                    .is_some_and(|token| token.end > at && !self.token_lines.get(usize::from(token.token)).copied().unwrap_or(false));
+                token || spans.trivia.partition_point(|trivia| trivia.start < at).checked_sub(1)
+                    .map(|index| &spans.trivia[index])
+                    .is_some_and(|trivia| trivia.end > at)
+            }
+            FileSpans::Compact(spans) => {
+                let token = spans.tokens.partition_point(|&(start, _)| start < at).checked_sub(1)
+                    .is_some_and(|index| {
+                        let (_, end) = spans.tokens[index];
+                        (end & END_MASK) > at && (end & LINES_BIT) == 0
+                    });
+                token || spans.trivia.partition_point(|&(start, _)| start < at).checked_sub(1)
+                    .is_some_and(|index| spans.trivia[index].1 > at)
+            }
+        }
     }
 
     fn tokens(&self) -> Option<Rc<Tokens>> {
         self.tokens.get_or_init(|| {
             let spans = self.spans.as_ref()?;
-            Some(Rc::new(Tokens(spans.tokens.iter().map(|token| (token.start, token.end)).collect())))
+            Some(Rc::new(Tokens(match spans {
+                FileSpans::Full(spans) => spans.tokens.iter().map(|token| (token.start, token.end)).collect(),
+                FileSpans::Compact(spans) => spans.tokens.iter().map(|&(start, end)| (start, end & END_MASK)).collect(),
+            })))
         }).clone()
     }
 

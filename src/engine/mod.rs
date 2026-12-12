@@ -128,12 +128,6 @@ pub struct Rule {
     locals: Vec<CExpr>,
     /// `locals` lowered to the VM, read from a [`crate::vm::Session`].
     locals_vm: Vec<crate::vm::VExpr>,
-    #[serde(skip)]
-    node_when_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
-    #[serde(skip)]
-    when_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
-    #[serde(skip)]
-    locals_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
     message: Option<CExpr>,
     /// Explicit message source, or the rule name's source for its fallback.
     pub(crate) message_file: FileId,
@@ -349,10 +343,6 @@ pub struct Compiled {
     /// Per rule of `rules`: a hash of the config items that touch it, which
     /// the fingerprint leaves out.
     pub(crate) rule_states: Vec<u64>,
-    #[serde(skip)]
-    condition_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
-    #[serde(skip)]
-    operand_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
 }
 
 /// A project's linter: its [`Compiled`] config, where it lies, and what
@@ -570,12 +560,6 @@ impl LintRun<'_> {
     pub fn retiring(self) -> Self {
         self.programs.retire_idle();
         self
-    }
-
-    /// Registers files queued to be linted in this run so unit loads stash
-    /// their full native parse for the subsequent lint of the same file.
-    pub fn expect_lints<'p>(&self, paths: impl IntoIterator<Item = &'p Path>) {
-        self.programs.register_pending_lints(paths);
     }
 
     /// A run whose shared answers outlive it in `cache`: a module answer a
@@ -875,35 +859,15 @@ impl Linter {
         }
     }
 
-    pub(super) fn condition_code(&self, id: u32) -> Option<&crate::vm::Program> {
-        let table = self.compiled.condition_code.get_or_init(|| {
-            self.compiled.names.conditions.iter()
-                .map(|c| c.lowered.get().and_then(crate::vm::Program::compile))
-                .collect()
-        });
-        table.get(id as usize).and_then(Option::as_ref)
-    }
-
-    pub(super) fn operand_code(&self, id: u32) -> Option<&crate::vm::Program> {
-        let table = self.compiled.operand_code.get_or_init(|| {
-            self.compiled.names.operands.iter()
-                .map(|o| o.lowered.get().and_then(crate::vm::Program::compile))
-                .collect()
-        });
-        table.get(id as usize).and_then(Option::as_ref)
-    }
-
     /// Whether a rule's `i`th condition holds.
     fn condition_holds(
         &self,
         session: &crate::vm::Session<'_, Ctx>,
         item: Option<crate::vm::V>,
         vm: &[crate::vm::VExpr],
-        codes: &[Option<crate::vm::Program>],
         i: usize,
     ) -> Result<bool, String> {
-        let code = codes.get(i).and_then(Option::as_ref);
-        vm.get(i).and_then(|lowered| session.holds_code(lowered, code, item)).ok_or_else(|| session.error())
+        vm.get(i).and_then(|lowered| session.holds(lowered, item)).ok_or_else(|| session.error())
     }
     /// A rule clause's VM value.
     fn clause(&self, session: &crate::vm::Session<'_, Ctx>, item: Option<crate::vm::V>, vm: Option<&crate::vm::VExpr>) -> Result<Value<'static>, String> {
@@ -1414,7 +1378,7 @@ impl Linter {
         let mut pattern_tree = wants_layers;
         let mut fallback_active = None;
         if let Some((index, _)) = front {
-            let parsed = self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds, recover: true, seed_unit: true, run: Some(programs) });
+            let parsed = self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds, recover: true });
             match parsed {
                 Ok(parsed) => {
                     // Only rules reading the tree lose anything in an unread stretch.
@@ -1523,7 +1487,7 @@ impl Linter {
 
         if pattern_tree {
             let run = Run { active: fallback_active.as_deref().unwrap_or(&active), ..run };
-            let tree = self.parse(path, text, units::ParsePlan { lang, front: None, layers: true, overlays: &overlays, child_layers: false, tokens: &[], recover: false, seed_unit: false, run: None }).expect("pattern parse").tree;
+            let tree = self.parse(path, text, units::ParsePlan { lang, front: None, layers: true, overlays: &overlays, child_layers: false, tokens: &[], recover: false }).expect("pattern parse").tree;
             let rules_started = std::time::Instant::now();
             self.check_tree(&tree, &run, programs, None, &mut out, None, crate::footprint::Dirty::default());
             if tree.too_deep {
@@ -1914,8 +1878,7 @@ impl Linter {
         #[cfg(feature = "work")]
         let _owner = crate::work::owner(&f.name);
         // Rule `let`s never read the item: one session serves every item.
-        let locals_code = f.locals_code.get_or_init(|| f.locals_vm.iter().map(crate::vm::Program::compile).collect());
-        let session = crate::vm::Session::with_locals_code(ctx, ctx.node, &f.locals_vm, locals_code);
+        let session = crate::vm::Session::new(ctx, ctx.node, &f.locals_vm);
         if f.each.is_none() { return self.apply(f, ctx, &session).into_iter().collect() }
         let failed = |e: String| {
             let node = ctx.tree.node(ctx.node);
@@ -1925,10 +1888,9 @@ impl Linter {
         if !f.node_when.is_empty() {
             // Guard lambdas are compiled after the rule's item slot even
             // though these guards do not read that item yet.
-            let node_when_code = f.node_when_code.get_or_init(|| f.node_when_vm.iter().map(crate::vm::Program::compile).collect());
             let ready = (|| {
                 for i in 0..f.node_when.len() {
-                    if !self.condition_holds(&session, Some(crate::vm::V::Null), &f.node_when_vm, node_when_code, i)? {
+                    if !self.condition_holds(&session, Some(crate::vm::V::Null), &f.node_when_vm, i)? {
                         return Ok(false);
                     }
                 }
@@ -1964,9 +1926,8 @@ impl Linter {
         let node = ctx.tree.node(ctx.node);
         let (start, end) = (node.start as usize, node.end as usize);
         let failed = |e: String| Diagnostic::new(f.name.clone(), Severity::Error, format!("rule `{}` failed here: {e}", f.name), None, start, end);
-        let when_code = f.when_code.get_or_init(|| f.when_vm.iter().map(crate::vm::Program::compile).collect());
         for i in 0..f.when.len() {
-            match self.condition_holds(session, item, &f.when_vm, when_code, i) {
+            match self.condition_holds(session, item, &f.when_vm, i) {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(e) => return Some(failed(e)),

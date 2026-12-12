@@ -23,9 +23,16 @@ pub struct Semantic<'a> {
 
 #[derive(Clone, Copy)]
 struct FrameMeta {
+    /// `u32::MAX` when uncached.
     owner_file: u32,
     parent: FrameId,
-    span: Option<(u32, u32)>,
+    /// `u32::MAX` when the owner has no generic scope (sees all formals).
+    start: u32,
+    end: u32,
+}
+
+impl FrameMeta {
+    const UNSET: Self = Self { owner_file: u32::MAX, parent: FrameId::ROOT, start: 0, end: 0 };
 }
 
 #[derive(Default)]
@@ -37,20 +44,18 @@ pub struct State {
     pub name_queries: Rc<crate::name_queries::Memo>,
     pub(crate) modules: super::modules::queries::State,
     /// Semantic attributes read inside questions, by what their answer can
-    /// depend on, and whether the answer read something unknown.
-    attributes: super::memo::Memo<AttributeKey, (dx_ir::vm::Packed, bool)>,
+    /// depend on, and flags (bit 0: read something unknown; bit 1: asked no
+    /// value question, so the `FrameId::ROOT` entry serves every frame).
+    attributes: super::memo::Memo<AttributeKey, (dx_ir::vm::Packed, u8)>,
     defects: RefCell<Vec<Defect>>,
     /// [`Semantic::generic_scope`] by owner: syntax alone decides it, and
     /// frames ask it for every leaf they reach.
     generic_scopes: super::memo::Memo<NodeRef, Option<u32>>,
     /// Per `FrameId`, cached `(owner_file, parent, outer generic scope byte span)`
     /// for single-borrow O(depth) lookup in `relevant_frame`.
-    frame_scopes: RefCell<Vec<Option<FrameMeta>>>,
+    frame_scopes: RefCell<Vec<FrameMeta>>,
     /// [`Semantic::shares_one_frame`] by owner.
     single_frames: super::memo::Memo<NodeRef, bool>,
-    /// Attributes (keyed at the root frame) whose answer asked no value
-    /// question: the same in every frame.
-    frame_free: RefCell<dx_core::fx_hash::FxHashSet<AttributeKey>>,
 }
 
 /// A semantic attribute on a node, read where a question's frame (and a
@@ -61,9 +66,13 @@ pub struct AttributeKey {
     pub file: u32,
     pub node: u32,
     pub frame: FrameId,
-    pub scope: Option<u32>,
+    /// `u32::MAX` when no scope applies.
+    pub scope: u32,
     pub attr: u16,
 }
+
+const ATTR_UNKNOWN: u8 = 1;
+const ATTR_FRAME_FREE: u8 = 2;
 
 impl std::ops::Deref for Semantic<'_> {
     type Target = State;
@@ -165,7 +174,6 @@ impl State {
         self.name_queries = Rc::default();
         self.modules = Default::default();
         self.defects.get_mut().clear();
-        self.frame_free.get_mut().clear();
     }
 }
 
@@ -239,11 +247,12 @@ impl<'a> Semantic<'a> {
             {
                 let scopes = self.frame_scopes.borrow();
                 while frame != FrameId::ROOT {
-                    let Some(Some(meta)) = scopes.get(frame.0 as usize) else { break };
+                    let Some(&meta) = scopes.get(frame.0 as usize) else { break };
+                    if meta.owner_file == u32::MAX { break }
                     if meta.owner_file == node.file {
-                        match (meta.span, inner) {
-                            (Some((start, end)), Some(inner)) => {
-                                if start <= inner.start && inner.end <= end { return frame }
+                        match (meta.start != u32::MAX, inner) {
+                            (true, Some(inner)) => {
+                                if meta.start <= inner.start && inner.end <= meta.end { return frame }
                             }
                             _ => return frame,
                         }
@@ -253,20 +262,20 @@ impl<'a> Semantic<'a> {
             }
             if frame == FrameId::ROOT { return FrameId::ROOT }
             let Some(binding) = self.question.get(frame) else { return frame };
-            let span = self.generic_scope(binding.owner)
+            let (start, end) = self.generic_scope(binding.owner)
                 .and_then(|scope| self.tree(binding.owner.file)?.nodes.get(scope as usize))
-                .map(|outer| (outer.start, outer.end));
-            let meta = FrameMeta { owner_file: binding.owner.file, parent: binding.parent, span };
+                .map_or((u32::MAX, 0), |outer| (outer.start, outer.end));
+            let meta = FrameMeta { owner_file: binding.owner.file, parent: binding.parent, start, end };
             {
                 let mut scopes = self.frame_scopes.borrow_mut();
                 let idx = frame.0 as usize;
-                if scopes.len() <= idx { scopes.resize(idx + 1, None); }
-                scopes[idx] = Some(meta);
+                if scopes.len() <= idx { scopes.resize(idx + 1, FrameMeta::UNSET); }
+                scopes[idx] = meta;
             }
             if meta.owner_file == node.file {
-                match (meta.span, inner) {
-                    (Some((start, end)), Some(inner)) => {
-                        if start <= inner.start && inner.end <= end { return frame }
+                match (meta.start != u32::MAX, inner) {
+                    (true, Some(inner)) => {
+                        if meta.start <= inner.start && inner.end <= meta.end { return frame }
                     }
                     _ => return frame,
                 }
@@ -409,26 +418,14 @@ impl<'a> Semantic<'a> {
     }
 
     /// A kept attribute answer, and whether it read something unknown.
-    pub fn attribute(&self, key: &AttributeKey) -> Option<(dx_ir::vm::V, bool)> {
-        self.attributes.get(key).map(|(value, unknown)| (value.get(), unknown))
+    pub fn attribute(&self, key: &AttributeKey) -> Option<(dx_ir::vm::V, bool, bool)> {
+        self.attributes.get(key).map(|(value, flags)| (value.get(), flags & ATTR_UNKNOWN != 0, flags & ATTR_FRAME_FREE != 0))
     }
 
     /// Keeps an attribute answer with what computing it read.
-    pub fn remember_attribute(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, read: dx_tree::footprint::Footprint) {
-        self.attributes.insert_read(key, (dx_ir::vm::Packed::new(value), unknown), read);
-    }
-
-    /// Whether the attribute at `key` (whatever its frame) was found to ask
-    /// no value question.
-    pub fn frame_free_attribute(&self, key: AttributeKey) -> bool {
-        self.frame_free.borrow().contains(&AttributeKey { frame: FrameId::ROOT, ..key })
-    }
-
-    /// Keeps an attribute that asked no value question for every frame.
-    pub fn remember_frame_free(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, read: dx_tree::footprint::Footprint) {
-        let root = AttributeKey { frame: FrameId::ROOT, ..key };
-        self.frame_free.borrow_mut().insert(root);
-        if key.frame != FrameId::ROOT { self.remember_attribute(root, value, unknown, read) }
+    pub fn remember_attribute(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, frame_free: bool, read: dx_tree::footprint::Footprint) {
+        let flags = (u8::from(unknown) * ATTR_UNKNOWN) | (u8::from(frame_free) * ATTR_FRAME_FREE);
+        self.attributes.insert_read(key, (dx_ir::vm::Packed::new(value), flags), read);
     }
 
     pub fn defect(&self, item: u32, at: Leaf, message: impl Into<Box<str>>) {

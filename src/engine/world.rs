@@ -492,24 +492,34 @@ impl<'a> LintWorld<'a> {
         // Like `asked_at`, without reading names: a scope target of this
         // file keys the entry as is (names may still be resolving here).
         let (frame, scope) = match question.at.target {
-            Target::Scope(scope) if scope.file == file => (question.at.frame, Some(scope.scope)),
-            Target::Node(at) if at.file == file => (question.at.frame, None),
-            _ => (FrameId::ROOT, None),
+            Target::Scope(scope) if scope.file == file => (question.at.frame, scope.scope),
+            Target::Node(at) if at.file == file => (question.at.frame, u32::MAX),
+            _ => (FrameId::ROOT, u32::MAX),
         };
         let key = AttributeKey { file, node, frame, scope, attr };
+        let root = AttributeKey { frame: FrameId::ROOT, ..key };
         let values = semantic.values();
-        let free = semantic.frame_free_attribute(key);
         // Attribute facts' identity for `Values::fact`: one memo, by key.
         static ATTRIBUTES: u8 = 0;
-        let kept = |key: &AttributeKey| semantic.attribute(key).map(|(value, unknown)| {
+        let finish_hit = |hit_key: &AttributeKey, value, unknown: bool, free: bool| {
             if unknown { self.mark_unknown() }
-            values.read_kept(crate::semantic::values::fact_tag(&ATTRIBUTES, key));
-            value
-        });
-        if let Some(value) = kept(&key) {
+            values.read_kept(crate::semantic::values::fact_tag(&ATTRIBUTES, hit_key));
             // What its answer asked is asked again by whoever reads it.
             if !free { values.note_value_read() }
-            return Some(value);
+            value
+        };
+        if frame == FrameId::ROOT {
+            if let Some((value, unknown, free)) = semantic.attribute(&key) {
+                return Some(finish_hit(&key, value, unknown, free));
+            }
+        } else {
+            // One that asked no value question answers alike in every frame.
+            if let Some((value, unknown, true)) = semantic.attribute(&root) {
+                return Some(finish_hit(&root, value, unknown, true));
+            }
+            if let Some((value, unknown, free)) = semantic.attribute(&key) {
+                return Some(finish_hit(&key, value, unknown, free));
+            }
         }
         #[cfg(feature = "work")]
         let _work = crate::work::enter("attribute", || {
@@ -519,10 +529,6 @@ impl<'a> LintWorld<'a> {
             let mixed = |key: u64| { let mut hash = crate::fx_hash::FxHasher::default(); (key, name).hash(&mut hash); hash.finish() };
             (mixed(strict), mixed(loose), format!("{} {label}", self.linter.attrs.name_of(attr)))
         });
-        // One that asked no value question answers alike in every frame.
-        if free && frame != FrameId::ROOT {
-            if let Some(value) = kept(&AttributeKey { frame: FrameId::ROOT, ..key }) { return Some(value) }
-        }
         // A fact of its own: what it answers never depends on who asked.
         let reads = values.value_reads();
         let mark = values.cycle_mark();
@@ -541,8 +547,12 @@ impl<'a> LintWorld<'a> {
         // Unknown only because something further up is still undecided, or
         // never started: a later ask may know more.
         if let Some(found) = value.filter(|_| !(unknown && (unpaid || values.cycled_since(mark)))) {
-            if values.value_reads() == reads { semantic.remember_frame_free(key, found, unknown, read.clone()) }
-            semantic.remember_attribute(key, found, unknown, read);
+            let free = values.value_reads() == reads;
+            if free && !unknown {
+                semantic.remember_attribute(root, found, false, true, read);
+            } else {
+                semantic.remember_attribute(key, found, unknown, free && frame == FrameId::ROOT, read);
+            }
         }
         value
     }
@@ -729,10 +739,6 @@ impl<'a> crate::expr::TypeWorld<'a> for LintWorld<'a> {
         crate::semantic::queries::spec(query)
     }
 
-    fn condition_code(&'a self, condition: u32) -> Option<&'a crate::vm::Program> {
-        self.linter.condition_code(condition)
-    }
-
     fn name_cache(&'a self, file: u32) -> Option<&'a std::sync::OnceLock<super::reads::Cached<Arc<Resolved>>>> {
         LintWorld::name_cache(self, file)
     }
@@ -801,8 +807,7 @@ impl<'a> Files<'a> {
                     .and_then(|c| c.lowered.get())
                     .and_then(|e| {
                         let ctx = self.0.on(file, id)?;
-                        let code = self.0.linter.condition_code(cond);
-                        let held = Session::new(&ctx, id, &[]).holds_on_code(id, e, code);
+                        let held = Session::new(&ctx, id, &[]).holds_on(id, e);
                         held
                     }) == Some(true),
             })
@@ -832,18 +837,31 @@ impl<'a> Files<'a> {
                     let Some(profile) = ctx.names.module_resolutions.iter().find(|profile| profile.name == *name) else { return Known::Unknown };
                     let mut settings = &profile.settings;
                     if !profile.modes.is_empty() {
-                        let need_package = profile.modes.iter().any(|mode| {
-                            ctx.names.operands.get(mode.when as usize)
-                                .and_then(|operand| operand.lowered.get())
-                                .is_none_or(vexpr_reads_package)
-                        });
-                        let Known::Yes(context) = (Resolver { host: &self, settings }).context_with(ctx.file_id, need_package, semantic.question) else { return Known::Unknown };
+                        let Known::Yes(base) = (Resolver { host: &self, settings }).context_with(ctx.file_id, false, semantic.question) else { return Known::Unknown };
                         let ctx = Ctx { node: id, ..ctx };
                         let session = Session::new(&ctx, id, &[]);
+                        let mut full: Option<Value<'static>> = None;
                         for mode in &profile.modes {
                             if !semantic.question.budget.step() { return Known::Unknown; }
                             let Some(expression) = ctx.names.operands.get(mode.when as usize).and_then(|operand| operand.lowered.get()) else { return Known::Unknown };
-                            match self.0.asking(semantic, leaf, || session.holds_with(expression, &context).map_or(Known::Unknown, Known::Yes)) {
+                            let answer = if let Some(context) = &full {
+                                self.0.asking(semantic, leaf, || session.holds_with(expression, context).map_or(Known::Unknown, Known::Yes))
+                            } else {
+                                match self.0.asking(semantic, leaf, || match session.holds_with_watch(expression, &base, "package") {
+                                    Ok(Some(held)) => Known::Yes(Ok(held)),
+                                    Ok(None) => Known::Unknown,
+                                    Err(()) => Known::Yes(Err(())),
+                                }) {
+                                    Known::Yes(Ok(held)) => Known::Yes(held),
+                                    Known::Yes(Err(())) => {
+                                        let Known::Yes(loaded) = (Resolver { host: &self, settings }).context_with(ctx.file_id, true, semantic.question) else { return Known::Unknown };
+                                        let context = full.insert(loaded);
+                                        self.0.asking(semantic, leaf, || session.holds_with(expression, context).map_or(Known::Unknown, Known::Yes))
+                                    }
+                                    Known::Unknown => Known::Unknown,
+                                }
+                            };
+                            match answer {
                                 Known::Yes(true) => { settings = &mode.settings; break; }
                                 Known::Yes(false) => {}
                                 Known::Unknown => return Known::Unknown,
@@ -1582,31 +1600,7 @@ impl<'a> Files<'a> {
             let binding = semantic.question.get(frame)?;
             let owner_path = self.shared_path(binding.owner.file)?;
             let through = match binding.through {
-                Some(leaf) => match self.stable_leaf(leaf, semantic) {
-                    Some(stable) => Some(stable),
-                    None => {
-                        // A self-generic foreign declaration (e.g. `Array<Item>`,
-                        // `Map<K, V>`) instantiated via a linted-file type reference:
-                        // canonicalize its explicit type arguments to foreign values
-                        // so every file shares the instantiated declaration.
-                        if binding.args.is_none() && !self.0.neutral.get() && semantic.values().is_self_generic(binding.owner) {
-                            let slots = semantic.values().canonical_through_args(binding.owner, leaf)?;
-                            let stable_slots = slots.iter().map(|slot| match slot {
-                                Some(value) => self.stable_value(value, semantic).map(Some),
-                                None => Some(None),
-                            }).collect::<Option<Box<[_]>>>()?;
-                            let StableFrame::Bound(id) = snapshot.stable_frame(StableBinding {
-                                parent: StableFrame::Root,
-                                owner: (owner_path, binding.owner.node),
-                                through: None,
-                                args: Some((false, stable_slots)),
-                                classes: binding.classes,
-                            }) else { return None };
-                            return Some(u64::from(id));
-                        }
-                        return None;
-                    }
-                },
+                Some(leaf) => Some(self.stable_leaf(leaf, semantic)?),
                 None => None,
             };
             let args = match binding.args {
@@ -1660,25 +1654,10 @@ impl<'a> Files<'a> {
 
     fn stable_value(self, value: &NodeValue, semantic: &Semantic<'_>) -> Option<super::program::StableValue> {
         let NodeValue::Alternatives(rows) = value else { return None };
-        let mut out: Vec<Box<[super::program::StableLeaf]>> = Vec::with_capacity(rows.len());
-        for row in rows.iter() {
-            if let Some(stable_row) = row.iter().map(|&leaf| self.stable_leaf(leaf, semantic)).collect::<Option<Box<[_]>>>() {
-                out.push(stable_row);
-                continue;
-            }
-            // A single-leaf row pointing into file 0 that already resolved to
-            // foreign/trait leaves can be substituted losslessly into DNF.
-            if row.len() == 1 && !self.0.neutral.get() {
-                if let Some(NodeValue::Alternatives(resolved)) = semantic.values().values_kept(row[0]) {
-                    for r in resolved.iter() {
-                        out.push(r.iter().map(|&leaf| self.stable_leaf(leaf, semantic)).collect::<Option<Box<[_]>>>()?);
-                    }
-                    continue;
-                }
-            }
-            return None;
-        }
-        Some((out.into(), rows.normal()))
+        let out: Arc<[Box<[super::program::StableLeaf]>]> = rows.iter()
+            .map(|row| row.iter().map(|&leaf| self.stable_leaf(leaf, semantic)).collect::<Option<Box<[_]>>>())
+            .collect::<Option<Vec<_>>>()?.into();
+        Some((out, rows.normal()))
     }
 
     fn local_leaf(self, leaf: &super::program::StableLeaf, semantic: &Semantic<'_>) -> Option<Leaf> {
@@ -1908,7 +1887,7 @@ impl<'a> Files<'a> {
                             let (text, hash) = if path == linted_path {
                                 (Some(Arc::from(linted_source)), linted_hash)
                             } else {
-                                snapshot.text(rev, path)
+                                snapshot.text_peek(rev, path)
                             };
                             let text = text?;
                             let ambient = globals.may_declare_ambient(&text);
@@ -1926,7 +1905,13 @@ impl<'a> Files<'a> {
             }
         } else {
             for path in paths {
-                let (Some(text), hash) = self.source_text(path) else { return Known::Unknown };
+                let (Some(text), hash) = (if path == self.0.path {
+                    (Some(Arc::from(self.0.ctx.source)), self.linted_hash())
+                } else if let Some(snapshot) = self.0.snapshot {
+                    snapshot.text_peek(self.0.revision(), path)
+                } else {
+                    super::reads::read_unrecorded(path)
+                }) else { return Known::Unknown };
                 let path_read = super::reads::dep_path(path);
                 texts.insert(path_read.clone(), hash);
                 scanned.push(super::reads::Dep::Text(path_read, hash));
@@ -2099,13 +2084,9 @@ impl World for Files<'_> {
         // Every importer asks of a popular file: once per text and needle.
         match (self.0.snapshot, file.checked_sub(1).and_then(|view| self.0.views.get(view))) {
             (Some(snapshot), Some(view)) => {
-                let found = snapshot.text_mentions(view.unit.hash, needle, || find(&view.unit.text));
-                super::reads::note(super::reads::Dep::Mentions(Arc::new(super::reads::TextMention {
-                    path: view.unit.path.clone(),
-                    hash: view.unit.hash,
-                    needle: needle.into(),
-                    found,
-                })));
+                let mention = snapshot.text_mentions(&view.unit.path, view.unit.hash, needle, || find(&view.unit.text));
+                let found = mention.found;
+                super::reads::note(super::reads::Dep::Mentions(mention));
                 Some(found)
             }
             (None, Some(view)) => {
@@ -2528,9 +2509,8 @@ impl World for Files<'_> {
             return Known::Unknown;
         }
         world.conditions.borrow_mut().push(key);
-        let code = world.linter.condition_code(condition);
         let answer = world.asking(semantic, at, || {
-            let held = Session::new(&ctx, ctx.node, &[]).holds_on_code(ctx.node, e, code);
+            let held = Session::new(&ctx, ctx.node, &[]).holds_on(ctx.node, e);
             held.map_or(Known::Unknown, Known::Yes)
         });
         world.conditions.borrow_mut().pop();
@@ -2541,10 +2521,9 @@ impl World for Files<'_> {
         let world = self.0;
         let lowered = world.ctx.names.operands.get(operand as usize).and_then(|o| o.lowered.get());
         let (Some(ctx), Some(e)) = (world.here(at), lowered) else { return Known::Unknown };
-        let code = world.linter.operand_code(operand);
         world.asking(semantic, at, || {
             let session = Session::new(&ctx, ctx.node, &[]);
-            session.value_code(e, code, None).map(Value::into_static).map_or(Known::Unknown, Known::Yes)
+            session.value(e, None).map(Value::into_static).map_or(Known::Unknown, Known::Yes)
         })
     }
 
@@ -2640,34 +2619,6 @@ impl Host for Files<'_> {
 
     fn discover(&self, request: &DiscoveryRequest, _: &QueryContext) -> Known<Vec<PathBuf>> {
         self.0.linter.discovered_with(request, self.0.snapshot)
-    }
-}
-
-/// Conservative check for whether a module-mode condition expression can read
-/// the `"package"` field of the resolution context (so profiles whose mode
-/// conditions only inspect `config` never read `package.json`).
-fn vexpr_reads_package(e: &crate::vm::VExpr) -> bool {
-    use crate::vm::VExpr;
-    match e {
-        VExpr::Const(_) | VExpr::Bound(_) | VExpr::Node | VExpr::Text | VExpr::Parent
-        | VExpr::Offset | VExpr::EndOffset | VExpr::Index | VExpr::Line | VExpr::Option(_)
-        | VExpr::Is { .. } | VExpr::InField(..) | VExpr::InFields(_) | VExpr::Field(_)
-        | VExpr::FieldPresent(_) | VExpr::FieldCount(_) | VExpr::Local(_) => false,
-        VExpr::Key(base, key) => &**key == "package" || vexpr_reads_package(base),
-        VExpr::Member(base, key, part) => &**key == "package" || vexpr_reads_package(base) || part.as_deref().is_some_and(vexpr_reads_package),
-        VExpr::Path(base, keys, parts) => keys.iter().any(|k| &**k == "package") || vexpr_reads_package(base) || parts.iter().flatten().any(vexpr_reads_package),
-        VExpr::Not(a) | VExpr::Neg(a) | VExpr::IsNull(a) | VExpr::NonEmpty(a) | VExpr::IsValue(a, _)
-        | VExpr::OnField(_, a) | VExpr::OnParent(a) | VExpr::OnSibling(_, a) | VExpr::OnAncestor(_, a)
-        | VExpr::FieldElse(_, a) | VExpr::ReTest(a, _) | VExpr::KindName(a) | VExpr::IsTests(a, _)
-        | VExpr::Hoisted(a) | VExpr::Debug(a, _) => vexpr_reads_package(a),
-        VExpr::Binary(_, a, b) | VExpr::Coalesce(a, b) | VExpr::Nullish(a, b)
-        | VExpr::Contains(a, b) | VExpr::StartsWith(a, b) | VExpr::EndsWith(a, b)
-        | VExpr::Let(a, _, b) => vexpr_reads_package(a) || vexpr_reads_package(b),
-        VExpr::If(c, a, b) => vexpr_reads_package(c) || vexpr_reads_package(a) || vexpr_reads_package(b),
-        VExpr::List(items) | VExpr::Record(_, items) | VExpr::Template(items) | VExpr::Call(_, items) => {
-            items.iter().any(vexpr_reads_package)
-        }
-        _ => true,
     }
 }
 

@@ -141,7 +141,7 @@ impl Linter {
         let (read, mut texts, mut refiled) = (stale.len(), HashMap::new(), HashMap::new());
         if !stale.is_empty() {
             let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
-            let run = self.run();
+            let run = self.run().retiring().serial();
             for path in stale {
                 let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
                 let found = self.split(run.lint_only(&path, &text, &only)).filed;
@@ -153,6 +153,38 @@ impl Linter {
             }
         }
         Indexed { filed, kept, read, texts, refiled }
+    }
+    /// Like [`Self::index_now`], streaming each file's filings into `on_file`
+    /// (and each newly read file into `on_refiled`) without retaining all files'
+    /// raw [`Filed`] vectors or source texts in memory at once.
+    pub fn index_stream(
+        &self,
+        files: Vec<PathBuf>,
+        kept: Option<&KeptIndex>,
+        stamp: impl Fn(&Path) -> Option<(u64, u64)>,
+        mut on_file: impl FnMut(&Path, &[Filed]),
+        mut on_refiled: impl FnMut(&str, u64, &[Filed]),
+    ) {
+        let Current { filed, stale, .. } = match kept {
+            Some(index) => index.current(&self.root, &files, stamp),
+            None => Current { stale: files, ..Current::default() },
+        };
+        for (path, found) in filed {
+            on_file(&path, &found);
+        }
+        if !stale.is_empty() {
+            let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
+            let run = self.run().retiring().serial();
+            for path in stale {
+                let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
+                let found = self.split(run.lint_only(&path, &text, &only)).filed;
+                let rel = self.relative(&path).to_string_lossy().replace('\\', "/");
+                on_refiled(&rel, content, &found);
+                if !found.is_empty() {
+                    on_file(&path, &found);
+                }
+            }
+        }
     }
 }
 

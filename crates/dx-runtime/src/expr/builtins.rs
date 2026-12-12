@@ -216,7 +216,7 @@ impl<'a> Ctx<'a> {
                         VExpr::Attr(attr) => get_attr(*attr).map(|v| session.truthy_on(v)),
                         VExpr::Not(inner) => match &**inner {
                             VExpr::Attr(attr) => get_attr(*attr).map(|v| !session.truthy_on(v)),
-                            _ => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                            _ => session.holds_on(node, e),
                         },
                         VExpr::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) => match (&**a, &**b) {
                             (VExpr::Attr(attr), VExpr::Const(k)) | (VExpr::Const(k), VExpr::Attr(attr)) => {
@@ -235,10 +235,10 @@ impl<'a> Ctx<'a> {
                                         let eq = V::Node(one).loose_eq(*k, self.tree, self.source);
                                         Some(if matches!(op, BinOp::Eq) { eq } else { !eq })
                                     }
-                                    dx_tree::FieldOne::Many => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                                    dx_tree::FieldOne::Many => session.holds_on(node, e),
                                 }
                             }
-                            _ => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                            _ => session.holds_on(node, e),
                         },
                         VExpr::InField(kinds, label) => Some(
                             self.tree.label(node) == Some(*label)
@@ -247,7 +247,7 @@ impl<'a> Ctx<'a> {
                                     m != dx_tree::ROOT && m != dx_tree::TEXT && kinds.iter().any(|&k| self.grammar.is_a(m, k))
                                 })
                         ),
-                        _ => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                        _ => session.holds_on(node, e),
                     };
                     if let Some(held) = held {
                         let mut c = cache.borrow_mut();
@@ -270,7 +270,7 @@ impl<'a> Ctx<'a> {
                     }
                     if let Some(&(held, _)) = self.memo.name_conditions.borrow().get(&(node, condition)) { return held }
                     let outer = crate::footprint::begin();
-                    let held = session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition)));
+                    let held = session.holds_on(node, e);
                     let read = crate::footprint::end(outer);
                     match held {
                         Some(held) => {

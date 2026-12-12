@@ -25,12 +25,6 @@ pub(super) struct ParsePlan<'a> {
     /// Read a file that does not parse as far as its grammar recovers: only
     /// a file's own lint does; other files' views of it stay unparsed.
     pub recover: bool,
-    /// Seed `Linter::units` from the native parse before attaching rule-only
-    /// tokens/layers, so later unit loads reuse the parse without re-parsing.
-    pub seed_unit: bool,
-    /// Active run snapshot for sharing full native parses between unit loads
-    /// and subsequent lints of the same file.
-    pub run: Option<&'a super::program::Snapshot>,
 }
 
 pub(super) struct Unit {
@@ -69,13 +63,9 @@ impl Linter {
 
     /// `text` parsed as a unit is: the layers and tokens other files read.
     pub(super) fn unit_tree(&self, path: &Path, lang: usize, text: &str) -> Option<ParsedFile> {
-        self.unit_tree_in(path, lang, text, None)
-    }
-
-    fn unit_tree_in(&self, path: &Path, lang: usize, text: &str, run: Option<&super::program::Snapshot>) -> Option<ParsedFile> {
         let front = self.grammar.native_for(lang);
         let tokens = front.and_then(|index| self.unit_token_kinds.get(index)).map_or(&[][..], Vec::as_slice);
-        let plan = ParsePlan { lang, front, layers: true, overlays: &self.unit_overlays, child_layers: self.unit_child_layers, tokens, recover: false, seed_unit: false, run };
+        let plan = ParsePlan { lang, front, layers: true, overlays: &self.unit_overlays, child_layers: self.unit_child_layers, tokens, recover: false };
         self.parse(path, text, plan).ok()
     }
 
@@ -114,6 +104,9 @@ impl Linter {
     fn without_bodies(&self, unit: &mut Unit) {
         let insides = self.opaque_body_nodes(unit);
         let ranges: Vec<(u32, u32)> = insides.iter().map(|&body| &unit.parsed.tree.nodes[body as usize]).map(|body| (body.start, body.end)).collect();
+        if let Some(front) = unit.parsed.front {
+            self.grammar.natives[front].frontend.compact_state(&mut unit.parsed.state, &ranges);
+        }
         let bodies = (!ranges.is_empty()).then(|| Arc::new(reads::Bodies::new(&unit.text, ranges)));
         if bodies.is_some() {
             unit.parsed.tree = unit.parsed.tree.without_insides(&insides);
@@ -146,44 +139,8 @@ impl Linter {
                 let front = &self.grammar.natives[index];
                 let rel = self.relative(path);
                 let options: Vec<_> = self.language_options.values(plan.lang, &rel).collect();
-                let reused = if plan.seed_unit {
-                    plan.run.and_then(|r| r.take_pending_parse(path, reads::hash_bytes(text.as_bytes())))
-                } else {
-                    None
-                };
-                let was_reused = reused.is_some();
-                let mut parsed = match reused {
-                    Some(parsed) => parsed,
-                    None => front.frontend.parse(text, &rel, &options, plan.recover)?,
-                };
+                let mut parsed = front.frontend.parse(text, &rel, &options, plan.recover)?;
                 let native_done = std::time::Instant::now();
-                if !plan.seed_unit && parsed.broken.is_empty() {
-                    if let Some(run) = plan.run.filter(|r| r.wants_pending_parse(path)) {
-                        run.store_pending_parse(path, reads::hash_bytes(text.as_bytes()), crate::grammar::frontend::Parsed {
-                            nodes: parsed.nodes.clone(),
-                            root: parsed.root,
-                            state: parsed.state.clone(),
-                            broken: Vec::new(),
-                        });
-                    }
-                }
-                if plan.seed_unit && !was_reused && parsed.broken.is_empty() && !self.units.lock().expect("unit cache").contains_key(path) {
-                    let mut unit_parsed = crate::grammar::frontend::Parsed {
-                        nodes: parsed.nodes.clone(),
-                        root: parsed.root,
-                        state: parsed.state.clone(),
-                        broken: Vec::new(),
-                    };
-                    let unit_tokens = self.unit_token_kinds.get(index).map_or(&[][..], Vec::as_slice);
-                    if unit_tokens.iter().any(|&wanted| wanted) {
-                        front.frontend.attach_tokens(text, &mut unit_parsed, unit_tokens);
-                    }
-                    let unit_nodes = front.remap(unit_parsed.nodes);
-                    let unit_tree = self.grammar.graft_tree(plan.lang, text, unit_nodes, unit_parsed.root, Some(&self.unit_overlays), self.unit_child_layers, None);
-                    let unit_file = ParsedFile { tree: unit_tree, front: Some(index), state: unit_parsed.state, broken: Vec::new() };
-                    let unit = self.bare_unit(path, plan.lang, Arc::from(text), reads::hash_bytes(text.as_bytes()), unit_file);
-                    self.keep_unit(unit);
-                }
                 if plan.tokens.iter().any(|&wanted| wanted) {
                     front.frontend.attach_tokens(text, &mut parsed, plan.tokens);
                 }
@@ -234,8 +191,8 @@ impl Linter {
         // Inside a run the text comes from the run's read of it, which name
         // candidate scans may already have made.
         match run {
-            Some(run) => run.unit(revision, path, || self.load_unit(revision, path, run.text(revision, path), Some(run))),
-            None => self.load_unit(revision, path, reads::read_unrecorded(path), None),
+            Some(run) => run.unit(revision, path, || self.load_unit(revision, path, run.text(revision, path))),
+            None => self.load_unit(revision, path, reads::read_unrecorded(path)),
         }
     }
 
@@ -263,7 +220,7 @@ impl Linter {
 
     /// `path`'s unit from its read `(text, hash)` ([`reads::MISSING`] when
     /// unreadable), reusing the previous run's unit while it still holds.
-    fn load_unit(&self, revision: u64, path: &Path, (text, hash): (Option<Arc<str>>, u64), run: Option<&super::program::Snapshot>) -> (u64, Option<Arc<Unit>>) {
+    fn load_unit(&self, revision: u64, path: &Path, (text, hash): (Option<Arc<str>>, u64)) -> (u64, Option<Arc<Unit>>) {
         let Some(text) = text else { return (hash, None) };
         let cached = self.units.lock().expect("unit cache").get(path).cloned();
         if let Some(unit) = cached.filter(|unit| unit.hash == hash && unit.text == text
@@ -280,7 +237,7 @@ impl Linter {
         let parse = || -> Option<Arc<Unit>> {
             let _owner = crate::alloc::heap::Owner::enter(crate::alloc::heap::UNITS);
             let lang = self.grammar.lang_for(&self.relative(path))?;
-            let parsed = self.unit_tree_in(path, lang, &text, run)?;
+            let parsed = self.unit_tree(path, lang, &text)?;
             let unit = self.kept_unit(self.bare_unit(path, lang, text, hash, parsed));
             self.units.lock().expect("unit cache").insert(path.to_owned(), unit.clone());
             Some(unit)

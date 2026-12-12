@@ -1183,57 +1183,6 @@ impl Values<'_> {
         self.question.bind_definition(parent, owner, through, None, classes)
     }
 
-    /// Whether `owner` is generic only in its own formal parameters (not an
-    /// alias forwarding arguments from `through` and not nested inside another
-    /// generic scope).
-    pub fn is_self_generic(&self, owner: NodeRef) -> bool {
-        !self.reads_arguments(owner) && self.semantic.generic_scope(owner) == Some(owner.node)
-    }
-
-    /// Already-memoized value of `leaf`, if computed in this session.
-    pub fn values_kept(&self, leaf: Leaf) -> Option<NodeValue> {
-        self.semantic.values.values.get(&leaf)
-    }
-
-    /// Evaluates the explicit type arguments `through` gives to self-generic
-    /// `owner`, when `through` is a non-call reference supplying every formal
-    /// parameter without triggering a cycle. Lets cross-file caches share
-    /// generic instantiations like `Array<Item>` or `Map<K, V>`.
-    pub fn canonical_through_args(&self, owner: NodeRef, through: Leaf) -> Option<Vec<Option<NodeValue>>> {
-        let Target::Node(through_node) = through.target else { return None };
-        let through_tree = self.semantic.tree(through_node.file)?;
-        let through_data = through_tree.nodes.get(through_node.node as usize)?;
-        let through_kind = self.tables.kinds.get(through_data.matcher as usize)?;
-        // Calls/constructs may read `through` via `through.callee.object` or call selection.
-        if !through_kind.calls.invokes.is_empty() || !through_kind.calls.signatures.is_empty() { return None }
-        let owner_tree = self.semantic.tree(owner.file)?;
-        let owner_data = owner_tree.nodes.get(owner.node as usize)?;
-        let owner_kind = self.tables.kinds.get(owner_data.matcher as usize)?;
-        let owner_leaf = Leaf { target: Target::Node(owner), frame: FrameId::ROOT };
-        let mut formal_count = 0usize;
-        for (path, when) in &owner_kind.generics {
-            match when.map_or(Known::Yes(true), |c| self.world.condition(owner_leaf, c, self.semantic)) {
-                Known::Yes(false) => continue,
-                Known::Unknown => return None,
-                Known::Yes(true) => {}
-            }
-            let Known::Yes(params) = self.follow(owner_leaf, path) else { return None };
-            formal_count += params.len();
-        }
-        if formal_count == 0 { return None }
-        let Known::Yes(Some(sites)) = self.declared_argument_sites(through) else { return None };
-        if sites.is_empty() || sites.len() != formal_count { return None }
-        let mut slots = Vec::with_capacity(sites.len());
-        for site in sites {
-            // Only use already-evaluated argument values here so `stable_frame`
-            // never triggers extra evaluation work or cycles.
-            let value = self.values_kept(site)?;
-            if matches!(value, NodeValue::Unknown) { return None }
-            slots.push(Some(value));
-        }
-        Some(slots)
-    }
-
     /// Whether `owner`'s kind declares `arguments` of its own (an alias
     /// passing a reference's type arguments on).
     fn reads_arguments(&self, owner: NodeRef) -> bool {

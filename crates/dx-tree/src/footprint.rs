@@ -15,10 +15,15 @@
 use std::cell::Cell;
 
 /// What a finished computation read: kept with its answer.
+/// Boxed lazily so an empty footprint (every untracked CLI read, and
+/// tracked reads that touched no editor file) is 8 bytes with no allocation.
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct Footprint(Option<Box<FootprintBody>>);
+
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Footprint {
+struct FootprintBody {
     /// Atom fingerprints, ascending.
-    atoms: Vec<u32>,
+    atoms: Box<[u32]>,
     /// Read everything.
     all: bool,
     /// Byte range whose offsets or text were read; empty when `from > to`.
@@ -30,32 +35,32 @@ pub struct Footprint {
     lines_to: u32,
 }
 
-impl Default for Footprint {
-    fn default() -> Self {
-        Self::NONE
+impl FootprintBody {
+    fn empty() -> Self {
+        Self { atoms: Box::default(), all: false, from: u32::MAX, to: 0, lines_from: u32::MAX, lines_to: 0 }
     }
 }
 
 impl Footprint {
-    pub const NONE: Footprint = Footprint { atoms: Vec::new(), all: false, from: u32::MAX, to: 0, lines_from: u32::MAX, lines_to: 0 };
+    pub const NONE: Footprint = Footprint(None);
 
     /// Reads everything: changed by every edit.
     pub fn all() -> Footprint {
-        Footprint { all: true, from: 0, to: u32::MAX, lines_from: 0, lines_to: u32::MAX, ..Self::NONE }
+        Footprint(Some(Box::new(FootprintBody { all: true, from: 0, to: u32::MAX, lines_from: 0, lines_to: u32::MAX, ..FootprintBody::empty() })))
     }
 
     pub fn atom(atom: Atom) -> Footprint {
-        Footprint { atoms: vec![atom.key()], ..Self::NONE }
+        Footprint(Some(Box::new(FootprintBody { atoms: Box::new([atom.key()]), ..FootprintBody::empty() })))
     }
 
     /// Read the positions of bytes `from..=to`.
     pub fn positions(from: u32, to: u32) -> Footprint {
-        Footprint { from: from.min(to), to: from.max(to), ..Self::NONE }
+        Footprint(Some(Box::new(FootprintBody { from: from.min(to), to: from.max(to), ..FootprintBody::empty() })))
     }
 
     /// Read the line number of byte `at`.
     pub fn line(at: u32) -> Footprint {
-        Footprint { lines_from: at, lines_to: at, ..Self::NONE }
+        Footprint(Some(Box::new(FootprintBody { lines_from: at, lines_to: at, ..FootprintBody::empty() })))
     }
 
     pub fn with(&self, other: &Footprint) -> Footprint {
@@ -67,44 +72,48 @@ impl Footprint {
 
     /// The byte range whose offsets or text were read, if any.
     pub fn range(&self) -> Option<(u32, u32)> {
-        (self.from <= self.to).then_some((self.from, self.to))
+        let body = self.0.as_deref()?;
+        (body.from <= body.to).then_some((body.from, body.to))
     }
 
     /// Atoms read (`u32::MAX`: everything).
     pub fn count(&self) -> u32 {
-        if self.all { u32::MAX } else { self.atoms.len() as u32 }
+        let Some(body) = self.0.as_deref() else { return 0 };
+        if body.all { u32::MAX } else { body.atoms.len() as u32 }
     }
 
     /// Whether `dirty` meets this through its atoms (not positions).
     pub fn meets_atoms(&self, dirty: &Dirty) -> bool {
-        if self.all || dirty.all { return (self.all || !self.atoms.is_empty()) && (dirty.all || !dirty.atoms.is_empty()) }
+        let Some(body) = self.0.as_deref() else { return false };
+        if body.all || dirty.all { return (body.all || !body.atoms.is_empty()) && (dirty.all || !dirty.atoms.is_empty()) }
         if dirty.atoms.is_empty() { return false }
-        self.atoms.iter().any(|&atom| dirty.filter[(atom as usize / 64) % FILTER] >> (atom % 64) & 1 != 0 && dirty.atoms.binary_search(&atom).is_ok())
+        body.atoms.iter().any(|&atom| dirty.filter[(atom as usize / 64) % FILTER] >> (atom % 64) & 1 != 0 && dirty.atoms.binary_search(&atom).is_ok())
     }
 
+    #[inline]
     pub fn is_none(&self) -> bool {
-        !self.all && self.atoms.is_empty() && self.from > self.to && self.lines_from > self.lines_to
+        self.0.is_none()
     }
 
     /// Whether what this read may read differently after `dirty`'s edit.
     pub fn meets(&self, dirty: &Dirty) -> bool {
+        let Some(body) = self.0.as_deref() else { return false };
         self.meets_atoms(dirty)
-            || dirty.edit.is_some_and(|edit| edit.touches(self.from, self.to)
-                || edit.lines && edit.touches(self.lines_from, self.lines_to))
+            || dirty.edit.is_some_and(|edit| edit.touches(body.from, body.to)
+                || edit.lines && edit.touches(body.lines_from, body.lines_to))
     }
 
     /// Moves these reads to the edited text's positions (for a footprint
     /// the edit does not meet: all its positions lie before or after the
     /// edit, or only its line count changed none of them).
     pub fn shift(&mut self, dirty: &Dirty) {
-        if let Some(edit) = dirty.edit {
-            let shift = |from: &mut u32, to: &mut u32| if *from <= *to && *from > edit.old_end {
-                *from = edit.moved(*from);
-                *to = edit.moved(*to);
-            };
-            shift(&mut self.from, &mut self.to);
-            shift(&mut self.lines_from, &mut self.lines_to);
-        }
+        let (Some(body), Some(edit)) = (self.0.as_deref_mut(), dirty.edit) else { return };
+        let shift = |from: &mut u32, to: &mut u32| if *from <= *to && *from > edit.old_end {
+            *from = edit.moved(*from);
+            *to = edit.moved(*to);
+        };
+        shift(&mut body.from, &mut body.to);
+        shift(&mut body.lines_from, &mut body.lines_to);
     }
 
     /// These reads in the edited text's positions (see [`Footprint::shift`]).
@@ -136,12 +145,13 @@ impl Reading {
     const LIMIT: u32 = 4096;
 
     fn add(&mut self, footprint: &Footprint) {
-        self.extend(&footprint.atoms);
-        self.all |= footprint.all;
-        self.from = self.from.min(footprint.from);
-        self.to = self.to.max(footprint.to);
-        self.lines_from = self.lines_from.min(footprint.lines_from);
-        self.lines_to = self.lines_to.max(footprint.lines_to);
+        let Some(body) = footprint.0.as_deref() else { return };
+        self.extend(&body.atoms);
+        self.all |= body.all;
+        self.from = self.from.min(body.from);
+        self.to = self.to.max(body.to);
+        self.lines_from = self.lines_from.min(body.lines_from);
+        self.lines_to = self.lines_to.max(body.lines_to);
     }
 
     /// Takes in what `other` read.
@@ -172,10 +182,19 @@ impl Reading {
 
     /// The same reads, kept.
     fn footprint(mut self) -> Footprint {
+        if !self.all && self.atoms.is_empty() && self.from > self.to && self.lines_from > self.lines_to {
+            return Footprint::NONE;
+        }
         self.atoms.sort_unstable();
         self.atoms.dedup();
-        self.atoms.shrink_to_fit();
-        Footprint { atoms: self.atoms, all: self.all, from: self.from, to: self.to, lines_from: self.lines_from, lines_to: self.lines_to }
+        Footprint(Some(Box::new(FootprintBody {
+            atoms: self.atoms.into_boxed_slice(),
+            all: self.all,
+            from: self.from,
+            to: self.to,
+            lines_from: self.lines_from,
+            lines_to: self.lines_to,
+        })))
     }
 }
 
@@ -227,8 +246,9 @@ impl Dirty {
     }
 
     pub fn add(&mut self, footprint: &Footprint) {
-        self.all |= footprint.all;
-        self.insert(&footprint.atoms);
+        let Some(body) = footprint.0.as_deref() else { return };
+        self.all |= body.all;
+        self.insert(&body.atoms);
     }
 
     pub fn add_atom(&mut self, atom: Atom) {
@@ -425,10 +445,20 @@ pub fn set(reading: Reading) {
 #[inline]
 pub fn current() -> Footprint {
     reading(|read| {
+        if !read.all && read.atoms.is_empty() && read.from > read.to && read.lines_from > read.lines_to {
+            return Footprint::NONE;
+        }
         let mut atoms = read.atoms.clone();
         atoms.sort_unstable();
         atoms.dedup();
-        Footprint { atoms, all: read.all, from: read.from, to: read.to, lines_from: read.lines_from, lines_to: read.lines_to }
+        Footprint(Some(Box::new(FootprintBody {
+            atoms: atoms.into_boxed_slice(),
+            all: read.all,
+            from: read.from,
+            to: read.to,
+            lines_from: read.lines_from,
+            lines_to: read.lines_to,
+        })))
     })
 }
 

@@ -290,7 +290,7 @@ pub fn release() {
         for parked in &PARKED {
             for pool in parked.lock().iter() { (*pool.0).trim() }
         }
-        for pool in &LASTING { pool.lock().trim(); }
+        LASTING.lock().trim();
         for shard in &POOLS { shard.lock().trim() }
     }
     system::compact();
@@ -328,7 +328,7 @@ fn pool_usage() -> [(&'static str, usize, usize); 4] {
         // SAFETY: parked pools belong to no thread; the parked list's lock is held.
         .map(|pool| unsafe { (*pool.0).usage() }).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     // SAFETY: each pool is held while it is read.
-    let lasting = LASTING.iter().map(|pool| unsafe { pool.lock().usage() }).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+    let lasting = unsafe { LASTING.lock().usage() };
     let shards = POOLS.iter().map(|pool| unsafe { pool.lock().usage() }).fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
     let (work, editor) = (parked(Family::Work), parked(Family::Editor));
     [("work", work.0, work.1), ("editor", editor.0, editor.1), ("lasting", lasting.0, lasting.1), ("shards", shards.0, shards.1)]
@@ -354,7 +354,7 @@ fn class_usage() -> Vec<(usize, usize, usize)> {
     };
     // SAFETY: parked pools belong to no thread; the rest are held by their lock.
     unsafe { for parked in &PARKED { for pool in parked.lock().iter() { count(&*pool.0) } } }
-    for pool in &LASTING { count(&pool.lock()); }
+    count(&LASTING.lock());
     for shard in &POOLS { count(&shard.lock()) }
     rows
 }
@@ -633,9 +633,8 @@ static POOLS: [Lock<Pool>; SHARDS] = [const { Lock::new(Pool::new()) }; SHARDS];
 
 /// The pool for what a long-lived host keeps ([`lasting`]), and its address
 /// once used, so frees find it without locking.
-const LASTING_SHARDS: usize = 8;
-static LASTING: [Lock<Pool>; LASTING_SHARDS] = [const { Lock::new(Pool::new()) }; LASTING_SHARDS];
-static LASTING_POOLS: [AtomicPtr<Pool>; LASTING_SHARDS] = [const { AtomicPtr::new(null_mut()) }; LASTING_SHARDS];
+static LASTING: Lock<Pool> = Lock::new(Pool::new());
+static LASTING_POOL: AtomicPtr<Pool> = AtomicPtr::new(null_mut());
 
 /// Small allocations made inside `f` come from the lasting pool: data a
 /// host keeps past the work that made it (per-file reads, interned paths)
@@ -665,9 +664,8 @@ fn in_lasting() -> bool {
 }
 
 fn lasting_pool() -> Held<'static, Pool> {
-    let idx = shard_index() & (LASTING_SHARDS - 1);
-    let mut pool = LASTING[idx].lock();
-    LASTING_POOLS[idx].store(&raw mut *pool, Ordering::Relaxed);
+    let mut pool = LASTING.lock();
+    LASTING_POOL.store(&raw mut *pool, Ordering::Relaxed);
     pool
 }
 
@@ -1096,8 +1094,7 @@ impl Pooled {
                         if owner == owned { return (*owned).give(page, block) }
                         return Page::give_remote(page, block);
                     }
-                    let idx = shard_index() & (LASTING_SHARDS - 1);
-                    if owner == LASTING_POOLS[idx].load(Ordering::Relaxed) { return LASTING[idx].lock().give(page, block) }
+                    if owner == LASTING_POOL.load(Ordering::Relaxed) { return lasting_pool().give(page, block) }
                     let mut shard = shard().lock();
                     if owner == &raw mut *shard { shard.give(page, block) } else { Page::give_remote(page, block) }
                 }

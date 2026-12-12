@@ -393,6 +393,9 @@ pub enum Fact {
     Members(Vec<super::values::Member>),
 }
 
+const WORLD_UNSET: u64 = u64::MAX;
+const WORLD_NONE: u64 = u64::MAX - 1;
+
 /// One linted file's question state, shared by every type-layer engine
 /// (values, calls, effects, narrowing, modules): the frame arena and the
 /// work budget of the question being answered. Memos keyed by
@@ -409,8 +412,8 @@ pub struct QueryContext {
     /// This context's handle namespace, assigned with its first handle.
     owner: std::cell::Cell<u32>,
     /// Frames by the id the world shares them under across contexts
-    /// (`None`: uncached, `Some(None)`: not shareable), indexed densely by `FrameId`.
-    world_frames: std::cell::RefCell<Vec<Option<Option<u64>>>>,
+    /// ([`WORLD_UNSET`]: uncached, [`WORLD_NONE`]: not shareable), indexed densely by `FrameId`.
+    world_frames: std::cell::RefCell<Vec<u64>>,
     frames_by_world: std::cell::RefCell<dx_core::fx_hash::FxHashMap<u64, FrameId>>,
     pub budget: Budget,
 }
@@ -465,7 +468,7 @@ pub struct Interned {
     keys: Interner<super::values::Key>,
     handles: Interner<NodeValue>,
     owner: u32,
-    world_frames: Vec<Option<Option<u64>>>,
+    world_frames: Vec<u64>,
     frames_by_world: dx_core::fx_hash::FxHashMap<u64, FrameId>,
 }
 
@@ -601,11 +604,20 @@ impl QueryContext {
     #[inline]
     pub fn world_frame(&self, frame: FrameId, compute: impl FnOnce() -> Option<u64>) -> Option<u64> {
         let idx = frame.0 as usize;
-        if let Some(Some(known)) = self.world_frames.borrow().get(idx).copied() { return known }
+        if let Some(&entry) = self.world_frames.borrow().get(idx) {
+            if entry != WORLD_UNSET {
+                return (entry != WORLD_NONE).then_some(entry);
+            }
+        }
         let id = compute();
+        let packed = match id {
+            Some(id) if id < WORLD_NONE => id,
+            Some(_) => return id,
+            None => WORLD_NONE,
+        };
         let mut table = self.world_frames.borrow_mut();
-        if table.len() <= idx { table.resize(idx + 1, None); }
-        table[idx] = Some(id);
+        if table.len() <= idx { table.resize(idx + 1, WORLD_UNSET); }
+        table[idx] = packed;
         drop(table);
         if let Some(id) = id { self.frames_by_world.borrow_mut().entry(id).or_insert(frame); }
         id
@@ -616,10 +628,12 @@ impl QueryContext {
         if let Some(&frame) = self.frames_by_world.borrow().get(&id) { return Some(frame) }
         let frame = build()?;
         self.frames_by_world.borrow_mut().insert(id, frame);
-        let idx = frame.0 as usize;
-        let mut table = self.world_frames.borrow_mut();
-        if table.len() <= idx { table.resize(idx + 1, None); }
-        table[idx] = Some(Some(id));
+        if id < WORLD_NONE {
+            let idx = frame.0 as usize;
+            let mut table = self.world_frames.borrow_mut();
+            if table.len() <= idx { table.resize(idx + 1, WORLD_UNSET); }
+            table[idx] = id;
+        }
         Some(frame)
     }
 
