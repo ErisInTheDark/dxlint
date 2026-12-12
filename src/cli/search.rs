@@ -114,4 +114,3 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
     }
     0
 }
-

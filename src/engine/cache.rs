@@ -298,6 +298,8 @@ pub struct Cache {
     dep_holds: Vec<OnceLock<bool>>,
     group_holds: Vec<OnceLock<bool>>,
     scan_holds: Vec<OnceLock<bool>>,
+    /// Whether each saved group reaches an index answer ([`Cache::reads_index`]).
+    group_indexed: Vec<OnceLock<bool>>,
     /// Saved groups and scans as reads, for results taken from the cache.
     group_reads: Vec<OnceLock<Arc<Reads>>>,
     scan_reads: Vec<OnceLock<Arc<Scan>>>,
@@ -500,6 +502,7 @@ impl Cache {
             key,
             dep_holds: saved.deps.iter().map(|_| OnceLock::new()).collect(),
             group_holds: saved.groups.iter().map(|_| OnceLock::new()).collect(),
+            group_indexed: saved.groups.iter().map(|_| OnceLock::new()).collect(),
             group_reads: saved.groups.iter().map(|_| OnceLock::new()).collect(),
             scan_holds: saved.scans.iter().map(|_| OnceLock::new()).collect(),
             scan_reads: saved.scans.iter().map(|_| OnceLock::new()).collect(),
@@ -650,6 +653,31 @@ impl Cache {
         let linted = linter.split(kept);
         self.store_partly_unchanged(rel, entry.content, entry.tree, &entry.refs, &linted);
         Some(linted)
+    }
+
+    /// `rel`'s filings as its saved lint made them, while its text, its
+    /// `index` rules and everything that lint read still hold: what running
+    /// those rules now would file, as a lint's own result holds. `None` when
+    /// any doesn't, and for a lint that read the index, which holds only
+    /// once the run's index is set.
+    pub fn kept_filings(&self, linter: &Linter, rel: &str, path: &Path) -> Option<Vec<super::Filed>> {
+        let entry = self.saved.entries.get(rel)?;
+        let then = self.saved.rule_states.get(entry.state as usize)?;
+        let state = |states: &RuleStates, name: &str| states.binary_search_by(|(rule, _)| rule.as_str().cmp(name)).ok().map(|at| states[at].1);
+        let filing: Vec<&str> = linter.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();
+        let holds = filing.iter().all(|&rule| state(then, rule) == state(&self.rules_now, rule))
+            && !self.moved.ignore(&linter.relative(path))
+            && self.text_matches(path, entry.content)
+            && self.reads_as_saved(linter, path, None)
+            && !self.reads_index(&entry.refs)
+            && self.holds(linter, &entry.refs);
+        holds.then(|| linter.split(entry.diags.iter().filter(|diag| filing.contains(&diag.rule.as_str())).cloned().collect()).filed)
+    }
+
+    /// Whether `refs` reach an index answer.
+    fn reads_index(&self, refs: &Refs) -> bool {
+        refs.deps.iter().any(|&i| matches!(self.saved.deps[i as usize], Dep::Indexed(..)))
+            || refs.groups.iter().any(|&i| *self.group_indexed[i as usize].get_or_init(|| self.reads_index(&self.saved.groups[i as usize])))
     }
 
     /// Whether `path`'s current text matches `hash`, using the unchanged

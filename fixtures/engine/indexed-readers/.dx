@@ -1,0 +1,5 @@
+lang t "*.t"
+in .t match use /use \w+/
+in use index uses by slice(text, 4)
+in .t match entry /entry \w+/
+in entry rule dead-entry warn "nothing uses {slice(text, 6)}" { when count(indexed("uses", slice(text, 6))) == 0 }

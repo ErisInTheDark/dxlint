@@ -1837,10 +1837,12 @@ shown as problems, never suppressed), so give them a `requires` when few
 files hold what they file. `indexed(name, key)` gives what every file of the
 project filed there, as `[{ file, offset, end, label }]`, in lenses, inlays
 and hovers, and in rules (never in `index` rules themselves). When a rule
-reads it, `dxlint` first indexes the whole project (the kept index answers
-unchanged files; the rest run only their `index` rules), so no answer depends
-on which file lints first, and a file whose rules read an answer lints again
-when that answer changes, as the editor's server does too:
+reads it, `dxlint` (and `dxlint fixtures`, per scenario) first indexes the
+whole project: a file whose saved lint still holds, everything it read
+included, files what it filed then; the rest run only their `index` rules. So
+the index is what a run without a cache builds, no answer depends on which
+file lints first, and a file whose rules read an answer lints again when that
+answer changes, as the editor's server does too:
 
 ```dx
 # An entry no file uses.

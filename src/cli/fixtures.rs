@@ -299,6 +299,12 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
     let config: BTreeSet<PathBuf> = project.linter.sources.files().filter_map(|(_, file)| file.path.clone()).collect();
     files.retain(|file| !config.contains(&crate::config::source::normalize_path(file)));
     files.sort();
+    // Rules reading the index read the scenario's whole index, as a lint run's.
+    if project.linter.reads_index {
+        let mut builder = crate::engine::index_answers::Builder::new(&project.linter.root);
+        project.linter.file_each(files.iter().filter(|file| project.linter.wants(file)).cloned().collect(), |path, _, _, _, filed| builder.add(&path, &filed));
+        project.linter.set_index(builder.finish());
+    }
     // A `.dxcache` file asks for the cold/warm replay: the run's cache takes
     // its place, and it is put back after.
     let marker = fs::read(root.join(FILE_NAME)).ok();

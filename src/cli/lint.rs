@@ -882,27 +882,43 @@ pub(super) fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate:
 
 /// Sets the whole project's index before any lint reads it
 /// ([`Linter::set_index`]), so no answer depends on which file is linted
-/// first. `project`: a whole-project run's files and their walk's stamps;
-/// a run of some files walks the project for them. The kept index answers
-/// files whose listing stayed put; the rest run only their `index` rules,
-/// kept for the next run.
-fn index_project(linter: &Linter, cache: Option<&Cache>, jobs: usize, project: Option<(Vec<PathBuf>, crate::fx_hash::FxHashMap<PathBuf, (u64, u64)>)>) {
-    let (files, stamps) = project.unwrap_or_else(|| {
-        let mut walked = walk(std::slice::from_ref(&linter.root), jobs, &linter.root, &crate::path_globs::PathGlobs::default());
-        let stamps = std::mem::take(&mut walked.stamps);
-        (lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect(), stamps)
+/// first. `project`: a whole-project run's files; a run of some files walks
+/// the project for them. A file whose saved lint still holds files what it
+/// filed then ([`Cache::kept_filings`]), so the index is what a run without
+/// a cache builds; the rest run only their `index` rules, kept for search.
+fn index_project(linter: &Linter, cache: Option<&Cache>, jobs: usize, project: Option<Vec<PathBuf>>) {
+    let files = project.unwrap_or_else(|| {
+        let walked = walk(std::slice::from_ref(&linter.root), jobs, &linter.root, &crate::path_globs::PathGlobs::default());
+        lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect()
     });
-    let kept = cache.and_then(|_| crate::engine::kept_index::KeptIndex::read(linter));
-    let mut builder = crate::engine::index_answers::Builder::new(&linter.root);
-    linter.index_stream(
-        files,
-        kept.as_ref(),
-        |path| stamps.get(path).copied(),
-        |path, filed| builder.add(path, filed),
-        |rel, content, filed| {
-            if let Some(cache) = cache { cache.keep_filed(rel, content, filed) }
-        },
-    );
+    let builder = std::sync::Mutex::new(crate::engine::index_answers::Builder::new(&linter.root));
+    let stale: Vec<PathBuf> = match cache {
+        None => files,
+        Some(cache) => {
+            let chunk = files.len().div_ceil(jobs.max(1)).max(1);
+            std::thread::scope(|s| {
+                let checks: Vec<_> = files.chunks(chunk).map(|chunk| {
+                    let builder = &builder;
+                    std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(s, move || {
+                        let _pool = crate::alloc::own_pool();
+                        chunk.iter().filter(|path| {
+                            let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+                            match cache.kept_filings(linter, &rel, path) {
+                                Some(filed) => { builder.lock().expect("index builder").add(path, &filed); false }
+                                None => true,
+                            }
+                        }).cloned().collect::<Vec<_>>()
+                    }).expect("index check thread")
+                }).collect();
+                checks.into_iter().flat_map(|check| check.join().expect("index check")).collect()
+            })
+        }
+    };
+    let mut builder = builder.into_inner().expect("index builder");
+    linter.file_each(stale, |path, rel, content, _, filed| {
+        if let Some(cache) = cache { cache.keep_filed(&rel, content, &filed) }
+        builder.add(&path, &filed);
+    });
     linter.set_index(builder.finish());
 }
 
@@ -975,12 +991,11 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
         let explicit: Vec<PathBuf> = roots.iter().filter(|r| r.is_file()).cloned().collect();
         let skipping = skipped.clone();
         s.spawn(move || {
-            let mut stamps = None;
+            let walks = packed.is_none();
             let mut queue = if let Some(queue) = packed {
                 queue
             } else {
-                let mut walked = walked.unwrap_or_else(|| walk(&roots, jobs, &linter.root, &crate::path_globs::PathGlobs::default()));
-                if whole { stamps = Some(std::mem::take(&mut walked.stamps)) }
+                let walked = walked.unwrap_or_else(|| walk(&roots, jobs, &linter.root, &crate::path_globs::PathGlobs::default()));
                 let (files, mut outermost) = lintable(&linter, walked, &explicit);
                 skipping.lock().expect("skipped folders").append(&mut outermost);
                 files
@@ -997,7 +1012,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             if linter.reads_index {
                 {
                     let _pool = crate::alloc::own_pool();
-                    let project = stamps.map(|stamps| (queue.iter().map(|(_, path)| path.clone()).collect(), stamps));
+                    let project = (whole && walks).then(|| queue.iter().map(|(_, path)| path.clone()).collect());
                     index_project(linter, cache.map(|cache| &**cache), jobs, project);
                 }
                 crate::alloc::release();

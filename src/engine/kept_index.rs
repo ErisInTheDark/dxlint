@@ -3,7 +3,10 @@
 //! whose listing stays put answers from here without being opened, as warm
 //! lints trust unchanged directories ([`super::cache::Quick`]). `dxlint
 //! search` and the language server's startup read it ([`KeptIndex::current`]);
-//! every cache save writes it ([`Keeping`]).
+//! every cache save writes it ([`Keeping`]). Lints never do: a filing may read
+//! other files, which a file's own listing can't vouch for, so a lint run's
+//! index takes saved lint results that still hold
+//! ([`super::cache::Cache::kept_filings`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -139,51 +142,27 @@ impl Linter {
             None => Current { stale: files, ..Current::default() },
         };
         let (read, mut texts, mut refiled) = (stale.len(), HashMap::new(), HashMap::new());
-        if !stale.is_empty() {
-            let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
-            let run = self.run().retiring().serial();
-            for path in stale {
-                let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
-                let found = self.split(run.lint_only(&path, &text, &only)).filed;
-                refiled.insert(self.relative(&path).to_string_lossy().replace('\\', "/"), (content, found.clone()));
-                if !found.is_empty() {
-                    filed.push((path.clone(), found));
-                    texts.insert(path, text);
-                }
+        self.file_each(stale, |path, rel, content, text, found| {
+            refiled.insert(rel, (content, found.clone()));
+            if !found.is_empty() {
+                texts.insert(path.clone(), text);
+                filed.push((path, found));
             }
-        }
+        });
         Indexed { filed, kept, read, texts, refiled }
     }
-    /// Like [`Self::index_now`], streaming each file's filings into `on_file`
-    /// (and each newly read file into `on_refiled`) without retaining all files'
-    /// raw [`Filed`] vectors or source texts in memory at once.
-    pub fn index_stream(
-        &self,
-        files: Vec<PathBuf>,
-        kept: Option<&KeptIndex>,
-        stamp: impl Fn(&Path) -> Option<(u64, u64)>,
-        mut on_file: impl FnMut(&Path, &[Filed]),
-        mut on_refiled: impl FnMut(&str, u64, &[Filed]),
-    ) {
-        let Current { filed, stale, .. } = match kept {
-            Some(index) => index.current(&self.root, &files, stamp),
-            None => Current { stale: files, ..Current::default() },
-        };
-        for (path, found) in filed {
-            on_file(&path, &found);
-        }
-        if !stale.is_empty() {
-            let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
-            let run = self.run().retiring().serial();
-            for path in stale {
-                let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
-                let found = self.split(run.lint_only(&path, &text, &only)).filed;
-                let rel = self.relative(&path).to_string_lossy().replace('\\', "/");
-                on_refiled(&rel, content, &found);
-                if !found.is_empty() {
-                    on_file(&path, &found);
-                }
-            }
+
+    /// Runs only the `index` rules of each of `files`, one at a time, and
+    /// hands `each` its path, relative path, text hash, text and filings.
+    pub fn file_each(&self, files: Vec<PathBuf>, mut each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
+        if files.is_empty() { return }
+        let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
+        let run = self.run().retiring().serial();
+        for path in files {
+            let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
+            let found = self.split(run.lint_only(&path, &text, &only)).filed;
+            let rel = self.relative(&path).to_string_lossy().replace('\\', "/");
+            each(path, rel, content, text, found);
         }
     }
 }

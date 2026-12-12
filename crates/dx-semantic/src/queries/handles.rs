@@ -505,15 +505,22 @@ fn binding(semantic: &Semantic<'_>, at: crate::names::question::Leaf, path: Opti
 
 /// A `{file, node}` site's source, in any file of the program: `{text,
 /// leading}` where `leading` is the text between the previous sibling (or
-/// the parent's start) and the node (its comments). Null when unavailable.
+/// the parent's start) and the node (its comments, a keyword). Token and
+/// pattern layer nodes, built only when some rule reads them, are no
+/// siblings of a front end's node: which rules run never changes it.
+/// Null when unavailable.
 fn site_text(semantic: &Semantic<'_>, _: crate::names::question::Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
     let Some((file, node)) = args.first().and_then(site_of) else { return Known::Yes(Value::Null) };
     semantic.world.note_raw_text(file, node);
     let (Some(tree), Some(text)) = (semantic.world.tree(file), semantic.world.text(file)) else { return Known::Unknown };
     let Some(data) = tree.nodes.get(node as usize) else { return Known::Yes(Value::Null) };
+    let grammar = semantic.world.grammar();
+    let native = |id: u32| grammar.matchers.get(tree.node(id).matcher as usize).and_then(|matcher| matcher.native);
+    let structural = native(node).is_some();
     let before = tree.parent(node).map_or(0, |parent| {
         let siblings = tree.children(parent);
-        siblings.iter().map(|edge| tree.node(edge.node)).filter(|sibling| sibling.end <= data.start)
+        siblings.iter().filter(|edge| !structural || native(edge.node).is_some_and(|kind| !kind.is_token()))
+            .map(|edge| tree.node(edge.node)).filter(|sibling| sibling.end <= data.start)
             .map(|sibling| sibling.end).max().unwrap_or(tree.node(parent).start)
     });
     let slice = |from: u32, to: u32| text.get(from as usize..to as usize).map(str::to_owned);

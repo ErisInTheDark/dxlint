@@ -1283,6 +1283,14 @@ impl Linter {
                 on && passes
             })
             .collect();
+        // Some of a lint's rules (an index, rules changed since a save) plan
+        // the tree the whole lint does, so they read what they read there.
+        let linting = only.is_some_and(|only| self.rules.iter().zip(only).all(|(f, &on)| !on || f.lints()));
+        let planned: std::borrow::Cow<'_, [bool]> = if !linting { std::borrow::Cow::Borrowed(&active) } else {
+            self.rules.iter().enumerate()
+                .map(|(i, f)| f.lints() && f.applies_to(&rel, lang, occurs, severity(i)) && f.requires.iter().all(|regex| regex.is_match(text)))
+                .collect()
+        };
         if let (Some(meeting), Some(only)) = (met, only) {
             // One kept off here by its own `files`, `ignore` or severity could
             // apply after an edit of it: as good as met.
@@ -1331,7 +1339,7 @@ impl Linter {
                 }
             }
         };
-        for (f, _) in self.rules.iter().zip(&active).filter(|(_, a)| **a) {
+        for (f, _) in self.rules.iter().zip(planned.iter()).filter(|(_, a)| **a) {
             wants_native |= f.requires_native;
             for &m in &f.layer_reads {
                 need(m, &mut targets);

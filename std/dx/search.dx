@@ -128,6 +128,6 @@ fn dx_search_row(hit) = {
 }
 
 # Fields with a value: an empty text or list says nothing.
-fn dx_search_fields_text(fields) = if type_of(fields) == "record" then join(map(filter(keys(fields), key => contains([null, "", []], get(fields, key)) == false), key => "{key}={dx_search_value_text(get(fields, key))}"), "  ") else if fields == null then "" else str(fields)
+fn dx_search_fields_text(fields) = if type_of(fields) == "record" then { value keys(fields); filter (key) contains([null, "", []], get(fields, key)) == false; map (key) "{key}={dx_search_value_text(get(fields, key))}"; join "  " } else if fields == null then "" else str(fields)
 
-fn dx_search_value_text(value) = if type_of(value) == "list" then join(map(value, item => str(item)), ", ") else str(value)
+fn dx_search_value_text(shown) = if type_of(shown) == "list" then { value shown; map (item) str(item); join ", " } else str(shown)

@@ -1331,6 +1331,48 @@ in entry rule dead-entry warn "nothing uses {slice(text, 6)}" { when count(index
 }
 
 #[test]
+fn a_filing_that_reads_another_file_files_again_when_that_file_changes() {
+    let config = r#"
+import .ts
+lang t "*.t"
+in ts_identifier index uses by if reference_kind == "import" && node always number then [text] else []
+in .t match entry /entry \w+/
+in entry rule dead-entry warn "nothing uses {slice(text, 6)}" { when count(indexed("uses", slice(text, 6))) == 0 }
+"#;
+    let files = [(".dx", config), ("tsconfig.json", "{}"), ("a.t", "entry x\n"), ("b.ts", "import { x } from \"./c\";\nx;\n"), ("c.ts", "export const x = \"s\";\n")];
+    let dir = project("cli-index-reads-elsewhere", &files);
+    let lint = |args: &[&str]| stdout(&dxlint(&dir, args));
+    assert!(lint(&[]).contains("nothing uses x"));
+    // b.ts is unchanged, but what it files read c.ts: x is a number now.
+    std::fs::write(dir.join("c.ts"), "export const x = 1;\n").expect("c.ts");
+    let warm = lint(&[]);
+    assert!(!warm.contains("nothing uses"), "{warm}");
+    assert_eq!(warm, lint(&["--no-cache"]));
+}
+
+#[test]
+fn index_rules_alone_file_what_they_file_in_a_whole_lint() {
+    // A whole lint builds keyword tokens for `keywords`, an index-only run
+    // doesn't need them: `site_text`'s leading text reads the same in both.
+    let config = r#"
+import .ts
+lang t "*.t"
+fn lead(n) = { value defs: name_definitions(n, 'value'); value if defs == null || count(defs) == 0 then "none" else site_text(n, first(defs)).leading }
+in ts_identifier index leads by if text == "E" && reference_kind != null then [if ends_with(lead(node), "enum ") then "keyword" else "spaced"] else []
+in ts_keyword rule keywords info "kw" { when false }
+in .t match entry /entry \w+/
+in entry rule dead-entry warn "nothing leads {slice(text, 6)}" { when count(indexed("leads", slice(text, 6))) == 0 }
+"#;
+    let files = [(".dx", config), ("tsconfig.json", "{}"), ("a.t", "entry keyword\nentry spaced\n"), ("b.ts", "enum E { A }\nE;\n")];
+    let dir = project("cli-index-whole-lint-tree", &files);
+    let lint = |args: &[&str]| stdout(&dxlint(&dir, args));
+    let cold = lint(&[]);
+    assert!(cold.contains("nothing leads spaced") && !cold.contains("nothing leads keyword"), "{cold}");
+    assert_eq!(cold, lint(&[]), "a warm run's index (from whole lints) differs from the cold one's");
+    assert_eq!(cold, lint(&["--no-cache"]));
+}
+
+#[test]
 fn search_leaves_out_stand_ins_only_where_a_fuller_entry_shares_their_key() {
     let config = r#"
 lang t "*.t"
