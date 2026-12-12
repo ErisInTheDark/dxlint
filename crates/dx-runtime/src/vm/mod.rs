@@ -1822,25 +1822,15 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
             let no = h.list(&no)?;
             V::Record(*shape, h.allocate(&[yes, no])?)
         }
-        VExpr::Key(base, key) => h.key(eval!(node, base)?, key),
-        VExpr::Member(base, key, part) => {
-            let base = eval!(node, base)?;
-            if &**key == "nodes" {
-                match base {
-                    V::Node(id) => h.list(&[V::Node(id)])?,
-                    V::Null => h.list(&[])?,
-                    value => h.project(value, |value| Some(match value {
-                        V::Node(id) => V::Node(id),
-                        value => h.key(value, key),
-                    }))?,
-                }
-            } else {
-                h.project(base, |value| match value {
-                    V::Node(id) => match part { Some(part) => ev(h, id, part, f), None => Some(V::Null) },
-                    value => Some(h.key(value, key)),
-                })?
-            }
-        }
+        // `ev_inner` reads every member but `nodes` itself.
+        VExpr::Member(base, key, _) => match eval!(node, base)? {
+            V::Node(id) => h.list(&[V::Node(id)])?,
+            V::Null => h.list(&[])?,
+            value => h.project(value, |value| Some(match value {
+                V::Node(id) => V::Node(id),
+                value => h.key(value, key),
+            }))?,
+        },
         VExpr::Path(base, keys, parts) => {
             let base = eval!(node, base)?;
             h.project(base, |mut value| {
@@ -1859,10 +1849,6 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
         VExpr::Local(local) => {
             h.host.local(node, *local)?
         }
-        VExpr::Trait(subject, path, quantifier, mask) => match eval!(node, subject)? {
-            V::Node(target) => V::Bool(h.query(target, path, *quantifier, *mask)?),
-            _ => V::Null,
-        },
         VExpr::QueryCall(id, handle, items) => {
             let Some((subject, items)) = items.split_first() else { return Some(V::Null) };
             let subject = eval!(node, subject)?;
@@ -1936,7 +1922,6 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
                 },
             },
         },
-        VExpr::CallFn(i, args) => h.call(node, *i, args, f)?,
         VExpr::ReTest(text, pattern) => {
             let run = |hay: &str| h.result(crate::expr::re::test(&[Value::from(hay), Value::from(pattern.text())])
                 .map_err(|error| format!("re_test: {error}"))).map(|value| value.truthy());
@@ -2214,7 +2199,7 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
         | VExpr::InField(..) | VExpr::InFields(_) | VExpr::FieldPresent(_) | VExpr::FieldCount(_) | VExpr::OnParent(_) | VExpr::OnSibling(..)
         | VExpr::OnAncestor(..) | VExpr::IsValue(..) | VExpr::Let(..) | VExpr::Not(_) | VExpr::Neg(_) | VExpr::If(..) | VExpr::Binary(..) | VExpr::IsNull(_)
         | VExpr::NonEmpty(_) | VExpr::Coalesce(..) | VExpr::Nullish(..) | VExpr::Node | VExpr::Text | VExpr::Parent
-        | VExpr::Offset | VExpr::EndOffset => unreachable!("ev evaluates these itself"),
+        | VExpr::Offset | VExpr::EndOffset | VExpr::Key(..) | VExpr::Trait(..) | VExpr::CallFn(..) => unreachable!("ev evaluates these itself"),
     })
 }
 

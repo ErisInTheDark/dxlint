@@ -208,8 +208,6 @@ impl Dominators {
     }
 }
 
-/// The bit [`Execution::reaching`] sets for "no write since the entry".
-
 /// Steps' neighbours, packed: step `s` has `steps[start[s]..start[s + 1]]`.
 #[derive(PartialEq)]
 struct Adjacency {
