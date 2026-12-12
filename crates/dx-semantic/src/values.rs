@@ -31,7 +31,10 @@ pub(crate) struct State {
     /// leaf's value is a fact of its own.
     /// Each also keeps what the work around it had read
     /// ([`dx_tree::footprint::begin`]): a leaf's value records only its own reads.
-    evaluating: std::cell::RefCell<Vec<(Leaf, u64, super::question::Asker, dx_tree::footprint::Reading)>>,
+    evaluating: std::cell::RefCell<Vec<(Leaf, u64, u64, super::question::Asker, dx_tree::footprint::Reading)>>,
+    /// Kept leaves in `values` whose evaluation read a frame binding: hitting
+    /// one propagates `note_frame_read` to its caller.
+    frame_dependent: std::cell::RefCell<dx_core::fx_hash::FxHashSet<Leaf>>,
     /// Reads of a leaf still being evaluated (its seed). An unknown value
     /// computed after such a read may only reflect the unfinished cycle, so
     /// it is not kept.
@@ -72,6 +75,9 @@ pub(crate) struct State {
     /// Globals named without arguments whose frames don't depend on where
     /// they are named (`Symbol` in every `Symbol.dispose` key), by importer.
     instances: Memo<(u32, Box<str>, u64), NodeValue>,
+    /// Resolved member keys of `{global, class, path}` queries (e.g.
+    /// `Symbol.dispose` / `Symbol.asyncDispose`), by importer.
+    pub(super) global_keys: Memo<(u32, Box<str>, u64, Box<[Key]>), Key>,
 }
 
 impl State {
@@ -90,8 +96,10 @@ impl State {
         self.carriers.forget(dirty);
         self.product_bases.forget(dirty);
         self.instances.forget(dirty);
+        self.global_keys.forget(dirty);
         self.ran_out.borrow_mut().clear();
         self.provisional.borrow_mut().clear();
+        self.frame_dependent.borrow_mut().clear();
     }
 
     /// The innermost leaf still being evaluated: where a question cut short
@@ -134,6 +142,21 @@ impl<'a> std::ops::Deref for Values<'a> {
 fn share_values() -> bool {
     static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*LOCAL.get_or_init(|| std::env::var_os("DXLINT_LOCAL_VALUES").is_some())
+}
+
+#[inline]
+fn scalar_eq(a: dx_ir::vm::V, b: dx_ir::vm::V) -> Option<bool> {
+    use dx_ir::vm::V;
+    Some(match (a, b) {
+        (V::Str(a), V::Str(b)) => a == b,
+        (V::Null, V::Null) => true,
+        (V::Bool(a), V::Bool(b)) => a == b,
+        (V::Num(a), V::Num(b)) => a == b,
+        (V::Null, V::Bool(_) | V::Num(_) | V::Str(_)) | (V::Bool(_) | V::Num(_) | V::Str(_), V::Null) => false,
+        (V::Bool(_), V::Num(_) | V::Str(_)) | (V::Num(_) | V::Str(_), V::Bool(_)) => false,
+        (V::Num(n), V::Str(s)) | (V::Str(s), V::Num(n)) => s.text().trim().parse::<f64>().is_ok_and(|x| x == n),
+        _ => return None,
+    })
 }
 
 impl Values<'_> {
@@ -188,9 +211,33 @@ impl Values<'_> {
         let classes = self.question.get(leaf.frame).filter(|frame| frame.owner == node).map_or(0, |frame| frame.classes);
         let unwraps = kind.unwraps.iter().filter(|unwrap| unwrap.classes & classes != 0)
             .chain(kind.unwraps.iter().filter(|unwrap| unwrap.classes == 0));
+        let mut last_attr: Option<(u16, Known<dx_ir::vm::V>)> = None;
         for unwrap in unwraps {
             if unwrap.effect.is_some() { continue }
-            match unwrap.when.map_or(Known::Yes(true), |condition| self.world.condition(leaf, condition, self.semantic)) {
+            let matched = match unwrap.when {
+                None => Known::Yes(true),
+                Some(condition) => match self.world.condition_attr_cmp(condition) {
+                    Some((attr, expected, negate)) => {
+                        let got = match last_attr {
+                            Some((cached, val)) if cached == attr => val,
+                            _ => {
+                                let val = self.world.attr_v(leaf, attr, self.semantic);
+                                last_attr = Some((attr, val));
+                                val
+                            }
+                        };
+                        match got {
+                            Known::Unknown => Known::Unknown,
+                            Known::Yes(v) => match scalar_eq(v, expected) {
+                                Some(eq) => Known::Yes(if negate { !eq } else { eq }),
+                                None => self.world.condition(leaf, condition, self.semantic),
+                            },
+                        }
+                    }
+                    None => self.world.condition(leaf, condition, self.semantic),
+                },
+            };
+            match matched {
                 Known::Yes(false) => continue,
                 Known::Unknown => return Known::Unknown,
                 Known::Yes(true) => return unwrap.value.as_ref().map_or(Known::Unknown, |value| Known::Yes(Some(value))),
@@ -835,6 +882,7 @@ impl Values<'_> {
     }
 
     pub fn origin(&self, at: Leaf) -> Known<Option<Leaf>> {
+        self.question.note_frame_read();
         let mut frame = at.frame;
         while frame != super::question::FrameId::ROOT {
             if !self.question.budget.step() { return Known::Unknown }
@@ -884,12 +932,13 @@ impl Values<'_> {
     }
 
     pub fn bound_argument(&self, formal: Leaf) -> Known<Option<NodeValue>> {
+        self.question.note_frame_read();
         let Known::Yes(formal) = self.semantic.leaf(formal) else { return Known::Unknown };
         self.memoized(&self.semantic.values.bound_arguments, formal, || self.find_bound_argument(formal))
     }
 
     /// The file whose globals `at` sees.
-    fn importer(&self, at: Leaf) -> Option<u32> {
+    pub(crate) fn importer(&self, at: Leaf) -> Option<u32> {
         Some(match at.target {
             // Trait-only values belong to no file: globals as the linted file sees them.
             Target::Traits(_) | Target::Key(_) => 0,
@@ -1174,13 +1223,83 @@ impl Values<'_> {
         // A bare reference (`Map`) to a declaration generic only in its own
         // formals binds every formal to its default, whoever refers: all
         // such references share one frame, read through the declaration.
-        if self.semantic.generic_scope(owner) == Some(owner.node)
-            && matches!(self.declared_argument_sites(through), Known::Yes(Some(ref sites)) if sites.is_empty()) {
-            let declaration = Leaf { target: Target::Node(owner), frame: super::question::FrameId::ROOT };
-            return self.question.bind_definition(super::question::FrameId::ROOT, owner, Some(declaration), None, classes);
+        // Likewise, a non-call reference whose explicit type arguments are all
+        // pure-syntax trait values (`Set<string>`, `Map<string, number>`) binds
+        // them directly in a root frame independent of where it was written.
+        if self.semantic.generic_scope(owner) == Some(owner.node) && !self.reads_arguments(owner) {
+            if let Known::Yes(Some(sites)) = self.declared_argument_sites(through) {
+                if sites.is_empty() {
+                    let declaration = Leaf { target: Target::Node(owner), frame: super::question::FrameId::ROOT };
+                    return self.question.bind_definition(super::question::FrameId::ROOT, owner, Some(declaration), None, classes);
+                }
+                if self.through_not_invoke(through)
+                    && self.owner_formal_count(owner) == Some(sites.len())
+                {
+                    if let Some(args) = self.pure_trait_arguments(&sites) {
+                        return self.question.bind_definition(super::question::FrameId::ROOT, owner, None, Some(args), classes);
+                    }
+                }
+            }
         }
         let through = match through.target { Target::Node(_) => Some(through), _ => None };
         self.question.bind_definition(parent, owner, through, None, classes)
+    }
+
+    /// Whether `through` is a syntax node whose kind declares no invocations
+    /// (so nothing inside `owner` can read a call receiver through it).
+    fn through_not_invoke(&self, through: Leaf) -> bool {
+        let Target::Node(node) = through.target else { return false };
+        self.semantic.tree(node.file)
+            .and_then(|tree| tree.nodes.get(node.node as usize))
+            .and_then(|data| self.tables.kinds.get(data.matcher as usize))
+            .is_some_and(|kind| kind.calls.invokes.is_empty())
+    }
+
+    /// Exact count of generic formals declared directly on `owner`, when
+    /// determined from syntax alone (a single unconditional `generics` path).
+    fn owner_formal_count(&self, owner: NodeRef) -> Option<usize> {
+        let tree = self.semantic.tree(owner.file)?;
+        let data = tree.nodes.get(owner.node as usize)?;
+        let kind = self.tables.kinds.get(data.matcher as usize)?;
+        if kind.generics.len() != 1 { return None }
+        let (path, when) = &kind.generics[0];
+        if when.is_some() { return None }
+        if path.iter().any(|&label| label >= super::ATTR_STEP && label != super::PARENT && label != super::IT) {
+            return None;
+        }
+        tree.semantic_follow_with(owner.node, path, &mut || true).map(|nodes| nodes.len())
+    }
+
+    /// Converts explicit type argument `sites` to canonical trait-only
+    /// `NodeValue`s when every site's recipe is purely `Value::Traits` or a
+    /// union thereof (determined by syntax alone, never reading session state).
+    fn pure_trait_arguments(&self, sites: &[Leaf]) -> Option<Vec<NodeValue>> {
+        let mut args = Vec::with_capacity(sites.len());
+        for &site in sites {
+            let Target::Node(node) = site.target else { return None };
+            let names = self.world.names(node.file)?;
+            if names.declared.contains_key(&node.node)
+                || names.declaration.contains_key(&node.node)
+                || names.merged.contains_key(&node.node)
+            {
+                return None;
+            }
+            let Known::Yes(Some(recipe)) = self.unwrap_recipe(site) else { return None };
+            let val = match recipe {
+                Value::Traits(bits) => NodeValue::leaf(Leaf { target: Target::Traits(*bits), frame: super::question::FrameId::ROOT }),
+                Value::Union(parts) if !parts.is_empty() && parts.iter().all(|p| matches!(p, Value::Traits(_))) => {
+                    let rows: Vec<Vec<Leaf>> = parts.iter().map(|p| match p {
+                        Value::Traits(bits) => vec![Leaf { target: Target::Traits(*bits), frame: super::question::FrameId::ROOT }],
+                        _ => unreachable!(),
+                    }).collect();
+                    self.normalize(NodeValue::rows(rows))
+                }
+                _ => return None,
+            };
+            if val == NodeValue::Unknown { return None }
+            args.push(val);
+        }
+        Some(args)
     }
 
     /// Whether `owner`'s kind declares `arguments` of its own (an alias
@@ -1200,6 +1319,7 @@ impl Values<'_> {
     }
 
     fn find_bound_argument(&self, formal: Leaf) -> Known<Option<NodeValue>> {
+        self.question.note_frame_read();
         if !self.question.budget.step() { return Known::Unknown }
         let mut frame = formal.frame;
         'frames: while frame != super::question::FrameId::ROOT {
@@ -1270,7 +1390,7 @@ impl Values<'_> {
         Known::Yes(Some(self.values(site)))
     }
 
-    fn declared_argument_sites(&self, at: Leaf) -> Known<Option<Vec<Leaf>>> {
+    pub(crate) fn declared_argument_sites(&self, at: Leaf) -> Known<Option<Vec<Leaf>>> {
         let Known::Yes(at) = self.semantic.leaf(at) else { return Known::Unknown };
         let Some(_nested) = self.question.budget.nest() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Yes(None) };
@@ -1324,6 +1444,7 @@ impl Values<'_> {
                 }
                 match label {
                     super::THROUGH => {
+                        self.question.note_frame_read();
                         let mut frame = leaf.frame;
                         while let Some(binding) = self.question.get(frame) {
                             if !self.question.budget.step() {

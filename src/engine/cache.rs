@@ -2343,6 +2343,7 @@ impl Writer {
             Q::GlobalReach { path, scope, class } => { self.out.push(3); self.path(path); self.var(u64::from(*scope)); self.out.extend_from_slice(&class.to_le_bytes()) }
             Q::Resolve { directory, specifier } => { self.out.push(4); self.path(directory); self.str(specifier) }
             Q::Augmentations { classes } => { self.out.push(5); self.out.extend_from_slice(&classes.to_le_bytes()) }
+            Q::ResolveProgram { specifier } => { self.out.push(6); self.str(specifier) }
         }
         self.var(targets.len() as u64);
         for target in targets {
@@ -2996,6 +2997,7 @@ impl<'a> Reader<'a> {
             3 => Q::GlobalReach { path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()?, class: self.u64()? },
             4 => Q::Resolve { directory: self.dep_path()?, specifier: self.str()?.into() },
             5 => Q::Augmentations { classes: self.u64()? },
+            6 => Q::ResolveProgram { specifier: self.str()?.into() },
             _ => return None,
         };
         let targets = (0..self.count()?).map(|_| match self.u8()? {

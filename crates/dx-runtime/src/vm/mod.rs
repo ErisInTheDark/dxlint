@@ -896,7 +896,14 @@ impl<'h, H: Host> Runtime<'h, H> {
         let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
         frame.clear();
         let mut result = None;
-        if args.iter().try_for_each(|arg| { frame.push(ev(self, node, arg, f)?); Some(()) }).is_some() {
+        let mut ok = true;
+        for arg in args {
+            match ev(self, node, arg, f) {
+                Some(v) => frame.push(v),
+                None => { ok = false; break; }
+            }
+        }
+        if ok {
             if self.calls.get() >= MAX_CALL_DEPTH {
                 result = self.fail(format!("`{}` calls itself too deeply", self.grammar().functions[i as usize].name));
             } else {
@@ -1090,6 +1097,93 @@ impl<'h, H: Host> Runtime<'h, H> {
             }
         }
         on(value)
+    }
+}
+
+/// Fast-path boolean evaluation for common condition shapes (`Attr`, `!Attr`,
+/// `Attr == Const`, `Field == Const`, `InField`, `Is`, `FieldPresent`, `Const`)
+/// without creating a [`Session`] or entering `ev_inner`. Returns `None` when
+/// `e` needs a full [`Session`].
+#[inline]
+pub fn holds_fast<H: Host>(h: &H, node: u32, e: &VExpr) -> Option<Option<bool>> {
+    let truthy = |v: V| -> bool {
+        match v {
+            V::List(_) | V::Record(..) | V::Text(_) => with_view(h, &values::Arena::default(), |view| view.truthy(v, h.tree())),
+            scalar => scalar.truthy(h.tree()),
+        }
+    };
+    let equal = |a: V, b: V| -> bool {
+        match (a, b) {
+            (V::List(_) | V::Record(..) | V::Text(_), _) | (_, V::List(_) | V::Record(..) | V::Text(_)) => {
+                with_view(h, &values::Arena::default(), |view| view.equal(a, b, h.tree(), h.source()))
+            }
+            (a, b) => a.loose_eq(b, h.tree(), h.source()),
+        }
+    };
+    match e {
+        VExpr::Const(k) => Some(Some(truthy(*k))),
+        VExpr::Attr(attr) => {
+            if let Some(vm) = h.file_vm() { vm.clear_error(); }
+            Some(h.attr(node, *attr).map(truthy))
+        }
+        VExpr::Not(inner) => match &**inner {
+            VExpr::Attr(attr) => {
+                if let Some(vm) = h.file_vm() { vm.clear_error(); }
+                Some(h.attr(node, *attr).map(|v| !truthy(v)))
+            }
+            VExpr::FieldPresent(label) => Some(Some(matches!(h.tree().field_one(node, *label), FieldOne::None))),
+            _ => None,
+        },
+        VExpr::FieldPresent(label) => Some(Some(!matches!(h.tree().field_one(node, *label), FieldOne::None))),
+        VExpr::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) => match (&**a, &**b) {
+            (VExpr::Attr(attr), VExpr::Const(k)) | (VExpr::Const(k), VExpr::Attr(attr)) => {
+                if let Some(vm) = h.file_vm() { vm.clear_error(); }
+                Some(h.attr(node, *attr).map(|v| {
+                    let eq = equal(v, *k);
+                    if matches!(op, BinOp::Eq) { eq } else { !eq }
+                }))
+            }
+            (VExpr::Field(label), VExpr::Const(k)) | (VExpr::Const(k), VExpr::Field(label)) => {
+                match h.tree().field_one(node, *label) {
+                    FieldOne::None => {
+                        let eq = equal(V::Null, *k);
+                        Some(Some(if matches!(op, BinOp::Eq) { eq } else { !eq }))
+                    }
+                    FieldOne::One(one) => {
+                        let eq = equal(V::Node(one), *k);
+                        Some(Some(if matches!(op, BinOp::Eq) { eq } else { !eq }))
+                    }
+                    FieldOne::Many => None,
+                }
+            }
+            _ => None,
+        },
+        VExpr::InField(kinds, label) => {
+            let tree = h.tree();
+            let g = h.grammar();
+            Some(Some(
+                tree.label(node) == Some(*label)
+                    && tree.owner(node).is_some_and(|o| is_a(g, tree.node(o).matcher, kinds)),
+            ))
+        }
+        VExpr::InFields(fields) => {
+            let tree = h.tree();
+            let g = h.grammar();
+            Some(Some(tree.label(node).is_some_and(|label| {
+                let found = if fields.len() <= 4 {
+                    fields.iter().find(|(l, _)| *l == label)
+                } else {
+                    fields.binary_search_by_key(&label, |(l, _)| *l).ok().map(|idx| &fields[idx])
+                };
+                found.is_some_and(|(_, kinds)| tree.owner(node).is_some_and(|o| is_a(g, tree.node(o).matcher, kinds)))
+            })))
+        }
+        VExpr::Is { parent, kinds } => {
+            let tree = h.tree();
+            let subject = if *parent { parent_layer(tree, node) } else { Some(node) };
+            Some(Some(subject.is_some_and(|n| is_a(h.grammar(), tree.node(n).matcher, kinds))))
+        }
+        _ => None,
     }
 }
 
@@ -1427,30 +1521,32 @@ fn ev<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) -> Opti
 
 fn ev_inner<H: Host>(h: &Runtime<'_, H>, mut node: u32, mut e: &VExpr, f: &mut Vec<V>) -> Option<V> {
     let tree = h.tree();
-    loop {
+    let base_len = f.len();
+    let result = loop {
         #[cfg(feature = "work")]
         crate::work::vm();
         #[cfg(feature = "work")]
         let _site = crate::work::site(e as *const VExpr as usize, || census_label(e, h.host, 3));
-        return Some(match e {
+        break Some(match e {
             VExpr::Const(v) => *v,
-            VExpr::Bound(slot) => *f.get(*slot as usize)?,
-            VExpr::Local(local) if node == h.home => h.local(*local)?,
-            VExpr::Attr(a) => h.attr(node, *a)?,
+            VExpr::Bound(slot) => match f.get(*slot as usize) { Some(&v) => v, None => break None },
+            VExpr::Local(local) if node == h.home => match h.local(*local) { Some(v) => v, None => break None },
+            VExpr::Attr(a) => match h.attr(node, *a) { Some(v) => v, None => break None },
             VExpr::ParentAttr(a) => match parent_layer(tree, node) {
-                Some(p) => h.attr(p, *a)?,
+                Some(p) => match h.attr(p, *a) { Some(v) => v, None => break None },
                 None => V::Null,
             },
-            VExpr::Fact { fact, of } => h.fact(node, *fact, *of)?,
+            VExpr::Fact { fact, of } => match h.fact(node, *fact, *of) { Some(v) => v, None => break None },
             VExpr::Inlined(i, body, _) if h.calls.get() < MAX_CALL_DEPTH => {
                 if let Some(vm) = h.host.file_vm() { vm.note_function(*i) }
                 e = body;
                 continue;
             }
             VExpr::Inlined(i, _, args) => {
-                for arg in args.iter() { ev(h, node, arg, f)?; }
-                return h.fail(format!("`{}` calls itself too deeply", h.grammar().functions[*i as usize].name));
+                for arg in args.iter() { if ev(h, node, arg, f).is_none() { break } }
+                break h.fail(format!("`{}` calls itself too deeply", h.grammar().functions[*i as usize].name));
             }
+            VExpr::CallFn(i, args) => match h.call(node, *i, args, f) { Some(v) => v, None => break None },
             VExpr::Is { parent, kinds } => {
                 let subject = if *parent { parent_layer(tree, node) } else { Some(node) };
                 V::Bool(subject.is_some_and(|n| is_a(h.grammar(), tree.node(n).matcher, kinds)))
@@ -1478,12 +1574,12 @@ fn ev_inner<H: Host>(h: &Runtime<'_, H>, mut node: u32, mut e: &VExpr, f: &mut V
             VExpr::Field(label) => match tree.field_one(node, *label) {
                 FieldOne::None => V::Null,
                 FieldOne::One(one) => V::Node(one),
-                FieldOne::Many => ev_rare(h, node, e, f)?,
+                FieldOne::Many => match ev_rare(h, node, e, f) { Some(v) => v, None => break None },
             },
             VExpr::OnField(label, inner) => match tree.field_one(node, *label) {
                 FieldOne::None => V::Null,
                 FieldOne::One(one) => { node = one; e = inner; continue; }
-                FieldOne::Many => ev_rare(h, node, e, f)?,
+                FieldOne::Many => match ev_rare(h, node, e, f) { Some(v) => v, None => break None },
             },
             VExpr::OnParent(inner) => match parent_layer(tree, node) {
                 Some(p) => { node = p; e = inner; continue; }
@@ -1497,62 +1593,99 @@ fn ev_inner<H: Host>(h: &Runtime<'_, H>, mut node: u32, mut e: &VExpr, f: &mut V
                 Some(ancestor) => { node = ancestor; e = inner; continue; }
                 None => V::Null,
             },
-            VExpr::IsValue(subject, kinds) => match ev(h, node, subject, f)? {
-                V::Node(id) => V::Bool(is_a(h.grammar(), tree.node(id).matcher, kinds)),
-                value => V::Bool(value_kind(h, value)?.is_some_and(|matcher| is_a(h.grammar(), matcher, kinds))),
+            VExpr::IsValue(subject, kinds) => match ev(h, node, subject, f) {
+                Some(V::Node(id)) => V::Bool(is_a(h.grammar(), tree.node(id).matcher, kinds)),
+                Some(value) => V::Bool(match value_kind(h, value) { Some(k) => k.is_some_and(|matcher| is_a(h.grammar(), matcher, kinds)), None => break None }),
+                None => break None,
             },
             VExpr::Let(value, slot, body) => {
-                let v = ev(h, node, value, f)?;
-                with_bound(f, *slot, &[v], |f| ev(h, node, body, f))?
+                let Some(v) = ev(h, node, value, f) else { break None };
+                let at = *slot as usize;
+                if at >= f.len() {
+                    if at == f.len() {
+                        f.push(v);
+                    } else {
+                        f.resize(at + 1, V::Null);
+                        f[at] = v;
+                    }
+                    e = body;
+                    continue;
+                }
+                match with_bound(f, *slot, &[v], |f| ev(h, node, body, f)) { Some(v) => v, None => break None }
             }
-            VExpr::Not(inner) => V::Bool(!h.truthy(ev(h, node, inner, f)?)),
-            VExpr::Neg(inner) => V::Num(-h.num(ev(h, node, inner, f)?)?),
+            VExpr::Not(inner) => match ev(h, node, inner, f) { Some(v) => V::Bool(!h.truthy(v)), None => break None },
+            VExpr::Neg(inner) => match ev(h, node, inner, f).and_then(|v| h.num(v)) { Some(n) => V::Num(-n), None => break None },
             VExpr::If(c, a, b) => {
-                e = if h.truthy(ev(h, node, c, f)?) { a } else { b };
+                let Some(cv) = ev(h, node, c, f) else { break None };
+                e = if h.truthy(cv) { a } else { b };
                 continue;
             }
             VExpr::Binary(op, a, b) => {
-                let a = ev(h, node, a, f)?;
+                let Some(a) = ev(h, node, a, f) else { break None };
                 match op {
-                    BinOp::And => V::Bool(h.truthy(a) && h.truthy(ev(h, node, b, f)?)),
-                    BinOp::Or => V::Bool(h.truthy(a) || h.truthy(ev(h, node, b, f)?)),
+                    BinOp::And => V::Bool(if h.truthy(a) { match ev(h, node, b, f) { Some(bv) => h.truthy(bv), None => break None } } else { false }),
+                    BinOp::Or => V::Bool(if h.truthy(a) { true } else { match ev(h, node, b, f) { Some(bv) => h.truthy(bv), None => break None } }),
                     BinOp::Eq => {
-                        let b = ev(h, node, b, f)?;
+                        let Some(b) = ev(h, node, b, f) else { break None };
                         V::Bool(h.equal(a, b))
                     }
                     BinOp::Ne => {
-                        let b = ev(h, node, b, f)?;
+                        let Some(b) = ev(h, node, b, f) else { break None };
                         V::Bool(!h.equal(a, b))
                     }
                     _ => {
-                        let b = ev(h, node, b, f)?;
-                        binary_rest(h, *op, a, b)?
+                        let Some(b) = ev(h, node, b, f) else { break None };
+                        match binary_rest(h, *op, a, b) { Some(v) => v, None => break None }
                     }
                 }
             }
-            VExpr::IsNull(value) => V::Bool(ev(h, node, value, f)? == V::Null),
-            VExpr::NonEmpty(value) => match ev(h, node, value, f)? {
-                V::Str(text) if text.text().is_empty() => V::Null,
-                V::Node(id) | V::Source(id) if tree.node(id).end == tree.node(id).start => V::Null,
-                v @ (V::List(_) | V::Record(..) | V::Text(_)) if !h.truthy(v) => V::Null,
-                v => v,
+            VExpr::IsNull(value) => match ev(h, node, value, f) { Some(v) => V::Bool(v == V::Null), None => break None },
+            VExpr::NonEmpty(value) => match ev(h, node, value, f) {
+                Some(V::Str(text)) if text.text().is_empty() => V::Null,
+                Some(V::Node(id) | V::Source(id)) if tree.node(id).end == tree.node(id).start => V::Null,
+                Some(v @ (V::List(_) | V::Record(..) | V::Text(_))) if !h.truthy(v) => V::Null,
+                Some(v) => v,
+                None => break None,
             },
-            VExpr::Coalesce(a, b) => match ev(h, node, a, f)? {
-                v @ V::Node(_) => v,
-                _ => { e = b; continue; }
+            VExpr::Coalesce(a, b) => match ev(h, node, a, f) {
+                Some(v @ V::Node(_)) => v,
+                Some(_) => { e = b; continue; }
+                None => break None,
             },
-            VExpr::Nullish(a, b) => match ev(h, node, a, f)? {
-                V::Null => { e = b; continue; }
-                value => value,
+            VExpr::Nullish(a, b) => match ev(h, node, a, f) {
+                Some(V::Null) => { e = b; continue; }
+                Some(value) => value,
+                None => break None,
+            },
+            VExpr::Key(base, key) => match ev(h, node, base, f) { Some(v) => h.key(v, key), None => break None },
+            VExpr::Member(base, key, part) if &**key != "nodes" => match ev(h, node, base, f) {
+                Some(V::Node(id)) => match part {
+                    Some(part) => { node = id; e = part; continue; }
+                    None => V::Null,
+                },
+                Some(V::Null) => V::Null,
+                Some(value @ V::List(_)) => match h.project(value, |v| match v {
+                    V::Node(id) => match part { Some(part) => ev(h, id, part, f), None => Some(V::Null) },
+                    v => Some(h.key(v, key)),
+                }) { Some(v) => v, None => break None },
+                Some(value) => h.key(value, key),
+                None => break None,
+            },
+            VExpr::Trait(subject, path, quantifier, mask) => match ev(h, node, subject, f) {
+                Some(V::Node(target)) => match h.query(target, path, *quantifier, *mask) { Some(b) => V::Bool(b), None => break None },
+                Some(_) => V::Null,
+                None => break None,
             },
             VExpr::Node => V::Node(node),
             VExpr::Text => V::Source(node),
             VExpr::Parent => parent_layer(tree, node).map_or(V::Null, V::Node),
             VExpr::Offset => V::Num(f64::from(tree.node(node).start)),
             VExpr::EndOffset => V::Num(f64::from(tree.node(node).end)),
-            _ => ev_rare(h, node, e, f)?,
+            _ => match ev_rare(h, node, e, f) { Some(v) => v, None => break None },
         });
-    }
+    };
+    if f.len() > base_len { f.truncate(base_len); }
+    result
 }
 
 /// The kind a non-node value names: by its text, or a record's `kind`.

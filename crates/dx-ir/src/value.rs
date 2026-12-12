@@ -29,6 +29,7 @@ pub enum Value<'s> {
 pub enum Text<'s> {
     Borrowed(&'s str),
     Read(&'s str),
+    Static(&'static str),
     Shared(Arc<str>),
 }
 
@@ -37,6 +38,7 @@ impl std::ops::Deref for Text<'_> {
     fn deref(&self) -> &str {
         match self {
             Text::Borrowed(s) | Text::Read(s) => s,
+            Text::Static(s) => s,
             Text::Shared(s) => s,
         }
     }
@@ -89,6 +91,7 @@ impl<'s> Text<'s> {
                 Text::Shared(s.into())
             }
             Text::Read(s) => Text::Shared(s.into()),
+            Text::Static(s) => Text::Static(s),
             Text::Shared(s) => Text::Shared(s),
         }
     }

@@ -3,9 +3,10 @@ use super::super::semantic::Semantic;
 use super::compile::Action;
 use super::index::PublicationKind;
 use super::{Entry, Memo, Modules, SharedQuestion, Source};
+use dx_core::fx_hash::FxHashMap;
 use dx_ir::value::Value;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 mod preparation;
 use preparation::{Batch, PreparedItem};
@@ -31,9 +32,9 @@ enum Request {
 pub(crate) struct State {
     /// Kept answers and whether working them out read the linted file;
     /// `None` while one is being computed.
-    answers: RefCell<BTreeMap<Request, Option<(Answer, bool, Footprint)>>>,
-    star_filters: RefCell<BTreeMap<(ScopeRef, Box<str>), (Known<bool>, Footprint)>>,
-    publications: RefCell<BTreeMap<ScopeRef, (bool, Footprint)>>,
+    answers: RefCell<FxHashMap<Request, Option<(Answer, bool, Footprint)>>>,
+    star_filters: RefCell<FxHashMap<(ScopeRef, Box<str>), (Known<bool>, Footprint)>>,
+    publications: RefCell<FxHashMap<ScopeRef, (bool, Footprint)>>,
     graph: Memo,
 }
 
@@ -65,14 +66,22 @@ impl<'a> Queries<'a> {
             let source = world.text(at.file).ok_or(())?;
             if !names.failures.is_empty() { return Err(()) }
             let key = world.name_key(at.file, key);
-            // An import whose target lacks the class leaves it to the next
-            // declaration (`import { T }` of a type beside `const T`).
-            let mut skipped = Vec::new();
-            while let Some(declaration) = names.visible_except(tree, source, &|text| world.name_key(at.file, text), at.node, &key, class, &skipped) {
-                self.spend()?;
-                match self.definition(NodeRef { file: at.file, node: declaration }, class).known().ok_or(())? {
-                    Some(targets) if targets.is_empty() => skipped.push(declaration),
-                    Some(_) | None => return Ok(true),
+            // If `at.node` is already a resolved-absent reference covering
+            // `class` for this exact key, no enclosing scope declares it.
+            let known_absent = !names.declared.contains_key(&at.node)
+                && names.declaration.get(&at.node).is_none()
+                && names.asked.get(&at.node).is_some_and(|lookup| lookup.classes & class != 0)
+                && world.name_key(at.file, tree.text(source, at.node)) == key;
+            if !known_absent {
+                // An import whose target lacks the class leaves it to the next
+                // declaration (`import { T }` of a type beside `const T`).
+                let mut skipped = Vec::new();
+                while let Some(declaration) = names.visible_except(tree, source, &|text| world.name_key(at.file, text), at.node, &key, class, &skipped) {
+                    self.spend()?;
+                    match self.definition(NodeRef { file: at.file, node: declaration }, class).known().ok_or(())? {
+                        Some(targets) if targets.is_empty() => skipped.push(declaration),
+                        Some(_) | None => return Ok(true),
+                    }
                 }
             }
             Ok(!self.global(at.file, &key, class).known().ok_or(())?.is_empty())

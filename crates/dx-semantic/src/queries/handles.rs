@@ -245,21 +245,25 @@ fn trait_parts(semantic: &Semantic<'_>, value: NodeValue, args: &[Value<'static>
 /// Whether any part of `value` certainly has the trait named by the argument:
 /// `value_trait_parts` for those who read nothing else of the parts.
 fn has_trait(semantic: &Semantic<'_>, value: NodeValue, args: &[Value<'static>]) -> Known<Value<'static>> {
-    let Some(name) = args.first() else { return Known::Unknown };
-    let Some(wanted) = trait_ids(semantic, Some(&Value::list(vec![name.clone()]))) else { return Known::Unknown };
-    let [(id, _)] = wanted[..] else { return Known::Unknown };
+    let Some(Value::Str(name)) = args.first() else { return Known::Unknown };
+    let name: &str = name;
+    let Some(id) = semantic.tables.vocabulary.traits.iter().position(|known| **known == *name).and_then(|i| u16::try_from(i).ok()) else {
+        return Known::Unknown;
+    };
     let NodeValue::Alternatives(rows) = value else { return Known::Unknown };
+    if rows.iter().any(Vec::is_empty) { return Known::Unknown }
     let values = semantic.values();
-    let mut found = false;
     for row in rows {
-        if row.is_empty() || !semantic.question.budget.step() { return Known::Unknown }
+        if !semantic.question.budget.step() { return Known::Unknown }
         for leaf in row {
             if !semantic.question.budget.step() { return Known::Unknown }
-            found |= values.fits(leaf, id) == Known::Yes(true);
+            if values.fits(leaf, id) == Known::Yes(true) {
+                return Known::Yes(Value::Bool(true));
+            }
             if semantic.question.budget.exhausted() { return Known::Unknown }
         }
     }
-    Known::Yes(Value::Bool(found))
+    Known::Yes(Value::Bool(false))
 }
 
 /// False when no part of `value` has a carrier and all of it is known, so
@@ -424,20 +428,27 @@ fn constructors(semantic: &Semantic<'_>, value: NodeValue, _: &[Value<'static>])
     headers_of(semantic, value, crate::names::calls::InvokeKind::Construct)
 }
 
-/// The headers a call or `new` node selects: `{selected: [site], uncertain}`
-/// (several sites when the choice stays open); null when unknown or not an
-/// invocation.
+/// The headers a call or `new` node selects: `{selected: [site], uncertain,
+/// choices: [{site, parameters: [site]}]}` (several sites when the choice
+/// stays open); null when unknown or not an invocation.
 fn selection(semantic: &Semantic<'_>, at: crate::names::question::Leaf, _: &[Value<'static>]) -> Known<Value<'static>> {
     match semantic.calls().selection(at) {
         Known::Yes(Some(selection)) => {
             let mut sites = Vec::new();
+            let mut choices = Vec::with_capacity(selection.choices.len());
             for choice in &selection.choices {
                 let site = site_value(choice.header.site);
-                if !sites.contains(&site) { sites.push(site) }
+                if !sites.contains(&site) { sites.push(site.clone()) }
+                let parameters = choice.mapping.iter().map(|(parameter, _)| site_value(*parameter)).collect();
+                choices.push(Value::record(vec![
+                    ("site".into(), site),
+                    ("parameters".into(), Value::list(parameters)),
+                ]));
             }
             Known::Yes(Value::record(vec![
                 ("selected".into(), Value::list(sites)),
                 ("uncertain".into(), Value::Bool(selection.uncertain)),
+                ("choices".into(), Value::list(choices)),
             ]))
         }
         Known::Yes(None) => Known::Yes(Value::Null),

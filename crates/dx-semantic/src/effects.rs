@@ -89,8 +89,11 @@ pub struct Execution {
     /// Steps reachable from the entry around each guard's entry set, as
     /// bitsets ([`Self::guarded`]).
     reachable_avoiding: RefCell<FxHashMap<Box<[StepId]>, std::sync::Arc<[u64]>>>,
-    /// Reaching writes per candidate set ([`Self::reaching`]).
-    reaching: RefCell<FxHashMap<Box<[StepId]>, std::rc::Rc<[u64]>>>,
+    /// Reaching writes per candidate set ([`Self::reaching`]), as
+    /// `(words_per_step, flat bitset)` where bit `candidates.len()` marks "no
+    /// write since entry"; `None` when the walk exceeded its allowance so
+    /// repeat reads do not re-walk it.
+    reaching: RefCell<FxHashMap<Box<[StepId]>, Option<(usize, std::rc::Rc<[u64]>)>>>,
     /// By barriers, then marks: `None` once asked, then the steps reached
     /// after a mark ([`Self::marked_before_steps`]).
     marked_reach: RefCell<FxHashMap<Box<[StepId]>, FxHashMap<Box<[StepId]>, Option<std::rc::Rc<[u64]>>>>>,
@@ -206,7 +209,6 @@ impl Dominators {
 }
 
 /// The bit [`Execution::reaching`] sets for "no write since the entry".
-const ENTRY_REACHES: u64 = 1 << 63;
 
 /// Steps' neighbours, packed: step `s` has `steps[start[s]..start[s + 1]]`.
 #[derive(PartialEq)]
@@ -674,27 +676,52 @@ impl Execution {
         for &step in uses.iter().chain(candidates) {
             if !budget.hop() || self.step(step).is_none() { return Known::Unknown }
         }
-        if candidates.len() < 64 {
-            if let Some(reaching) = self.reaching(candidates, budget) {
-                // Which writes (bit per candidate, the top bit for "none
-                // since the entry") reach the steps before each use.
+        // Bit `candidates.len()` stands for "no write since entry". Cap at
+        // 32 words (2047 candidates) so degenerate graphs stay bounded.
+        const MAX_REACHING_CANDIDATES: usize = 32 * 64 - 1;
+        if candidates.len() <= MAX_REACHING_CANDIDATES {
+            if let Some((words, reaching)) = self.reaching(candidates, budget) {
                 let Some(predecessors) = self.predecessors() else { return Known::Unknown };
-                let mut before = 0u64;
+                let entry_bit = candidates.len();
+                if words == 1 {
+                    let entry_mask = 1u64 << entry_bit;
+                    let mut before = 0u64;
+                    let mut reached = false;
+                    for &step in uses {
+                        if !budget.hop() { return Known::Unknown }
+                        if reaching[step as usize] == 0 { continue }
+                        reached = true;
+                        if candidates.contains(&step) { continue }
+                        if step == self.entry { return Known::Yes(None) }
+                        for &previous in predecessors.of(step) { before |= reaching[previous as usize] }
+                    }
+                    if !reached { return Known::Yes(None) }
+                    if before & entry_mask != 0 { return Known::Yes(None) }
+                    let mut last = Vec::new();
+                    for (index, &step) in candidates.iter().enumerate() {
+                        if before & (1u64 << index) != 0 && !last.contains(&step) { last.push(step) }
+                    }
+                    return Known::Yes(Some(last));
+                }
+                let mut before = vec![0u64; words];
                 let mut reached = false;
                 for &step in uses {
                     if !budget.hop() { return Known::Unknown }
-                    // Unreachable uses (no reaching set) don't count.
-                    if reaching[step as usize] == 0 { continue }
+                    let row = &reaching[step as usize * words..(step as usize + 1) * words];
+                    if row.iter().all(|&w| w == 0) { continue }
                     reached = true;
                     if candidates.contains(&step) { continue }
                     if step == self.entry { return Known::Yes(None) }
-                    for &previous in predecessors.of(step) { before |= reaching[previous as usize] }
+                    for &previous in predecessors.of(step) {
+                        let prow = &reaching[previous as usize * words..(previous as usize + 1) * words];
+                        for (b, &p) in before.iter_mut().zip(prow) { *b |= p }
+                    }
                 }
                 if !reached { return Known::Yes(None) }
-                if before & ENTRY_REACHES != 0 { return Known::Yes(None) }
+                if before[entry_bit / 64] & (1u64 << (entry_bit % 64)) != 0 { return Known::Yes(None) }
                 let mut last = Vec::new();
                 for (index, &step) in candidates.iter().enumerate() {
-                    if before & (1 << index) != 0 && !last.contains(&step) { last.push(step) }
+                    if before[index / 64] & (1u64 << (index % 64)) != 0 && !last.contains(&step) { last.push(step) }
                 }
                 return Known::Yes(Some(last));
             }
@@ -730,32 +757,88 @@ impl Execution {
     }
 
     /// Per step, which of `candidates` (bit per index) last wrote before
-    /// leaving it, [`ENTRY_REACHES`] when no write since the entry; zero for
-    /// steps the entry never reaches. One forward pass per candidate set,
-    /// kept on the graph: every read of a variable asks with the same
-    /// writes, and walking back from each read was the graph's size per read.
-    fn reaching(&self, candidates: &[StepId], budget: &Budget) -> Option<std::rc::Rc<[u64]>> {
-        if let Some(found) = self.reaching.borrow().get(candidates) { return Some(found.clone()) }
+    /// leaving it, bit `candidates.len()` when no write since the entry; zero
+    /// for steps the entry never reaches. One forward BFS pass per candidate
+    /// set, kept on the graph.
+    fn reaching(&self, candidates: &[StepId], budget: &Budget) -> Option<(usize, std::rc::Rc<[u64]>)> {
+        if let Some(found) = self.reaching.borrow().get(candidates) { return found.clone() }
+        let words = (candidates.len() + 1).div_ceil(64);
+        let entry_bit = candidates.len();
         let computed = budget.sized(self.walk_allowance().saturating_mul(4), || {
-            let mut out = vec![0u64; self.steps.len()];
-            let gen = |step: StepId| candidates.iter().position(|&c| c == step).map(|index| 1u64 << index);
-            out[self.entry as usize] = gen(self.entry).unwrap_or(ENTRY_REACHES);
-            let mut pending = vec![self.entry];
-            while let Some(step) = pending.pop() {
-                let value = out[step as usize];
+            let n = self.steps.len();
+            let mut gen_index = vec![u32::MAX; n];
+            for (index, &c) in candidates.iter().enumerate() {
+                if (c as usize) < n { gen_index[c as usize] = index as u32; }
+            }
+            let mut pending = std::collections::VecDeque::new();
+            let mut in_queue = vec![false; n];
+            pending.push_back(self.entry);
+            in_queue[self.entry as usize] = true;
+            if words == 1 {
+                let mut out = vec![0u64; n];
+                let entry_gen = gen_index[self.entry as usize];
+                out[self.entry as usize] = if entry_gen != u32::MAX { 1u64 << entry_gen } else { 1u64 << entry_bit };
+                while let Some(step) = pending.pop_front() {
+                    in_queue[step as usize] = false;
+                    let value = out[step as usize];
+                    for &next in self.edges.of(step) {
+                        if !budget.hop() { return None }
+                        let g = gen_index[next as usize];
+                        let merged = if g != u32::MAX { 1u64 << g } else { out[next as usize] | value };
+                        if merged != out[next as usize] {
+                            out[next as usize] = merged;
+                            if !in_queue[next as usize] {
+                                in_queue[next as usize] = true;
+                                pending.push_back(next);
+                            }
+                        }
+                    }
+                }
+                return Some((1, std::rc::Rc::<[u64]>::from(out)));
+            }
+            let mut out = vec![0u64; n * words];
+            let entry_base = self.entry as usize * words;
+            let entry_gen = gen_index[self.entry as usize];
+            let init_bit = if entry_gen != u32::MAX { entry_gen as usize } else { entry_bit };
+            out[entry_base + init_bit / 64] = 1u64 << (init_bit % 64);
+            while let Some(step) = pending.pop_front() {
+                in_queue[step as usize] = false;
+                let s_base = step as usize * words;
                 for &next in self.edges.of(step) {
                     if !budget.hop() { return None }
-                    let merged = match gen(next) { Some(bit) => bit, None => out[next as usize] | value };
-                    if merged != out[next as usize] {
-                        out[next as usize] = merged;
-                        pending.push(next);
+                    let n_base = next as usize * words;
+                    let g = gen_index[next as usize];
+                    let mut changed = false;
+                    if g != u32::MAX {
+                        let gw = g as usize / 64;
+                        let gm = 1u64 << (g as usize % 64);
+                        for w in 0..words {
+                            let target = if w == gw { gm } else { 0 };
+                            if out[n_base + w] != target {
+                                out[n_base + w] = target;
+                                changed = true;
+                            }
+                        }
+                    } else if s_base != n_base {
+                        for w in 0..words {
+                            let v = out[s_base + w];
+                            let merged = out[n_base + w] | v;
+                            if merged != out[n_base + w] {
+                                out[n_base + w] = merged;
+                                changed = true;
+                            }
+                        }
+                    }
+                    if changed && !in_queue[next as usize] {
+                        in_queue[next as usize] = true;
+                        pending.push_back(next);
                     }
                 }
             }
-            Some(std::rc::Rc::<[u64]>::from(out))
-        }).ok().flatten()?;
+            Some((words, std::rc::Rc::<[u64]>::from(out)))
+        }).ok().flatten();
         self.reaching.borrow_mut().insert(candidates.into(), computed.clone());
-        Some(computed)
+        computed
     }
 
     /// Each step's predecessors, built once; `None` when an edge leaves the

@@ -579,6 +579,12 @@ thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
 }
 
+/// Whether a [`track`] frame is active on this thread.
+#[inline]
+pub fn is_tracking() -> bool {
+    FRAMES.with(|f| !f.borrow().is_empty())
+}
+
 /// Runs `f`, returning what it read. An enclosing `track` does not see
 /// these reads, unless they are passed on with [`note_group`].
 pub fn track<R>(f: impl FnOnce() -> R) -> (R, Reads) {

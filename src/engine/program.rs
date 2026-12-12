@@ -575,7 +575,7 @@ fn shard_for(hash: u64) -> usize {
 /// keeps its keys short, and goes whole when the program is done.
 #[derive(Default)]
 pub(super) struct ProgramAnswers {
-    values: [RwLock<FxHashMap<ValueKey, Cached<Option<StableValue>>>>; ANSWER_SHARDS],
+    values: [RwLock<FxHashMap<ValueKey, (Cached<Option<StableValue>>, bool)>>; ANSWER_SHARDS],
     /// Facts derived from those values, the same way.
     facts: [RwLock<FxHashMap<RunFactKey, Cached<StableFact>>>; ANSWER_SHARDS],
     /// Hashes of keys answered once (sharded alongside values/facts): an answer
@@ -589,36 +589,42 @@ impl ProgramAnswers {
         !self.asked[shard].lock().expect("run asks").insert(hash)
     }
 
-    pub(super) fn value_answer(&self, key: &ValueKey) -> Option<Cached<Option<StableValue>>> {
+    pub(super) fn value_answer(&self, key: &ValueKey) -> Option<(Cached<Option<StableValue>>, bool)> {
         self.values[shard_for(key_hash(key))].read().expect("run values").get(key).cloned()
     }
 
-    pub(super) fn keep_value(&self, key: ValueKey, answer: Cached<Option<StableValue>>) {
+    pub(super) fn value_answer_free(&self, key: &ValueKey) -> Option<Cached<Option<StableValue>>> {
+        self.values[shard_for(key_hash(key))].read().expect("run values").get(key)
+            .filter(|(_, free)| *free)
+            .map(|(v, _)| v.clone())
+    }
+
+    pub(super) fn keep_value(&self, key: ValueKey, answer: Cached<Option<StableValue>>, frame_free: bool, eager: bool) {
         let hash = key_hash(&key);
         let shard = shard_for(hash);
-        if !self.asked_again(hash, shard) { return }
-        self.values[shard].write().expect("run values").insert(key, answer);
+        if !eager && !self.asked_again(hash, shard) { return }
+        self.values[shard].write().expect("run values").insert(key, (answer, frame_free));
     }
 
     pub(super) fn fact_answer(&self, key: &RunFactKey) -> Option<Cached<StableFact>> {
         self.facts[shard_for(key_hash(key))].read().expect("run facts").get(key).cloned()
     }
 
-    pub(super) fn keep_fact(&self, key: RunFactKey, answer: Cached<StableFact>) {
+    pub(super) fn keep_fact(&self, key: RunFactKey, answer: Cached<StableFact>, eager: bool) {
         let hash = key_hash(&key);
         let shard = shard_for(hash);
-        if !self.asked_again(hash, shard) { return }
+        if !eager && !self.asked_again(hash, shard) { return }
         self.facts[shard].write().expect("run facts").insert(key, answer);
     }
 
     fn carry(&self, to: u64, keep: &mut Keep<'_>) -> ProgramAnswers {
         let mut out = ProgramAnswers::default();
         for shard in &self.values {
-            for ((at, leaf), answer) in shard.read().expect("run values").iter() {
+            for ((at, leaf), (answer, free)) in shard.read().expect("run values").iter() {
                 if keep(*at, Some(&answer.reads), None) {
                     let key = (to, leaf.clone());
                     let shard = shard_for(key_hash(&key));
-                    out.values[shard].get_mut().expect("run values").insert(key, answer.clone());
+                    out.values[shard].get_mut().expect("run values").insert(key, (answer.clone(), *free));
                 }
             }
         }
@@ -705,6 +711,9 @@ pub(super) enum StableQuestion {
     GlobalReach { path: reads::DepPath, scope: u32, class: u64 },
     /// The module scope `specifier` names, imported from a file in `directory`.
     Resolve { directory: reads::DepPath, specifier: Box<str> },
+    /// The module scope `specifier` names anywhere in the program (resolved
+    /// without consulting the importer's directory, e.g. config `paths`).
+    ResolveProgram { specifier: Box<str> },
     /// Every augmentation of the program's module scopes in `classes`.
     Augmentations { classes: u64 },
 }
@@ -1155,6 +1164,21 @@ impl Snapshot {
         let (text, hash) = reads::read_unrecorded(path);
         self.texts.write().expect("run texts").insert(key.to_os_string(), (revision, text.clone(), hash));
         (text, hash)
+    }
+
+    /// `path`'s text if already read in this run at `revision`, without touching disk.
+    pub(super) fn cached_text(&self, revision: u64, path: &std::path::Path) -> Option<Arc<str>> {
+        let key = path.as_os_str();
+        if let Some((at, text, _)) = self.texts.read().expect("run texts").get(key) {
+            if *at == revision { return text.clone() }
+        }
+        if let Some(unit) = self.units.read().expect("run units").get(key)
+            .filter(|(at, _)| *at == revision)
+            .and_then(|(_, slot)| slot.loaded.get())
+            .and_then(|(_, unit)| unit.as_ref()) {
+            return Some(unit.text.clone());
+        }
+        None
     }
 
     /// Reads `path`'s text reusing any already-cached text or unit, without

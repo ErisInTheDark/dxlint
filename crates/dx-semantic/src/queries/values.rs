@@ -190,27 +190,54 @@ pub(super) fn query_key(semantic: &Semantic<'_>, at: Leaf, value: &Value<'static
         };
         return values.value_key(&values.values(Leaf { target: Target::Node(NodeRef { file, node: *node }), frame: at.frame }));
     }
+    if let Some((name, classes, path)) = parse_global_spec(semantic, value) {
+        if let Some(importer) = values.importer(at) {
+            let memo_key = (importer, Box::<str>::from(name), classes, path.into_boxed_slice());
+            if let Some(found) = semantic.values.global_keys.get(&memo_key) {
+                return Known::Yes(found);
+            }
+            let outer = dx_tree::footprint::begin();
+            let computed = match global_value_parts(semantic, at, name, classes, &memo_key.3) {
+                Known::Yes(value) => values.value_key(&value),
+                Known::Unknown => Known::Unknown,
+            };
+            let read = dx_tree::footprint::end(outer);
+            if let Known::Yes(ref key) = computed {
+                semantic.values.global_keys.insert_read(memo_key, key.clone(), read);
+            }
+            return computed;
+        }
+    }
     let Known::Yes(value) = global_value(semantic, at, value) else { return Known::Unknown };
     values.value_key(&value)
 }
 
-fn global_value(semantic: &Semantic<'_>, at: Leaf, value: &Value<'static>) -> Known<NodeValue> {
-    let Value::Record(fields) = value else { return Known::Unknown };
+fn parse_global_spec<'a>(semantic: &Semantic<'_>, value: &'a Value<'static>) -> Option<(&'a str, u64, Vec<Key>)> {
+    let Value::Record(fields) = value else { return None };
     let field = |name: &str| fields.iter().find(|(key, _)| &**key == name).map(|(_, value)| value);
     let (Some(Value::Str(name)), Some(Value::Str(class)), Some(Value::List(path))) =
-        (field("global"), field("class"), field("path")) else { return Known::Unknown };
+        (field("global"), field("class"), field("path")) else { return None };
     let classes = semantic.tables.vocabulary.declaration_class(class);
-    if classes == 0 { return Known::Unknown }
+    if classes == 0 { return None }
+    let keys = path.iter().map(member_key).collect::<Option<Vec<_>>>()?;
+    Some((&**name, classes, keys))
+}
+
+fn global_value_parts(semantic: &Semantic<'_>, at: Leaf, name: &str, classes: u64, path: &[Key]) -> Known<NodeValue> {
     let values = semantic.values();
     let mut value = values.evaluate(at, &crate::names::Value::Instance {
-        name: (&**name).into(), classes, arguments: Vec::new(),
+        name: name.into(), classes, arguments: Vec::new(),
     });
-    for key in path.iter() {
+    for key in path {
         if !semantic.question.budget.step() { return Known::Unknown }
-        let Some(key) = member_key(key) else { return Known::Unknown };
-        value = values.member(&value, &key);
+        value = values.member(&value, key);
     }
     Known::Yes(value)
+}
+
+fn global_value(semantic: &Semantic<'_>, at: Leaf, value: &Value<'static>) -> Known<NodeValue> {
+    let Some((name, classes, path)) = parse_global_spec(semantic, value) else { return Known::Unknown };
+    global_value_parts(semantic, at, name, classes, &path)
 }
 
 /// The node's value for member questions. A node that is its own shape (a

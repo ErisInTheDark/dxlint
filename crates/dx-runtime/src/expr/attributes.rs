@@ -189,6 +189,7 @@ impl Attributes {
         self.layout.iter().map(|&n| n as usize).sum()
     }
 
+    #[inline(always)]
     fn route(&self, matcher: u32, attr: u16) -> Route {
         if matcher == ROOT || matcher == TEXT { return Route::Missing; }
         self.attrs[attr as usize].routes.get(matcher as usize).copied().unwrap_or(Route::Missing)
@@ -529,6 +530,7 @@ impl vm::Host for Ctx<'_> {
     #[cfg(feature = "work")]
     fn census_attr(&self, attr: u16) -> String { self.attrs.name_of(attr).to_owned() }
 
+    #[inline]
     fn attr(&self, node: u32, attr: u16) -> Option<V> {
         match self.attrs.route(self.tree.node(node).matcher, attr) {
             Route::Missing => Some(V::Null),
@@ -642,6 +644,11 @@ impl<'a> Ctx<'a> {
         if let (Some(world), Some(value)) = (world, self.memo.vm.kept_incomplete(node, attr)) {
             world.mark_unknown();
             return value;
+        }
+        if slot != NO_SLOT {
+            if let Some(v) = self.memo.vm.ready_attr(node, slot, attr) {
+                return Some(v);
+            }
         }
         let mut evaluated = None;
         let mut complete = true;

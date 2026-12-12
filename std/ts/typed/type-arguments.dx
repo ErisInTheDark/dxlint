@@ -79,9 +79,9 @@ fn type_argument_named(n) = {
 # The declaration a call or type reference finally stands for: the selected
 # signature for calls, otherwise the named declaration, otherwise a local one.
 fn type_argument_signature(n) = if n is (ts_call, ts_new) then {
-  value binding: call_binding(n)
-  value if binding != null && count(binding.choices) == 1 && first(binding.choices).site != null
-    then first(binding.choices) else null
+  value selection: call_selection(n)
+  value if selection != null && count(selection.choices) == 1 && first(selection.choices).site != null
+    then first(selection.choices) else null
 } else null
 group type_argument_owner ts_call, ts_new, ts_type_reference, ts_class, ts_jsx_opening, ts_tagged_template
 in type_argument_owner let type_argument_named_site = type_argument_named(node)
@@ -259,7 +259,7 @@ fn type_argument_mentions(n, parameter, formal) = {
   value text != null && contains(split({ value text; re_replace /[^A-Za-z0-9_$]+/ ' ' }, " "), formal.name)
 }
 fn type_argument_parameter_sites(n, site, signature) = when {
-  signature != null then map(signature.parameters ?? [], parameter => parameter.site)
+  signature != null then signature.parameters ?? []
   site == null then []
   site.kind == "ts_class" then {
     value constructor: find(site_field(n, site, "member") ?? [], member => member.name == "constructor")

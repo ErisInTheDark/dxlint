@@ -751,6 +751,7 @@ impl Values<'_> {
 
     fn publication_members(&self, at: Leaf, wanted: Option<&Key>) -> Known<Option<Vec<Member>>> {
         let Target::Scope(scope) = at.target else { return Known::Yes(None) };
+        self.question.note_frame_read();
         let modules = self.semantic.modules();
         let classes = self.question.get(at.frame).map_or(0, |frame| frame.classes);
         if classes == 0 {

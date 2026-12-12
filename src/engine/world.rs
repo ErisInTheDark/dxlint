@@ -377,6 +377,21 @@ impl<'a> LintWorld<'a> {
             // root is its module scope: what is looked up there records
             // itself (by name).
             if node == tree.root { return }
+            if crate::parts::is_quiet() { return }
+            if !self.neutral.get() {
+                if let Some(view) = self.views.get(file - 1) {
+                    let word = (node as usize) >> 6;
+                    let mask = 1u64 << (node & 63);
+                    let mut bits = view.entered_nodes.borrow_mut();
+                    if word < bits.len() && bits[word] & mask != 0 {
+                        return;
+                    }
+                    if bits.len() <= word {
+                        bits.resize((tree.nodes.len() + 63) >> 6, 0);
+                    }
+                    bits[word] |= mask;
+                }
+            }
             let Some(parts) = self.parts_of(file) else { return self.note_part(file, crate::parts::Read::Whole) };
             // Wrappers of the whole file are its scope too; text no
             // statement holds is read whole.
@@ -501,24 +516,25 @@ impl<'a> LintWorld<'a> {
         let values = semantic.values();
         // Attribute facts' identity for `Values::fact`: one memo, by key.
         static ATTRIBUTES: u8 = 0;
-        let finish_hit = |hit_key: &AttributeKey, value, unknown: bool, free: bool| {
+        let finish_hit = |hit_key: &AttributeKey, value, unknown: bool, free: bool, no_frame_read: bool| {
             if unknown { self.mark_unknown() }
             values.read_kept(crate::semantic::values::fact_tag(&ATTRIBUTES, hit_key));
             // What its answer asked is asked again by whoever reads it.
             if !free { values.note_value_read() }
+            if !no_frame_read { semantic.question.note_frame_read() }
             value
         };
         if frame == FrameId::ROOT {
-            if let Some((value, unknown, free)) = semantic.attribute(&key) {
-                return Some(finish_hit(&key, value, unknown, free));
+            if let Some((value, unknown, free, no_frame_read)) = semantic.attribute(&key) {
+                return Some(finish_hit(&key, value, unknown, free, no_frame_read));
             }
         } else {
             // One that asked no value question answers alike in every frame.
-            if let Some((value, unknown, true)) = semantic.attribute(&root) {
-                return Some(finish_hit(&root, value, unknown, true));
+            if let Some((value, unknown, true, no_frame_read)) = semantic.attribute(&root) {
+                return Some(finish_hit(&root, value, unknown, true, no_frame_read));
             }
-            if let Some((value, unknown, free)) = semantic.attribute(&key) {
-                return Some(finish_hit(&key, value, unknown, free));
+            if let Some((value, unknown, free, no_frame_read)) = semantic.attribute(&key) {
+                return Some(finish_hit(&key, value, unknown, free, no_frame_read));
             }
         }
         #[cfg(feature = "work")]
@@ -531,6 +547,7 @@ impl<'a> LintWorld<'a> {
         });
         // A fact of its own: what it answers never depends on who asked.
         let reads = values.value_reads();
+        let fr_before = semantic.question.frame_reads();
         let mark = values.cycle_mark();
         let mut value = None;
         let outer = crate::footprint::begin();
@@ -548,10 +565,11 @@ impl<'a> LintWorld<'a> {
         // never started: a later ask may know more.
         if let Some(found) = value.filter(|_| !(unknown && (unpaid || values.cycled_since(mark)))) {
             let free = values.value_reads() == reads;
+            let no_frame_read = semantic.question.frame_reads() == fr_before;
             if free && !unknown {
-                semantic.remember_attribute(root, found, false, true, read);
+                semantic.remember_attribute(root, found, false, true, no_frame_read, read);
             } else {
-                semantic.remember_attribute(key, found, unknown, free && frame == FrameId::ROOT, read);
+                semantic.remember_attribute(key, found, unknown, free && frame == FrameId::ROOT, no_frame_read, read);
             }
         }
         value
@@ -1021,11 +1039,12 @@ impl<'a> Files<'a> {
                         });
                     }
                 });
-            } else {
+            } else if self.0.linter.graph_jobs > 1 {
                 walk.iter().for_each(|path| snapshot.warm(path));
             }
         }
         let mut resolved: crate::fx_hash::FxHashMap<PathBuf, FolderResolutions> = crate::fx_hash::FxHashMap::default();
+        let mut program_resolved = FolderResolutions::default();
         let mut parent_of: Vec<Option<usize>> = vec![None; walk.len()];
         let mut pulled_meta: Vec<(super::reads::DepPath, Vec<String>, Option<bool>)> = Vec::with_capacity(walk.len());
         let mut at = 0;
@@ -1036,7 +1055,10 @@ impl<'a> Files<'a> {
             // The file as every program reads it (not the linted text: the
             // list is shared), summarised once per run.
             let compute = || {
-                let (text, hash) = super::reads::read_unrecorded(&path);
+                let (text, hash) = match self.0.snapshot {
+                    Some(snapshot) => snapshot.text(self.0.revision(), &path),
+                    None => super::reads::read_unrecorded(&path),
+                };
                 let text = text.as_deref().unwrap_or_default();
                 super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text) }
             };
@@ -1050,14 +1072,32 @@ impl<'a> Files<'a> {
             let file = super::reads::dep_path(&path);
             deps.push(super::reads::Dep::Text(file.clone(), hash));
             if let Some(dir) = path.parent() {
-                let from_dir = resolved.entry(dir.to_path_buf()).or_default();
                 for specifier in &pulled {
-                    let Some(target) = from_dir.resolve(specifier, question, || resolver.file_of(dir, specifier, question)) else { continue };
+                    let target = if program_resolved.contains(specifier) {
+                        program_resolved.resolve(specifier, question, || resolver.file_of(dir, specifier, question))
+                    } else if let Some(from_dir) = resolved.get_mut(dir).filter(|from_dir| from_dir.contains(specifier)) {
+                        from_dir.resolve(specifier, question, || resolver.file_of(dir, specifier, question))
+                    } else {
+                        match resolver.file_of_tracked(dir, specifier, question) {
+                            Ok((target, true)) => {
+                                program_resolved.insert(specifier, target.clone());
+                                target
+                            }
+                            Ok((target, false)) => {
+                                resolved.entry(dir.to_path_buf()).or_default().insert(specifier, target.clone());
+                                target
+                            }
+                            Err(()) => None,
+                        }
+                    };
+                    let Some(target) = target else { continue };
                     // Only files a program reads as its own kind (not a module's
                     // JSON or script it imports).
                     let readable = selected.extensions.iter().any(|extension| target.to_string_lossy().ends_with(&**extension));
                     if readable && seen.insert(super::reads::dep_path(&target)) {
-                        if let Some(snapshot) = self.0.snapshot { snapshot.warm(&target) }
+                        if self.0.linter.graph_jobs > 1 {
+                            if let Some(snapshot) = self.0.snapshot { snapshot.warm(&target) }
+                        }
                         walk.push(target);
                         parent_of.push(Some(cur));
                     }
@@ -1472,7 +1512,7 @@ impl<'a> Files<'a> {
                             super::program::StableQuestion::Global { .. } => 1,
                             super::program::StableQuestion::Scopes { .. } | super::program::StableQuestion::GlobalReach { .. } => 2,
                             super::program::StableQuestion::Resolve { specifier, .. } if specifier.starts_with('.') => 3,
-                            super::program::StableQuestion::Resolve { .. } => 4,
+                            super::program::StableQuestion::Resolve { .. } | super::program::StableQuestion::ResolveProgram { .. } => 4,
                             super::program::StableQuestion::Augmentations { .. } => 5,
                         };
                         super::Profile::add(&profile.shared_answers[kind], 1);
@@ -1483,6 +1523,90 @@ impl<'a> Files<'a> {
                 }
             });
             self.0.program().shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: answer.reads.clone() });
+        }
+        answer.value
+    }
+
+    /// Like [`Self::shared`] for non-relative module resolution: a resolution
+    /// that did not consult the importer's directory (config `paths`/`baseUrl`,
+    /// ambient) is published once for the whole program (`ResolveProgram`), so
+    /// every directory in the program shares that single entry.
+    fn shared_bare_resolve(
+        self,
+        directory: &Path,
+        specifier: &str,
+        ask: &dyn Fn(&Semantic<'_>),
+        compute: &mut dyn FnMut() -> (Known<Vec<Target>>, bool),
+    ) -> Known<Vec<Target>> {
+        let Some(snapshot) = self.0.snapshot else { return compute().0 };
+        let rev = self.0.revision();
+        let program_q = super::program::StableQuestion::ResolveProgram { specifier: specifier.into() };
+        let dir_q = super::program::StableQuestion::Resolve { directory: super::reads::dep_path(directory), specifier: specifier.into() };
+        {
+            let local = self.0.program().shared_local.borrow();
+            if let Some(found) = local.get(&(rev, program_q.clone())).or_else(|| local.get(&(rev, dir_q.clone()))) {
+                super::reads::note_group(&found.reads);
+                return Known::Yes(found.value.clone());
+            }
+        }
+        let (true, Some(program_key)) = self.timed("modules.resolve.shared.key", || (self.shares(snapshot), self.module_key(program_q.clone()))) else {
+            return compute().0;
+        };
+        let dir_key = super::program::ModuleKey { question: dir_q.clone(), ..program_key.clone() };
+        let lookup = |key: &super::program::ModuleKey| {
+            let shared = self.timed("modules.resolve.shared.lookup", || snapshot.module_answer(self.0.linter, rev, key))?;
+            let targets = self.timed("modules.resolve.shared.targets", || self.local_targets(&shared.value))?;
+            self.timed("modules.resolve.shared.record", || super::reads::note_group(&shared.reads));
+            Some(super::reads::Cached { value: targets, reads: shared.reads })
+        };
+        let found = || {
+            if let Some(cached) = lookup(&program_key) {
+                Some((program_q.clone(), cached))
+            } else {
+                lookup(&dir_key).map(|cached| (dir_q.clone(), cached))
+            }
+        };
+        if !self.0.neutral.get() {
+            let hit = found().or_else(|| {
+                self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, ask);
+                found()
+            });
+            if let Some((q, cached)) = hit {
+                self.0.program().shared_local.borrow_mut().insert((rev, q), cached.clone());
+                return Known::Yes(cached.value);
+            }
+            let answer = super::reads::Cached::compute(|| compute().0);
+            super::reads::note_group(&answer.reads);
+            if let Known::Yes(targets) = &answer.value {
+                self.0.program().shared_local.borrow_mut().insert((rev, dir_q), super::reads::Cached { value: targets.clone(), reads: answer.reads.clone() });
+            }
+            return answer.value;
+        }
+        if let Some((q, cached)) = found() {
+            self.0.program().shared_local.borrow_mut().insert((rev, q), cached.clone());
+            return Known::Yes(cached.value);
+        }
+        let mut dir_independent = false;
+        let mut answer = super::reads::Cached::compute(|| {
+            let (value, indep) = compute();
+            dir_independent = indep;
+            value
+        });
+        answer.reads = super::reads::shared(answer.reads);
+        self.timed("modules.resolve.shared.record", || super::reads::note_group(&answer.reads));
+        if let Known::Yes(targets) = &answer.value {
+            let (pub_key, pub_q) = if dir_independent { (program_key, program_q) } else { (dir_key, dir_q) };
+            self.timed("modules.resolve.shared.publish", || {
+                if let Some(stable) = self.stable_targets(targets) {
+                    if let Some(profile) = self.0.ctx.profile {
+                        super::Profile::add(&profile.shared_answers[4], 1);
+                        super::Profile::add(&profile.shared_answer_deps[4], answer.reads.deps.len() as u64);
+                        super::Profile::add(&profile.shared_answer_groups[4], answer.reads.groups.len() as u64);
+                    }
+                    snapshot.keep_module_answer(rev, pub_key, super::reads::Cached { value: stable, reads: answer.reads.clone() });
+                }
+            });
+            self.0.program().shared_local.borrow_mut().insert((rev, pub_q), super::reads::Cached { value: targets.clone(), reads: answer.reads.clone() });
         }
         answer.value
     }
@@ -1569,7 +1693,37 @@ impl<'a> Files<'a> {
     }
 
     fn taken_value(self, answers: &super::program::ProgramAnswers, key: &super::program::ValueKey, semantic: &Semantic<'_>) -> Option<NodeValue> {
-        let found = answers.value_answer(key)?;
+        let (found, frame_free) = answers.value_answer(key)?;
+        let value = match &found.value {
+            Some(value) => self.local_value(value, semantic)?,
+            None => NodeValue::Unknown,
+        };
+        if !frame_free { semantic.question.note_frame_read(); }
+        if let Some(profile) = self.0.ctx.profile { super::Profile::add(&profile.shared_value_hits, 1) }
+        super::reads::note_group(&found.reads);
+        Some(value)
+    }
+
+    /// Root-frame key for a foreign node currently evaluated under a non-root
+    /// frame that does not own the node itself (so a frame-free `ROOT` answer
+    /// is identical to evaluating under `leaf.frame`).
+    fn frame_free_root_key(self, leaf: Leaf, semantic: &Semantic<'_>) -> Option<(Arc<super::program::ProgramAnswers>, super::program::ValueKey)> {
+        if leaf.frame == FrameId::ROOT { return None }
+        let Target::Node(node) = leaf.target else { return None };
+        if node.file == 0 { return None }
+        let mut frame = leaf.frame;
+        while frame != FrameId::ROOT {
+            let binding = semantic.question.get(frame)?;
+            if binding.owner == node { return None }
+            frame = binding.parent;
+        }
+        let snapshot = self.0.snapshot.filter(|&snapshot| self.shares(snapshot))?;
+        let path = self.shared_path(node.file)?;
+        Some((self.program_answers(snapshot)?, (self.0.revision(), super::program::StableLeaf::Node(path, node.node, super::program::StableFrame::Root))))
+    }
+
+    fn taken_frame_free_value(self, answers: &super::program::ProgramAnswers, key: &super::program::ValueKey, semantic: &Semantic<'_>) -> Option<NodeValue> {
+        let found = answers.value_answer_free(key)?;
         let value = match &found.value {
             Some(value) => self.local_value(value, semantic)?,
             None => NodeValue::Unknown,
@@ -1577,6 +1731,37 @@ impl<'a> Files<'a> {
         if let Some(profile) = self.0.ctx.profile { super::Profile::add(&profile.shared_value_hits, 1) }
         super::reads::note_group(&found.reads);
         Some(value)
+    }
+
+    fn node_value_is_frame_free(self, target: Target, value: &NodeValue, semantic: &Semantic<'_>) -> bool {
+        let Target::Node(node) = target else { return false };
+        let NodeValue::Alternatives(rows) = value else { return false };
+        let scope_span = semantic.generic_scope(node)
+            .and_then(|s| self.tree(node.file)?.nodes.get(s as usize))
+            .map(|d| (d.start, d.end));
+        let outside = |other_file: u32, other_node: u32| -> bool {
+            if other_file == 0 { return false }
+            if other_file != node.file { return true }
+            let Some((start, end)) = scope_span else { return true };
+            self.tree(other_file).and_then(|t| t.nodes.get(other_node as usize))
+                .is_some_and(|d| !(start <= d.start && d.end <= end))
+        };
+        rows.iter().all(|row| row.iter().all(|leaf| {
+            leaf.frame == FrameId::ROOT && match leaf.target {
+                Target::Traits(_) => true,
+                Target::Node(other) => outside(other.file, other.node),
+                Target::Scope(other) => {
+                    if other.file == 0 { false }
+                    else if other.file != node.file { true }
+                    else {
+                        self.names(other.file)
+                            .and_then(|n| n.scopes.get(other.scope as usize))
+                            .is_some_and(|s| outside(other.file, s.node))
+                    }
+                }
+                Target::Product(_) | Target::Modified(_) | Target::Key(_) => false,
+            }
+        }))
     }
 
     /// `leaf` by path, when every world builds its frame alike (none, or a
@@ -1750,7 +1935,10 @@ impl<'a> Files<'a> {
         let started = profile.map(|_| super::Profile::thread_steps());
         let values = semantic.values();
         let mark = values.cycle_mark();
+        let steps_before = semantic.question.budget.steps_taken();
+        let fr_before = semantic.question.frame_reads();
         let answer = super::reads::Cached::compute(|| compute());
+        let spent = semantic.question.budget.steps_taken().saturating_sub(steps_before);
         super::reads::note_group(&answer.reads);
         // An unknown value is every world's too, unless it rests on
         // something still undecided (as in
@@ -1758,11 +1946,51 @@ impl<'a> Files<'a> {
         let stable = if semantic.question.budget.limited() { Err(4) }
             else if answer.value == NodeValue::Unknown { if values.cycled_since(mark) { Err(2) } else { Ok(None) } }
             else { self.stable_value(&answer.value, semantic).map(Some).ok_or(5) };
+        let frame_free = semantic.question.frame_reads() == fr_before
+            && matches!((&key.1, &stable), (
+                super::program::StableLeaf::Node(node_path, node_id, super::program::StableFrame::Root),
+                Ok(Some((rows, _))),
+            ) if {
+                let scope_span = self.0.file(node_path)
+                    .and_then(|file| {
+                        let scope = semantic.generic_scope(NodeRef { file, node: *node_id })?;
+                        let d = self.tree(file)?.nodes.get(scope as usize)?;
+                        Some((file, d.start, d.end))
+                    });
+                rows.iter().all(|row| row.iter().all(|leaf| match leaf {
+                    super::program::StableLeaf::Traits(_, super::program::StableFrame::Root) => true,
+                    super::program::StableLeaf::Node(p, id, super::program::StableFrame::Root) => {
+                        if p != node_path { true }
+                        else {
+                            match scope_span {
+                                None => true,
+                                Some((file, start, end)) => self.tree(file)
+                                    .and_then(|t| t.nodes.get(*id as usize))
+                                    .is_some_and(|d| !(start <= d.start && d.end <= end)),
+                            }
+                        }
+                    }
+                    super::program::StableLeaf::Scope(p, scope_id, super::program::StableFrame::Root) => {
+                        if p != node_path { true }
+                        else {
+                            match scope_span {
+                                None => true,
+                                Some((file, start, end)) => self.names(file)
+                                    .and_then(|n| n.scopes.get(*scope_id as usize))
+                                    .and_then(|s| self.tree(file)?.nodes.get(s.node as usize))
+                                    .is_some_and(|d| !(start <= d.start && d.end <= end)),
+                            }
+                        }
+                    }
+                    _ => false,
+                }))
+            });
         let kept = match stable {
             Ok(stable) => {
                 if let Some(profile) = profile { super::Profile::add(&profile.shared_value_publishes, 1) }
                 let kept = super::reads::Cached { value: stable, reads: super::reads::shared(answer.reads.clone()) };
-                answers.keep_value(key, kept.clone());
+                let eager = spent >= 12 || (frame_free && spent >= 4);
+                answers.keep_value(key, kept.clone(), frame_free, eager);
                 Some(kept)
             }
             Err(reason) => {
@@ -1781,13 +2009,15 @@ impl<'a> Files<'a> {
         -> (Option<Fact>, Option<super::reads::Cached<super::program::StableFact>>) {
         let values = semantic.values();
         let mark = values.cycle_mark();
+        let steps_before = semantic.question.budget.steps_taken();
         let answer = super::reads::Cached::compute(|| compute());
+        let spent = semantic.question.budget.steps_taken().saturating_sub(steps_before);
         super::reads::note_group(&answer.reads);
         let mut kept = None;
         if !semantic.question.budget.limited() && !values.cycled_since(mark) {
             if let Some(fact) = answer.value.as_ref().and_then(|fact| self.stable_fact(fact, semantic)) {
                 let fact = super::reads::Cached { value: fact, reads: super::reads::shared(answer.reads.clone()) };
-                answers.keep_fact(key, fact.clone());
+                answers.keep_fact(key, fact.clone(), spent >= 12);
                 kept = Some(fact);
             }
         }
@@ -2222,12 +2452,14 @@ impl World for Files<'_> {
         self.0.program().modules.borrow_mut().entry(key).or_default().insert(specifier.into(), ModuleAnswer::Busy(revision));
         // Resolution depends only on the importer's directory (not its tree
         // or name), so imports are shared by directory, the linted file's too.
-        let resolve = || self.timed("modules.resolve.search", || semantic.question.budget.sized(crate::names::question::Budget::DEFAULT,
-            || self.0.asking(semantic, at, || Resolver { host: self, settings: selected }.resolve(ctx.file_id, specifier, &[], semantic.question)))
+        let resolve_tracked = || self.timed("modules.resolve.search", || semantic.question.budget.sized(crate::names::question::Budget::DEFAULT,
+            || self.0.asking(semantic, at, || {
+                let (scope, indep) = Resolver { host: self, settings: selected }.resolve_tracked(ctx.file_id, specifier, &[], semantic.question);
+                scope.map(|scope| (scope, indep))
+            }))
             .unwrap_or(Known::Unknown));
         let answer = super::reads::Cached::compute(|| match World::path(self, ctx.file_id).and_then(Path::parent) {
             Some(directory) => {
-                let question = super::program::StableQuestion::Resolve { directory: super::reads::dep_path(directory), specifier: specifier.into() };
                 // Asked again from the importer's run unit (the linted file's too).
                 let importer = ctx.file_id;
                 let ask = |neutral: &Semantic<'_>| {
@@ -2235,10 +2467,20 @@ impl World for Files<'_> {
                     let Some(root) = file.and_then(|file| Some((file, World::tree(self, file)?.root))) else { return };
                     let _ = World::module(self, Leaf { target: Target::Node(NodeRef { file: root.0, node: root.1 }), frame: FrameId::ROOT }, specifier, neutral);
                 };
-                let shared = self.timed("modules.resolve.shared", || self.shared(question, &ask, &mut || match resolve() {
-                    Known::Yes(scope) => Known::Yes(scope.into_iter().map(Target::Scope).collect()),
-                    Known::Unknown => Known::Unknown,
-                }));
+                let shared = self.timed("modules.resolve.shared", || {
+                    if selected.resolves_from_directory(specifier) {
+                        let question = super::program::StableQuestion::Resolve { directory: super::reads::dep_path(directory), specifier: specifier.into() };
+                        self.shared(question, &ask, &mut || match resolve_tracked() {
+                            Known::Yes((scope, _)) => Known::Yes(scope.into_iter().map(Target::Scope).collect()),
+                            Known::Unknown => Known::Unknown,
+                        })
+                    } else {
+                        self.shared_bare_resolve(directory, specifier, &ask, &mut || match resolve_tracked() {
+                            Known::Yes((scope, indep)) => (Known::Yes(scope.into_iter().map(Target::Scope).collect()), indep),
+                            Known::Unknown => (Known::Unknown, false),
+                        })
+                    }
+                });
                 match shared {
                     Known::Yes(targets) => match targets.as_slice() {
                         [] => Known::Yes(None),
@@ -2248,7 +2490,7 @@ impl World for Files<'_> {
                     Known::Unknown => Known::Unknown,
                 }
             }
-            None => resolve(),
+            None => resolve_tracked().map(|(scope, _)| scope),
         });
         let result = answer.get();
         let mut modules = self.0.program().modules.borrow_mut();
@@ -2365,8 +2607,13 @@ impl World for Files<'_> {
     }
 
     fn shared_value_kept(&self, leaf: Leaf, semantic: &Semantic<'_>) -> Option<NodeValue> {
-        let (answers, key) = self.value_key(leaf, semantic)?;
-        self.taken_value(&answers, &key, semantic)
+        if let Some((answers, key)) = self.value_key(leaf, semantic) {
+            if let Some(value) = self.taken_value(&answers, &key, semantic) {
+                return Some(value);
+            }
+        }
+        let (answers, root_key) = self.frame_free_root_key(leaf, semantic)?;
+        self.taken_frame_free_value(&answers, &root_key, semantic)
     }
 
     fn shared_value(&self, leaf: Leaf, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> NodeValue) -> NodeValue {
@@ -2376,6 +2623,26 @@ impl World for Files<'_> {
             super::Profile::add(&profile.shared_value_skips[reason], super::Profile::thread_steps() - started);
         };
         let Some((answers, key)) = self.value_key(leaf, semantic) else {
+            if let Some((answers, root_key)) = self.frame_free_root_key(leaf, semantic) {
+                if let Some(value) = self.taken_frame_free_value(&answers, &root_key, semantic) {
+                    return value;
+                }
+                let fr_before = semantic.question.frame_reads();
+                let value = compute();
+                if !self.0.neutral.get()
+                    && semantic.question.frame_reads() == fr_before
+                    && !semantic.question.budget.limited()
+                    && self.node_value_is_frame_free(leaf.target, &value, semantic)
+                    && answers.value_answer(&root_key).is_none()
+                {
+                    self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, |neutral| {
+                        let Some(root_leaf) = self.local_leaf(&root_key.1, neutral) else { return };
+                        let _ = self.make_shared_value(&answers, root_key.clone(), neutral, &mut || neutral.values().evaluate_unshared(root_leaf));
+                    });
+                }
+                skip(if self.stable_frame(leaf.frame, semantic).is_none() { 0 } else { 1 });
+                return value;
+            }
             let value = compute();
             skip(if self.stable_frame(leaf.frame, semantic).is_none() { 0 } else { 1 });
             return value;
@@ -2492,7 +2759,8 @@ impl World for Files<'_> {
         let Some(lowered) = item.lowered.get() else { return false };
         let Some(guard) = item.guard.get_or_init(|| lowered.syntax_guard()) else { return false };
         let Some(ctx) = world.here(at) else { return false };
-        let held = Session::new(&ctx, ctx.node, &[]).holds_on(ctx.node, guard);
+        let held = crate::vm::holds_fast(&ctx, ctx.node, guard)
+            .unwrap_or_else(|| Session::new(&ctx, ctx.node, &[]).holds_on(ctx.node, guard));
         held == Some(false)
     }
 
@@ -2510,8 +2778,44 @@ impl World for Files<'_> {
         }
         world.conditions.borrow_mut().push(key);
         let answer = world.asking(semantic, at, || {
-            let held = Session::new(&ctx, ctx.node, &[]).holds_on(ctx.node, e);
+            let held = crate::vm::holds_fast(&ctx, ctx.node, e)
+                .unwrap_or_else(|| Session::new(&ctx, ctx.node, &[]).holds_on(ctx.node, e));
             held.map_or(Known::Unknown, Known::Yes)
+        });
+        world.conditions.borrow_mut().pop();
+        answer
+    }
+
+    fn condition_attr_cmp(&self, condition: u32) -> Option<(u16, crate::vm::V, bool)> {
+        use dx_ir::ops::BinOp;
+        use dx_ir::vm::{V, VExpr};
+        let e = self.0.ctx.names.conditions.get(condition as usize)?.lowered.get()?;
+        let VExpr::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) = e else { return None };
+        let (attr, k) = match (&**a, &**b) {
+            (VExpr::Attr(attr), VExpr::Const(k)) | (VExpr::Const(k), VExpr::Attr(attr)) => (*attr, *k),
+            _ => return None,
+        };
+        if matches!(k, V::Null | V::Bool(_) | V::Num(_) | V::Str(_)) {
+            Some((attr, k, matches!(op, BinOp::Ne)))
+        } else {
+            None
+        }
+    }
+
+    fn attr_v(&self, at: Leaf, attr: u16, semantic: &Semantic<'_>) -> Known<crate::vm::V> {
+        use crate::vm::Host as _;
+        let world = self.0;
+        let Some(ctx) = world.here(at) else { return Known::Unknown };
+        let key = (at.target, 0x8000_0000 | u32::from(attr));
+        if world.conditions.borrow().contains(&key) {
+            semantic.values().note_cycle_read();
+            world.mark_unknown();
+            return Known::Unknown;
+        }
+        world.conditions.borrow_mut().push(key);
+        let answer = world.asking(semantic, at, || {
+            if let Some(vm) = ctx.file_vm() { vm.clear_error(); }
+            ctx.attr(ctx.node, attr).map_or(Known::Unknown, Known::Yes)
         });
         world.conditions.borrow_mut().pop();
         answer
@@ -2689,6 +2993,14 @@ impl Files<'_> {
 struct FolderResolutions(crate::fx_hash::FxHashMap<Box<str>, (Option<PathBuf>, Option<u32>)>);
 
 impl FolderResolutions {
+    fn contains(&self, specifier: &str) -> bool {
+        self.0.contains_key(specifier)
+    }
+
+    fn insert(&mut self, specifier: &str, target: Option<PathBuf>) {
+        self.0.insert(specifier.into(), (target, None));
+    }
+
     fn resolve(&mut self, specifier: &str, question: &QueryContext, mut resolve: impl FnMut() -> Result<Option<PathBuf>, ()>) -> Option<PathBuf> {
         let budget = &question.budget;
         match self.0.get_mut(specifier) {

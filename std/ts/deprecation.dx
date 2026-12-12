@@ -41,7 +41,9 @@ fn import_specifier_docs(n, site, name) = if !site_mentions(n, site, "@deprecate
 # `declarations`: whether the declarations' own docs count, beside the export
 # specifiers'; a call with one selected signature reads only that signature's.
 fn import_deprecation_tag(n, declarations) = {
-  value values: import_remote_sites(n, name_definitions(n, "value"))
+  value type_only: n.parent is ts_import_specifier && (n.parent.kind == "type" || n.parent.parent.kind == "type")
+    || n.parent is ts_import && n.parent.kind == "type"
+  value values: if type_only then [] else import_remote_sites(n, name_definitions(n, "value"))
   value types: if count(values) > 0 then [] else import_remote_sites(n, name_definitions(n, "type"))
   value sites: filter(if count(values) > 0 then values else types, site => site_mentions(n, site, "@deprecated"))
   value if count(sites) == 0 then null else {

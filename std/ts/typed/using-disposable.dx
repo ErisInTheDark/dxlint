@@ -23,21 +23,23 @@ fn using_disposable_returns_receiver(bare) = bare is ts_call && bare.callee is t
 }
 # A resource made from a callback (a timer, a subscription) lives as long as
 # its events do: disposing it at scope end would cancel them.
-fn using_disposable_given_callback(bare) = bare is (ts_call, ts_new) && any(bare.argument.nodes ?? [], argument => {
+fn using_disposable_given_literal_callback(bare) = bare is (ts_call, ts_new)
+  && any(bare.argument.nodes ?? [], argument => unparenthesised_node(argument) is (ts_arrow, ts_function))
+fn using_disposable_given_callable(bare) = bare is (ts_call, ts_new) && any(bare.argument.nodes ?? [], argument => {
   value inner: unparenthesised_node(argument)
-  value inner is (ts_arrow, ts_function) || inner could callable && inner always callable
+  value inner could callable && inner always callable
 })
 fn using_disposable_kind(n) = {
   value bare: unparenthesised_node(n)
   value if bare is ts_assignment && bare.operator == "=" then using_disposable_kind(bare.right.node)
-    else if bare == null || using_disposable_primitive(bare) || using_disposable_plain_object(bare) || using_disposable_given_callback(bare) then null else {
+    else if bare == null || using_disposable_primitive(bare) || using_disposable_plain_object(bare) || using_disposable_given_literal_callback(bare) then null else {
     value kind: when {
       !(n could object) then null
       value_has_member(n, {global: "Symbol", class: "value", path: ["asyncDispose"]}, null) == true then "async"
       value_has_member(n, {global: "Symbol", class: "value", path: ["dispose"]}, null) == true then "sync"
       else then null
     }
-    value if kind == null || using_disposable_returns_receiver(bare) then null else kind
+    value if kind == null || using_disposable_given_callable(bare) || using_disposable_returns_receiver(bare) then null else kind
   }
 }
 in ts_node let using_disposable_held = using_disposable_kind(node)
@@ -97,12 +99,11 @@ fn using_disposable_declared(initializer) = {
     else kind
 }
 in ts_declarator let using_disposable_initializer = {
-  value kind: using_disposable_declared(init.node)
-  value if kind != null && !using_disposable_escapes(name) then kind else null
+  value if init == null || using_disposable_escapes(name) then null else using_disposable_declared(init.node)
 }
 
 in ts_declarator.name rule es-use-using-disposable:declare {
-  when !re_test(ts_variable_declaration.kind.text ?? "", /using/) && parent.using_disposable_initializer != null
+  when parent.init != null && !contains(ts_variable_declaration.kind.text ?? "", "using") && parent.using_disposable_initializer != null
   # `using` cannot bind a pattern: destructuring drops the resource itself.
   warn when {
     node is ts_identifier && parent.using_disposable_initializer == "async" then "Async disposable resources should be declared with `await using`."
@@ -113,7 +114,7 @@ in ts_declarator.name rule es-use-using-disposable:declare {
 }
 in ts_expression_statement.expression rule es-use-using-disposable:hold {
   let held_assignment = unparenthesised_node(node)
-  when using_disposable_held != null && !(held_assignment is ts_assignment && using_disposable_stored(held_assignment))
+  when !(held_assignment is ts_assignment && using_disposable_stored(held_assignment)) && using_disposable_held != null
   warn if using_disposable_held == "async" then "Async disposable resources should be held with `await using`." else "Disposable resources should be held with `using`."
 }
 

@@ -17,16 +17,11 @@ in ts_node let promise_boolean_left =
 
 in ts_parenthesized.expression, ts_logical.left, ts_logical.right, ts_conditional.test, ts_conditional.consequent, ts_conditional.alternate, ts_if.test, ts_while.test, ts_do_while.test, ts_for.test, ts_unary.argument rule es-no-misused-promises:conditionals {
   option flagUnions "none" | "strict" | "all" = "none" "Which mixed promise unions to flag"
-  when not (ts_parenthesized, ts_logical, ts_conditional, ts_null, ts_boolean, ts_number, ts_bigint, ts_string)
-  when !(is ts_unary && node.operator == "!")
+  when not (ts_parenthesized, ts_logical, ts_conditional, ts_null, ts_boolean, ts_number, ts_bigint, ts_string, ts_binary, ts_update, ts_template, ts_unary, ts_regex, ts_array, ts_arrow, ts_function)
   when parent is (ts_parenthesized, ts_logical, ts_conditional)
     || is (ts_if.test, ts_while.test, ts_do_while.test, ts_for.test)
     || is ts_unary.argument && node.parent.operator == "!"
   when promise_boolean_test || promise_boolean_left
-  # Comparisons and these unary operators make primitives: never thenable.
-  when !(is ts_binary && contains(["===", "!==", "==", "!=", "<", "<=", ">", ">=", "in", "instanceof"], node.operator))
-  when !(is ts_unary && contains(["typeof", "void", "delete", "+", "~"], node.operator))
-  when value_may_have_carrier(node) != false
   when node could thenable && (flagUnions == "all" || node always thenable || flagUnions == "strict" && ts_await_union_equivalent(node) == true)
   warn "Expected non-Promise value in a boolean conditional."
 }

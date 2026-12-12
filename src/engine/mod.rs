@@ -555,6 +555,11 @@ impl<'a> LintRun<'a> {
 }
 
 impl LintRun<'_> {
+    /// `path`'s text if this run has already read it at the current revision.
+    pub fn cached_text(&self, path: &Path) -> Option<std::sync::Arc<str>> {
+        self.programs.cached_text(self.linter.revision(), path)
+    }
+
     /// For a run whose files come grouped by program: answers of a program
     /// and units no lint has used for a while are dropped, not kept to its end.
     pub fn retiring(self) -> Self {
@@ -1421,10 +1426,14 @@ impl Linter {
                     if groups.len() <= 1 {
                         let facts = self.native_facts(index, &tree, &run, (path, &rel), parsed.state);
                         let carry = carries.get_mut(0).and_then(Option::take);
-                        let (world, own) = reads::track(|| self.check_tree(&tree, &run, programs, Some(&*facts), &mut out, carry, dirty));
-                        let own = std::sync::Arc::new(own);
-                        reads::note_group(&own);
-                        kept.push(world.map(|world| (world, own)));
+                        if programs.editor.is_none() && !reads::is_tracking() {
+                            let _ = crate::parts::quiet(|| self.check_tree(&tree, &run, programs, Some(&*facts), &mut out, carry, dirty));
+                        } else {
+                            let (world, own) = reads::track(|| self.check_tree(&tree, &run, programs, Some(&*facts), &mut out, carry, dirty));
+                            let own = std::sync::Arc::new(own);
+                            reads::note_group(&own);
+                            kept.push(world.map(|world| (world, own)));
+                        }
                     } else {
                         // A big file sets the floor of a whole run: its rules
                         // run in groups on several threads, each with its own
@@ -1772,6 +1781,17 @@ impl Linter {
             }
         }
         for rules in linked.values_mut() { rules.sort_unstable(); }
+        // In non-editor runs without `met`, a rule whose first `when` only reads
+        // a unique root-node ancestor (`root_kind.flag`, etc.)
+        // evaluates identically for every non-root node: once it fails on one
+        // non-root node, skip the rule for the rest of the file.
+        let hoist_eligible = !editor && run.met.is_none();
+        let root_matcher = tree.node(tree.root).matcher;
+        let unique_root_matcher = hoist_eligible
+            && root_matcher != ROOT
+            && root_matcher != TEXT
+            && tree.nodes.iter().enumerate().all(|(i, n)| i as u32 == tree.root || n.matcher != root_matcher);
+        let mut file_skip = if unique_root_matcher { vec![false; self.rules.len()] } else { Vec::new() };
         for &id in &tree.order {
             let node = tree.node(id);
             let linked_here = linked.get(&id).cloned().unwrap_or_default();
@@ -1786,7 +1806,7 @@ impl Linter {
                     continue;
                 }
             }
-            let outer = crate::footprint::begin();
+            let outer = editor.then(crate::footprint::begin);
             let before = out.len();
             let mut applied = false;
             let mut indented = false;
@@ -1795,6 +1815,9 @@ impl Linter {
             memo.enter_node(id);
             let mut apply = |fi: usize| {
                 if run.active[fi] {
+                    if !file_skip.is_empty() && id != tree.root && file_skip[fi] {
+                        return;
+                    }
                     run.meets(fi);
                     applied = true;
                     indented |= !self.rules[fi].indents.is_empty();
@@ -1821,10 +1844,20 @@ impl Linter {
                         profile: self.profile.as_ref(),
                         world: Some(&world),
                     };
+                    let mut first_failed = false;
                     let found = match &self.profile {
-                        Some(profile) => profile.time_rule(fi, || self.apply_each(&self.rules[fi], &ctx)),
-                        None => self.apply_each(&self.rules[fi], &ctx),
+                        Some(profile) => profile.time_rule(fi, || self.apply_each(&self.rules[fi], &ctx, &mut first_failed)),
+                        None => self.apply_each(&self.rules[fi], &ctx, &mut first_failed),
                     };
+                    if first_failed
+                        && !file_skip.is_empty()
+                        && id != tree.root
+                        && self.rules[fi].each.is_none()
+                        && self.rules[fi].indents.is_empty()
+                        && self.rules[fi].when_vm.first().is_some_and(|e| Self::only_reads_ancestor(e, root_matcher))
+                    {
+                        file_skip[fi] = true;
+                    }
                     for mut d in found {
                         if let Some(settings) = run.settings {
                             d.severity = settings.severity[fi];
@@ -1852,9 +1885,11 @@ impl Linter {
                 };
                 if !direct && field_rules.is_none_or(|rules| !rules.contains(&fi)) { apply(fi); }
             }
-            let read = crate::footprint::end(outer);
-            if editor && applied && !indented {
-                results[id as usize] = Some(editing::NodeResult { read, linked: linked_here, found: out[before..].to_vec() });
+            if let Some(outer) = outer {
+                let read = crate::footprint::end(outer);
+                if applied && !indented {
+                    results[id as usize] = Some(editing::NodeResult { read, linked: linked_here, found: out[before..].to_vec() });
+                }
             }
         }
         self.attrs.report_vm_stats(&memo, tree, run.file);
@@ -1873,8 +1908,54 @@ impl Linter {
         })
     }
 
-    /// The rule's diagnostics on one node: one, or one per `each` item.
-    fn apply_each(&self, f: &Rule, ctx: &Ctx) -> Vec<Diagnostic> {
+/// Whether `e` evaluates identically on every non-root node of a tree whose
+/// unique node of kind `root_matcher` is `tree.root`: every node read happens
+/// under `VExpr::OnAncestor(root_matcher, _)` (and contains no rule `Local`).
+fn only_reads_ancestor(e: &crate::vm::VExpr, root_matcher: u32) -> bool {
+    use crate::vm::VExpr;
+    fn no_local(e: &VExpr) -> bool {
+        match e {
+            VExpr::Local(_) => false,
+            VExpr::Const(_) | VExpr::Node | VExpr::Text | VExpr::Parent | VExpr::Offset | VExpr::EndOffset
+            | VExpr::Index | VExpr::Line | VExpr::Attr(_) | VExpr::ParentAttr(_) | VExpr::Field(_)
+            | VExpr::FieldPresent(_) | VExpr::FieldCount(_) | VExpr::Is { .. } | VExpr::InField(..)
+            | VExpr::InFields(_) | VExpr::Bound(_) | VExpr::Option(_) | VExpr::Builtin(_) | VExpr::Fact { .. }
+            | VExpr::Ancestor(..) | VExpr::Containing(_) => true,
+            VExpr::Not(a) | VExpr::Neg(a) | VExpr::IsNull(a) | VExpr::NonEmpty(a) | VExpr::OnParent(a)
+            | VExpr::OnField(_, a) | VExpr::OnSibling(_, a) | VExpr::OnAncestor(_, a) | VExpr::FieldElse(_, a)
+            | VExpr::IsValue(a, _) | VExpr::IsTests(a, _) | VExpr::Key(a, _) | VExpr::Position(a, _)
+            | VExpr::Pattern(a, _) | VExpr::Inlined(_, a, _) | VExpr::Trait(a, ..) => no_local(a),
+            VExpr::Binary(_, a, b) | VExpr::Coalesce(a, b) | VExpr::Nullish(a, b) | VExpr::Let(a, _, b) => {
+                no_local(a) && no_local(b)
+            }
+            VExpr::If(c, a, b) => no_local(c) && no_local(a) && no_local(b),
+            VExpr::Member(a, _, p) => no_local(a) && p.as_deref().is_none_or(no_local),
+            VExpr::Call(_, args) | VExpr::List(args) | VExpr::Record(_, args) | VExpr::Template(args)
+            | VExpr::QueryCall(_, _, args) => args.iter().all(no_local),
+            _ => false,
+        }
+    }
+    match e {
+        VExpr::Const(_) | VExpr::Option(_) => true,
+        VExpr::OnAncestor(m, inner) => *m == root_matcher && no_local(inner),
+        VExpr::Not(a) | VExpr::Neg(a) | VExpr::IsNull(a) | VExpr::NonEmpty(a) | VExpr::Key(a, _) => {
+            Self::only_reads_ancestor(a, root_matcher)
+        }
+        VExpr::Binary(_, a, b) | VExpr::Coalesce(a, b) | VExpr::Nullish(a, b) => {
+            Self::only_reads_ancestor(a, root_matcher) && Self::only_reads_ancestor(b, root_matcher)
+        }
+        VExpr::If(c, a, b) => {
+            Self::only_reads_ancestor(c, root_matcher)
+                && Self::only_reads_ancestor(a, root_matcher)
+                && Self::only_reads_ancestor(b, root_matcher)
+        }
+        VExpr::Call(_, args) => args.iter().all(|a| Self::only_reads_ancestor(a, root_matcher)),
+        _ => false,
+    }
+}
+
+/// The rule's diagnostics on one node: one, or one per `each` item.
+    fn apply_each(&self, f: &Rule, ctx: &Ctx, first_failed: &mut bool) -> Vec<Diagnostic> {
         #[cfg(feature = "work")]
         let _work = crate::work::enter("rule", || {
             use std::hash::{Hash, Hasher};
@@ -1885,9 +1966,18 @@ impl Linter {
         });
         #[cfg(feature = "work")]
         let _owner = crate::work::owner(&f.name);
+        if f.each.is_none() {
+            if let Some(first_when) = f.when_vm.first() {
+                if let Some(Some(false)) = crate::vm::holds_fast(ctx, ctx.node, first_when) {
+                    *first_failed = true;
+                    return Vec::new();
+                }
+            }
+            let session = crate::vm::Session::new(ctx, ctx.node, &f.locals_vm);
+            return self.apply_item(f, ctx, &session, None, first_failed).into_iter().collect();
+        }
         // Rule `let`s never read the item: one session serves every item.
         let session = crate::vm::Session::new(ctx, ctx.node, &f.locals_vm);
-        if f.each.is_none() { return self.apply(f, ctx, &session).into_iter().collect() }
         let failed = |e: String| {
             let node = ctx.tree.node(ctx.node);
             let message = format!("rule `{}` failed here: {e}", f.name);
@@ -1914,8 +2004,9 @@ impl Linter {
         let vm_items = f.each_vm.as_ref().and_then(|e| session.items(e));
         match vm_items {
             Some(items) => {
+                let mut ignored = false;
                 for item in items {
-                    out.extend(self.apply_item(f, ctx, &session, Some(item)));
+                    out.extend(self.apply_item(f, ctx, &session, Some(item), &mut ignored));
                 }
             }
             None => {
@@ -1925,19 +2016,18 @@ impl Linter {
         out
     }
 
-    fn apply(&self, f: &Rule, ctx: &Ctx, session: &crate::vm::Session<'_, Ctx>) -> Option<Diagnostic> {
-        self.apply_item(f, ctx, session, None)
-    }
-
     /// One report, optionally bound to an `each` item.
-    fn apply_item(&self, f: &Rule, ctx: &Ctx, session: &crate::vm::Session<'_, Ctx>, item: Option<crate::vm::V>) -> Option<Diagnostic> {
+    fn apply_item(&self, f: &Rule, ctx: &Ctx, session: &crate::vm::Session<'_, Ctx>, item: Option<crate::vm::V>, first_failed: &mut bool) -> Option<Diagnostic> {
         let node = ctx.tree.node(ctx.node);
         let (start, end) = (node.start as usize, node.end as usize);
         let failed = |e: String| Diagnostic::new(f.name.clone(), Severity::Error, format!("rule `{}` failed here: {e}", f.name), None, start, end);
         for i in 0..f.when.len() {
             match self.condition_holds(session, item, &f.when_vm, i) {
                 Ok(true) => {}
-                Ok(false) => return None,
+                Ok(false) => {
+                    if i == 0 { *first_failed = true; }
+                    return None;
+                }
                 Err(e) => return Some(failed(e)),
             }
         }

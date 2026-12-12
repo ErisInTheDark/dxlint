@@ -16,8 +16,9 @@ exclusive thenable, nonthenable
 # even `{}` (`{} extends object` holds; as a target `{}` still takes `"abc"`).
 trait shaped implies object
 trait structural implies object
-trait array implies object
-trait tuple implies object
+trait array_or_tuple implies object
+trait array implies object, array_or_tuple
+trait tuple implies object, array_or_tuple
 trait callable implies object
 top unknown
 dynamic any
@@ -1034,7 +1035,7 @@ in ts_class, ts_interface {
   carries type_parameter as { kind: "named", name: name.text }
   when (name.text == "Array" || name.text == "ReadonlyArray") && ts_value_global_declaration(node, name.text) {
     indexed repeated type_parameter strings
-    fits truthy in members
+    fits truthy, array_or_tuple in members
   }
 }
 fn ts_value_name_needs_arguments(n) = {

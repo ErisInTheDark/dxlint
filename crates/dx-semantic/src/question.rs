@@ -141,6 +141,15 @@ pub trait World {
     /// holds at `at` (run on the VM in that node's file; nested questions
     /// see its frame and view).
     fn condition(&self, at: Leaf, condition: u32, semantic: &crate::semantic::Semantic<'_>) -> Known<bool>;
+    /// If `condition` is a scalar equality/inequality test `Attr(attr) == k`
+    /// or `Attr(attr) != k`, returns `(attr, k, negate)` so callers checking
+    /// several branches on the same attribute can read it once.
+    fn condition_attr_cmp(&self, _condition: u32) -> Option<(u16, dx_ir::vm::V, bool)> { None }
+    /// Evaluates attribute `attr` at `at` as a VM value, for callers caching
+    /// it across several [`Self::condition_attr_cmp`] checks on the same `at`.
+    fn attr_v(&self, _at: Leaf, _attr: u16, _semantic: &crate::semantic::Semantic<'_>) -> Known<dx_ir::vm::V> {
+        Known::Unknown
+    }
     /// Whether `condition` fails at `at` on syntax alone (its syntax-only
     /// conjuncts are false): false in every frame, decided without a type
     /// question. `false` when that can't be told.

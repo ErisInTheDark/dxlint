@@ -263,6 +263,8 @@ fn check_cache(linter: &Linter, run: &LintRun<'_>, cache: &Cache, size: u64, pat
     }
     let text = if let Some(text) = reads::buffer(path) {
         text.to_string()
+    } else if let Some(text) = run.cached_text(path) {
+        text.to_string()
     } else {
         match std::fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
@@ -323,6 +325,8 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u6
         }
     }
     let text = if let Some(text) = reads::buffer(path) {
+        text.to_string()
+    } else if let Some(text) = run.cached_text(path) {
         text.to_string()
     } else {
         match std::fs::read(path) {

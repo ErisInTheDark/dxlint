@@ -100,10 +100,12 @@ impl<T: Copy, const N: usize> Pages<T, N> {
         start
     }
 
+    #[inline(always)]
     fn get(&self, at: usize) -> T {
         self.pages[at / N][at % N]
     }
 
+    #[inline(always)]
     fn set(&mut self, at: usize, value: T) {
         self.pages[at / N][at % N] = value;
     }
@@ -163,7 +165,7 @@ impl FileVm {
         if error.is_none() { *error = Some(message); }
     }
 
-    pub(crate) fn clear_error(&self) {
+    pub fn clear_error(&self) {
         self.error.borrow_mut().take();
     }
 
@@ -409,6 +411,30 @@ impl FileVm {
         self.begin_attr(tree, layout, node, slot, None)
     }
 
+    /// Fast read-only lookup for an already-computed slot value without mutably
+    /// borrowing storage or allocating directory/blocks.
+    #[inline]
+    pub fn ready_attr(&self, node: u32, slot: u16, attr: u16) -> Option<V> {
+        let storage = self.storage.borrow();
+        let directory = *storage.offsets.get(node as usize)?;
+        if directory == NO_RECORD { return None }
+        let block = storage.blocks.get(directory as usize + slot as usize / BLOCK);
+        if block == NO_RECORD { return None }
+        let at = block as usize + slot as usize % BLOCK;
+        let Cell::Ready(v) = decode(storage.cells.get(at)) else { return None };
+        drop(storage);
+        if footprint::is_tracking() {
+            match self.wall(node, attr) {
+                Some(attr) => footprint::enter_atom(wall_atom(attr)),
+                None => match self.cell_reads.borrow().get(at) {
+                    Some(&id) if id != 0 => footprint::enter(&self.cell_footprints.borrow()[id as usize - 1]),
+                    _ => {}
+                },
+            }
+        }
+        Some(v)
+    }
+
     /// [`FileVm::begin`] of attribute `attr` (when known: a root attribute
     /// is then a wall).
     pub fn begin_attr(&self, tree: &Tree, layout: &[u16], node: u32, slot: u16, attr: Option<u16>) -> Begin {
@@ -432,12 +458,14 @@ impl FileVm {
         let at = block as usize + slot as usize % BLOCK;
         match decode(storage.cells.get(at)) {
             Cell::Ready(v) => {
-                match wall {
-                    Some(attr) => footprint::enter_atom(wall_atom(attr)),
-                    None => match self.cell_reads.borrow().get(at) {
-                        Some(&id) if id != 0 => footprint::enter(&self.cell_footprints.borrow()[id as usize - 1]),
-                        _ => {}
-                    },
+                if footprint::is_tracking() {
+                    match wall {
+                        Some(attr) => footprint::enter_atom(wall_atom(attr)),
+                        None => match self.cell_reads.borrow().get(at) {
+                            Some(&id) if id != 0 => footprint::enter(&self.cell_footprints.borrow()[id as usize - 1]),
+                            _ => {}
+                        },
+                    }
                 }
                 Begin::Ready(v)
             }

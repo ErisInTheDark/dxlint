@@ -905,8 +905,9 @@ impl Resolved {
             }
         };
         for s in self.lookup_scopes(lookup) {
-            let decls: Vec<Declared> = index
-                .declared(s, name)
+            let candidates = index.declared(s, name);
+            if candidates.is_empty() { continue }
+            let decls: Vec<Declared> = candidates
                 .iter()
                 .filter(|d| !skipped.contains(d))
                 .map(|&d| {

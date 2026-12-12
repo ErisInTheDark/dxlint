@@ -228,7 +228,7 @@ impl V {
                 Value::Node(id, crate::value::Text::Borrowed(&source[n.start as usize..n.end as usize]))
             }
             V::Source(id) => Value::Str(crate::value::Text::Read(tree.text(source, id))),
-            V::Str(s) => Value::from(s.text()),
+            V::Str(s) => Value::Str(crate::value::Text::Static(s.text())),
             V::List(_) | V::Record(..) | V::Text(_) => unreachable!("file values need their arena"),
         }
     }

@@ -63,9 +63,10 @@ impl GoalStart {
     }
 
     /// Whether a token of this kind and word starts it, short of residual patterns.
+    #[inline(always)]
     pub fn has(&self, token: u16, word: u32) -> bool {
         if self.tokens[token as usize / 64] & (1 << (token % 64)) != 0 { return true; }
-        if self.words.is_empty() { return false; }
+        if word == super::NO_WORD || self.words.is_empty() { return false; }
         let from = self.words.partition_point(|(own, _)| *own < word);
         self.words[from..].iter().take_while(|(own, _)| *own == word).any(|(_, kind)| kind.is_none_or(|kind| kind == token))
     }

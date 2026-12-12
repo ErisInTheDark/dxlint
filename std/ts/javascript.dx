@@ -376,7 +376,11 @@ fn js_string_parts(text) = {
 fn js_string(text) = {
   value t: "{text}"
   value quote: slice(t, 0, 1)
-  value if quote != "'" && quote != "\"" then null else js_string_parts(t).text
+  value if (quote != "'" && quote != "\"") || len(t) < 2 || !ends_with(t, quote) then null else {
+    value body: slice(t, 1, -1)
+    value if !contains(body, "\\") then (if contains(body, quote) || re_test(body, /[\r\n]/) then null else body)
+      else js_string_parts(t).text
+  }
 }
 
 }

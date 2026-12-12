@@ -217,6 +217,8 @@ pub struct Config {
     /// from [`RUNTIME_SHAPE`]: records always pack. Append-only, shared by
     /// the lint threads.
     #[serde(skip)]
+    shape_key_hashes: std::sync::OnceLock<Box<[Box<[u64]>]>>,
+    #[serde(skip)]
     runtime_shapes: std::sync::RwLock<RuntimeShapes>,
     /// Globally unique epoch per `Config` instance (and incremented on
     /// `clear_runtime`), so thread-local runtime shape caches never alias
@@ -235,6 +237,7 @@ impl Default for Config {
             fact_shapes: Default::default(),
             functions: Default::default(),
             function_errors: Default::default(),
+            shape_key_hashes: std::sync::OnceLock::new(),
             runtime_shapes: Default::default(),
             runtime_epoch: next_runtime_epoch(),
         }
@@ -252,6 +255,7 @@ const RUNTIME_SHAPE: u16 = 0x8000;
 #[derive(Default, Debug)]
 struct RuntimeShapes {
     keys: Vec<std::sync::Arc<[Key]>>,
+    hashes: Vec<std::sync::Arc<[u64]>>,
     ids: crate::fx_hash::FxHashMap<u64, Vec<u16>>,
 }
 
@@ -260,6 +264,7 @@ struct RuntimeShapeEntry {
     hash: u64,
     id: u16,
     keys: std::sync::Arc<[Key]>,
+    key_hashes: std::sync::Arc<[u64]>,
 }
 
 struct RuntimeShapeCache {
@@ -294,12 +299,26 @@ fn runtime_shape_cache_get_keys(cfg: (usize, u64), id: u16) -> Option<std::sync:
     })
 }
 
-fn runtime_shape_cache_put(cfg: (usize, u64), hash: u64, id: u16, keys: std::sync::Arc<[Key]>) {
+fn runtime_shape_cache_get_hashes(cfg: (usize, u64), id: u16) -> Option<std::sync::Arc<[u64]>> {
+    RUNTIME_SHAPE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.entries.iter()
+            .find(|e| e.cfg == cfg && e.id == id)
+            .map(|e| e.key_hashes.clone())
+    })
+}
+
+fn key_hashes_of(keys: &[Key]) -> Box<[u64]> {
+    use std::hash::BuildHasher;
+    keys.iter().map(|key| crate::fx_hash::FxBuild::default().hash_one(&**key)).collect()
+}
+
+fn runtime_shape_cache_put(cfg: (usize, u64), hash: u64, id: u16, keys: std::sync::Arc<[Key]>, key_hashes: std::sync::Arc<[u64]>) {
     const CAP: usize = 32;
     let _ = RUNTIME_SHAPE_CACHE.try_with(|cache| {
         let mut cache = cache.borrow_mut();
         if cache.entries.iter().any(|e| e.cfg == cfg && e.id == id) { return }
-        let entry = RuntimeShapeEntry { cfg, hash, id, keys };
+        let entry = RuntimeShapeEntry { cfg, hash, id, keys, key_hashes };
         if cache.entries.len() < CAP {
             cache.entries.push(entry);
         } else {
@@ -335,6 +354,22 @@ impl std::ops::Deref for Keys<'_> {
         match self {
             Keys::Config(keys) => keys,
             Keys::Runtime(keys) => keys,
+        }
+    }
+}
+
+/// A shape's precomputed key hashes, from the config or the runtime registry.
+pub(super) enum KeyHashes<'a> {
+    Config(&'a [u64]),
+    Runtime(std::sync::Arc<[u64]>),
+}
+
+impl std::ops::Deref for KeyHashes<'_> {
+    type Target = [u64];
+    fn deref(&self) -> &[u64] {
+        match self {
+            KeyHashes::Config(hashes) => hashes,
+            KeyHashes::Runtime(hashes) => hashes,
         }
     }
 }
@@ -509,13 +544,36 @@ impl Config {
         if let Some(keys) = runtime_shape_cache_get_keys(cfg, shape) {
             return Keys::Runtime(keys);
         }
-        let keys = {
+        let (keys, key_hashes) = {
             let shapes = self.runtime_shapes.read().expect("shape registry");
-            shapes.keys[(shape - RUNTIME_SHAPE) as usize].clone()
+            let idx = (shape - RUNTIME_SHAPE) as usize;
+            (shapes.keys[idx].clone(), shapes.hashes[idx].clone())
         };
         let hash = shape_hash(keys.iter().map(|k| &**k));
-        runtime_shape_cache_put(cfg, hash, shape, keys.clone());
+        runtime_shape_cache_put(cfg, hash, shape, keys.clone(), key_hashes);
         Keys::Runtime(keys)
+    }
+
+    /// A shape's precomputed per-key hashes (matching `FxBuild::hash_one(&**key)`).
+    pub(super) fn shape_key_hashes(&self, shape: u16) -> KeyHashes<'_> {
+        if shape < RUNTIME_SHAPE {
+            let table = self.shape_key_hashes.get_or_init(|| {
+                self.shapes.iter().map(|keys| key_hashes_of(keys)).collect()
+            });
+            return KeyHashes::Config(&table[shape as usize]);
+        }
+        let cfg = (self as *const Config as usize, self.runtime_epoch.load(std::sync::atomic::Ordering::Relaxed));
+        if let Some(hashes) = runtime_shape_cache_get_hashes(cfg, shape) {
+            return KeyHashes::Runtime(hashes);
+        }
+        let (keys, key_hashes) = {
+            let shapes = self.runtime_shapes.read().expect("shape registry");
+            let idx = (shape - RUNTIME_SHAPE) as usize;
+            (shapes.keys[idx].clone(), shapes.hashes[idx].clone())
+        };
+        let hash = shape_hash(keys.iter().map(|k| &**k));
+        runtime_shape_cache_put(cfg, hash, shape, keys, key_hashes.clone());
+        KeyHashes::Runtime(key_hashes)
     }
 
     /// The id of a record's shape, registering it at run time when the
@@ -532,22 +590,27 @@ impl Config {
         }
         let runtime = |shapes: &RuntimeShapes| shapes.ids.get(&hash).into_iter().flatten()
             .find(|&&id| same_keys(&shapes.keys[(id - RUNTIME_SHAPE) as usize], names()))
-            .map(|&id| (id, shapes.keys[(id - RUNTIME_SHAPE) as usize].clone()));
-        if let Some((id, keys)) = runtime(&self.runtime_shapes.read().expect("shape registry")) {
-            runtime_shape_cache_put(cfg, hash, id, keys);
+            .map(|&id| {
+                let idx = (id - RUNTIME_SHAPE) as usize;
+                (id, shapes.keys[idx].clone(), shapes.hashes[idx].clone())
+            });
+        if let Some((id, keys, key_hashes)) = runtime(&self.runtime_shapes.read().expect("shape registry")) {
+            runtime_shape_cache_put(cfg, hash, id, keys, key_hashes);
             return Ok(id);
         }
         let mut shapes = self.runtime_shapes.write().expect("shape registry");
-        if let Some((id, keys)) = runtime(&shapes) {
-            runtime_shape_cache_put(cfg, hash, id, keys);
+        if let Some((id, keys, key_hashes)) = runtime(&shapes) {
+            runtime_shape_cache_put(cfg, hash, id, keys, key_hashes);
             return Ok(id);
         }
         let id = runtime_shape_id(shapes.keys.len())?;
         let keys: std::sync::Arc<[Key]> = entries.iter().map(|(key, _)| key.clone()).collect();
+        let key_hashes: std::sync::Arc<[u64]> = std::sync::Arc::from(key_hashes_of(&keys));
         shapes.keys.push(keys.clone());
+        shapes.hashes.push(key_hashes.clone());
         shapes.ids.entry(hash).or_default().push(id);
         drop(shapes);
-        runtime_shape_cache_put(cfg, hash, id, keys);
+        runtime_shape_cache_put(cfg, hash, id, keys, key_hashes);
         Ok(id)
     }
 
@@ -660,13 +723,11 @@ impl View<'_> {
     /// A hash values [`Self::equal`] calls equal share: lists by position,
     /// records by key whatever their field order.
     pub fn fingerprint(&self, value: V, tree: &crate::grammar::Tree, source: &str) -> u64 {
-        use std::hash::BuildHasher;
         match value {
             V::List(handle) => (0..self.len(handle)).fold(self.len(handle) as u64 ^ 0x1157, |print, at| {
                 print.rotate_left(7).wrapping_mul(0x100_0000_01B3) ^ self.fingerprint(self.item(handle, at), tree, source)
             }),
-            V::Record(shape, handle) => self.config.shape_keys(shape).iter().enumerate().fold(self.len(handle) as u64 ^ 0x2EC, |print, (at, key)| {
-                let key = crate::fx_hash::FxBuild::default().hash_one(&**key);
+            V::Record(shape, handle) => self.config.shape_key_hashes(shape).iter().enumerate().fold(self.len(handle) as u64 ^ 0x2EC, |print, (at, &key)| {
                 print.wrapping_add(key ^ self.fingerprint(self.item(handle, at), tree, source).rotate_left(29))
             }),
             V::Text(handle) => super::text_fingerprint(self.pooled(handle, source)),

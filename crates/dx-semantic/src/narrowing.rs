@@ -93,10 +93,28 @@ struct Guard {
 impl Narrowing<'_> {
     pub fn refine(&self, at: Leaf, base: NodeValue) -> NodeValue {
         if self.semantic.tables.skip_narrowing || dx_core::levers::on(dx_core::levers::Lever::NoNarrowing) { return base }
+        if !matches!(at.target, Target::Node(_)) { return base }
         let _site = self.semantic.world.profile().map(|_| dx_core::profile::StepSite::enter("narrowing.refine"));
         #[cfg(feature = "work")]
         let _work = dx_core::work::enter("narrowing.refine", || self.semantic.values().census_leaf(at));
         let Known::Yes(at) = self.semantic.leaf(at) else { return NodeValue::Unknown };
+        // Fast skip for syntax nodes that can never resolve to a place: not a
+        // declared/resolved name, no `refers`, and no `Path`/`From` unwrap.
+        if let Target::Node(node) = at.target {
+            if let (Some(tree), Some(names)) = (self.semantic.tree(node.file), self.semantic.world.names(node.file)) {
+                if !names.merged.contains_key(&node.node)
+                    && !names.declaration.contains_key(&node.node)
+                    && !names.declared.contains_key(&node.node)
+                {
+                    let may_refer = tree.nodes.get(node.node as usize)
+                        .and_then(|data| self.semantic.tables.kinds.get(data.matcher as usize))
+                        .is_some_and(|kind| !kind.refers.is_empty()
+                            || kind.unwraps.iter().any(|item| item.effect.is_none()
+                                && matches!(item.value.as_ref(), Some(Value::Path(_) | Value::From(..)))));
+                    if !may_refer { return base }
+                }
+            }
+        }
         let refined = self.refine_graph(at, base);
         if self.semantic.question.budget.exhausted() { NodeValue::Unknown } else { refined }
     }
@@ -230,7 +248,7 @@ impl Narrowing<'_> {
         let mark = values.cycle_mark();
         let outer = dx_tree::footprint::begin();
         let _ = self.semantic.effects().narrowing_execution(entry);
-        let guards = values.fact(tag, super::question::Budget::per_question(), || {
+        let guards = values.fact(tag, execution.walk_allowance(), || {
             let mut guards = Vec::new();
             for &node in execution.guard_owners(|execution| self.guard_owners(execution)) {
                 if !budget.step() { return None }
@@ -467,17 +485,19 @@ impl Narrowing<'_> {
         // What reading `execution` read counts for the candidates.
         let _ = self.semantic.effects().narrowing_execution(entry);
         let candidates = values.fact(tag, super::question::Budget::per_question(), || {
-            let mut candidates = Vec::new();
             let index = self.write_index(execution, entry)?;
             let own = index.by_root.get(&subject.root).map_or(&[][..], Vec::as_slice);
+            // Every write in `index.open` had no target or failed `find_place(..., false, false)`,
+            // so `write_invalidates` unconditionally treats it as replacing `subject`.
+            let mut candidates = Vec::with_capacity(index.open.len() + own.len());
+            candidates.extend_from_slice(&index.open);
             // An indexed write's root is the subject's: only a path longer
             // than the subject's rules it out before its keys are evaluated.
-            let indexed = own.iter().filter(|&&(_, length)| length <= subject.path.len()).map(|&(id, _)| (id, true));
-            for (id, shaped) in index.open.iter().map(|&id| (id, false)).chain(indexed) {
+            for &(id, length) in own {
+                if length > subject.path.len() { continue }
                 if !budget.step() { return None }
                 let Some(event) = execution.step(id).and_then(|step| step.event()) else { continue };
-                let replaces = if shaped { self.write_replaces(event, subject, entry.frame) } else { self.write_invalidates(event, subject, entry.frame) };
-                if replaces { candidates.push(id) }
+                if self.write_replaces(event, subject, entry.frame) { candidates.push(id) }
             }
             candidates.sort_unstable();
             Some(std::rc::Rc::<[StepId]>::from(candidates))
@@ -549,22 +569,7 @@ impl Narrowing<'_> {
         NodeValue::rows(alternatives)
     }
 
-    /// Whether `event` replaces (part of) `tested`, a written place.
-    fn write_invalidates(&self, event: &Event, tested: &Place, frame: super::question::FrameId) -> bool {
-        if event.kind != EventKind::Write || event.phase != Phase::Leave { return false }
-        let Some(target) = event.target else { return true };
-        let at = Leaf { target: Target::Node(target.value), frame };
-        // Another binding, or a path longer than the tested one, can't
-        // replace it whatever its keys are: decided before evaluating any
-        // computed key (`input.cells[z * size + x] = ...` would type `z`,
-        // whose reads narrow through these same writes).
-        if let Known::Yes((shape, _)) = self.find_place(at, false, false) {
-            if shape.root != tested.root || shape.path.len() > tested.path.len() { return false }
-        }
-        self.write_replaces(event, tested, frame)
-    }
-
-    /// [`Self::write_invalidates`] for a write whose shape already passed.
+    /// [`Self::write_replaces`] for a write whose shape already passed.
     fn write_replaces(&self, event: &Event, tested: &Place, frame: super::question::FrameId) -> bool {
         if event.kind != EventKind::Write || event.phase != Phase::Leave { return false }
         let Some(target) = event.target else { return true };

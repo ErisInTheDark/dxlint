@@ -248,41 +248,55 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
     }
 
     pub fn resolve(&self, importer: u32, specifier: &str, conditions: &[&str], question: &QueryContext) -> Known<Option<ScopeRef>> {
+        self.resolve_tracked(importer, specifier, conditions, question).0
+    }
+
+    /// Like [`Self::resolve`], also reporting whether the resolution did not
+    /// consult the importer's directory (e.g. config `paths`/`baseUrl` or
+    /// ambient), so callers can share the answer across all directories of the
+    /// same program.
+    pub fn resolve_tracked(&self, importer: u32, specifier: &str, conditions: &[&str], question: &QueryContext) -> (Known<Option<ScopeRef>>, bool) {
         match self.resolve_inner(importer, specifier, conditions, question) {
-            Ok(scope) => Known::Yes(scope),
-            Err(()) => Known::Unknown,
+            Ok((scope, dir_independent)) => (Known::Yes(scope), dir_independent),
+            Err(()) => (Known::Unknown, false),
         }
     }
 
-    fn resolve_inner(&self, importer: u32, specifier: &str, conditions: &[&str], question: &QueryContext) -> Result<Option<ScopeRef>, ()> {
+    fn resolve_inner(&self, importer: u32, specifier: &str, conditions: &[&str], question: &QueryContext) -> Result<(Option<ScopeRef>, bool), ()> {
         let path = self.host.path(importer).known().ok_or(())?;
         let dir = path.parent().ok_or(())?;
         let file = match (self.settings.library_name(specifier), self.settings.type_reference_name(specifier)) {
-            (Some(name), _) => Some(self.library(dir, name, question)?),
-            (None, Some(name)) => Some(self.type_reference(dir, name, question)?),
+            (Some(name), _) => Some((self.library(dir, name, question)?, false)),
+            (None, Some(name)) => Some(self.type_reference_tracked(dir, name, question)?),
             (None, None) => None,
         };
-        if let Some(file) = file {
-            return file.map(|path| self.host.scope(&path, question).known().ok_or(())).transpose().map(Option::flatten);
+        if let Some((file, dir_independent)) = file {
+            let scope = file.map(|path| self.host.scope(&path, question).known().ok_or(())).transpose().map(Option::flatten)?;
+            return Ok((scope, dir_independent));
         }
         let scope = |path: &Path| self.host.scope(path, question).known().ok_or(());
         let ambient = || self.host.ambient(importer, specifier, self.settings.ambient_scopes, question).known().ok_or(());
-        self.search(dir, specifier, conditions, question, &scope, &ambient)
+        self.search_tracked(dir, specifier, conditions, question, &scope, &ambient)
     }
 
     /// The file `specifier` names from `dir`, without loading it. Ambient
     /// modules and default libraries name no file of the program's own.
     pub fn resolve_path(&self, dir: &Path, specifier: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
         if self.settings.library_name(specifier).is_some() { return Ok(None) }
-        self.search(dir, specifier, &[], question, &|path| Ok(Some(path.to_path_buf())), &|| Ok(None))
+        self.search_tracked(dir, specifier, &[], question, &|path| Ok(Some(path.to_path_buf())), &|| Ok(None)).map(|(path, _)| path)
     }
 
     /// The file `specifier` names from `dir`, default libraries and type
     /// references included.
     pub fn file_of(&self, dir: &Path, specifier: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
-        if let Some(name) = self.settings.library_name(specifier) { return self.library(dir, name, question) }
-        if let Some(name) = self.settings.type_reference_name(specifier) { return self.type_reference(dir, name, question) }
-        self.resolve_path(dir, specifier, question)
+        self.file_of_tracked(dir, specifier, question).map(|(path, _)| path)
+    }
+
+    /// Like [`Self::file_of`], also reporting whether `dir` was not consulted.
+    pub fn file_of_tracked(&self, dir: &Path, specifier: &str, question: &QueryContext) -> Result<(Option<PathBuf>, bool), ()> {
+        if let Some(name) = self.settings.library_name(specifier) { return Ok((self.library(dir, name, question)?, false)) }
+        if let Some(name) = self.settings.type_reference_name(specifier) { return self.type_reference_tracked(dir, name, question) }
+        self.search_tracked(dir, specifier, &[], question, &|path| Ok(Some(path.to_path_buf())), &|| Ok(None))
     }
 
     /// The program's type roots: its configuration's type roots option, else
@@ -313,25 +327,32 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
 
     /// A type reference's package, as a type checker looks for it: in the
     /// program's type roots, else among the packages seen from `dir`.
-    fn type_reference(&self, dir: &Path, name: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
+    fn type_reference_tracked(&self, dir: &Path, name: &str, question: &QueryContext) -> Result<(Option<PathBuf>, bool), ()> {
         let config = self.configuration(question)?;
         let program = self.program_directory()?;
         let directory = config.path.as_deref().and_then(Path::parent).unwrap_or(&program);
-        if let Some(path) = self.type_package(&self.type_roots(&config, directory)?, name, question)? { return Ok(Some(path)) }
+        if let Some(path) = self.type_package(&self.type_roots(&config, directory)?, name, question)? {
+            return Ok((Some(path), true));
+        }
         let packaged = format!("{}/{}", self.settings.packages.type_directory, self.settings.packages.type_name(name));
-        self.search(dir, &packaged, &[], question, &|path| Ok(Some(path.to_path_buf())), &|| Ok(None))
+        self.search_tracked(dir, &packaged, &[], question, &|path| Ok(Some(path.to_path_buf())), &|| Ok(None))
     }
 
     /// The configured search for `specifier`, each file it finds taken
     /// through `found` (which may turn it down, and the search goes on).
-    fn search<T>(&self, dir: &Path, specifier: &str, conditions: &[&str], question: &QueryContext,
-        found: &dyn Fn(&Path) -> Result<Option<T>, ()>, ambient: &dyn Fn() -> Result<Option<T>, ()>) -> Result<Option<T>, ()> {
+    /// Also returns whether the search did not consult `dir`.
+    fn search_tracked<T>(&self, dir: &Path, specifier: &str, conditions: &[&str], question: &QueryContext,
+        found: &dyn Fn(&Path) -> Result<Option<T>, ()>, ambient: &dyn Fn() -> Result<Option<T>, ()>) -> Result<(Option<T>, bool), ()> {
         let relative = is_relative(specifier);
         let mut config = None;
+        let mut dir_used = false;
         for search in &self.settings.search {
             spend(question)?;
             let result = match search {
-                Search::Relative if relative => self.candidates(dir, specifier, question, found)?,
+                Search::Relative if relative => {
+                    dir_used = true;
+                    self.candidates(dir, specifier, question, found)?
+                }
                 Search::Paths | Search::Base if !relative => {
                     if config.is_none() { config = Some(self.configuration(question)?); }
                     let config = config.as_ref().ok_or(())?;
@@ -342,16 +363,19 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
                     }
                 }
                 Search::Ambient if !relative => ambient()?,
-                Search::Packages if !relative => match self.packages(dir, specifier, conditions, question, found)? {
-                    Probe::Found(scope) => Some(scope),
-                    Probe::Blocked => return Ok(None),
-                    Probe::Missing => None,
-                },
+                Search::Packages if !relative => {
+                    dir_used = true;
+                    match self.packages(dir, specifier, conditions, question, found)? {
+                        Probe::Found(scope) => Some(scope),
+                        Probe::Blocked => return Ok((None, false)),
+                        Probe::Missing => None,
+                    }
+                }
                 _ => None,
             };
-            if result.is_some() { return Ok(result) }
+            if result.is_some() { return Ok((result, !dir_used)) }
         }
-        Ok(None)
+        Ok((None, !dir_used))
     }
 
     /// The default library `name`: the first `libraries` template that

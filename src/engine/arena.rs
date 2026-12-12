@@ -18,6 +18,10 @@ pub(super) struct UnitView<'a> {
     pub memo: AttrMemo<'a>,
     pub unit: Arc<Unit>,
     pub reindented: RefCell<HashMap<usize, String>>,
+    /// Nodes of `unit` already passed to `LintWorld::note_entered` in the main
+    /// (non-neutral) lint: avoids repeating `parts_of` + binary searches +
+    /// `parts::note` on every subsequent access to the same foreign node.
+    pub entered_nodes: RefCell<Vec<u64>>,
 }
 
 impl<'a> Arena<'a> {
@@ -28,7 +32,7 @@ impl<'a> Arena<'a> {
     pub fn insert(&self, unit: Arc<Unit>) -> u32 {
         let mut items = self.items.borrow_mut();
         let id = u32::try_from(items.len()).expect("arena file limit");
-        items.push(Box::new(UnitView { native: OnceCell::new(), memo: AttrMemo::default(), unit, reindented: RefCell::default() }));
+        items.push(Box::new(UnitView { native: OnceCell::new(), memo: AttrMemo::default(), unit, reindented: RefCell::default(), entered_nodes: RefCell::new(Vec::new()) }));
         id
     }
 

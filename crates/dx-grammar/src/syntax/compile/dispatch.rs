@@ -32,12 +32,14 @@ impl Dispatch {
     }
 
     /// The candidate list for a head token of this kind and word.
+    #[inline(always)]
     pub fn candidates(&self, token: Option<u16>, word: u32) -> u32 {
         let Some((any, words)) = token.and_then(|token| self.buckets.get(token as usize)) else { return self.fallback };
-        if words.is_empty() { return *any; }
+        if word == super::NO_WORD || words.is_empty() { return *any; }
         words.get(&word).copied().unwrap_or(*any)
     }
 
+    #[inline(always)]
     pub fn list(&self, id: u32) -> &[Candidate] { &self.lists[id as usize] }
 }
 

@@ -15,10 +15,10 @@ pub struct Semantic<'a> {
     /// 1-slot cache for file 0's tree (the linted file): avoids repeated virtual
     /// `World::tree(0)` calls on every `Semantic::leaf`.
     file0_tree: Cell<*const dx_tree::Tree>,
-    /// 1-slot cache for foreign (`file > 0`) trees: avoids repeated virtual
-    /// `World::tree` + `Arena::get` `RefCell` borrows on consecutive queries.
-    /// Stored as a raw pointer to preserve covariance of `Semantic<'a>` over `'a`.
-    last_tree: Cell<(u32, *const dx_tree::Tree)>,
+    /// 4-slot MRU cache for foreign (`file > 0`) trees: avoids repeated virtual
+    /// `World::tree` + `Arena::get` `RefCell` borrows when alternating across files.
+    /// Stored as raw pointers to preserve covariance of `Semantic<'a>` over `'a`.
+    recent_trees: Cell<[(u32, *const dx_tree::Tree); 4]>,
 }
 
 #[derive(Clone, Copy)]
@@ -73,6 +73,7 @@ pub struct AttributeKey {
 
 const ATTR_UNKNOWN: u8 = 1;
 const ATTR_FRAME_FREE: u8 = 2;
+const ATTR_NO_FRAME_READ: u8 = 4;
 
 impl std::ops::Deref for Semantic<'_> {
     type Target = State;
@@ -98,7 +99,7 @@ impl Session {
         if self.revision.replace(revision) != revision { self.state.replace(Rc::default()); }
         self.question.budget.restart();
         self.question.budget.trace(world.profile().is_some());
-        let semantic = Semantic { world, tables, question: &self.question, state: self.state.borrow().clone(), file0_tree: Cell::new(std::ptr::null()), last_tree: Cell::new((0, std::ptr::null())) };
+        let semantic = Semantic { world, tables, question: &self.question, state: self.state.borrow().clone(), file0_tree: Cell::new(std::ptr::null()), recent_trees: Cell::new([(0, std::ptr::null()); 4]) };
         let outer = dx_tree::footprint::begin();
         let answer = run(&semantic);
         dx_tree::footprint::resume(outer);
@@ -185,7 +186,7 @@ pub struct Defect {
 
 impl<'a> Semantic<'a> {
     pub fn new(world: &'a dyn World, tables: &'a Names, question: &'a QueryContext) -> Self {
-        Self { world, tables, question, state: Rc::default(), file0_tree: Cell::new(std::ptr::null()), last_tree: Cell::new((0, std::ptr::null())) }
+        Self { world, tables, question, state: Rc::default(), file0_tree: Cell::new(std::ptr::null()), recent_trees: Cell::new([(0, std::ptr::null()); 4]) }
     }
 
     #[inline]
@@ -201,17 +202,28 @@ impl<'a> Semantic<'a> {
             self.file0_tree.set(tree as *const dx_tree::Tree);
             return Some(tree);
         }
-        let (cached_file, ptr) = self.last_tree.get();
-        if cached_file == file && !ptr.is_null() {
-            // SAFETY: `ptr` came from `self.world.tree(file)` which borrows `self.world`
-            // for `'a`, and `self` does not outlive `'a`.
-            return Some(unsafe { &*ptr });
+        let mut recent = self.recent_trees.get();
+        for i in 0..4 {
+            let (cached_file, ptr) = recent[i];
+            if cached_file == file && !ptr.is_null() {
+                if i != 0 {
+                    recent.copy_within(0..i, 1);
+                    recent[0] = (cached_file, ptr);
+                    self.recent_trees.set(recent);
+                }
+                // SAFETY: `ptr` came from `self.world.tree(file)` which borrows `self.world`
+                // for `'a`, and `self` does not outlive `'a`.
+                return Some(unsafe { &*ptr });
+            }
         }
         let tree = self.world.tree(file)?;
-        self.last_tree.set((file, tree as *const dx_tree::Tree));
+        recent.copy_within(0..3, 1);
+        recent[0] = (file, tree as *const dx_tree::Tree);
+        self.recent_trees.set(recent);
         Some(tree)
     }
 
+    #[inline]
     pub fn leaf(&self, mut at: Leaf) -> Known<Leaf> {
         let Target::Node(mut node) = at.target else { return Known::Yes(at) };
         let Some(tree) = self.tree(node.file) else { return Known::Unknown };
@@ -287,7 +299,7 @@ impl<'a> Semantic<'a> {
     /// The outermost ancestor-or-self of `owner` declaring generics: where
     /// the formals an instantiation of `owner` binds are visible. `None`
     /// when there is none (or the tree is not loaded).
-    pub(crate) fn generic_scope(&self, owner: NodeRef) -> Option<u32> {
+    pub fn generic_scope(&self, owner: NodeRef) -> Option<u32> {
         if let Some(scope) = self.generic_scopes.get(&owner) { return scope }
         let outer = dx_tree::footprint::begin();
         let scope = self.find_generic_scope(owner);
@@ -417,14 +429,21 @@ impl<'a> Semantic<'a> {
         super::narrowing::Narrowing { semantic: self }
     }
 
-    /// A kept attribute answer, and whether it read something unknown.
-    pub fn attribute(&self, key: &AttributeKey) -> Option<(dx_ir::vm::V, bool, bool)> {
-        self.attributes.get(key).map(|(value, flags)| (value.get(), flags & ATTR_UNKNOWN != 0, flags & ATTR_FRAME_FREE != 0))
+    /// A kept attribute answer: `(value, unknown, value_free, no_frame_read)`.
+    pub fn attribute(&self, key: &AttributeKey) -> Option<(dx_ir::vm::V, bool, bool, bool)> {
+        self.attributes.get(key).map(|(value, flags)| (
+            value.get(),
+            flags & ATTR_UNKNOWN != 0,
+            flags & ATTR_FRAME_FREE != 0,
+            flags & ATTR_NO_FRAME_READ != 0,
+        ))
     }
 
     /// Keeps an attribute answer with what computing it read.
-    pub fn remember_attribute(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, frame_free: bool, read: dx_tree::footprint::Footprint) {
-        let flags = (u8::from(unknown) * ATTR_UNKNOWN) | (u8::from(frame_free) * ATTR_FRAME_FREE);
+    pub fn remember_attribute(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, frame_free: bool, no_frame_read: bool, read: dx_tree::footprint::Footprint) {
+        let flags = (u8::from(unknown) * ATTR_UNKNOWN)
+            | (u8::from(frame_free) * ATTR_FRAME_FREE)
+            | (u8::from(no_frame_read) * ATTR_NO_FRAME_READ);
         self.attributes.insert_read(key, (dx_ir::vm::Packed::new(value), flags), read);
     }
 

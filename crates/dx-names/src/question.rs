@@ -56,6 +56,9 @@ pub struct Budget {
     fact_epoch: Cell<u64>,
     /// Graph hops since the last unit they paid ([`Budget::hop`]).
     hops: Cell<u32>,
+    /// Monotonic count of budget steps spent in this context (for gating
+    /// heavy run-shared answers on their first ask).
+    steps_taken: Cell<u64>,
     /// What the last fact to end spent of its own allowance.
     #[cfg(feature = "work")]
     spent: Cell<u32>,
@@ -113,11 +116,17 @@ impl Budget {
 
     pub fn new(units: u32) -> Budget {
         Budget { left: Cell::new(units), depth: Cell::new(0), limited: Cell::new(false), traced: Cell::new(false), depth_cuts: Cell::new(0),
-            facts: Cell::new(0), fact_epoch: Cell::new(0), hops: Cell::new(0),
+            facts: Cell::new(0), fact_epoch: Cell::new(0), hops: Cell::new(0), steps_taken: Cell::new(0),
             #[cfg(feature = "work")]
             spent: Cell::new(0),
             #[cfg(feature = "work")]
             left_when_cut: Cell::new(None) }
+    }
+
+    /// Monotonic total of budget steps spent in this budget.
+    #[inline]
+    pub fn steps_taken(&self) -> u64 {
+        self.steps_taken.get()
     }
 
     /// What the last fact to end spent of its own allowance.
@@ -164,6 +173,7 @@ impl Budget {
             0 => { self.limit(); false }
             n => {
                 self.left.set(n - 1);
+                self.steps_taken.set(self.steps_taken.get() + 1);
                 true
             }
         }
@@ -415,6 +425,11 @@ pub struct QueryContext {
     /// ([`WORLD_UNSET`]: uncached, [`WORLD_NONE`]: not shareable), indexed densely by `FrameId`.
     world_frames: std::cell::RefCell<Vec<u64>>,
     frames_by_world: std::cell::RefCell<dx_core::fx_hash::FxHashMap<u64, FrameId>>,
+    /// Monotonic count of semantic frame inspections (formal arguments,
+    /// `through`, view classes, call context): a foreign node evaluation
+    /// whose count stays unchanged and returns frame-free leaves answers
+    /// identically under any enclosing frame.
+    frame_reads: Cell<u64>,
     pub budget: Budget,
 }
 
@@ -507,6 +522,16 @@ impl QueryContext {
     /// and every later question would redo it.
     pub fn once() -> QueryContext {
         QueryContext { budget: Budget::new(Budget::DEFAULT), ..QueryContext::default() }
+    }
+
+    #[inline]
+    pub fn frame_reads(&self) -> u64 {
+        self.frame_reads.get()
+    }
+
+    #[inline]
+    pub fn note_frame_read(&self) {
+        self.frame_reads.set(self.frame_reads.get() + 1);
     }
 
     /// One handle per distinct value; callers canonicalise frames first.
