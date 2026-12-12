@@ -21,10 +21,16 @@ fn using_disposable_returns_receiver(bare) = bare is ts_call && bare.callee is t
   value selection != null && count(selection.selected) > 0 && all(selection.selected, site =>
     any(site_field(bare, site, "return_type") ?? [], type => site_text(bare, type).text == "this"))
 }
+# A resource made from a callback (a timer, a subscription) lives as long as
+# its events do: disposing it at scope end would cancel them.
+fn using_disposable_given_callback(bare) = bare is (ts_call, ts_new) && any(bare.argument.nodes ?? [], argument => {
+  value inner: unparenthesised_node(argument)
+  value inner is (ts_arrow, ts_function) || inner could callable && inner always callable
+})
 fn using_disposable_kind(n) = {
   value bare: unparenthesised_node(n)
   value if bare is ts_assignment && bare.operator == "=" then using_disposable_kind(bare.right.node)
-    else if bare == null || using_disposable_primitive(bare) || using_disposable_plain_object(bare) then null else {
+    else if bare == null || using_disposable_primitive(bare) || using_disposable_plain_object(bare) || using_disposable_given_callback(bare) then null else {
     value kind: when {
       !(n could object) then null
       value_has_member(n, {global: "Symbol", class: "value", path: ["asyncDispose"]}, null) == true then "async"

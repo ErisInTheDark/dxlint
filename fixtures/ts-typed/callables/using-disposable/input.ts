@@ -73,3 +73,10 @@ function captured() { const a = open(); defer(() => a[Symbol.dispose]()); }
 function listened() { const a = channel(); a.on("data", () => {}); }
 function passedToMethod(this: { keep(held: Disposable): void }) { const a = open(); this.keep(a); }
 function written() { const a = channel(); a.write("x"); }
+declare function schedule(run: () => void, ms: number): Disposable;
+declare function openNamed(name: string): Disposable;
+declare const handlers: { tick(): void };
+schedule(() => {}, 1);
+schedule(handlers.tick, 1);
+function timer() { const t = schedule(() => {}, 1); }
+openNamed("x");

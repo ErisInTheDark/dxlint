@@ -18,3 +18,4 @@ input.ts:64:47-64:52 es-use-using-disposable:hold#1
 input.ts:64:54-64:59 es-use-using-disposable:hold#1
 input.ts:69:1-69:14 es-use-using-disposable:hold#0
 input.ts:75:28-75:29 es-use-using-disposable:declare#1
+input.ts:82:1-82:15 es-use-using-disposable:hold#1
