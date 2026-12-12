@@ -143,6 +143,7 @@ impl Packed {
 
 impl V {
     /// The value's text, when it is text or a node.
+    #[inline]
     pub fn text<'s>(self, tree: &Tree, source: &'s str) -> Option<&'s str> {
         match self {
             V::Node(id) | V::Source(id) => Some(tree.text(source, id)),
@@ -151,6 +152,7 @@ impl V {
         }
     }
 
+    #[inline]
     pub fn truthy(self, tree: &Tree) -> bool {
         match self {
             V::Null => false,
@@ -168,6 +170,7 @@ impl V {
     }
 
     /// [`Value::num`] for a scalar.
+    #[inline]
     pub fn num(self, tree: &Tree, source: &str) -> Option<f64> {
         match self {
             V::Null => Some(0.0),
@@ -194,6 +197,7 @@ impl V {
     }
 
     /// [`Value::loose_eq`].
+    #[inline]
     pub fn loose_eq(self, other: V, tree: &Tree, source: &str) -> bool {
         match (self, other) {
             // Nodes are equal when they are the same node; compare their
@@ -213,6 +217,7 @@ impl V {
         }
     }
 
+    #[inline]
     pub fn value<'s>(self, tree: &Tree, source: &'s str) -> Value<'s> {
         match self {
             V::Null => Value::Null,

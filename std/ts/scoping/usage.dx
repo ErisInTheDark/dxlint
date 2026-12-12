@@ -7,9 +7,9 @@ define {
 
 group ts_usage_jsx ts_jsx_element, ts_jsx_fragment
 group ts_usage_iteration ts_for_in, ts_for_of
-in ts_program let ts_usage_jsx_present = count(descendants(ts_usage_jsx)) > 0
+in ts_program let ts_usage_jsx_present = any(descendants(ts_usage_jsx), item => true)
 in ts_program let ts_usage_jsx_bindings = if !ts_usage_jsx_present then [] else {
-  value fragment: count(descendants(ts_jsx_fragment)) > 0
+  value fragment: any(descendants(ts_jsx_fragment), item => true)
   value fragments: if fragment then [program_option(node, "jsxFragmentFactory") ?? "React.Fragment"] else []
   value [program_option(node, "jsxFactory") ?? "React.createElement", ...fragments]
   filter (factory) type_of(factory) == "str"

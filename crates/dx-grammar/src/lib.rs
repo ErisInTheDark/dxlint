@@ -276,6 +276,13 @@ impl dx_tree::Matchers for Grammar {
     fn is_a(&self, matcher: u32, of: u32) -> bool {
         Grammar::is_a(self, matcher, of)
     }
+
+    fn has_any(&self, of: u32, present: &[u64]) -> bool {
+        self.specialisations(of).iter().any(|&m| {
+            let idx = (m as usize) >> 6;
+            present.get(idx).is_some_and(|&word| (word >> (m & 63)) & 1 != 0)
+        })
+    }
 }
 
 impl Grammar {

@@ -45,6 +45,11 @@ pub struct Syntax {
 pub trait Matchers {
     fn in_layer(&self, matcher: u32) -> bool;
     fn is_a(&self, matcher: u32, of: u32) -> bool;
+    /// Whether any matcher `m` with `is_a(m, of)` has its bit set in `present`.
+    fn has_any(&self, of: u32, present: &[u64]) -> bool {
+        let _ = (of, present);
+        true
+    }
 }
 
 /// [`Tree::field_one`]: how many nodes a field holds, the node when one.
@@ -64,6 +69,7 @@ pub struct Tree {
     label: Vec<u16>,
     field_indices: OnceLock<Vec<usize>>,
     descendants: OnceLock<descendants::Index>,
+    descendant_walks: std::sync::atomic::AtomicU8,
     cache: OnceLock<Box<dyn Any + Send + Sync>>,
     /// Reachable nodes in document order (pre-order).
     pub order: Vec<u32>,
@@ -85,6 +91,35 @@ pub struct Tree {
     /// Another file's tree, as other files' reads of it are recorded
     /// ([`dx_core::parts`]); `None` for the file being linted.
     pub owner: Option<std::sync::Arc<dx_core::parts::Owner>>,
+    /// Bitset of concrete matcher ids occurring on reachable nodes in this tree
+    /// (excluding `ROOT` and `TEXT`), for O(1) absence short-circuits.
+    present: Box<[u64]>,
+    /// Whether any reachable node in this tree has matcher `TEXT` (always false
+    /// for native front-end trees, allowing field/owner traversals to skip
+    /// per-child `nodes[id].matcher` loads).
+    pub has_text_nodes: bool,
+}
+
+fn build_present(nodes: &[Syntax], order: &[u32]) -> (Box<[u64]>, bool) {
+    let mut max = 0usize;
+    let has_text = nodes.iter().any(|n| n.matcher == TEXT);
+    for &id in order {
+        let m = nodes[id as usize].matcher;
+        if m != ROOT && m != TEXT {
+            let m = m as usize;
+            if m >= max { max = m + 1; }
+        }
+    }
+    if max == 0 { return (Box::new([]), has_text); }
+    let mut bits = vec![0u64; max.div_ceil(64)];
+    for &id in order {
+        let m = nodes[id as usize].matcher;
+        if m != ROOT && m != TEXT {
+            let m = m as usize;
+            bits[m >> 6] |= 1u64 << (m & 63);
+        }
+    }
+    (bits.into_boxed_slice(), has_text)
 }
 
 impl Tree {
@@ -159,7 +194,8 @@ impl Tree {
             }
         }
         parent[root as usize] = NONE;
-        Tree { nodes, first, edges, parent, label, field_indices: OnceLock::new(), descendants: OnceLock::new(), cache: OnceLock::new(), order, root, holes, too_deep, layer_roots: Vec::new(), overlapping, regions: None, owner: None }
+        let (present, has_text_nodes) = build_present(&nodes, &order);
+        Tree { nodes, first, edges, parent, label, field_indices: OnceLock::new(), descendants: OnceLock::new(), descendant_walks: std::sync::atomic::AtomicU8::new(0), cache: OnceLock::new(), order, root, holes, too_deep, layer_roots: Vec::new(), overlapping, regions: None, owner: None, present, has_text_nodes }
     }
 
     /// Records reads of this tree from now on: it is an editor's file.
@@ -293,11 +329,11 @@ impl Tree {
         holes.sort_unstable();
         Tree {
             nodes, first, edges, parent, label,
-            field_indices: OnceLock::new(), descendants: OnceLock::new(), cache: OnceLock::new(),
+            field_indices: OnceLock::new(), descendants: OnceLock::new(), descendant_walks: std::sync::atomic::AtomicU8::new(0), cache: OnceLock::new(),
             order: self.order.iter().map(|&id| to[id as usize]).collect(),
             root: to[self.root as usize], holes, too_deep: self.too_deep,
             layer_roots: self.layer_roots.iter().map(|&(root, layer)| (to[root as usize], layer)).collect(),
-            overlapping, regions: None, owner: self.owner.clone(),
+            overlapping, regions: None, owner: self.owner.clone(), present: self.present.clone(), has_text_nodes: self.has_text_nodes,
         }
     }
 
@@ -338,16 +374,18 @@ impl Tree {
         first.push(edges.len() as u32);
         edges.shrink_to_fit();
         let mapped = |ids: &[u32]| -> Vec<u32> { ids.iter().filter(|&&id| survives(id)).map(|&id| to[id as usize]).collect() };
+        let order = mapped(&self.order);
+        let (present, has_text_nodes) = build_present(&nodes, &order);
         Tree {
             nodes, first, edges, parent, label,
-            field_indices: OnceLock::new(), descendants: OnceLock::new(), cache: OnceLock::new(),
-            order: mapped(&self.order),
+            field_indices: OnceLock::new(), descendants: OnceLock::new(), descendant_walks: std::sync::atomic::AtomicU8::new(0), cache: OnceLock::new(),
+            order,
             root: to[self.root as usize],
             holes: self.holes.iter().filter(|hole| survives(hole.0)).map(|&(node, start, end)| (to[node as usize], start, end)).collect(),
             too_deep: self.too_deep,
             layer_roots: self.layer_roots.iter().filter(|layer| survives(layer.0)).map(|&(root, layer)| (to[root as usize], layer)).collect(),
             overlapping: mapped(&self.overlapping),
-            regions: None, owner: self.owner.clone(),
+            regions: None, owner: self.owner.clone(), present, has_text_nodes,
         }
     }
 
@@ -432,6 +470,21 @@ impl Tree {
         match (field, &self.regions) {
             (None, Some(_)) => for &kind in kinds { crate::footprint::table(crate::footprint::tables::KINDS, kind) },
             _ => self.read_text(node),
+        }
+        // Avoid building a whole-file descendants index for a handful of small
+        // subtree queries on large trees (e.g. checking a single namespace body
+        // in a large `.d.ts` unit); fall back to the direct O(subtree) walk
+        // until the tree is queried repeatedly or on a large span.
+        if self.descendants.get().is_none() && node != self.root && self.nodes.len() > 256 {
+            let root = self.node(self.root);
+            let sub = self.node(node);
+            let root_len = root.end.saturating_sub(root.start);
+            let sub_len = sub.end.saturating_sub(sub.start);
+            if sub_len.saturating_mul(8) < root_len
+                && self.descendant_walks.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4
+            {
+                return None;
+            }
         }
         self.descendants.get_or_init(|| crate::footprint::quiet(|| descendants::Index::new(self))).iter(self, node, kinds, field)
     }
@@ -594,6 +647,14 @@ impl Tree {
     /// [`Self::fields`] without building the list: `visit` sees each in
     /// order until it returns false. False when it stopped early.
     pub fn visit_fields(&self, id: u32, label: u16, visit: &mut impl FnMut(u32) -> bool) -> bool {
+        if !self.has_text_nodes {
+            for e in self.children(id) {
+                if e.label == label && !visit(e.node) {
+                    return false;
+                }
+            }
+            return true;
+        }
         for e in self.children(id) {
             let go_on = if e.label == label {
                 visit(e.node)
@@ -611,6 +672,18 @@ impl Tree {
 
     /// A field read: no node, one, or several (then see [`Self::fields`]).
     pub fn field_one(&self, id: u32, label: u16) -> FieldOne {
+        if !self.has_text_nodes {
+            let mut found = FieldOne::None;
+            for e in self.children(id) {
+                if e.label == label {
+                    match found {
+                        FieldOne::None => found = FieldOne::One(e.node),
+                        _ => return FieldOne::Many,
+                    }
+                }
+            }
+            return found;
+        }
         let mut found = FieldOne::None;
         self.visit_fields(id, label, &mut |node| match found {
             FieldOne::None => {
@@ -629,6 +702,9 @@ impl Tree {
     /// captures in between).
     pub fn owner(&self, id: u32) -> Option<u32> {
         let mut p = self.parent(id)?;
+        if !self.has_text_nodes {
+            return Some(p);
+        }
         while self.nodes[p as usize].matcher == TEXT {
             p = self.parent(p)?;
         }
@@ -692,9 +768,25 @@ impl Tree {
         id
     }
 
+    /// Whether concrete matcher `m` appears anywhere in this tree.
+    #[inline]
+    pub fn has_matcher(&self, m: u32) -> bool {
+        let idx = (m as usize) >> 6;
+        self.present.get(idx).is_some_and(|&word| (word >> (m & 63)) & 1 != 0)
+    }
+
+    /// Whether any concrete matcher in `kinds` appears anywhere in this tree.
+    #[inline]
+    pub fn has_any_matcher(&self, kinds: &[u32]) -> bool {
+        kinds.iter().any(|&m| self.has_matcher(m))
+    }
+
     /// The closest node of matcher `m` (or a specialisation of it), starting
     /// at `id` itself.
     pub fn ancestor(&self, g: &dyn Matchers, mut id: u32, m: u32) -> Option<u32> {
+        if self.regions.is_none() && !g.has_any(m, &self.present) {
+            return None;
+        }
         loop {
             let here = self.nodes[id as usize].matcher;
             if here != ROOT && here != TEXT && g.is_a(here, m) {

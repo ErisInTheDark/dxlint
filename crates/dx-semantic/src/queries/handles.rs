@@ -508,6 +508,7 @@ fn binding(semantic: &Semantic<'_>, at: crate::names::question::Leaf, path: Opti
 /// the parent's start) and the node (its comments). Null when unavailable.
 fn site_text(semantic: &Semantic<'_>, _: crate::names::question::Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
     let Some((file, node)) = args.first().and_then(site_of) else { return Known::Yes(Value::Null) };
+    semantic.world.note_raw_text(file, node);
     let (Some(tree), Some(text)) = (semantic.world.tree(file), semantic.world.text(file)) else { return Known::Unknown };
     let Some(data) = tree.nodes.get(node as usize) else { return Known::Yes(Value::Null) };
     let before = tree.parent(node).map_or(0, |parent| {

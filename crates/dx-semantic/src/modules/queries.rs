@@ -61,7 +61,7 @@ impl<'a> Queries<'a> {
             self.spend()?;
             let world = self.semantic.world;
             let names = world.names(at.file).ok_or(())?;
-            let tree = world.tree(at.file).ok_or(())?;
+            let tree = self.semantic.tree(at.file).ok_or(())?;
             let source = world.text(at.file).ok_or(())?;
             if !names.failures.is_empty() { return Err(()) }
             let key = world.name_key(at.file, key);
@@ -136,7 +136,7 @@ impl<'a> Queries<'a> {
                                     names.insert((&**name).into());
                                 } else {
                                     let world = self.semantic.world;
-                                    let tree = world.tree(node.file).ok_or(())?;
+                                    let tree = self.semantic.tree(node.file).ok_or(())?;
                                     let source = world.text(node.file).ok_or(())?;
                                     for name in self.target_nodes(node.file, &target)? {
                                         let syntax = tree.nodes.get(name as usize).ok_or(())?;
@@ -186,7 +186,7 @@ impl<'a> Queries<'a> {
         self.cached(Request::Definition(name, class), || {
             let world = self.semantic.world;
             let names = world.names(name.file).ok_or(())?;
-            let tree = world.tree(name.file).ok_or(())?;
+            let tree = self.semantic.tree(name.file).ok_or(())?;
             let declaration = names.declaration_in(name.node, class);
             // A name nothing declares can still resolve through its own
             // syntax: a re-export (`export { x } from "m"`) binds no local
@@ -535,7 +535,7 @@ impl<'a> Queries<'a> {
         let world = self.semantic.world;
         let names = world.names(node.file).ok_or(())?;
         // A declared name: its declaration owns the scope.
-        let owner = world.tree(node.file).ok_or(())?.parent(node.node);
+        let owner = self.semantic.tree(node.file).ok_or(())?.parent(node.node);
         let mut owns = false;
         for (index, info) in names.scopes.iter().enumerate() {
             if info.node != node.node && Some(info.node) != owner { continue }
@@ -607,7 +607,7 @@ impl<'a> Queries<'a> {
     fn find_publication(&self, scope: ScopeRef) -> Result<bool, ()> {
         let world = self.semantic.world;
         let info = world.names(scope.file).ok_or(())?.scopes.get(scope.scope as usize).ok_or(())?;
-        let tree = world.tree(scope.file).ok_or(())?;
+        let tree = self.semantic.tree(scope.file).ok_or(())?;
         let kind = self.semantic.tables.kinds.get(tree.nodes.get(info.node as usize).ok_or(())?.matcher as usize).ok_or(())?;
         for item in &kind.modules.items {
             let marks = matches!(item.action, Action::Uses(_))
@@ -627,7 +627,7 @@ impl<'a> Queries<'a> {
         let mut matched = false;
         for node in self.target_nodes(at.file, value)? {
             self.spend()?;
-            let tree = world.tree(at.file).ok_or(())?;
+            let tree = self.semantic.tree(at.file).ok_or(())?;
             let syntax = tree.nodes.get(node as usize).ok_or(())?;
             let source = world.text(at.file).ok_or(())?.get(syntax.start as usize..syntax.end as usize).ok_or(())?;
             let key = alias.as_ref().and_then(text).map_or_else(|| world.name_key(at.file, source), std::borrow::Cow::Borrowed);
@@ -681,7 +681,7 @@ impl<'a> Queries<'a> {
 
     fn target_nodes_uncounted(&self, file: u32, value: &Value<'_>) -> Result<Vec<u32>, ()> {
         let world = self.semantic.world;
-        let tree = world.tree(file).ok_or(())?;
+        let tree = self.semantic.tree(file).ok_or(())?;
         let mut targets = Vec::new();
         for node in nodes(value) {
             self.spend()?;
@@ -747,7 +747,7 @@ impl Queries<'_> {
             }
             _ => return Ok(false),
         };
-        let tree = self.semantic.world.tree(node.file).ok_or(())?;
+        let tree = self.semantic.tree(node.file).ok_or(())?;
         let matcher = tree.nodes.get(node.node as usize).ok_or(())?.matcher;
         let Some(kind) = self.semantic.tables.kinds.get(matcher as usize) else { return Ok(false) };
         for item in &kind.modules.items {

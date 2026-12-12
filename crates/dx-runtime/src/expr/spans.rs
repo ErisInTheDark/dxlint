@@ -138,6 +138,9 @@ impl<'a> Ctx<'a> {
 
     /// `containing(sel)` on this node: the innermost selected node holding it.
     pub(crate) fn containing_id(&self, sel: &NodeSel) -> Option<u32> {
+        if self.tree.regions().is_none() && !self.tree.has_any_matcher(sel.kinds()) {
+            return None;
+        }
         self.query(Query::Containing, || {
             let spans = self.layer_spans(sel);
             let node = self.tree.node(self.node);
@@ -149,6 +152,9 @@ impl<'a> Ctx<'a> {
     /// `overlapping(sel, start, end)` from this node, as clamped offsets
     /// (`None`: this node's span).
     pub(crate) fn overlapping_ids(&self, sel: &NodeSel, range: Option<(f64, f64)>) -> Vec<u32> {
+        if self.tree.regions().is_none() && !self.tree.has_any_matcher(sel.kinds()) {
+            return Vec::new();
+        }
         let (start, end) = match range {
             Some((start, end)) => {
                 let len = self.source.len() as f64;

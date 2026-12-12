@@ -84,7 +84,7 @@ pub struct LintWorld<'a> {
     linter: &'a super::Linter,
     path: &'a Path,
     views: super::arena::Arena<'a>,
-    files: RefCell<crate::fx_hash::FxHashMap<PathBuf, u32>>,
+    files: RefCell<crate::fx_hash::FxHashMap<std::ffi::OsString, u32>>,
     program: ProgramMemo<'a>,
     /// Working out an answer the run shares ([`LintWorld::in_neutral`]):
     /// the linted file is only its run unit, as every other world sees it.
@@ -202,7 +202,7 @@ impl<'a> LintWorld<'a> {
                 return;
             };
             let file = self.views.insert(now) + 1;
-            self.files.borrow_mut().insert(unit.path.to_path_buf(), file);
+            self.files.borrow_mut().insert(unit.path.as_os_str().to_os_string(), file);
         }
         let mut state = state;
         let Some(fresh) = std::rc::Rc::get_mut(&mut state) else { return };
@@ -296,7 +296,7 @@ impl<'a> LintWorld<'a> {
 
     /// `path`'s file, loaded once per world, and its text read.
     fn load(&'a self, path: &Path) -> (Option<u32>, super::reads::Dep) {
-        if let Some(&file) = self.files.borrow().get(path) {
+        if let Some(&file) = self.files.borrow().get(path.as_os_str()) {
             let unit = &self.views.get(file - 1).expect("loaded view").unit;
             return (Some(file), self.unit_read(unit));
         }
@@ -307,8 +307,19 @@ impl<'a> LintWorld<'a> {
         };
         let Some(unit) = unit else { return (None, super::reads::Dep::Text(super::reads::dep_path(path), hash)) };
         let read = self.unit_read(&unit);
+        let canonical = unit.path.as_os_str();
+        let existing = self.files.borrow().get(canonical).copied();
+        if let Some(file) = existing {
+            self.files.borrow_mut().insert(path.as_os_str().to_os_string(), file);
+            return (Some(file), read);
+        }
         let file = self.views.insert(unit) + 1;
-        self.files.borrow_mut().insert(path.to_owned(), file);
+        let mut files = self.files.borrow_mut();
+        files.insert(path.as_os_str().to_os_string(), file);
+        let canonical = self.views.get(file - 1).expect("loaded view").unit.path.as_os_str();
+        if canonical != path.as_os_str() {
+            files.insert(canonical.to_os_string(), file);
+        }
         (Some(file), read)
     }
 
@@ -718,6 +729,10 @@ impl<'a> crate::expr::TypeWorld<'a> for LintWorld<'a> {
         crate::semantic::queries::spec(query)
     }
 
+    fn condition_code(&'a self, condition: u32) -> Option<&'a crate::vm::Program> {
+        self.linter.condition_code(condition)
+    }
+
     fn name_cache(&'a self, file: u32) -> Option<&'a std::sync::OnceLock<super::reads::Cached<Arc<Resolved>>>> {
         LintWorld::name_cache(self, file)
     }
@@ -769,9 +784,32 @@ struct NamedModule {
 impl<'a> Files<'a> {
     fn file_leaf(self, file: u32) -> Option<Leaf> {
         let tree = World::tree(&self, file)?;
-        let node = World::names(&self, file)?.scopes.first().map(|scope| scope.node)
+        // If names are already resolved, take the first scope's node directly.
+        if let Some(shared) = self.0.name_cache(file).and_then(std::sync::OnceLock::get) {
+            if let Some(scope) = shared.as_ref().scopes.first() {
+                return Some(Leaf { target: Target::Node(NodeRef { file, node: scope.node }), frame: FrameId::ROOT });
+            }
+        }
+        // Find the first node opening a scope without resolving every
+        // identifier in the file (matches `Names::resolve`'s `tree.order` walk).
+        let kinds = &self.0.ctx.names.kinds;
+        let first_scope = tree.order.iter().copied().find(|&id| {
+            let Some(kind) = kinds.get(tree.node(id).matcher as usize) else { return false };
+            kind.scopes.iter().any(|s| match s.when {
+                None => true,
+                Some(cond) => self.0.ctx.names.conditions.get(cond as usize)
+                    .and_then(|c| c.lowered.get())
+                    .and_then(|e| {
+                        let ctx = self.0.on(file, id)?;
+                        let code = self.0.linter.condition_code(cond);
+                        let held = Session::new(&ctx, id, &[]).holds_on_code(id, e, code);
+                        held
+                    }) == Some(true),
+            })
+        });
+        let node = first_scope
             .or_else(|| tree.order.iter().copied().find(|&node| {
-                self.0.ctx.names.kinds.get(tree.node(node).matcher as usize)
+                kinds.get(tree.node(node).matcher as usize)
                     .is_some_and(|kind| kind.modules.items.iter().any(|item| matches!(item.action, Action::Uses(_))))
             })).unwrap_or(tree.root);
         Some(Leaf { target: Target::Node(NodeRef { file, node }), frame: FrameId::ROOT })
@@ -794,7 +832,12 @@ impl<'a> Files<'a> {
                     let Some(profile) = ctx.names.module_resolutions.iter().find(|profile| profile.name == *name) else { return Known::Unknown };
                     let mut settings = &profile.settings;
                     if !profile.modes.is_empty() {
-                        let Known::Yes(context) = (Resolver { host: &self, settings }).context(ctx.file_id, semantic.question) else { return Known::Unknown };
+                        let need_package = profile.modes.iter().any(|mode| {
+                            ctx.names.operands.get(mode.when as usize)
+                                .and_then(|operand| operand.lowered.get())
+                                .is_none_or(vexpr_reads_package)
+                        });
+                        let Known::Yes(context) = (Resolver { host: &self, settings }).context_with(ctx.file_id, need_package, semantic.question) else { return Known::Unknown };
                         let ctx = Ctx { node: id, ..ctx };
                         let session = Session::new(&ctx, id, &[]);
                         for mode in &profile.modes {
@@ -816,7 +859,8 @@ impl<'a> Files<'a> {
     }
 
     /// The resolution context of the program around `at`: its config
-    /// options and directory, package metadata and conditions.
+    /// options and directory, without reading package metadata (callers read
+    /// only `config` or `directory`).
     fn resolution_context(self, at: Leaf, semantic: &Semantic<'_>) -> Known<Value<'static>> {
         let Some(ctx) = self.0.here(at) else { return Known::Unknown };
         let Known::Yes(Some(settings)) = self.program_selected() else { return Known::Unknown };
@@ -827,7 +871,7 @@ impl<'a> Files<'a> {
         }
         // A fact about the program, on an allowance of its own: "is strict
         // on" must not read as off because the asking question is nearly spent.
-        let answer = super::reads::Cached::compute(|| semantic.question.budget.sized(Budget::DEFAULT, || self.0.asking(semantic, at, || Resolver { host: &self, settings }.context(ctx.file_id, semantic.question)))
+        let answer = super::reads::Cached::compute(|| semantic.question.budget.sized(Budget::DEFAULT, || self.0.asking(semantic, at, || Resolver { host: &self, settings }.context_with(ctx.file_id, false, semantic.question)))
             .unwrap_or(Known::Unknown));
         super::reads::note_group(&answer.reads);
         if let Known::Yes(value) = &answer.value {
@@ -878,7 +922,12 @@ impl<'a> Files<'a> {
         let _timed = super::timing::enter(super::timing::Phase::Program);
         let reentries = super::program::reentries();
         let cached = super::reads::Cached::compute(|| {
-            let Known::Yes(anchor) = program_anchor(selected, &self, &QueryContext::once()) else { return Known::Unknown };
+            let Known::Yes(anchor) = (match (self.0.snapshot, self.0.path.parent()) {
+                (Some(snapshot), Some(dir)) => snapshot.anchor(self.0.revision(), selected as *const Settings as usize, dir, || {
+                    program_anchor(selected, &self, &QueryContext::once())
+                }),
+                _ => program_anchor(selected, &self, &QueryContext::once()),
+            }) else { return Known::Unknown };
             let context = super::program::Context { anchor, settings: selected as *const Settings as usize };
             // By the settings' place, not address: answers keyed by it outlive the process ([`super::cache`]).
             let place = self.0.linter.names.settings_place(context.settings);
@@ -932,10 +981,38 @@ impl<'a> Files<'a> {
         let (mut deps, mut found) = (Vec::new(), Vec::new());
         let roots = paths.len();
         let mut walk = paths.clone();
-        if let Some(snapshot) = self.0.snapshot { walk.iter().for_each(|path| snapshot.warm(path)) }
+        if let Some(snapshot) = self.0.snapshot {
+            let workers = self.0.linter.graph_jobs.min(walk.len());
+            if workers > 1 && walk.len() >= 16 {
+                let rev = self.0.revision();
+                let settings_id = selected as *const Settings as usize;
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let family = crate::alloc::family();
+                std::thread::scope(|s| {
+                    for _ in 0..workers {
+                        s.spawn(|| {
+                            let _pool = crate::alloc::own_pool_in(family);
+                            while let Some(path) = walk.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                                if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
+                                let _ = snapshot.pulled(rev, settings_id, path, || {
+                                    let (text, hash) = snapshot.text(rev, path);
+                                    let text = text.as_deref().unwrap_or_default();
+                                    super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text) }
+                                });
+                            }
+                        });
+                    }
+                });
+            } else {
+                walk.iter().for_each(|path| snapshot.warm(path));
+            }
+        }
         let mut resolved: crate::fx_hash::FxHashMap<PathBuf, FolderResolutions> = crate::fx_hash::FxHashMap::default();
+        let mut parent_of: Vec<Option<usize>> = vec![None; walk.len()];
+        let mut pulled_meta: Vec<(super::reads::DepPath, Vec<String>, Option<bool>)> = Vec::with_capacity(walk.len());
         let mut at = 0;
         while let Some(path) = walk.get(at).cloned() {
+            let cur = at;
             at += 1;
             if selected.origin(&path) == crate::names::modules::resolution::Origin::Library { continue }
             // The file as every program reads it (not the linted text: the
@@ -950,22 +1027,47 @@ impl<'a> Files<'a> {
                 None => Arc::new(compute()),
             };
             let (hash, pulled, joins) = (summary.hash, summary.specifiers.clone(), summary.joins);
-            let pulled_in = at > roots;
+            let pulled_in = cur >= roots;
             if pulled_in && joins { paths.push(path.clone()) }
             let file = super::reads::dep_path(&path);
             deps.push(super::reads::Dep::Text(file.clone(), hash));
-            found.push((file, super::pulls_hash(&pulled, pulled_in.then_some(joins))));
-            let Some(dir) = path.parent() else { continue };
-            let from_dir = resolved.entry(dir.to_path_buf()).or_default();
-            for specifier in pulled {
-                let Some(target) = from_dir.resolve(&specifier, question, || resolver.file_of(dir, &specifier, question)) else { continue };
-                // Only files a program reads as its own kind (not a module's
-                // JSON or script it imports).
-                let readable = selected.extensions.iter().any(|extension| target.to_string_lossy().ends_with(&**extension));
-                if readable && seen.insert(super::reads::dep_path(&target)) {
-                    if let Some(snapshot) = self.0.snapshot { snapshot.warm(&target) }
-                    walk.push(target);
+            if let Some(dir) = path.parent() {
+                let from_dir = resolved.entry(dir.to_path_buf()).or_default();
+                for specifier in &pulled {
+                    let Some(target) = from_dir.resolve(specifier, question, || resolver.file_of(dir, specifier, question)) else { continue };
+                    // Only files a program reads as its own kind (not a module's
+                    // JSON or script it imports).
+                    let readable = selected.extensions.iter().any(|extension| target.to_string_lossy().ends_with(&**extension));
+                    if readable && seen.insert(super::reads::dep_path(&target)) {
+                        if let Some(snapshot) = self.0.snapshot { snapshot.warm(&target) }
+                        walk.push(target);
+                        parent_of.push(Some(cur));
+                    }
                 }
+            }
+            pulled_meta.push((file, pulled, pulled_in.then_some(joins)));
+        }
+        // Only files on a chain leading to a non-root that actually joined the
+        // program can remove a program input if their imports change or they vanish.
+        let mut contributes = vec![false; walk.len()];
+        let mut meta_idx = 0usize;
+        for (walk_idx, path) in walk.iter().enumerate() {
+            if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
+            if let Some((_, _, Some(true))) = pulled_meta.get(meta_idx) {
+                let mut cur = walk_idx;
+                while !contributes[cur] {
+                    contributes[cur] = true;
+                    let Some(parent) = parent_of[cur] else { break };
+                    cur = parent;
+                }
+            }
+            meta_idx += 1;
+        }
+        let mut meta_iter = pulled_meta.into_iter();
+        for (walk_idx, path) in walk.iter().enumerate() {
+            if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
+            if let Some((file, pulled, joins)) = meta_iter.next() {
+                found.push((file, super::pulls_hash(&pulled, joins, contributes[walk_idx])));
             }
         }
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
@@ -1020,10 +1122,43 @@ impl<'a> Files<'a> {
                             let hints: Arc<[Box<str>]> = globals.name_hints.clone().into();
                             let (publishers, modules): (Arc<[Box<str>]>, Arc<[Box<str>]>) = (globals.pulled_publishers.clone().into(), globals.global_modules.clone().into());
                             let mut deps = Vec::with_capacity(paths.len());
-                            let sources = paths.iter().map(|path| {
-                                let (text, hash) = self.source_text(path);
+                            let workers = self.0.linter.graph_jobs.min(paths.len());
+                            let scanned: Vec<(Option<Arc<str>>, u64, super::program::Publishes)> = if workers > 1 && paths.len() >= 16 {
+                                let rev = self.0.revision();
+                                let linted_path = self.0.path;
+                                let linted_source = self.0.ctx.source;
+                                let linted_hash = self.linted_hash();
+                                let hints_ref = &hints;
+                                let publishers_ref = &publishers;
+                                let modules_ref = &modules;
+                                let chunk_size = paths.len().div_ceil(workers);
+                                let family = crate::alloc::family();
+                                std::thread::scope(|s| {
+                                    let handles: Vec<_> = paths.chunks(chunk_size).map(|chunk| {
+                                        s.spawn(move || {
+                                            let _pool = crate::alloc::own_pool_in(family);
+                                            chunk.iter().map(|path| {
+                                                let (text, hash) = if path == linted_path {
+                                                    (Some(Arc::from(linted_source)), linted_hash)
+                                                } else {
+                                                    snapshot.text(rev, path)
+                                                };
+                                                let published = super::program::publishes(text.as_deref(), hints_ref, publishers_ref, modules_ref);
+                                                (text, hash, published)
+                                            }).collect::<Vec<_>>()
+                                        })
+                                    }).collect();
+                                    handles.into_iter().flat_map(|h| h.join().expect("survey worker")).collect()
+                                })
+                            } else {
+                                paths.iter().map(|path| {
+                                    let (text, hash) = self.source_text(path);
+                                    let published = super::program::publishes(text.as_deref(), &hints, &publishers, &modules);
+                                    (text, hash, published)
+                                }).collect()
+                            };
+                            let sources = paths.iter().zip(scanned).map(|(path, (text, hash, published))| {
                                 deps.push(super::reads::Dep::Text(super::reads::dep_path(path), hash));
-                                let published = super::program::publishes(text.as_deref(), &hints, &publishers, &modules);
                                 (path.clone(), text, published)
                             }).collect();
                             super::program::Surveyed { sources, reads: super::reads::Scan::files(deps, &listing), hints, publishers, modules }
@@ -1106,7 +1241,7 @@ impl<'a> Files<'a> {
     /// sequential pass after this records the reads.
     fn prefetch_inputs(self, selected: &Settings, paths: impl FnOnce() -> Vec<PathBuf>) {
         // Alone, there is nothing to load ahead of.
-        if self.0.linter.rule_jobs <= 1 { return }
+        if self.0.linter.rule_jobs() <= 1 { return }
         let (Some(snapshot), Known::Yes(_)) = (self.0.snapshot, self.program_identity(selected)) else { return };
         let paths = paths();
         let mut hasher = crate::fx_hash::FxHasher::default();
@@ -1445,8 +1580,33 @@ impl<'a> Files<'a> {
         let snapshot = self.0.snapshot?;
         let id = semantic.question.world_frame(frame, || {
             let binding = semantic.question.get(frame)?;
+            let owner_path = self.shared_path(binding.owner.file)?;
             let through = match binding.through {
-                Some(leaf) => Some(self.stable_leaf(leaf, semantic)?),
+                Some(leaf) => match self.stable_leaf(leaf, semantic) {
+                    Some(stable) => Some(stable),
+                    None => {
+                        // A self-generic foreign declaration (e.g. `Array<Item>`,
+                        // `Map<K, V>`) instantiated via a linted-file type reference:
+                        // canonicalize its explicit type arguments to foreign values
+                        // so every file shares the instantiated declaration.
+                        if binding.args.is_none() && !self.0.neutral.get() && semantic.values().is_self_generic(binding.owner) {
+                            let slots = semantic.values().canonical_through_args(binding.owner, leaf)?;
+                            let stable_slots = slots.iter().map(|slot| match slot {
+                                Some(value) => self.stable_value(value, semantic).map(Some),
+                                None => Some(None),
+                            }).collect::<Option<Box<[_]>>>()?;
+                            let StableFrame::Bound(id) = snapshot.stable_frame(StableBinding {
+                                parent: StableFrame::Root,
+                                owner: (owner_path, binding.owner.node),
+                                through: None,
+                                args: Some((false, stable_slots)),
+                                classes: binding.classes,
+                            }) else { return None };
+                            return Some(u64::from(id));
+                        }
+                        return None;
+                    }
+                },
                 None => None,
             };
             let args = match binding.args {
@@ -1462,7 +1622,7 @@ impl<'a> Files<'a> {
             };
             let StableFrame::Bound(id) = snapshot.stable_frame(StableBinding {
                 parent: self.stable_frame(binding.parent, semantic)?,
-                owner: (self.shared_path(binding.owner.file)?, binding.owner.node),
+                owner: (owner_path, binding.owner.node),
                 through,
                 args,
                 classes: binding.classes,
@@ -1500,9 +1660,25 @@ impl<'a> Files<'a> {
 
     fn stable_value(self, value: &NodeValue, semantic: &Semantic<'_>) -> Option<super::program::StableValue> {
         let NodeValue::Alternatives(rows) = value else { return None };
-        let stable = rows.iter().map(|row| row.iter().map(|&leaf| self.stable_leaf(leaf, semantic)).collect::<Option<Box<[_]>>>())
-            .collect::<Option<Arc<[_]>>>()?;
-        Some((stable, rows.normal()))
+        let mut out: Vec<Box<[super::program::StableLeaf]>> = Vec::with_capacity(rows.len());
+        for row in rows.iter() {
+            if let Some(stable_row) = row.iter().map(|&leaf| self.stable_leaf(leaf, semantic)).collect::<Option<Box<[_]>>>() {
+                out.push(stable_row);
+                continue;
+            }
+            // A single-leaf row pointing into file 0 that already resolved to
+            // foreign/trait leaves can be substituted losslessly into DNF.
+            if row.len() == 1 && !self.0.neutral.get() {
+                if let Some(NodeValue::Alternatives(resolved)) = semantic.values().values_kept(row[0]) {
+                    for r in resolved.iter() {
+                        out.push(r.iter().map(|&leaf| self.stable_leaf(leaf, semantic)).collect::<Option<Box<[_]>>>()?);
+                    }
+                    continue;
+                }
+            }
+            return None;
+        }
+        Some((out.into(), rows.normal()))
     }
 
     fn local_leaf(self, leaf: &super::program::StableLeaf, semantic: &Semantic<'_>) -> Option<Leaf> {
@@ -1715,12 +1891,47 @@ impl<'a> Files<'a> {
         // never parsed: they stay out of it while their text still cannot.
         let mut candidates = Vec::new();
         let mut scanned = Vec::with_capacity(paths.len());
-        for path in paths {
-            let (Some(text), hash) = self.source_text(path) else { return Known::Unknown };
-            let path_read = super::reads::dep_path(path);
-            texts.insert(path_read.clone(), hash);
-            scanned.push(super::reads::Dep::Text(path_read, hash));
-            if selected.globals.may_declare_ambient(&text) { candidates.push(path.clone()) }
+        let workers = self.0.linter.graph_jobs.min(paths.len());
+        if let Some(snapshot) = self.0.snapshot.filter(|_| workers > 1 && paths.len() >= 16) {
+            let rev = self.0.revision();
+            let linted_path = self.0.path;
+            let linted_source = self.0.ctx.source;
+            let linted_hash = self.linted_hash();
+            let globals = &selected.globals;
+            let chunk_size = paths.len().div_ceil(workers);
+            let family = crate::alloc::family();
+            let results: Vec<Option<(super::reads::DepPath, u64, bool)>> = std::thread::scope(|s| {
+                let handles: Vec<_> = paths.chunks(chunk_size).map(|chunk| {
+                    s.spawn(move || {
+                        let _pool = crate::alloc::own_pool_in(family);
+                        chunk.iter().map(|path| {
+                            let (text, hash) = if path == linted_path {
+                                (Some(Arc::from(linted_source)), linted_hash)
+                            } else {
+                                snapshot.text(rev, path)
+                            };
+                            let text = text?;
+                            let ambient = globals.may_declare_ambient(&text);
+                            Some((super::reads::dep_path(path), hash, ambient))
+                        }).collect::<Vec<_>>()
+                    })
+                }).collect();
+                handles.into_iter().flat_map(|h| h.join().expect("catalog scan worker")).collect()
+            });
+            for (path, item) in paths.iter().zip(results) {
+                let Some((path_read, hash, ambient)) = item else { return Known::Unknown };
+                texts.insert(path_read.clone(), hash);
+                scanned.push(super::reads::Dep::Text(path_read, hash));
+                if ambient { candidates.push(path.clone()) }
+            }
+        } else {
+            for path in paths {
+                let (Some(text), hash) = self.source_text(path) else { return Known::Unknown };
+                let path_read = super::reads::dep_path(path);
+                texts.insert(path_read.clone(), hash);
+                scanned.push(super::reads::Dep::Text(path_read, hash));
+                if selected.globals.may_declare_ambient(&text) { candidates.push(path.clone()) }
+            }
         }
         let hints = selected.globals.ambient_hints.clone().into_boxed_slice();
         super::reads::note_scan(&Arc::new(super::reads::Scan {
@@ -1887,7 +2098,26 @@ impl World for Files<'_> {
         let find = |text: &str| memchr::memmem::find(text.as_bytes(), needle.as_bytes()).is_some();
         // Every importer asks of a popular file: once per text and needle.
         match (self.0.snapshot, file.checked_sub(1).and_then(|view| self.0.views.get(view))) {
-            (Some(snapshot), Some(view)) => Some(snapshot.text_mentions(view.unit.hash, needle, || find(&view.unit.text))),
+            (Some(snapshot), Some(view)) => {
+                let found = snapshot.text_mentions(view.unit.hash, needle, || find(&view.unit.text));
+                super::reads::note(super::reads::Dep::Mentions(Arc::new(super::reads::TextMention {
+                    path: view.unit.path.clone(),
+                    hash: view.unit.hash,
+                    needle: needle.into(),
+                    found,
+                })));
+                Some(found)
+            }
+            (None, Some(view)) => {
+                let found = find(&view.unit.text);
+                super::reads::note(super::reads::Dep::Mentions(Arc::new(super::reads::TextMention {
+                    path: view.unit.path.clone(),
+                    hash: view.unit.hash,
+                    needle: needle.into(),
+                    found,
+                })));
+                Some(found)
+            }
             _ => World::text(self, file).map(find),
         }
     }
@@ -1954,6 +2184,30 @@ impl World for Files<'_> {
 
     fn note_part(&self, file: u32, read: crate::parts::Read) {
         if file != 0 { self.0.note_part(file, read) }
+    }
+
+    fn note_raw_text(&self, file: u32, node: u32) {
+        if file == 0 { return }
+        let Some(view) = file.checked_sub(1).and_then(|i| self.0.views.get(i)) else { return };
+        let tree = &view.unit.parsed.tree;
+        let Some(syntax) = tree.nodes.get(node as usize) else { return };
+        let Some(parts) = self.0.parts_of(file) else { return self.0.note_part(file, crate::parts::Read::Whole) };
+        if node == tree.root {
+            if !parts.statements.is_empty() {
+                self.0.note_part(file, crate::parts::Read::RawStatement(0));
+            }
+            return;
+        }
+        match parts.statement_at(syntax.start) {
+            Some(index) if syntax.end > parts.statements[index as usize].end => {
+                self.0.note_part(file, crate::parts::Read::Whole);
+            }
+            Some(index) => self.0.note_part(file, match parts.member_at(index, syntax.start, syntax.end) {
+                Some(member) => crate::parts::Read::RawMember(index, member),
+                None => crate::parts::Read::RawStatement(index),
+            }),
+            None => self.0.note_part(file, crate::parts::Read::Whole),
+        }
     }
 
     fn depends_on_file(&self, file: u32) {
@@ -2274,8 +2528,9 @@ impl World for Files<'_> {
             return Known::Unknown;
         }
         world.conditions.borrow_mut().push(key);
+        let code = world.linter.condition_code(condition);
         let answer = world.asking(semantic, at, || {
-            let held = Session::new(&ctx, ctx.node, &[]).holds_on(ctx.node, e);
+            let held = Session::new(&ctx, ctx.node, &[]).holds_on_code(ctx.node, e, code);
             held.map_or(Known::Unknown, Known::Yes)
         });
         world.conditions.borrow_mut().pop();
@@ -2286,7 +2541,11 @@ impl World for Files<'_> {
         let world = self.0;
         let lowered = world.ctx.names.operands.get(operand as usize).and_then(|o| o.lowered.get());
         let (Some(ctx), Some(e)) = (world.here(at), lowered) else { return Known::Unknown };
-        world.asking(semantic, at, || run(&ctx, e))
+        let code = world.linter.operand_code(operand);
+        world.asking(semantic, at, || {
+            let session = Session::new(&ctx, ctx.node, &[]);
+            session.value_code(e, code, None).map(Value::into_static).map_or(Known::Unknown, Known::Yes)
+        })
     }
 
     fn attribute(&self, at: Leaf, attr: u16, semantic: &Semantic<'_>) -> Known<Value<'static>> {
@@ -2345,7 +2604,15 @@ impl Host for Files<'_> {
     }
 
     fn link(&self, dir: &Path, _: &QueryContext) -> Known<Option<PathBuf>> {
-        Known::Yes(super::reads::link_target(dir))
+        let target = match self.0.snapshot {
+            Some(snapshot) => {
+                let target = snapshot.link(self.0.revision(), dir);
+                super::reads::note_link(dir, target.as_deref());
+                target
+            }
+            None => super::reads::link_target(dir),
+        };
+        Known::Yes(target)
     }
 
     fn metadata(&self, path: &Path, question: &QueryContext) -> Result<Option<Arc<Json>>, ()> {
@@ -2372,7 +2639,35 @@ impl Host for Files<'_> {
     }
 
     fn discover(&self, request: &DiscoveryRequest, _: &QueryContext) -> Known<Vec<PathBuf>> {
-        self.0.linter.discovered(request)
+        self.0.linter.discovered_with(request, self.0.snapshot)
+    }
+}
+
+/// Conservative check for whether a module-mode condition expression can read
+/// the `"package"` field of the resolution context (so profiles whose mode
+/// conditions only inspect `config` never read `package.json`).
+fn vexpr_reads_package(e: &crate::vm::VExpr) -> bool {
+    use crate::vm::VExpr;
+    match e {
+        VExpr::Const(_) | VExpr::Bound(_) | VExpr::Node | VExpr::Text | VExpr::Parent
+        | VExpr::Offset | VExpr::EndOffset | VExpr::Index | VExpr::Line | VExpr::Option(_)
+        | VExpr::Is { .. } | VExpr::InField(..) | VExpr::InFields(_) | VExpr::Field(_)
+        | VExpr::FieldPresent(_) | VExpr::FieldCount(_) | VExpr::Local(_) => false,
+        VExpr::Key(base, key) => &**key == "package" || vexpr_reads_package(base),
+        VExpr::Member(base, key, part) => &**key == "package" || vexpr_reads_package(base) || part.as_deref().is_some_and(vexpr_reads_package),
+        VExpr::Path(base, keys, parts) => keys.iter().any(|k| &**k == "package") || vexpr_reads_package(base) || parts.iter().flatten().any(vexpr_reads_package),
+        VExpr::Not(a) | VExpr::Neg(a) | VExpr::IsNull(a) | VExpr::NonEmpty(a) | VExpr::IsValue(a, _)
+        | VExpr::OnField(_, a) | VExpr::OnParent(a) | VExpr::OnSibling(_, a) | VExpr::OnAncestor(_, a)
+        | VExpr::FieldElse(_, a) | VExpr::ReTest(a, _) | VExpr::KindName(a) | VExpr::IsTests(a, _)
+        | VExpr::Hoisted(a) | VExpr::Debug(a, _) => vexpr_reads_package(a),
+        VExpr::Binary(_, a, b) | VExpr::Coalesce(a, b) | VExpr::Nullish(a, b)
+        | VExpr::Contains(a, b) | VExpr::StartsWith(a, b) | VExpr::EndsWith(a, b)
+        | VExpr::Let(a, _, b) => vexpr_reads_package(a) || vexpr_reads_package(b),
+        VExpr::If(c, a, b) => vexpr_reads_package(c) || vexpr_reads_package(a) || vexpr_reads_package(b),
+        VExpr::List(items) | VExpr::Record(_, items) | VExpr::Template(items) | VExpr::Call(_, items) => {
+            items.iter().any(vexpr_reads_package)
+        }
+        _ => true,
     }
 }
 

@@ -273,7 +273,7 @@ impl Narrowing<'_> {
         // A once-per-file scan on its own allowance: on the asking read's
         // budget a cut would redo it for every later read in the file.
         const STEPS_PER_NODE: u32 = 4;
-        let nodes = self.semantic.world.tree(file).map_or(0, |tree| tree.nodes.len());
+        let nodes = self.semantic.tree(file).map_or(0, |tree| tree.nodes.len());
         let allowance = u32::try_from(nodes).unwrap_or(u32::MAX).saturating_mul(STEPS_PER_NODE)
             .max(super::question::Budget::DEFAULT);
         let mark = self.semantic.values().cycle_mark();
@@ -319,7 +319,7 @@ impl Narrowing<'_> {
         let outer = dx_tree::footprint::begin();
         let names = (|| {
             let roots = self.tested_roots(file)?;
-            let tree = self.semantic.world.tree(file)?;
+            let tree = self.semantic.tree(file)?;
             let text = self.semantic.world.text(file)?;
             let mut names = dx_core::fx_hash::FxHashSet::default();
             for root in roots.keys() {
@@ -339,7 +339,7 @@ impl Narrowing<'_> {
     /// Whether a word of `read`'s text is one of `names`.
     fn mentions(&self, read: NodeRef, names: &dx_core::fx_hash::FxHashSet<Box<str>>) -> bool {
         if names.is_empty() { return false }
-        let (Some(tree), Some(text)) = (self.semantic.world.tree(read.file), self.semantic.world.text(read.file)) else { return true };
+        let (Some(tree), Some(text)) = (self.semantic.tree(read.file), self.semantic.world.text(read.file)) else { return true };
         tree.read_text(read.node);
         let Some(text) = tree.nodes.get(read.node as usize).and_then(|data| text.get(data.start as usize..data.end as usize)) else { return true };
         text.split(|c: char| !word_char(c)).any(|word| names.contains(word))
@@ -347,7 +347,7 @@ impl Narrowing<'_> {
 
     /// Whether node `inner` lies within node `outer` (both in `file`).
     fn within(&self, inner: u32, outer: u32, file: u32) -> bool {
-        let Some(tree) = self.semantic.world.tree(file) else { return true };
+        let Some(tree) = self.semantic.tree(file) else { return true };
         let (Some(inner), Some(outer)) = (tree.nodes.get(inner as usize), tree.nodes.get(outer as usize)) else { return true };
         outer.start <= inner.start && inner.end <= outer.end
     }
@@ -363,7 +363,7 @@ impl Narrowing<'_> {
     }
 
     fn collect_tested_roots_inner(&self, file: u32) -> Option<TestedRoots> {
-        let tree = self.semantic.world.tree(file)?;
+        let tree = self.semantic.tree(file)?;
         let names = self.semantic.world.names(file)?;
         let values = self.semantic.values();
         let mut roots = TestedRoots::default();
@@ -434,7 +434,7 @@ impl Narrowing<'_> {
         let mut owners = Vec::new();
         for (_, step) in execution.steps() {
             if !matches!(step.point, Point::Enter) { continue }
-            let Some(tree) = self.semantic.world.tree(step.node.file) else { continue };
+            let Some(tree) = self.semantic.tree(step.node.file) else { continue };
             let Some(canonical) = tree.semantic_node_with(step.node.node, &mut || true) else { continue };
             let node = NodeRef { node: canonical, ..step.node };
             if self.kind(node).is_some_and(|kind| !kind.propagates.is_empty()) && seen.insert(node) {
@@ -445,7 +445,7 @@ impl Narrowing<'_> {
     }
 
     fn kind(&self, node: NodeRef) -> Option<&super::KindNames> {
-        self.semantic.world.tree(node.file)
+        self.semantic.tree(node.file)
             .and_then(|tree| tree.nodes.get(node.node as usize))
             .and_then(|data| self.semantic.tables.kinds.get(data.matcher as usize))
     }
@@ -667,7 +667,7 @@ impl Narrowing<'_> {
                 let lexical = lexical.unwrap_or_else(|| place.clone());
                 return Known::Yes((place, lexical));
             }
-            let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+            let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
             let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
             let Some(kind) = self.semantic.tables.kinds.get(data.matcher as usize) else { return Known::Unknown };
             // `refers` names the place from syntax; the `unwraps` recipe

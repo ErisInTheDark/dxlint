@@ -33,8 +33,12 @@ pub fn name_hash(key: &str) -> Name {
 pub struct Part {
     pub start: u32,
     pub end: u32,
-    /// Its text (opaque bodies blanked, for statements).
+    /// Its code tokens and AST structure (opaque bodies blanked; comments and
+    /// whitespace excluded when the front end provides code tokens).
     pub hash: u64,
+    /// Its raw bytes including leading trivia (opaque bodies blanked), for
+    /// readers that explicitly inspect comments/leading text (`site_text`).
+    pub raw_hash: u64,
     /// Names it declares or publishes at the top level ([`name_hash`]).
     pub declares: Box<[Name]>,
     /// It publishes names nobody can list (a computed export).
@@ -43,8 +47,8 @@ pub struct Part {
     pub mentions: Box<[Name]>,
     /// The statements its uses resolve to.
     pub refers: Box<[u32]>,
-    /// Its text without its members' (and bodies'): equal shells, the same
-    /// statement around other members. Equals `hash` without members.
+    /// Its text/tokens without its members' (and bodies'): equal shells, the
+    /// same statement around other members. Equals `hash` without members.
     pub shell: u64,
     /// The declarations of the scopes it opens outside them, in text order:
     /// a reader inside one reads only that one.
@@ -52,13 +56,18 @@ pub struct Part {
 }
 
 /// One declaration of a statement's own scopes (an interface's property, a
-/// class's method), with the text before it.
+/// class's method).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Member {
     pub start: u32,
     pub end: u32,
-    /// Its text (opaque bodies blanked).
+    /// Its code tokens and AST structure (opaque bodies blanked).
     pub hash: u64,
+    /// Its raw bytes including leading trivia (opaque bodies blanked).
+    pub raw_hash: u64,
+    /// Whether this member has a computed/unresolvable key (adding, removing
+    /// or changing it invalidates `Shell` readers of its enclosing statement).
+    pub computed: bool,
     /// Names it declares in the statement's scopes.
     pub declares: Box<[Name]>,
     /// Top-level names it uses.
@@ -126,6 +135,10 @@ pub enum Read {
     Shell(u32),
     /// One member (by index) of a statement.
     Member(u32, u32),
+    /// A statement's raw text including leading trivia (`site_text`).
+    RawStatement(u32),
+    /// A member's raw text including leading trivia (`site_text`).
+    RawMember(u32, u32),
     /// An opaque body (by index) it stepped into.
     Body(u32),
     /// A lookup of a top-level name, found or not.
@@ -148,6 +161,8 @@ pub struct PartReads {
     pub shells: Box<[u32]>,
     /// (statement, member).
     pub members: Box<[(u32, u32)]>,
+    pub raw_statements: Box<[u32]>,
+    pub raw_members: Box<[(u32, u32)]>,
     pub bodies: Box<[u32]>,
     pub names: Box<[Name]>,
     pub uses: Box<[Name]>,
@@ -158,12 +173,14 @@ pub struct PartReads {
 impl PartReads {
     pub fn new(reads: impl IntoIterator<Item = Read>) -> PartReads {
         let mut whole = false;
-        let (mut statements, mut shells, mut members, mut bodies, mut names, mut uses, mut uses_of) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut statements, mut shells, mut members, mut raw_statements, mut raw_members, mut bodies, mut names, mut uses, mut uses_of) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for read in reads {
             match read {
                 Read::Statement(index) => statements.push(index),
                 Read::Shell(index) => shells.push(index),
                 Read::Member(index, member) => members.push((index, member)),
+                Read::RawStatement(index) => raw_statements.push(index),
+                Read::RawMember(index, member) => raw_members.push((index, member)),
                 Read::Body(index) => bodies.push(index),
                 Read::Name(name) => names.push(name),
                 Read::Uses(name) => uses.push(name),
@@ -177,13 +194,17 @@ impl PartReads {
         let whole_statement = |index: &u32| statements.binary_search(index).is_ok();
         shells.retain(|index| !whole_statement(index));
         members.retain(|(index, _)| !whole_statement(index));
-        PartReads { shells: sorted(shells), members: sorted(members), bodies: sorted(bodies), names: sorted(names), uses: sorted(uses), uses_of: sorted(uses_of), statements, whole }
+        let raw_statements = sorted(raw_statements);
+        raw_members.retain(|(index, _)| raw_statements.binary_search(index).is_err());
+        PartReads { shells: sorted(shells), members: sorted(members), raw_statements, raw_members: sorted(raw_members), bodies: sorted(bodies), names: sorted(names), uses: sorted(uses), uses_of: sorted(uses_of), statements, whole }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Read> + '_ {
         self.statements.iter().map(|&i| Read::Statement(i))
             .chain(self.shells.iter().map(|&i| Read::Shell(i)))
             .chain(self.members.iter().map(|&(i, m)| Read::Member(i, m)))
+            .chain(self.raw_statements.iter().map(|&i| Read::RawStatement(i)))
+            .chain(self.raw_members.iter().map(|&(i, m)| Read::RawMember(i, m)))
             .chain(self.bodies.iter().map(|&i| Read::Body(i)))
             .chain(self.names.iter().map(|&n| Read::Name(n)))
             .chain(self.uses.iter().map(|&n| Read::Uses(n)))
@@ -204,6 +225,12 @@ pub struct Diff {
     reshaped: FxHashSet<u32>,
     /// Members of reshaped statements gone or changed: (statement, member).
     removed_members: FxHashSet<(u32, u32)>,
+    /// Statements whose computed-key members came, went or changed.
+    member_computed: FxHashSet<u32>,
+    /// Statements whose raw text/trivia changed even if their code hash held.
+    raw_changed_statements: FxHashSet<u32>,
+    /// Members whose raw text/trivia changed even if their code hash held.
+    raw_changed_members: FxHashSet<(u32, u32)>,
     /// Statements came, went or changed.
     pub statements: bool,
     /// Names declared by statements that came, went or changed (`any`: a
@@ -237,12 +264,23 @@ impl Diff {
     /// members that came, went or changed.
     fn members_changed(&mut self, index: u32, old: &Part, new: &Part) {
         let mut left = crate::fx_hash::FxHashMap::<u64, usize>::default();
-        for member in new.members.iter() { *left.entry(member.hash).or_default() += 1 }
+        let mut raw_left = crate::fx_hash::FxHashMap::<(u64, u64), usize>::default();
+        for member in new.members.iter() {
+            *left.entry(member.hash).or_default() += 1;
+            *raw_left.entry((member.hash, member.raw_hash)).or_default() += 1;
+        }
         for (at, member) in old.members.iter().enumerate() {
             match left.get_mut(&member.hash) {
-                Some(count) if *count > 0 => *count -= 1,
+                Some(count) if *count > 0 => {
+                    *count -= 1;
+                    match raw_left.get_mut(&(member.hash, member.raw_hash)) {
+                        Some(raw_count) if *raw_count > 0 => *raw_count -= 1,
+                        _ => { self.raw_changed_members.insert((index, at as u32)); }
+                    }
+                }
                 _ => {
                     self.removed_members.insert((index, at as u32));
+                    if member.computed { self.member_computed.insert(index); }
                     self.member_declared.extend(member.declares.iter().copied());
                     self.mentioned.extend(member.mentions.iter().copied());
                 }
@@ -254,9 +292,27 @@ impl Diff {
             match left.get_mut(&member.hash) {
                 Some(count) if *count > 0 => *count -= 1,
                 _ => {
+                    if member.computed { self.member_computed.insert(index); }
                     self.member_declared.extend(member.declares.iter().copied());
                     self.mentioned.extend(member.mentions.iter().copied());
                 }
+            }
+        }
+    }
+
+    /// Checks whether any member's raw text/trivia changed between `old` and
+    /// `new` when the statement's code hash matched.
+    fn members_raw_changed(&mut self, index: u32, old: &Part, new: &Part) {
+        if old.raw_hash == new.raw_hash { return }
+        self.raw_changed_statements.insert(index);
+        let mut raw_left = crate::fx_hash::FxHashMap::<(u64, u64), usize>::default();
+        for member in new.members.iter() {
+            *raw_left.entry((member.hash, member.raw_hash)).or_default() += 1;
+        }
+        for (at, member) in old.members.iter().enumerate() {
+            match raw_left.get_mut(&(member.hash, member.raw_hash)) {
+                Some(raw_count) if *raw_count > 0 => *raw_count -= 1,
+                _ => { self.raw_changed_members.insert((index, at as u32)); }
             }
         }
     }
@@ -326,13 +382,19 @@ impl FileParts {
             diff.mentioned.extend(part.mentions.iter().copied());
         };
         // Statements match by content: one gone or changed, or one new.
-        let (old, now) = (counts(&self.statements), counts(&new.statements));
-        let mut left = now.clone();
+        // Prefer pairing identical raw_hash so trivia-only edits stay local.
+        let mut now_by_hash: crate::fx_hash::FxHashMap<u64, Vec<&Part>> = Default::default();
+        for part in new.statements.iter() { now_by_hash.entry(part.hash).or_default().push(part) }
+        let old = counts(&self.statements);
         let mut gone = Vec::new();
         for (index, part) in self.statements.iter().enumerate() {
-            match left.get_mut(&part.hash) {
-                Some(count) if *count > 0 => *count -= 1,
-                _ => gone.push(index as u32),
+            let matched = now_by_hash.get_mut(&part.hash).and_then(|list| {
+                let pos = list.iter().position(|cand| cand.raw_hash == part.raw_hash).or_else(|| (!list.is_empty()).then_some(0))?;
+                Some(list.swap_remove(pos))
+            });
+            match matched {
+                Some(now) => diff.members_raw_changed(index as u32, part, now),
+                None => gone.push(index as u32),
             }
         }
         let mut left = old;
@@ -366,6 +428,7 @@ impl FileParts {
             match paired {
                 Some(now) => {
                     diff.reshaped.insert(index);
+                    if part.raw_hash != now.raw_hash { diff.raw_changed_statements.insert(index); }
                     diff.members_changed(index, part, now);
                 }
                 None => note(&mut diff, part),
@@ -418,8 +481,10 @@ impl FileParts {
             Read::Whole | Read::Span(..) => !diff.statements,
             Read::Body(index) => !diff.removed_bodies.contains(&index) && self.bodies.get(index as usize).is_some_and(|body| self.reach_holds(diff, body.refers.iter().copied())),
             Read::Statement(index) => !diff.removed.contains(&index) && self.reach_holds(diff, std::iter::once(index)),
-            Read::Shell(index) => !diff.replaced(index) && self.reach_holds(diff, std::iter::once(index)),
+            Read::Shell(index) => !diff.replaced(index) && !diff.member_computed.contains(&index) && self.reach_holds(diff, std::iter::once(index)),
             Read::Member(index, member) => self.member_holds(diff, index, member) && self.reach_holds(diff, std::iter::once(index)),
+            Read::RawStatement(index) => !diff.replaced(index) && !diff.raw_changed_statements.contains(&index) && self.reach_holds(diff, std::iter::once(index)),
+            Read::RawMember(index, member) => self.member_holds(diff, index, member) && !diff.raw_changed_members.contains(&(index, member)) && self.reach_holds(diff, std::iter::once(index)),
             Read::Name(name) => !diff.any_declared && !diff.declared.contains(&name) && !diff.member_declared.contains(&name)
                 && self.reach_holds(diff, self.statements.iter().enumerate().filter(|(_, part)| part.declares.contains(&name)).map(|(index, _)| index as u32)),
             Read::Uses(name) => !diff.mentioned.contains(&name),
@@ -435,8 +500,10 @@ impl FileParts {
         }
         if reads.bodies.iter().any(|index| diff.removed_bodies.contains(index)) { return false }
         if reads.statements.iter().any(|index| diff.removed.contains(index)) { return false }
-        if reads.shells.iter().any(|&index| diff.replaced(index)) { return false }
+        if reads.shells.iter().any(|&index| diff.replaced(index) || diff.member_computed.contains(&index)) { return false }
         if reads.members.iter().any(|&(index, member)| !self.member_holds(diff, index, member)) { return false }
+        if reads.raw_statements.iter().any(|&index| diff.replaced(index) || diff.raw_changed_statements.contains(&index)) { return false }
+        if reads.raw_members.iter().any(|&(index, member)| !self.member_holds(diff, index, member) || diff.raw_changed_members.contains(&(index, member))) { return false }
         if reads.uses.iter().any(|name| diff.mentioned.contains(name)) { return false }
         if reads.uses_of.iter().any(|node| self.declared.get(node).is_none_or(|name| diff.mentioned.contains(name))) { return false }
         if !reads.names.is_empty() && diff.any_declared { return false }
@@ -445,7 +512,8 @@ impl FileParts {
             .filter(|(_, part)| part.declares.iter().any(|name| reads.names.binary_search(name).is_ok()))
             .map(|(index, _)| index as u32);
         let from_bodies = reads.bodies.iter().filter_map(|&index| self.bodies.get(index as usize)).flat_map(|body| body.refers.iter().copied());
-        let entered = reads.statements.iter().chain(reads.shells.iter()).copied().chain(reads.members.iter().map(|&(index, _)| index));
+        let entered = reads.statements.iter().chain(reads.shells.iter()).chain(reads.raw_statements.iter()).copied()
+            .chain(reads.members.iter().chain(reads.raw_members.iter()).map(|&(index, _)| index));
         self.reach_holds(diff, entered.chain(declaring).chain(from_bodies))
     }
 

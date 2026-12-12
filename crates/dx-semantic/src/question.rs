@@ -35,6 +35,9 @@ pub trait World {
     /// Records that the answer read part `read` of another file `file`
     /// ([`dx_core::parts`]).
     fn note_part(&self, _file: u32, _read: dx_core::parts::Read) {}
+    /// Records that the answer inspected raw source text / leading trivia
+    /// around `node` in `file` (e.g. `site_text`).
+    fn note_raw_text(&self, _file: u32, _node: u32) {}
     /// Work is stepping onto `at`: inside another file's body, it depends on
     /// that file's whole text, not only what lies outside its bodies.
     fn note_entered(&self, _at: Leaf) {}

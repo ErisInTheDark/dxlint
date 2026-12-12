@@ -326,10 +326,11 @@ impl NodeSel {
     }
 
     pub fn descendants<'a>(&self, tree: &'a Tree, node: u32) -> impl Iterator<Item = u32> + 'a {
-        let indexed = (!self.kinds.is_empty()).then(|| tree.descendant_nodes(node, &self.kinds, self.field)).flatten();
+        let possible = !self.kinds.is_empty() && (tree.regions().is_some() || tree.has_any_matcher(&self.kinds));
+        let indexed = possible.then(|| tree.descendant_nodes(node, &self.kinds, self.field)).flatten();
         // The walk reads what the indexed search records itself
         // ([`Tree::descendant_nodes`]), not each node it passes.
-        let fallback = (indexed.is_none() && !self.kinds.is_empty()).then(|| dx_tree::footprint::quiet(|| self.walk(tree, node)));
+        let fallback = (possible && indexed.is_none()).then(|| dx_tree::footprint::quiet(|| self.walk(tree, node)));
         indexed.into_iter().flatten().chain(fallback.into_iter().flatten())
     }
 

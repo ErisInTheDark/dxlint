@@ -24,6 +24,9 @@ const TRIM_EVERY: usize = 16;
 struct FileResult {
     path: PathBuf,
     text: String,
+    /// Byte length of the file (`text.len()`, or disk size when a clean cached
+    /// hit skipped reading the file).
+    size: usize,
     diags: Vec<Diagnostic>,
     fixed: usize,
     /// `--fix-preview`: the file after one fix pass.
@@ -43,6 +46,7 @@ impl FileResult {
     /// Back to the file as given: its fixes were not written.
     fn unfixed(&mut self) {
         if let Some(before) = self.unwritten.take() {
+            self.size = before.text.len();
             self.text = before.text;
             self.diags = before.found;
             self.fixed = 0;
@@ -223,8 +227,101 @@ fn lint_order(queue: &[(u64, PathBuf)], threads: usize) -> Vec<usize> {
     order
 }
 
-fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &Path, fix: bool, preview: bool) -> Msg {
-    let result = |text: String, diags: Vec<Diagnostic>| FileResult { path: path.to_path_buf(), text, diags, fixed: 0, preview: None, unwritten: None };
+/// Checks the cache for `path` without linting it: returns `Ok(Msg)` on a hit
+/// or read/UTF-8 error, or `Err((rel, text))` when the file needs linting.
+fn check_cache(linter: &Linter, run: &LintRun<'_>, cache: &Cache, size: u64, path: &Path) -> Result<Msg, (String, String)> {
+    let result = |text: String, diags: Vec<Diagnostic>| {
+        let size = text.len();
+        FileResult { path: path.to_path_buf(), text, size, diags, fixed: 0, preview: None, unwritten: None }
+    };
+    let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+    if reads::buffer(path).is_none() {
+        let fast = {
+            let _timed = crate::engine::timing::enter(crate::engine::timing::Phase::Cache);
+            cache.unchanged_hit(linter, &rel, path)
+        };
+        if let Some(saved) = fast {
+            if saved.diags.is_empty() {
+                return Ok(Msg::File(FileResult {
+                    path: path.to_path_buf(),
+                    text: String::new(),
+                    size: size as usize,
+                    diags: Vec::new(),
+                    fixed: 0,
+                    preview: None,
+                    unwritten: None,
+                }));
+            }
+            return Ok(match std::fs::read(path) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => Msg::File(result(text, saved.diags)),
+                    Err(_) => Msg::File(result(String::new(), Vec::new())),
+                },
+                Err(e) => Msg::Error(path.to_path_buf(), e.to_string()),
+            });
+        }
+    }
+    let text = if let Some(text) = reads::buffer(path) {
+        text.to_string()
+    } else {
+        match std::fs::read(path) {
+            Ok(bytes) => match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => return Ok(Msg::File(result(String::new(), Vec::new()))),
+            },
+            Err(e) => return Ok(Msg::Error(path.to_path_buf(), e.to_string())),
+        }
+    };
+    let saved = {
+        let _timed = crate::engine::timing::enter(crate::engine::timing::Phase::Cache);
+        cache.result(run, linter, &rel, path, &text)
+    };
+    if let Some(saved) = saved {
+        return Ok(Msg::File(result(text, saved.diags)));
+    }
+    Err((rel, text))
+}
+
+/// Lints a file that missed the cache in [`check_cache`] using its already-read text.
+fn lint_miss(run: &LintRun<'_>, cache: &Cache, rel: &str, path: PathBuf, text: String) -> Msg {
+    let (linted, reads) = run.lint_tracked(&path, &text);
+    cache.store(run.linter(), rel, &text, &linted, reads.into());
+    let size = text.len();
+    Msg::File(FileResult { path, text, size, diags: linted.diags, fixed: 0, preview: None, unwritten: None })
+}
+
+fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u64, path: &Path, fix: bool, preview: bool) -> Msg {
+    let result = |text: String, diags: Vec<Diagnostic>| {
+        let size = text.len();
+        FileResult { path: path.to_path_buf(), text, size, diags, fixed: 0, preview: None, unwritten: None }
+    };
+    let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+    if !fix && !preview && reads::buffer(path).is_none() {
+        let fast = {
+            let _timed = crate::engine::timing::enter(crate::engine::timing::Phase::Cache);
+            cache.and_then(|c| c.unchanged_hit(linter, &rel, path))
+        };
+        if let Some(saved) = fast {
+            if saved.diags.is_empty() {
+                return Msg::File(FileResult {
+                    path: path.to_path_buf(),
+                    text: String::new(),
+                    size: size as usize,
+                    diags: Vec::new(),
+                    fixed: 0,
+                    preview: None,
+                    unwritten: None,
+                });
+            }
+            return match std::fs::read(path) {
+                Ok(bytes) => match String::from_utf8(bytes) {
+                    Ok(text) => Msg::File(result(text, saved.diags)),
+                    Err(_) => Msg::File(result(String::new(), Vec::new())),
+                },
+                Err(e) => Msg::Error(path.to_path_buf(), e.to_string()),
+            };
+        }
+    }
     let text = if let Some(text) = reads::buffer(path) {
         text.to_string()
     } else {
@@ -236,7 +333,6 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, path: &P
             Err(e) => return Msg::Error(path.to_path_buf(), e.to_string()),
         }
     };
-    let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
     // With `--fix`, a cached result only saves work when there is nothing
     // to fix.
     let saved = {
@@ -334,6 +430,7 @@ fn plural(count: usize, word: &str) -> String {
 }
 
 pub(super) fn run(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Option<&Sources>) -> u8 {
+    let _pool = crate::alloc::own_pool();
     let mut stdout = std::io::BufWriter::with_capacity(1 << 16, &mut *output.stdout);
     let mut buffered = Output { cwd: output.cwd, stdout: &mut stdout, stderr: &mut *output.stderr };
     let code = lint(&mut buffered, args, config, sources);
@@ -351,15 +448,18 @@ struct Tally {
     files: usize,
     failed: bool,
     config_ok: bool,
-    /// Whether the run may be kept for the next ([`QuickAsk`]): no command
-    /// ran, and its results were saved, leaving the file with this hash.
-    keepable: bool,
+    /// Whether this run's directory listings may be kept for the next run
+    /// ([`QuickAsk`]) to vouch for unchanged files, leaving the cache with `left`.
+    keep_quick: bool,
+    /// Whether this run's printed output may be replayed directly without
+    /// opening the cache (false when commands are declared).
+    keep_output: bool,
     left: Option<u64>,
 }
 
 impl Tally {
     fn new() -> Self {
-        Tally { errors: 0, warnings: 0, other: 0, fixable: 0, fixed: 0, files: 0, failed: false, config_ok: true, keepable: true, left: None }
+        Tally { errors: 0, warnings: 0, other: 0, fixable: 0, fixed: 0, files: 0, failed: false, config_ok: true, keep_quick: true, keep_output: true, left: None }
     }
 
     /// The summary line, and the exit code: a broken config still lints
@@ -482,7 +582,7 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
     };
     let whole = configs.iter().all(|configured| configured.roots.is_none());
     let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-    let (code, left) = {
+    let (code, left, keep_output) = {
         let mut out = Tee { inner: &mut *output.stdout, kept: &mut stdout };
         let mut err = Tee { inner: &mut *output.stderr, kept: &mut stderr };
         let mut teed = Output { cwd: output.cwd, stdout: &mut out, stderr: &mut err };
@@ -490,7 +590,7 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
     };
     if let Some(left) = left {
         // Timings and progress differ run to run: their output isn't kept.
-        let printed = (stderr.is_empty() && !args.stats && args.progress.is_none()).then_some((code, stdout, stderr));
+        let printed = (keep_output && stderr.is_empty() && !args.stats && args.progress.is_none()).then_some((code, stdout, stderr));
         ask.keep(left, whole, printed, listed);
     }
     code
@@ -558,7 +658,8 @@ impl QuickAsk {
         let key = cache::Quick::key(&(cwd, config, roots, between, named, args.format == Format::Jsonl, env));
         let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(PathBuf::from);
         let mut paths: Vec<PathBuf> = root.ancestors().chain(cwd.ancestors())
-            .flat_map(|dir| [".gitignore", ".ignore", crate::config::CONFIG_NAME, ".git", ".git/info/exclude"].map(|name| dir.join(name)))
+            .flat_map(|dir| [".gitignore", ".ignore", ".git", ".git/info/exclude"].map(|name| dir.join(name)))
+            .chain(root.ancestors().chain(cwd.ancestors()).filter(|dir| *dir != root).map(|dir| dir.join(crate::config::CONFIG_NAME)))
             .chain(home.iter().flat_map(|home| [".gitconfig", ".config/git/ignore", ".config/git/config"].map(|name| home.join(name))))
             .collect();
         paths.sort_unstable();
@@ -575,18 +676,20 @@ impl QuickAsk {
         let consulted = kept.consulted();
         let Some((now, _)) = cache::Quick::listings_now(&consulted, false) else { return Replay::Unknown };
         listed.extend(consulted.into_iter().zip(&now).map(|((dir, read), listing)| (dir, (read, listing.clone()))));
-        if self.paths_stamp != kept.paths_stamp {
-            if why { eprintln!("kept run not used: an ignore file or a config above the project changed") }
-            return Replay::Unknown;
+        let paths_changed = self.paths_stamp != kept.paths_stamp;
+        if paths_changed && why {
+            eprintln!("kept run output not replayed: an ignore file or a config above the project changed");
         }
         let moved = kept.dirs.iter().zip(&now).filter(|((_, _, then), now)| then != *now).count();
-        if let Some((code, stdout, stderr)) = kept.output.as_ref().filter(|_| moved == 0) {
-            if output.stdout.write_all(stdout).and_then(|()| output.stderr.write_all(stderr)).is_ok() {
-                let _ = output.stdout.flush();
-                if stats {
-                    output.err(format_args!("nothing changed since the last run ({} directories listed): its output again, in {:.1} ms", kept.dirs.len(), started.elapsed().as_secs_f64() * 1000.0));
+        if !paths_changed {
+            if let Some((code, stdout, stderr)) = kept.output.as_ref().filter(|_| moved == 0) {
+                if output.stdout.write_all(stdout).and_then(|()| output.stderr.write_all(stderr)).is_ok() {
+                    let _ = output.stdout.flush();
+                    if stats {
+                        output.err(format_args!("nothing changed since the last run ({} directories listed): its output again, in {:.1} ms", kept.dirs.len(), started.elapsed().as_secs_f64() * 1000.0));
+                    }
+                    return Replay::Done(*code);
                 }
-                return Replay::Done(*code);
             }
         }
         if why {
@@ -598,7 +701,8 @@ impl QuickAsk {
             }
         }
         if !kept.whole { return Replay::Unknown }
-        let unchanged = cache::Unchanged::between(&kept, &now);
+        let mut unchanged = cache::Unchanged::between(&kept, &now);
+        if paths_changed { unchanged = unchanged.with_ignores_changed(); }
         // This run relies on their entries as the kept one did.
         reads::touch_again(&kept.consulted());
         Replay::Unchanged(unchanged)
@@ -633,7 +737,7 @@ impl QuickAsk {
     }
 }
 
-fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, configs: Vec<Configured>, named: &[PathBuf], unchanged: Option<Arc<cache::Unchanged>>, started: Instant) -> (u8, Option<u64>) {
+fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, configs: Vec<Configured>, named: &[PathBuf], unchanged: Option<Arc<cache::Unchanged>>, started: Instant) -> (u8, Option<u64>, bool) {
     if configs.len() == 1 {
         super::building_one_config();
     }
@@ -694,7 +798,7 @@ fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, co
         lint_project(output, args, &mut project, None, Scope { roots, named, whole, walked, exiting, unchanged: unchanged.clone() }, started, &mut tally);
         if exiting { std::mem::forget(project) }
     }
-    (tally.finish(output, args.format), tally.left.filter(|_| tally.keepable))
+    (tally.finish(output, args.format), tally.left.filter(|_| tally.keep_quick), tally.keep_output)
 }
 
 /// A lint worker's place in its pool, given up however the worker ends.
@@ -825,7 +929,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     // The whole project relints every file that read a stale command run:
     // start those runs now. A lint of some files may ask none of them.
     let prefetch = cache.as_ref().filter(|_| whole && sources.is_none())
-        .map(|cache| linter.commands.prefetch(|marker| cache.read_by_saved(marker)));
+        .map(|cache| linter.commands.prefetch_checking(|marker| cache.read_by_saved(marker), |path, hash| cache.text_matches(path, hash)));
 
     let packed = sources.map(|sources| sources.files.iter().filter(|(_, path)| linter.wants(path)).cloned().collect::<Vec<_>>());
 
@@ -861,51 +965,145 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             let order = lint_order(&queue, threads);
             // File and rule workers share one budget, rather than multiplying it.
             linter.set_rule_jobs(jobs / threads);
+            linter.set_graph_jobs(jobs);
             let linter = &*linter;
             let preview = args.fix_preview;
             let run = linter.run().retiring().answering_from(cache);
+            if cache.is_none_or(|c| c.is_empty()) {
+                run.expect_lints(queue.iter().map(|(_, p)| p.as_path()));
+            }
             let working = std::sync::atomic::AtomicUsize::new(0);
             let done = std::sync::atomic::AtomicUsize::new(0);
+            let two_phase = cache.filter(|c| !c.is_empty()).filter(|_| !fix && !preview);
             std::thread::scope(|w| {
                 if let (Some(every), Some(profile)) = (watch_every(), linter.profile.as_ref()) {
                     let working = &working;
                     w.spawn(move || watch(linter, profile, every, working));
                 }
                 if let Some(every) = args.progress {
-                    let (working, done, next, total) = (&working, &done, &next, queue.len());
+                    let (working, done, total) = (&working, &done, queue.len());
                     w.spawn(move || progress(std::time::Duration::from_secs(every.get()), total, done, || {
-                        next.load(std::sync::atomic::Ordering::Relaxed) < total || working.load(std::sync::atomic::Ordering::Relaxed) > 0
+                        done.load(std::sync::atomic::Ordering::Relaxed) < total || working.load(std::sync::atomic::Ordering::Relaxed) > 0
                     }));
                 }
                 // A worker waiting on a command isn't linting: another takes
                 // its place until it wakes.
                 let lanes = &linter.commands.lanes;
-                lanes.supervise(threads, || next.load(std::sync::atomic::Ordering::Relaxed) < queue.len(), || {
+                if let Some(cache_ref) = two_phase {
+                    // Phase 1: check every file against the cache in parallel so
+                    // Phase 2 knows how many files actually missed and can hand
+                    // spare cores to per-file rule groups and unit prefetching.
                     working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let tx = tx.clone();
-                    let (queue, order, next, working, done) = (&queue, &order, &next, &working, &done);
-                    let run = &run;
-                    std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(w, move || {
-                        let _lane = Lane(lanes);
-                        let _pool = crate::alloc::own_pool();
-                        // A trim walks every page the pool holds: now and then.
-                        for linted in 1usize.. {
-                            if lanes.surplus(threads) { break }
-                            let Some(&index) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
-                            let (_, path) = &queue[index];
-                            if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache.map(|cache| &**cache), path, fix, preview)))).is_err() {
-                                break;
-                            }
-                            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if crate::alloc::heap::files_on() {
-                                let (now, peak) = crate::alloc::heap::stretch();
-                                eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, path.display());
-                            }
-                            if linted % TRIM_EVERY == 0 { crate::alloc::trim() }
+                    let misses: std::sync::Mutex<Vec<(usize, u64, String, PathBuf, String)>> = Default::default();
+                    std::thread::scope(|p1| {
+                        lanes.supervise(threads, || next.load(std::sync::atomic::Ordering::Relaxed) < queue.len(), || {
+                            working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let tx = tx.clone();
+                            let (queue, next, working, done, misses) = (&queue, &next, &working, &done, &misses);
+                            let run = &run;
+                            let cache_ref = &**cache_ref;
+                            std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(p1, move || {
+                                let _lane = Lane(lanes);
+                                let _pool = crate::alloc::own_pool();
+                                loop {
+                                    if lanes.surplus(threads) { break }
+                                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    let Some((size, path)) = queue.get(index) else { break };
+                                    match crate::engine::timing::file(|| check_cache(linter, run, cache_ref, *size, path)) {
+                                        Ok(msg) => {
+                                            if tx.send((index, msg)).is_err() { break }
+                                            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                            if crate::alloc::heap::files_on() {
+                                                let (now, peak) = crate::alloc::heap::stretch();
+                                                eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, path.display());
+                                            }
+                                        }
+                                        Err((rel, text)) => {
+                                            misses.lock().expect("cache misses").push((index, *size, rel, path.clone(), text));
+                                        }
+                                    }
+                                }
+                                working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                            }).expect("cache check worker thread");
+                        });
+                    });
+                    let mut misses = misses.into_inner().expect("cache misses");
+                    if !misses.is_empty() {
+                        misses.sort_unstable_by_key(|(index, ..)| *index);
+                        let miss_threads = jobs.min(misses.len());
+                        let rj = (jobs / miss_threads).max(1);
+                        linter.set_rule_jobs_live(rj);
+                        run.set_rule_jobs(rj);
+                        if misses.len() >= 16 {
+                            run.expect_lints(misses.iter().map(|(_, _, _, p, _)| p.as_path()));
                         }
-                        working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                    }).expect("lint worker thread");
-                });
+                        const GIANT: u64 = 256 * 1024;
+                        let mut miss_order: Vec<usize> = (0..misses.len()).collect();
+                        if miss_threads == 1 {
+                            miss_order.sort_by_key(|&i| misses[i].1 < GIANT);
+                        }
+                        let miss_slots: Vec<std::sync::Mutex<Option<(usize, u64, String, PathBuf, String)>>> =
+                            misses.into_iter().map(|m| std::sync::Mutex::new(Some(m))).collect();
+                        let miss_next = std::sync::atomic::AtomicUsize::new(0);
+                        std::thread::scope(|p2| {
+                            lanes.supervise(miss_threads, || miss_next.load(std::sync::atomic::Ordering::Relaxed) < miss_slots.len(), || {
+                                working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                let tx = tx.clone();
+                                let (miss_slots, miss_order, miss_next, working, done) = (&miss_slots, &miss_order, &miss_next, &working, &done);
+                                let run = &run;
+                                let cache_ref = &**cache_ref;
+                                std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(p2, move || {
+                                    let _lane = Lane(lanes);
+                                    let _pool = crate::alloc::own_pool();
+                                    for linted in 1usize.. {
+                                        if lanes.surplus(miss_threads) { break }
+                                        let Some(&slot) = miss_order.get(miss_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                                        let Some((index, _size, rel, path, text)) = miss_slots[slot].lock().expect("miss slot").take() else { continue };
+                                        let path_display = crate::alloc::heap::files_on().then(|| path.clone());
+                                        if tx.send((index, crate::engine::timing::file(|| lint_miss(run, cache_ref, &rel, path, text)))).is_err() {
+                                            break;
+                                        }
+                                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                        if let Some(p) = path_display {
+                                            let (now, peak) = crate::alloc::heap::stretch();
+                                            eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, p.display());
+                                        }
+                                        if linted % TRIM_EVERY == 0 { crate::alloc::trim() }
+                                    }
+                                    working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                                }).expect("lint worker thread");
+                            });
+                        });
+                    }
+                    working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    lanes.supervise(threads, || next.load(std::sync::atomic::Ordering::Relaxed) < queue.len(), || {
+                        working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let tx = tx.clone();
+                        let (queue, order, next, working, done) = (&queue, &order, &next, &working, &done);
+                        let run = &run;
+                        std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(w, move || {
+                            let _lane = Lane(lanes);
+                            let _pool = crate::alloc::own_pool();
+                            // A trim walks every page the pool holds: now and then.
+                            for linted in 1usize.. {
+                                if lanes.surplus(threads) { break }
+                                let Some(&index) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
+                                let (size, path) = &queue[index];
+                                if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache.map(|cache| &**cache), *size, path, fix, preview)))).is_err() {
+                                    break;
+                                }
+                                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if crate::alloc::heap::files_on() {
+                                    let (now, peak) = crate::alloc::heap::stretch();
+                                    eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, path.display());
+                                }
+                                if linted % TRIM_EVERY == 0 { crate::alloc::trim() }
+                            }
+                            working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                        }).expect("lint worker thread");
+                    });
+                }
             });
             drop(tx);
             if let Some(cache) = cache { run.keep_answers_in(cache) }
@@ -916,7 +1114,7 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
         let mut unwritten: Vec<FileResult> = Vec::new();
         let mut report = |output: &mut Output<'_>, tally: &mut Tally, r: FileResult| {
             files += 1;
-            bytes += r.text.len();
+            bytes += r.size;
             tally.fixed += r.fixed;
             for d in &r.diags {
                 if args.profile && format == Format::Jsonl && d.message_index.is_some() {
@@ -983,8 +1181,12 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
     }
     let cold = cold.map(ToString::to_string);
     if let Some(prefetch) = prefetch { prefetch.wait() }
-    // A command's output depends on more than the files it names.
-    tally.keepable &= cache.is_some() && !linter.commands.declares_any();
+    // Keep directory stamps whenever caching is enabled so unchanged files and
+    // deps are vouched for next run; only replay printed output directly when
+    // no commands are declared (a command's output can depend on more than the
+    // files it names).
+    tally.keep_quick &= cache.is_some();
+    tally.keep_output &= cache.is_some() && !linter.commands.declares_any();
     if let Some(cache) = cache {
         let file = cache.file_name();
         // The run let go of it when it handed back its answers.

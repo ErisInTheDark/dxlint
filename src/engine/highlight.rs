@@ -96,7 +96,8 @@ impl LintRun<'_> {
         if !self.linter.highlights_anything() { return (self.linted(path, text), None) }
         let only: Vec<bool> = self.linter.rules.iter().map(|rule| rule.lints() || is_highlight(rule)).collect();
         let found = crate::parts::linting(path, || {
-            let found = self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(&only), None);
+            let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
+            let found = self.linter.lint_rules(&self.programs, jobs, path, text, Some(&only), None);
             self.programs.lint_ended(&self.linter.units);
             found
         });

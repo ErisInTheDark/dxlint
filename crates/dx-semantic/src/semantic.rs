@@ -12,6 +12,20 @@ pub struct Semantic<'a> {
     pub tables: &'a Names,
     pub question: &'a QueryContext,
     state: Rc<State>,
+    /// 1-slot cache for file 0's tree (the linted file): avoids repeated virtual
+    /// `World::tree(0)` calls on every `Semantic::leaf`.
+    file0_tree: Cell<*const dx_tree::Tree>,
+    /// 1-slot cache for foreign (`file > 0`) trees: avoids repeated virtual
+    /// `World::tree` + `Arena::get` `RefCell` borrows on consecutive queries.
+    /// Stored as a raw pointer to preserve covariance of `Semantic<'a>` over `'a`.
+    last_tree: Cell<(u32, *const dx_tree::Tree)>,
+}
+
+#[derive(Clone, Copy)]
+struct FrameMeta {
+    owner_file: u32,
+    parent: FrameId,
+    span: Option<(u32, u32)>,
 }
 
 #[derive(Default)]
@@ -29,6 +43,9 @@ pub struct State {
     /// [`Semantic::generic_scope`] by owner: syntax alone decides it, and
     /// frames ask it for every leaf they reach.
     generic_scopes: super::memo::Memo<NodeRef, Option<u32>>,
+    /// Per `FrameId`, cached `(owner_file, parent, outer generic scope byte span)`
+    /// for single-borrow O(depth) lookup in `relevant_frame`.
+    frame_scopes: RefCell<Vec<Option<FrameMeta>>>,
     /// [`Semantic::shares_one_frame`] by owner.
     single_frames: super::memo::Memo<NodeRef, bool>,
     /// Attributes (keyed at the root frame) whose answer asked no value
@@ -72,7 +89,7 @@ impl Session {
         if self.revision.replace(revision) != revision { self.state.replace(Rc::default()); }
         self.question.budget.restart();
         self.question.budget.trace(world.profile().is_some());
-        let semantic = Semantic { world, tables, question: &self.question, state: self.state.borrow().clone() };
+        let semantic = Semantic { world, tables, question: &self.question, state: self.state.borrow().clone(), file0_tree: Cell::new(std::ptr::null()), last_tree: Cell::new((0, std::ptr::null())) };
         let outer = dx_tree::footprint::begin();
         let answer = run(&semantic);
         dx_tree::footprint::resume(outer);
@@ -143,6 +160,7 @@ impl State {
         // which the next lint does not have.
         self.attributes.forget_unless(dirty, |(packed, _)| !matches!(packed.get(), dx_ir::vm::V::List(_) | dx_ir::vm::V::Record(..) | dx_ir::vm::V::Text(_)));
         self.generic_scopes.forget(dirty);
+        self.frame_scopes.get_mut().clear();
         self.single_frames.forget(dirty);
         self.name_queries = Rc::default();
         self.modules = Default::default();
@@ -159,16 +177,52 @@ pub struct Defect {
 
 impl<'a> Semantic<'a> {
     pub fn new(world: &'a dyn World, tables: &'a Names, question: &'a QueryContext) -> Self {
-        Self { world, tables, question, state: Rc::default() }
+        Self { world, tables, question, state: Rc::default(), file0_tree: Cell::new(std::ptr::null()), last_tree: Cell::new((0, std::ptr::null())) }
+    }
+
+    #[inline]
+    pub(crate) fn tree(&self, file: u32) -> Option<&'a dx_tree::Tree> {
+        if file == 0 {
+            let ptr = self.file0_tree.get();
+            if !ptr.is_null() {
+                // SAFETY: `ptr` came from `self.world.tree(0)` which borrows `self.world`
+                // for `'a`, and `self` does not outlive `'a`.
+                return Some(unsafe { &*ptr });
+            }
+            let tree = self.world.tree(0)?;
+            self.file0_tree.set(tree as *const dx_tree::Tree);
+            return Some(tree);
+        }
+        let (cached_file, ptr) = self.last_tree.get();
+        if cached_file == file && !ptr.is_null() {
+            // SAFETY: `ptr` came from `self.world.tree(file)` which borrows `self.world`
+            // for `'a`, and `self` does not outlive `'a`.
+            return Some(unsafe { &*ptr });
+        }
+        let tree = self.world.tree(file)?;
+        self.last_tree.set((file, tree as *const dx_tree::Tree));
+        Some(tree)
     }
 
     pub fn leaf(&self, mut at: Leaf) -> Known<Leaf> {
         let Target::Node(mut node) = at.target else { return Known::Yes(at) };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
-        let Some(canonical) = tree.semantic_node_with(node.node, &mut || self.question.budget.step()) else { return Known::Unknown };
-        node.node = canonical;
-        at.target = Target::Node(node);
-        at.frame = self.relevant_frame(at.frame, node);
+        let Some(tree) = self.tree(node.file) else { return Known::Unknown };
+        if !tree.has_text_nodes {
+            if (node.node as usize) >= tree.nodes.len() { return Known::Unknown }
+            if at.frame != FrameId::ROOT {
+                at.frame = self.relevant_frame(at.frame, node, tree);
+            }
+            return Known::Yes(at);
+        }
+        let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
+        if data.matcher == dx_tree::TEXT {
+            let Some(canonical) = tree.semantic_node_with(node.node, &mut || self.question.budget.step()) else { return Known::Unknown };
+            node.node = canonical;
+            at.target = Target::Node(node);
+        }
+        if at.frame != FrameId::ROOT {
+            at.frame = self.relevant_frame(at.frame, node, tree);
+        }
         Known::Yes(at)
     }
 
@@ -178,23 +232,47 @@ impl<'a> Semantic<'a> {
     /// of owners elsewhere bind nothing the node reads; dropping
     /// them keeps one memo entry per node (enum members, literals, library
     /// types) instead of one per unrelated instantiation.
-    fn relevant_frame(&self, mut frame: super::question::FrameId, node: NodeRef) -> super::question::FrameId {
-        while let Some(binding) = self.question.get(frame) {
-            if binding.owner.file == node.file && self.sees_formals(binding.owner, node) { return frame }
-            frame = binding.parent;
+    fn relevant_frame(&self, mut frame: super::question::FrameId, node: NodeRef, node_tree: &dx_tree::Tree) -> super::question::FrameId {
+        let inner = node_tree.nodes.get(node.node as usize);
+        loop {
+            // Fast path: walk already-cached frames inside a single RefCell borrow.
+            {
+                let scopes = self.frame_scopes.borrow();
+                while frame != FrameId::ROOT {
+                    let Some(Some(meta)) = scopes.get(frame.0 as usize) else { break };
+                    if meta.owner_file == node.file {
+                        match (meta.span, inner) {
+                            (Some((start, end)), Some(inner)) => {
+                                if start <= inner.start && inner.end <= end { return frame }
+                            }
+                            _ => return frame,
+                        }
+                    }
+                    frame = meta.parent;
+                }
+            }
+            if frame == FrameId::ROOT { return FrameId::ROOT }
+            let Some(binding) = self.question.get(frame) else { return frame };
+            let span = self.generic_scope(binding.owner)
+                .and_then(|scope| self.tree(binding.owner.file)?.nodes.get(scope as usize))
+                .map(|outer| (outer.start, outer.end));
+            let meta = FrameMeta { owner_file: binding.owner.file, parent: binding.parent, span };
+            {
+                let mut scopes = self.frame_scopes.borrow_mut();
+                let idx = frame.0 as usize;
+                if scopes.len() <= idx { scopes.resize(idx + 1, None); }
+                scopes[idx] = Some(meta);
+            }
+            if meta.owner_file == node.file {
+                match (meta.span, inner) {
+                    (Some((start, end)), Some(inner)) => {
+                        if start <= inner.start && inner.end <= end { return frame }
+                    }
+                    _ => return frame,
+                }
+            }
+            frame = meta.parent;
         }
-        frame
-    }
-
-    /// Whether `node` lies inside the outermost ancestor-or-self of `owner`
-    /// declaring generics: the owner's formals may be declared by an
-    /// enclosing declaration (a constructor instantiates its class's
-    /// parameters). True when there is none.
-    fn sees_formals(&self, owner: NodeRef, node: NodeRef) -> bool {
-        let Some(tree) = self.world.tree(owner.file) else { return true };
-        let Some(scope) = self.generic_scope(owner) else { return true };
-        let (Some(outer), Some(inner)) = (tree.nodes.get(scope as usize), tree.nodes.get(node.node as usize)) else { return true };
-        outer.start <= inner.start && inner.end <= outer.end
     }
 
     /// The outermost ancestor-or-self of `owner` declaring generics: where
@@ -205,13 +283,13 @@ impl<'a> Semantic<'a> {
         let outer = dx_tree::footprint::begin();
         let scope = self.find_generic_scope(owner);
         // Unloaded trees aren't remembered: they may load later.
-        if self.world.tree(owner.file).is_some() { self.generic_scopes.insert(owner, scope); }
+        if self.tree(owner.file).is_some() { self.generic_scopes.insert(owner, scope); }
         dx_tree::footprint::resume(outer);
         scope
     }
 
     fn find_generic_scope(&self, owner: NodeRef) -> Option<u32> {
-        let tree = self.world.tree(owner.file)?;
+        let tree = self.tree(owner.file)?;
         let mut scope = None;
         let mut cursor = Some(owner.node);
         while let Some(id) = cursor {
@@ -228,7 +306,7 @@ impl<'a> Semantic<'a> {
     /// paths find some (paths through attributes or value steps can't be
     /// told from syntax: they may).
     pub(crate) fn declares_formals(&self, node: NodeRef) -> bool {
-        let Some(tree) = self.world.tree(node.file) else { return true };
+        let Some(tree) = self.tree(node.file) else { return true };
         let Some(kind) = tree.nodes.get(node.node as usize).and_then(|data| self.tables.kinds.get(data.matcher as usize)) else { return false };
         kind.generics.iter().any(|(path, _)| {
             path.iter().any(|&label| label >= super::ATTR_STEP && label != super::PARENT && label != super::IT)
@@ -251,7 +329,7 @@ impl<'a> Semantic<'a> {
     }
 
     fn find_one_frame(&self, owner: NodeRef) -> bool {
-        let Some(tree) = self.world.tree(owner.file) else { return false };
+        let Some(tree) = self.tree(owner.file) else { return false };
         let instantiable = |id: u32| tree.nodes.get(id as usize)
             .and_then(|data| self.tables.kinds.get(data.matcher as usize))
             .is_none_or(|kind| !kind.generics.is_empty());
@@ -266,7 +344,7 @@ impl<'a> Semantic<'a> {
 
     pub fn parent(&self, at: Leaf) -> Known<Option<Leaf>> {
         let Known::Yes(node) = self.capture_owner(at) else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.tree(node.file) else { return Known::Unknown };
         let Some(parent) = tree.parent(node.node) else { return Known::Yes(None) };
         match self.leaf(Leaf { target: Target::Node(NodeRef { node: parent, ..node }), ..at }) {
             Known::Yes(parent) => Known::Yes(Some(parent)),
@@ -276,7 +354,7 @@ impl<'a> Semantic<'a> {
 
     pub fn position(&self, at: Leaf) -> Known<Option<usize>> {
         let Known::Yes(node) = self.capture_owner(at) else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.tree(node.file) else { return Known::Unknown };
         Known::Yes(tree.field_index(node.node))
     }
 
@@ -296,7 +374,7 @@ impl<'a> Semantic<'a> {
             }
             _ => return Known::Unknown,
         };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.tree(node.file) else { return Known::Unknown };
         let Some(nodes) = tree.semantic_follow_with(node.node, path, &mut || self.question.budget.step()) else { return Known::Unknown };
         Known::Yes(nodes.into_iter().map(|child| Leaf { target: Target::Node(NodeRef { node: child, ..node }), ..at }).collect())
     }
@@ -304,7 +382,7 @@ impl<'a> Semantic<'a> {
     fn capture_owner(&self, at: Leaf) -> Known<NodeRef> {
         let Known::Yes(at) = self.leaf(at) else { return Known::Unknown };
         let Target::Node(mut node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.tree(node.file) else { return Known::Unknown };
         let Some(owner) = tree.capture_owner_with(node.node, &mut || self.question.budget.step()) else { return Known::Unknown };
         node.node = owner;
         Known::Yes(node)

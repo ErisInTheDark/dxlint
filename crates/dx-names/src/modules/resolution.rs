@@ -119,6 +119,7 @@ pub struct Globals {
     /// When set: a program file can declare an ambient module scope only if
     /// its text contains one of these.
     pub ambient_hints: Vec<Box<str>>,
+    pub ambient_patterns: Vec<Box<str>>,
     /// Text that pulls another file into the program, as a type checker
     /// follows imports and references: per specifier template (`{found}` is
     /// a pattern's first group), the patterns finding it. A cheap scan:
@@ -172,7 +173,11 @@ impl Globals {
 
     /// Whether a file with `text` may declare an ambient module scope.
     pub fn may_declare_ambient(&self, text: &str) -> bool {
-        self.ambient_hints.is_empty() || self.ambient_hints.iter().any(|hint| text.contains(&**hint))
+        if !self.ambient_hints.is_empty() && !self.ambient_hints.iter().any(|hint| text.contains(&**hint)) {
+            return false;
+        }
+        self.ambient_patterns.is_empty()
+            || self.ambient_patterns.iter().any(|pattern| dx_ir::re::compile(pattern).is_ok_and(|re| re.is_match(text)))
     }
 }
 
@@ -236,6 +241,10 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
 
     pub fn context(&self, importer: u32, question: &QueryContext) -> Known<dx_ir::value::Value<'static>> {
         super::context::context(self, importer, question)
+    }
+
+    pub fn context_with(&self, importer: u32, need_package: bool, question: &QueryContext) -> Known<dx_ir::value::Value<'static>> {
+        super::context::context_with(self, importer, need_package, question)
     }
 
     pub fn resolve(&self, importer: u32, specifier: &str, conditions: &[&str], question: &QueryContext) -> Known<Option<ScopeRef>> {
@@ -615,30 +624,89 @@ impl Settings {
     }
 
     pub fn origin(&self, path: &Path) -> Origin {
-        let text = clean(path).to_string_lossy().replace('\\', "/");
-        if self.is_library(&text) { return Origin::Library }
-        let parts: Vec<&str> = text.split('/').collect();
-        let directory = parts.iter().rposition(|part| self.packages.directories.iter().any(|name| **name == **part));
-        if let Some(rest) = directory.map(|at| &parts[at + 1..]) {
-            let prefix = &*self.packages.scoped_prefix;
-            let count = if !prefix.is_empty() && rest.first().is_some_and(|part| part.starts_with(prefix)) { 2 } else { 1 };
-            if rest.len() > count { return Origin::Package(rest[..count].join("/").into()) }
+        let mut stack_buf = [0u8; 512];
+        let owned: String;
+        let text: &str = match path.to_str() {
+            Some(raw) if !needs_clean(raw) => {
+                if !raw.as_bytes().contains(&b'\\') {
+                    raw
+                } else if raw.len() <= stack_buf.len() {
+                    let dst = &mut stack_buf[..raw.len()];
+                    for (d, &b) in dst.iter_mut().zip(raw.as_bytes()) {
+                        *d = if b == b'\\' { b'/' } else { b };
+                    }
+                    // SAFETY: replacing ASCII `\` with ASCII `/` preserves valid UTF-8.
+                    unsafe { std::str::from_utf8_unchecked(dst) }
+                } else {
+                    owned = raw.replace('\\', "/");
+                    &owned
+                }
+            }
+            _ => {
+                owned = clean(path).to_string_lossy().replace('\\', "/");
+                &owned
+            }
+        };
+        if self.is_library(text) { return Origin::Library }
+        let mut count_after = 0usize;
+        let mut s0 = "";
+        let mut s1 = "";
+        for part in text.rsplit('/') {
+            if self.packages.directories.iter().any(|name| **name == *part) {
+                if count_after > 0 {
+                    let prefix = &*self.packages.scoped_prefix;
+                    let count = if !prefix.is_empty() && s0.starts_with(prefix) { 2 } else { 1 };
+                    if count_after > count {
+                        return if count == 1 {
+                            Origin::Package(s0.into())
+                        } else {
+                            let mut pkg = String::with_capacity(s0.len() + 1 + s1.len());
+                            pkg.push_str(s0);
+                            pkg.push('/');
+                            pkg.push_str(s1);
+                            Origin::Package(pkg.into())
+                        };
+                    }
+                }
+                break;
+            }
+            s1 = s0;
+            s0 = part;
+            count_after += 1;
         }
         Origin::Project
     }
 
     /// Whether `path` fits a `libraries` template.
     fn is_library(&self, path: &str) -> bool {
-        self.globals.libraries.iter().any(|template| self.fits_library(&lexical(template), path))
+        if self.globals.libraries.is_empty() { return false }
+        let mut has_pkg_dir: Option<bool> = None;
+        self.globals.libraries.iter().any(|template| {
+            let owned;
+            let tpl = if template.contains("..") {
+                owned = lexical(template);
+                owned.as_str()
+            } else {
+                &**template
+            };
+            if tpl.contains("{package_dir}") {
+                let present = *has_pkg_dir.get_or_insert_with(|| {
+                    self.packages.directories.iter().any(|dir| !dir.is_empty() && path.contains(&**dir))
+                });
+                if !present { return false }
+            }
+            self.fits_library(tpl, path)
+        })
     }
 
     /// Whether `path` fits `template`: `{package_dir}` is any prefix ending
     /// in a package directory, other placeholders one segment.
     fn fits_library(&self, template: &str, path: &str) -> bool {
-        let mut reached = vec![false; path.len() + 1];
-        reached[0] = true;
+        if template.is_empty() { return false }
+        let mut stack_pieces = [Piece::Segment; 16];
+        let mut stack_len = 0usize;
+        let mut heap_pieces: Option<Vec<Piece<'_>>> = None;
         let mut rest = template;
-        if rest.is_empty() { return false }
         while !rest.is_empty() {
             let piece = match rest.find('{') {
                 Some(0) => {
@@ -654,24 +722,125 @@ impl Settings {
                     Piece::Literal(literal)
                 }
             };
-            let mut next = vec![false; reached.len()];
-            for from in (0..reached.len()).filter(|&at| reached[at]) {
-                for to in from..reached.len() {
-                    if next[to] || !path.is_char_boundary(to) { continue }
-                    next[to] = match piece {
-                        Piece::Literal(literal) => &path[from..to] == literal,
-                        Piece::Segment => to > from && !path[from..to].contains('/'),
-                        Piece::PackageDir => {
-                            let last = path[..to].rsplit('/').next().unwrap_or("");
-                            self.packages.directories.iter().any(|name| **name == *last)
+            if let Some(vec) = &mut heap_pieces {
+                vec.push(piece);
+            } else if stack_len < stack_pieces.len() {
+                stack_pieces[stack_len] = piece;
+                stack_len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(stack_pieces.len() + 8);
+                vec.extend_from_slice(&stack_pieces);
+                vec.push(piece);
+                heap_pieces = Some(vec);
+            }
+        }
+        let pieces: &[Piece<'_>] = match &heap_pieces {
+            Some(vec) => vec.as_slice(),
+            None => &stack_pieces[..stack_len],
+        };
+        match_library_pieces(pieces, path, 0, &self.packages.directories)
+    }
+}
+
+/// Fast check for whether `raw` needs full `clean()` component normalization
+/// (`.`, `..`, repeated separators, or trailing separator).
+fn needs_clean(raw: &str) -> bool {
+    let b = raw.as_bytes();
+    if b.is_empty() { return false }
+    if b[b.len() - 1] == b'/' || b[b.len() - 1] == b'\\' { return true }
+    if b[0] == b'.' && (b.len() == 1 || b[1] == b'/' || b[1] == b'\\' || (b[1] == b'.' && (b.len() == 2 || b[2] == b'/' || b[2] == b'\\'))) {
+        return true;
+    }
+    let mut i = 0;
+    while i + 1 < b.len() {
+        if b[i] == b'/' || b[i] == b'\\' {
+            let next = b[i + 1];
+            if next == b'/' || next == b'\\' { return true }
+            if next == b'.' {
+                if i + 2 == b.len() || b[i + 2] == b'/' || b[i + 2] == b'\\' { return true }
+                if b[i + 2] == b'.' && (i + 3 == b.len() || b[i + 3] == b'/' || b[i + 3] == b'\\') { return true }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn match_library_pieces(pieces: &[Piece<'_>], path: &str, pos: usize, package_dirs: &[Box<str>]) -> bool {
+    let Some((&first, rest)) = pieces.split_first() else {
+        return pos == path.len();
+    };
+    match first {
+        Piece::Literal(lit) => {
+            path[pos..].starts_with(lit) && match_library_pieces(rest, path, pos + lit.len(), package_dirs)
+        }
+        Piece::Segment => {
+            let seg_end = path[pos..].find('/').map_or(path.len(), |i| pos + i);
+            if seg_end <= pos { return false }
+            match rest.first() {
+                None => seg_end == path.len(),
+                Some(&Piece::Literal(lit)) if lit.starts_with('/') => {
+                    path[seg_end..].starts_with(lit)
+                        && match_library_pieces(&rest[1..], path, seg_end + lit.len(), package_dirs)
+                }
+                Some(&Piece::Literal(lit)) if rest.len() == 1 => {
+                    path.ends_with(lit) && {
+                        let to = path.len() - lit.len();
+                        to > pos && to <= seg_end
+                    }
+                }
+                Some(&Piece::Literal(lit)) if !lit.is_empty() => {
+                    let mut search = pos + 1;
+                    while search <= seg_end {
+                        while search <= seg_end && !path.is_char_boundary(search) { search += 1; }
+                        if search > seg_end { break }
+                        let Some(found) = path[search..].find(lit) else { break };
+                        let to = search + found;
+                        if to > seg_end { break }
+                        if match_library_pieces(&rest[1..], path, to + lit.len(), package_dirs) {
+                            return true;
                         }
-                    };
+                        search = to + 1;
+                    }
+                    false
+                }
+                _ => {
+                    for (rel, _) in path[pos..seg_end].char_indices().skip(1) {
+                        if match_library_pieces(rest, path, pos + rel, package_dirs) { return true }
+                    }
+                    match_library_pieces(rest, path, seg_end, package_dirs)
                 }
             }
-            if !next.contains(&true) { return false }
-            reached = next;
         }
-        reached[path.len()]
+        Piece::PackageDir => {
+            for dir in package_dirs {
+                let d = &**dir;
+                if d.is_empty() {
+                    if pos == 0 && match_library_pieces(rest, path, 0, package_dirs) { return true }
+                    let mut scan = pos.saturating_sub(1);
+                    while let Some(rel) = path[scan..].find('/') {
+                        let to = scan + rel + 1;
+                        if to >= pos && match_library_pieces(rest, path, to, package_dirs) { return true }
+                        scan = to;
+                    }
+                    continue;
+                }
+                let mut scan = pos.saturating_sub(d.len());
+                while scan < path.len() && !path.is_char_boundary(scan) { scan -= 1; }
+                while let Some(rel) = path[scan..].find(d) {
+                    let start = scan + rel;
+                    let end = start + d.len();
+                    if end >= pos && (start == 0 || path.as_bytes()[start - 1] == b'/')
+                        && match_library_pieces(rest, path, end, package_dirs)
+                    {
+                        return true;
+                    }
+                    scan = start + 1;
+                    while scan < path.len() && !path.is_char_boundary(scan) { scan += 1; }
+                }
+            }
+            false
+        }
     }
 }
 
@@ -685,6 +854,7 @@ fn lexical(template: &str) -> String {
     segments.join("/")
 }
 
+#[derive(Clone, Copy)]
 enum Piece<'a> {
     Literal(&'a str),
     Segment,

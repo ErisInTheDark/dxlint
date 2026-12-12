@@ -30,7 +30,7 @@ fn enter(run: &mut Run<'_>, mut input: Input, production: bool, depth: u32) -> A
     if !production && run.program.instructions.inline[input.expression] {
         return inline(run, input);
     }
-    run.scratch.counts.instructions += 1;
+    if run.profiling { run.scratch.counts.instructions += 1; }
     let mut key = None;
     if production {
         match memo::enter(run, input.expression, input.pos, input.context, input.power) {
@@ -42,7 +42,7 @@ fn enter(run: &mut Run<'_>, mut input: Input, production: bool, depth: u32) -> A
     }
     let program = run.program;
     let code = &program.instructions.code[input.expression];
-    run.scratch.counts.by_instruction[kind_slot(&code.instruction)] += 1;
+    if run.profiling { run.scratch.counts.by_instruction[kind_slot(&code.instruction)] += 1; }
     let outer = input;
     let input = own_input(run, input);
     let depth = depth + 1;

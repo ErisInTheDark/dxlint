@@ -126,12 +126,12 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
     match dep {
         Dep::Text(..) => "text", Dep::IsFile(..) => "file probe", Dep::IsDir(..) => "dir probe", Dep::List(..) => "listing",
         Dep::Discovered(..) => "discovery", Dep::Requested(..) => "requested files", Dep::Outside(..) => "outside bodies",
-        Dep::Module(..) => "module answer", Dep::Part(..) => "parts", Dep::Link(..) => "link",
+        Dep::Module(..) => "module answer", Dep::Part(..) => "parts", Dep::Link(..) => "link", Dep::Mentions(..) => "text mention",
     }
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCN";
+const MAGIC: &[u8; 4] = b"ZLCP";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -199,6 +199,9 @@ struct Saved {
     /// over the saved tables ([`Tables::over`]) a held one is written back
     /// as it was.
     programs: Vec<(SavedProgram, Arc<[u8]>)>,
+    /// Per-file module graph summaries (path, text hash, specifiers, links),
+    /// so warm runs never re-parse unchanged files to verify `Dep::Module`.
+    module_summaries: Vec<super::module_graph::SavedSummary>,
 }
 
 /// A program's input list or ambient catalog as saved, with what it read
@@ -298,13 +301,15 @@ pub struct Cache {
     group_reads: Vec<OnceLock<Arc<Reads>>>,
     scan_reads: Vec<OnceLock<Arc<Scan>>>,
     /// Directory listings answering saved file probes ([`Cache::listed_file`]).
-    listings: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, Option<Arc<super::reads::Listing>>>>,
+    listings: std::sync::RwLock<crate::fx_hash::FxHashMap<std::ffi::OsString, Option<Arc<super::reads::Listing>>>>,
     /// Content hashes of the files this run looked up: other files' saved
     /// text reads of them check against these instead of reading again.
-    texts: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, u64>>,
+    texts: std::sync::RwLock<crate::fx_hash::FxHashMap<super::reads::DepPath, u64>>,
     kinds: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, super::reads::PathKind>>,
+    /// Re-walked discovery requests when a scan's listing changed, once per run.
+    requests: std::sync::RwLock<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, Option<Arc<[PathBuf]>>>>,
     /// Texts of changed files that scans test ([`Cache::current_text`]).
-    current: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, Option<Arc<str>>>>,
+    current: std::sync::RwLock<crate::fx_hash::FxHashMap<super::reads::DepPath, Option<Arc<str>>>>,
     fresh: Mutex<HashMap<String, Fresh>>,
     /// The tables the next save writes; with [`Self::compact`], this run's
     /// reads go in as they come, and need not stay alive to the end.
@@ -319,6 +324,8 @@ pub struct Cache {
     rules_rerun: AtomicUsize,
     /// Whose finished runs the file keeps, whatever else invalidates it.
     commands: Arc<super::commands::Commands>,
+    /// Module graph summaries kept between runs.
+    module_graphs: Arc<super::module_graph::ModuleGraphs>,
     /// The config items the key counts, saved so a later run can say which
     /// changed ([`Cold`]).
     items: ConfigItems,
@@ -471,6 +478,12 @@ impl Cache {
             }
         }
         let mut saved = saved.unwrap_or_default();
+        if !saved.module_summaries.is_empty() {
+            linter.module_graphs.preload_summaries(saved.module_summaries.iter().filter(|(path, ..)| {
+                let rel = linter.relative(path);
+                !moved.parse(&rel) && !moved.layer(&rel)
+            }).cloned());
+        }
         let tables = Tables::over(&mut saved, &linter.root)
             .unwrap_or_else(|| Tables { writer: Writer { root: linter.root.clone(), ..Writer::default() }, ..Tables::default() });
         let mut rules_now: RuleStates = linter.rules.iter().map(|rule| rule.name.clone()).zip(linter.rule_states.iter().copied()).collect();
@@ -478,6 +491,7 @@ impl Cache {
         rules_now.dedup();
         Cache {
             commands: linter.commands.clone(),
+            module_graphs: linter.module_graphs.clone(),
             rules_now,
             opened,
             path,
@@ -492,6 +506,7 @@ impl Cache {
             listings: Default::default(),
             texts: Default::default(),
             kinds: Default::default(),
+            requests: Default::default(),
             current: Default::default(),
             saved,
             fresh: Mutex::default(),
@@ -538,6 +553,11 @@ impl Cache {
         self
     }
 
+    /// Whether this cache has no saved per-file results yet (a cold fill).
+    pub fn is_empty(&self) -> bool {
+        self.saved.entries.is_empty()
+    }
+
     /// The file this cache reads and writes, by name.
     pub fn file_name(&self) -> String {
         self.path.file_name().map_or_else(|| FILE_NAME.into(), |name| name.to_string_lossy().into_owned())
@@ -579,16 +599,68 @@ impl Cache {
     /// The saved result for `rel` (a path relative to the config, `/`
     /// separated), if `text` and everything its lint read are unchanged.
     pub fn lookup(&self, linter: &Linter, rel: &str, text: &str) -> Option<Linted> {
-        match self.find(linter, rel, text)? {
+        let path = crate::config::source::normalize_path(&self.root.join(rel));
+        match self.find(linter, rel, &path, text)? {
             Found::Whole(found) => Some(linter.split(found)),
             Found::Partly { .. } => None,
         }
     }
 
+    /// Saved whole-file result for `path` without reading it from disk, when
+    /// the last whole run's directory listing vouches for `path` and every
+    /// saved read still holds.
+    pub fn unchanged_hit(&self, linter: &Linter, rel: &str, path: &Path) -> Option<Linted> {
+        let unchanged = self.unchanged.as_deref()?;
+        if !unchanged.entry(path, true) { return None }
+        let entry = self.saved.entries.get(rel)?;
+        if self.moved.ignore(&linter.relative(path)) || !self.reads_as_saved(linter, path, None) {
+            return None;
+        }
+        let then = self.saved.rule_states.get(entry.state as usize)?;
+        if *then == self.rules_now {
+            if !self.holds(linter, &entry.refs) {
+                if std::env::var_os("DXLINT_RELINT_WHY").is_some() {
+                    eprintln!("relint {rel}: {}", self.broken(linter, &entry.refs).unwrap_or_else(|| "?".into()));
+                }
+                return None;
+            }
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.fresh.lock().expect("cache lock").insert(rel.to_string(), Fresh::Kept);
+            return Some(linter.split(entry.diags.clone()));
+        }
+        // Rules changed since saved, but if none of the changed rules can apply
+        // to this file (wrong language, `files`/`ignore`, or `off`), reuse the
+        // unchanged rules' diagnostics without reading the file from disk.
+        let was = |name: &str| then.binary_search_by(|(rule, _)| rule.as_str().cmp(name)).ok().map(|at| then[at].1);
+        let rerun: Vec<bool> = linter.rules.iter().zip(&linter.rule_states).map(|(rule, state)| rule.lints() && was(&rule.name) != Some(*state)).collect();
+        if linter.any_rule_applies(&linter.relative(path), &rerun) {
+            return None;
+        }
+        if !self.holds(linter, &entry.refs) {
+            if std::env::var_os("DXLINT_RELINT_WHY").is_some() {
+                eprintln!("relint {rel}: {}", self.broken(linter, &entry.refs).unwrap_or_else(|| "?".into()));
+            }
+            return None;
+        }
+        let now = |name: &str| self.rules_now.binary_search_by(|(rule, _)| rule.as_str().cmp(name)).ok().map(|at| self.rules_now[at].1);
+        let kept: Vec<Diagnostic> = entry.diags.iter().filter(|diag| was(&diag.rule) == now(&diag.rule)).cloned().collect();
+        self.partly.fetch_add(1, Ordering::Relaxed);
+        let linted = linter.split(kept);
+        self.store_partly_unchanged(rel, entry.content, entry.tree, &entry.refs, &linted);
+        Some(linted)
+    }
+
+    /// Whether `path`'s current text matches `hash`, using the unchanged
+    /// directory stamps or memoized file hash before reading disk.
+    pub fn text_matches(&self, path: &Path, hash: u64) -> bool {
+        if self.unchanged.as_deref().is_some_and(|u| u.entry(path, true)) { return true }
+        self.text_hash(&super::reads::dep_path(path)) == hash
+    }
+
     /// `path`'s result: saved, or for rules changed since it was saved,
     /// running only those.
     pub fn result(&self, run: &super::LintRun<'_>, linter: &Linter, rel: &str, path: &Path, text: &str) -> Option<Linted> {
-        match self.find(linter, rel, text)? {
+        match self.find(linter, rel, path, text)? {
             Found::Whole(found) => Some(linter.split(found)),
             Found::Partly { kept, rerun } => {
                 self.partly.fetch_add(1, Ordering::Relaxed);
@@ -596,21 +668,28 @@ impl Cache {
                 let (mut found, reads) = run.lint_rules_tracked(path, text, &rerun);
                 found.extend(kept);
                 Diagnostic::dedup(&mut found);
-                let earlier = self.saved_reads(rel)?;
-                let both = Reads { groups: vec![Arc::new(earlier), Arc::new(reads)], ..Default::default() };
                 let linted = linter.split(found);
-                self.store(linter, rel, text, &linted, Arc::new(both));
+                if self.compact {
+                    let saved_refs = &self.saved.entries.get(rel)?.refs;
+                    self.store_partly(linter, rel, text, &linted, saved_refs, &reads);
+                } else {
+                    let earlier = self.saved_reads(rel)?;
+                    let both = Reads { groups: vec![Arc::new(earlier), Arc::new(reads)], ..Default::default() };
+                    self.store(linter, rel, text, &linted, Arc::new(both));
+                }
                 Some(linted)
             }
         }
     }
 
-    fn find(&self, linter: &Linter, rel: &str, text: &str) -> Option<Found> {
+    fn find(&self, linter: &Linter, rel: &str, path: &Path, text: &str) -> Option<Found> {
         let entry = self.saved.entries.get(rel)?;
         let content = hash_bytes(text.as_bytes());
-        self.texts.write().expect("cache texts").insert(self.root.join(rel), content);
-        let path = self.root.join(rel);
-        if entry.content != content || self.moved.ignore(&linter.relative(&path)) || !self.reads_as_saved(linter, &path, Some(text)) {
+        let dp = super::reads::dep_path(path);
+        if !self.texts.read().expect("cache texts").contains_key(&dp) {
+            self.texts.write().expect("cache texts").insert(dp, content);
+        }
+        if entry.content != content || self.moved.ignore(&linter.relative(path)) || !self.reads_as_saved(linter, path, Some(text)) {
             return None;
         }
         if !self.holds(linter, &entry.refs) {
@@ -654,16 +733,72 @@ impl Cache {
         refs.deps.iter().all(|&i| self.dep_holds(linter, i))
             && refs.scans.iter().all(|&i| *self.scan_holds[i as usize].get_or_init(|| {
                 let scan = &self.saved.scans[i as usize];
-                // Only files read otherwise than saved are tested again; a
-                // changed listing could have added any file.
-                self.scanned(scan.files).into_iter().all(|dep| {
-                    self.dep_holds(linter, dep) || {
-                        let saved = &self.saved.deps[dep as usize];
-                        saved.reads_text() && linter.passes(saved.path(), self.current_text(saved.path()).as_deref(), &scan.test)
-                    }
+                let all_deps = self.scanned(scan.files);
+                let mut scanned_paths = None;
+                all_deps.iter().all(|&dep| {
+                    self.dep_holds(linter, dep) || self.scan_dep_holds(linter, scan, dep, &all_deps, &mut scanned_paths)
                 })
             }))
             && refs.groups.iter().all(|&i| *self.group_holds[i as usize].get_or_init(|| self.holds(linter, &self.saved.groups[i as usize])))
+    }
+
+    fn scanned_text_paths(&self, all_deps: &[u32]) -> crate::fx_hash::FxHashSet<std::ffi::OsString> {
+        all_deps.iter()
+            .filter_map(|&i| {
+                let dep = &self.saved.deps[i as usize];
+                dep.reads_text().then(|| dep.path().as_os_str().to_os_string())
+            })
+            .collect()
+    }
+
+    fn request_paths(&self, request: &crate::names::modules::resolution::DiscoveryRequest) -> Option<Arc<[PathBuf]>> {
+        if let Some(found) = self.requests.read().expect("cache requests").get(request) {
+            return found.clone();
+        }
+        let found = super::reads::request_paths(request, &|path| self.path_kind(path)).map(Arc::<[PathBuf]>::from);
+        self.requests.write().expect("cache requests").insert(request.clone(), found.clone());
+        found
+    }
+
+    /// Whether a single broken dep inside `scan.files` still satisfies `scan.test`:
+    /// re-tests modified/deleted files and, for `Ambient`/`Global`, tests only
+    /// newly appeared files from a changed `Requested` or `List` rather than
+    /// evicting every file in the program on a rename or file creation.
+    fn scan_dep_holds(
+        &self,
+        linter: &Linter,
+        scan: &SavedScan,
+        dep: u32,
+        all_deps: &[u32],
+        scanned_paths: &mut Option<crate::fx_hash::FxHashSet<std::ffi::OsString>>,
+    ) -> bool {
+        let saved = &self.saved.deps[dep as usize];
+        if saved.reads_text() {
+            return linter.passes(saved.path(), self.current_text(&super::reads::dep_path(saved.path())).as_deref(), &scan.test);
+        }
+        match saved {
+            Dep::IsFile(path, _) => {
+                linter.passes(path, self.current_text(&super::reads::dep_path(path)).as_deref(), &scan.test)
+            }
+            Dep::Requested(request, _) if matches!(scan.test, ScanTest::Ambient { .. } | ScanTest::Global { .. }) => {
+                let Some(current) = self.request_paths(request) else { return false };
+                let known = scanned_paths.get_or_insert_with(|| self.scanned_text_paths(all_deps));
+                current.iter().all(|path| {
+                    let norm = crate::config::source::normalize_path(path);
+                    known.contains(norm.as_os_str()) || linter.passes(&norm, self.current_text(&super::reads::dep_path(&norm)).as_deref(), &scan.test)
+                })
+            }
+            Dep::List(dir, _) if matches!(scan.test, ScanTest::Ambient { .. } | ScanTest::Global { .. }) => {
+                let Some(listing) = self.listing(dir) else { return false };
+                let Some(mut files) = listing.flat_files() else { return false };
+                let known = scanned_paths.get_or_insert_with(|| self.scanned_text_paths(all_deps));
+                files.all(|name| {
+                    let path = crate::config::source::normalize_path(&dir.join(name));
+                    known.contains(path.as_os_str()) || linter.passes(&path, self.current_text(&super::reads::dep_path(&path)).as_deref(), &scan.test)
+                })
+            }
+            _ => false,
+        }
     }
 
     /// The first read of `refs` that no longer holds, described (env
@@ -706,8 +841,12 @@ impl Cache {
         for &i in &refs.scans {
             if *self.scan_holds[i as usize].get().unwrap_or(&true) { continue }
             let scan = &self.saved.scans[i as usize];
-            let file = self.scanned(scan.files).into_iter().filter(|&dep| !self.dep_holds(linter, dep)).map(|dep| &self.saved.deps[dep as usize])
-                .find(|saved| !saved.reads_text() || !linter.passes(saved.path(), self.current_text(saved.path()).as_deref(), &scan.test));
+            let all_deps = self.scanned(scan.files);
+            let mut scanned_paths = None;
+            let file = all_deps.iter().copied()
+                .filter(|&dep| !self.dep_holds(linter, dep))
+                .find(|&dep| !self.scan_dep_holds(linter, scan, dep, &all_deps, &mut scanned_paths))
+                .map(|dep| &self.saved.deps[dep as usize]);
             let kind = match &scan.test { ScanTest::Global { name, .. } => format!("global {name}"), ScanTest::Ambient { .. } => "ambient".into(), ScanTest::Pulls { .. } => "program pulls".into() };
             return Some(format!("scan for {kind}: {}", file.map_or_else(|| "?".into(), |dep| dep.path().display().to_string())));
         }
@@ -727,10 +866,10 @@ impl Cache {
     }
 
     /// A changed file's text, read once however many scans test it.
-    fn current_text(&self, path: &Path) -> Option<Arc<str>> {
+    fn current_text(&self, path: &super::reads::DepPath) -> Option<Arc<str>> {
         if let Some(text) = self.current.read().expect("cache current texts").get(path) { return text.clone() }
         let text = super::reads::read_unrecorded(path).0;
-        self.current.write().expect("cache current texts").insert(path.to_owned(), text.clone());
+        self.current.write().expect("cache current texts").insert(path.clone(), text.clone());
         text
     }
 
@@ -740,6 +879,7 @@ impl Cache {
             dep if self.unchanged.as_ref().is_some_and(|unchanged| unchanged.vouches(dep)) => match dep {
                 Dep::Text(path, _) | Dep::Outside(path, _) => self.reads_as_saved(linter, path, None),
                 Dep::Part(parts, _) => self.reads_as_saved(linter, &parts.path, None),
+                Dep::Module(..) => !self.moved.affects_modules() || self.dep_holds_checked(linter, dep),
                 _ => true,
             },
             dep if self.unchanged.is_some() && std::env::var_os("DXLINT_QUICK_WHY").is_some() && {
@@ -766,6 +906,8 @@ impl Cache {
             dep @ Dep::Part(parts, _) => self.text_hash(&parts.path) == parts.hash && self.reads_as_saved(linter, &parts.path, None) || linter.holds(dep),
             dep @ Dep::Outside(path, bodies) => self.text_hash(path) == bodies.hash && self.reads_as_saved(linter, path, None) || linter.holds(dep),
             Dep::Requested(request, hash) => super::reads::request_holds(request, *hash, &|path| self.path_kind(path)),
+            Dep::Mentions(m) => self.text_hash(&m.path) == m.hash
+                || self.current_text(&m.path).is_some_and(|t| t.contains(&*m.needle)) == m.found,
             dep => linter.holds(dep),
         }
     }
@@ -788,7 +930,7 @@ impl Cache {
         let shape = |text: &str| linter.tree_shape(path, text) == saved;
         let same = saved != 0 && match text {
             Some(text) => shape(text),
-            None => self.current_text(path).is_some_and(|text| shape(&text)),
+            None => self.current_text(&super::reads::dep_path(path)).is_some_and(|text| shape(&text)),
         };
         self.same_shape.write().expect("cache shapes").insert(path.to_owned(), same);
         same
@@ -804,10 +946,10 @@ impl Cache {
     }
 
     /// `path`'s content hash, read once however many saved reads ask.
-    fn text_hash(&self, path: &Path) -> u64 {
+    fn text_hash(&self, path: &super::reads::DepPath) -> u64 {
         if let Some(&seen) = self.texts.read().expect("cache texts").get(path) { return seen }
         let (_, hash) = super::reads::read_unrecorded(path);
-        self.texts.write().expect("cache texts").insert(path.to_owned(), hash);
+        self.texts.write().expect("cache texts").insert(path.clone(), hash);
         hash
     }
 
@@ -821,9 +963,10 @@ impl Cache {
 
     /// `dir`'s listing, read once per run ([`super::reads::list_known`]).
     fn listing(&self, dir: &Path) -> Option<Arc<super::reads::Listing>> {
-        if let Some(listing) = self.listings.read().expect("cache listings").get(dir) { return listing.clone() }
+        let key = dir.as_os_str();
+        if let Some(listing) = self.listings.read().expect("cache listings").get(key) { return listing.clone() }
         let listing = super::reads::list_known(dir, &|parent| self.listing(parent)).map(Arc::new);
-        self.listings.write().expect("cache listings").insert(dir.to_path_buf(), listing.clone());
+        self.listings.write().expect("cache listings").insert(key.to_os_string(), listing.clone());
         listing
     }
 
@@ -1002,6 +1145,43 @@ impl Cache {
         self.changed.store(true, Ordering::Relaxed);
     }
 
+    /// Stores a partial-rule hit in compact mode by keeping `saved_refs` directly
+    /// in `Tables` and interning only the newly run rules' `added` reads,
+    /// avoiding reconstructing and re-interning the entire saved read graph.
+    fn store_partly(&self, linter: &Linter, rel: &str, text: &str, linted: &Linted, saved_refs: &Refs, added: &Reads) {
+        let content = hash_bytes(text.as_bytes());
+        let path = self.root.join(rel);
+        let tree = if linter.front_state(&path) == 0 { 0 } else { linter.tree_shape(&path, text) };
+        let diags = linted.found();
+        let refs = {
+            let mut tables = self.tables.lock().expect("cache tables");
+            let mut refs = tables.kept_refs(&self.saved, saved_refs);
+            if !added.deps.is_empty() || !added.groups.is_empty() || !added.scans.is_empty() {
+                let extra = tables.result(added);
+                refs.deps.extend(extra.deps);
+                refs.groups.extend(extra.groups);
+                refs.scans.extend(extra.scans);
+            }
+            refs
+        };
+        self.fresh.lock().expect("cache lock").insert(rel.to_string(), Fresh::Interned { content, tree, refs, diags });
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
+    /// Stores a partial-rule hit for an unchanged file where no changed rule
+    /// applies, without reading the file from disk or re-interning its reads.
+    fn store_partly_unchanged(&self, rel: &str, content: u64, tree: u64, saved_refs: &Refs, linted: &Linted) {
+        let diags = linted.found();
+        let fresh = if self.compact {
+            let refs = self.tables.lock().expect("cache tables").kept_refs(&self.saved, saved_refs);
+            Fresh::Interned { content, tree, refs, diags }
+        } else {
+            Fresh::New { content, tree, reads: Arc::new(self.reads(saved_refs)), diags }
+        };
+        self.fresh.lock().expect("cache lock").insert(rel.to_string(), fresh);
+        self.changed.store(true, Ordering::Relaxed);
+    }
+
     /// Writes the cache: this run's results, plus (unless `prune`, for a
     /// run that saw every file) older results for files not seen this run,
     /// the newest any run saved for these rules: others write it meanwhile.
@@ -1016,7 +1196,8 @@ impl Cache {
     pub fn save_known(self, prune: bool) -> io::Result<(Save, Option<u64>)> {
         let fresh = self.fresh.into_inner().unwrap_or_default();
         let pruned = prune && self.saved.entries.keys().any(|k| !fresh.contains_key(k));
-        if !self.changed.load(Ordering::Relaxed) && !pruned {
+        let new_summaries = self.saved.module_summaries.is_empty() && self.module_graphs.has_summaries();
+        if !self.changed.load(Ordering::Relaxed) && !pruned && !new_summaries {
             return Ok((Save::Done, self.opened));
         }
         let on_disk = std::fs::read(&self.path).ok();
@@ -1107,6 +1288,17 @@ impl Cache {
         w.out.append(&mut tables.answer_bytes);
         w.var(tables.program_count);
         w.out.append(&mut tables.program_bytes);
+        let mut summaries_map: crate::fx_hash::FxHashMap<super::reads::DepPath, super::module_graph::SavedSummary> = self.saved.module_summaries.into_iter()
+            .map(|entry| (entry.0.clone(), entry)).collect();
+        for entry in self.module_graphs.export_summaries() {
+            summaries_map.insert(entry.0.clone(), entry);
+        }
+        let mut summaries: Vec<_> = summaries_map.into_values().collect();
+        summaries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        w.var(summaries.len() as u64);
+        for (path, hash, specifiers, links) in &summaries {
+            w.module_summary(path, *hash, specifiers, links.as_deref());
+        }
         // The newest mappings this build's mapper saved, and the compiled
         // config: this run's when it built one, else as kept.
         let own = parts.filter(|parts| parts.build.hash == Build::this().hash);
@@ -1272,8 +1464,10 @@ impl Quick {
         let Ok(bytes) = std::fs::read(&path) else { return Ok(()) };
         if hash_bytes(&bytes) != left { return Ok(()) }
         let Some(parts) = own_sections(&bytes) else { return Ok(()) };
+        let encoded = self.encode();
+        if encoded == parts.quick { return Ok(()) }
         let mut head = Vec::new();
-        Writer::sections(&mut head, &self.encode(), parts.runs, parts.mapped, parts.config, parts.kept, parts.index);
+        Writer::sections(&mut head, &encoded, parts.runs, parts.mapped, parts.config, parts.kept, parts.index);
         write_aside(&path, &head, parts.rest)
     }
 }
@@ -1284,14 +1478,21 @@ const LISTED_KINDS: [super::reads::ListedKind; 4] = [super::reads::ListedKind::F
 /// directory: a saved read whose entry, listing or walk is as it was holds
 /// without being looked at.
 pub struct Unchanged {
-    dirs: crate::fx_hash::FxHashMap<PathBuf, DirChange>,
+    dirs: crate::fx_hash::FxHashMap<std::ffi::OsString, DirChange>,
     /// Directories whose entries' names or kinds changed, and those where
     /// anything did.
     renamed: Vec<PathBuf>,
     changed: Vec<PathBuf>,
+    /// Directories where a non-`.dx` file changed (edits to `.dx` alone do not
+    /// alter source files on disk; `.dx` changes are tracked by `Moved`).
+    non_config_changed: bool,
     /// Directories whose ignore files changed: walks below them may find
     /// other files.
     reignored: Vec<PathBuf>,
+    /// An external ignore file or config above the project changed: file
+    /// contents and plain listings stay vouched, while walks (`Requested`,
+    /// `Discovered`) are checked again.
+    ignores_changed: bool,
 }
 
 struct DirChange {
@@ -1307,6 +1508,8 @@ impl Unchanged {
     /// From the kept run's directories and their listings now.
     pub fn between(kept: &Quick, now: &[Vec<super::reads::Listed>]) -> Unchanged {
         let (mut dirs, mut renamed, mut changed, mut reignored) = (crate::fx_hash::FxHashMap::default(), Vec::new(), Vec::new(), Vec::new());
+        let mut non_config_changed = false;
+        let config_lower = crate::config::CONFIG_NAME.to_lowercase();
         for ((dir, read, then), now) in kept.dirs.iter().zip(now) {
             let mut entries = crate::fx_hash::FxHashSet::default();
             let mut names_same = then.len() == now.len();
@@ -1330,24 +1533,54 @@ impl Unchanged {
                 reignored.push(dir.clone());
             }
             if !names_same { renamed.push(dir.clone()) }
-            if !entries.is_empty() { changed.push(dir.clone()) }
-            dirs.insert(dir.clone(), DirChange { read: *read, names_same, entries });
+            if !entries.is_empty() {
+                changed.push(dir.clone());
+                if entries.iter().any(|name| name != &config_lower) {
+                    non_config_changed = true;
+                }
+            }
+            dirs.insert(crate::config::source::normalize_path(dir).into_os_string(), DirChange { read: *read, names_same, entries });
         }
-        Unchanged { dirs, renamed, changed, reignored }
+        Unchanged { dirs, renamed, changed, non_config_changed, reignored, ignores_changed: false }
+    }
+
+    pub fn with_ignores_changed(mut self) -> Self {
+        self.ignores_changed = true;
+        self
+    }
+
+    fn dir(&self, dir: &Path) -> Option<&DirChange> {
+        let key = dir.as_os_str();
+        if let Some(found) = self.dirs.get(key) { return Some(found) }
+        let bytes = key.as_encoded_bytes();
+        if bytes.last().is_some_and(|&b| b == b'\\' || b == b'/') || (cfg!(windows) && bytes.contains(&b'/')) {
+            return self.dirs.get(crate::config::source::normalize_path(dir).as_os_str());
+        }
+        None
     }
 
     /// Whether `path`'s entry in its directory is as it was; with `content`,
     /// its length and time too.
     fn entry(&self, path: &Path, content: bool) -> bool {
+        if let Some(text) = path.to_str() {
+            if let Some((dir, name)) = text.rsplit_once(['\\', '/']) {
+                if !name.is_empty() && !dir.is_empty() {
+                    if let Some(change) = self.dirs.get(std::ffi::OsStr::new(dir)) {
+                        return (change.read || !content)
+                            && (change.entries.is_empty() || !change.entries.contains(&name.to_lowercase()));
+                    }
+                }
+            }
+        }
         let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else { return false };
-        self.dirs.get(dir).is_some_and(|change| (change.read || !content)
+        self.dir(dir).is_some_and(|change| (change.read || !content)
             && (change.entries.is_empty() || !change.entries.contains(&name.to_string_lossy().to_lowercase())))
     }
 
     /// No directory consulted at or below `root` changed (`names`: in its
     /// entries' names and kinds), nor an ignore file above it.
     fn tree(&self, root: &Path, names: bool) -> bool {
-        self.dirs.contains_key(root)
+        self.dir(root).is_some()
             && !(if names { &self.renamed } else { &self.changed }).iter().any(|dir| dir.starts_with(root))
             && !self.reignored.iter().any(|dir| root.starts_with(dir))
     }
@@ -1359,13 +1592,16 @@ impl Unchanged {
             Dep::Text(path, super::reads::MISSING) => self.entry(path, false),
             Dep::Text(path, _) | Dep::Outside(path, _) => self.entry(path, true),
             Dep::Part(parts, _) => self.entry(&parts.path, true),
+            Dep::Mentions(m) => self.entry(&m.path, true),
             Dep::IsFile(path, _) | Dep::IsDir(path, _) | Dep::Link(path, _) => self.entry(path, false),
-            Dep::List(dir, _) => self.dirs.get(&**dir).is_some_and(|change| change.names_same),
+            Dep::List(dir, _) => self.dir(dir).is_some_and(|change| change.names_same),
             // A walk sees names; a discovery reads what it finds.
-            Dep::Requested(request, _) => self.tree(&request.root, true),
-            Dep::Discovered(found) => self.tree(&found.dir, false),
-            // A module answer is the engine's graph.
-            Dep::Module(..) => false,
+            Dep::Requested(request, _) => !self.ignores_changed && self.tree(&request.root, true),
+            Dep::Discovered(found) => !self.ignores_changed && self.tree(&found.dir, false),
+            // A module answer depends on the program's files and configs;
+            // hold when nothing consulted by the last whole-project run moved
+            // (edits to `.dx` alone are checked separately via `Moved`).
+            Dep::Module(ask, _) => !self.non_config_changed && self.renamed.is_empty() && self.reignored.is_empty() && self.dir(&ask.root).is_some(),
         }
     }
 }
@@ -2131,6 +2367,27 @@ impl Writer {
         self.refs(refs);
     }
 
+    fn module_summary(&mut self, path: &Path, hash: u64, specifiers: &[Box<str>], links: Option<&super::module_graph::Links>) {
+        self.path(path);
+        self.out.extend_from_slice(&hash.to_le_bytes());
+        self.var(specifiers.len() as u64);
+        for s in specifiers { self.str(s); }
+        match links {
+            None => self.out.push(0),
+            Some(links) => {
+                self.out.push(1);
+                self.var(links.uses.len() as u64);
+                for (spec, name) in &links.uses { self.str(spec); self.str(name); }
+                for list in [&links.whole, &links.published, &links.stars] {
+                    self.var(list.len() as u64);
+                    for s in list { self.str(s); }
+                }
+                self.var(links.forwards.len() as u64);
+                for (published, spec, forwarded) in &links.forwards { self.str(published); self.str(spec); self.str(forwarded); }
+            }
+        }
+    }
+
     fn scan(&mut self, s: &SavedScan) {
         self.var(u64::from(s.files));
         let words = match &s.test {
@@ -2192,6 +2449,7 @@ impl Writer {
                 self.var(u64::from(part.start));
                 self.var(u64::from(part.end));
                 self.out.extend_from_slice(&part.hash.to_le_bytes());
+                self.out.extend_from_slice(&part.raw_hash.to_le_bytes());
                 self.out.push(u8::from(part.computed));
                 self.names(&part.declares);
                 self.names(&part.mentions);
@@ -2203,6 +2461,8 @@ impl Writer {
                     self.var(u64::from(member.start));
                     self.var(u64::from(member.end));
                     self.out.extend_from_slice(&member.hash.to_le_bytes());
+                    self.out.extend_from_slice(&member.raw_hash.to_le_bytes());
+                    self.out.push(u8::from(member.computed));
                     self.names(&member.declares);
                     self.names(&member.mentions);
                 }
@@ -2222,14 +2482,16 @@ impl Writer {
             self.out.push(8);
             self.path(&version.path);
             self.var(u64::from(parts[&(Arc::as_ptr(version) as usize)]));
-            for indices in [&read.statements, &read.bodies, &read.uses_of, &read.shells] {
+            for indices in [&read.statements, &read.bodies, &read.uses_of, &read.shells, &read.raw_statements] {
                 self.var(indices.len() as u64);
                 for &index in indices.iter() { self.var(u64::from(index)) }
             }
-            self.var(read.members.len() as u64);
-            for &(index, member) in read.members.iter() {
-                self.var(u64::from(index));
-                self.var(u64::from(member));
+            for pairs in [&read.members, &read.raw_members] {
+                self.var(pairs.len() as u64);
+                for &(index, member) in pairs.iter() {
+                    self.var(u64::from(index));
+                    self.var(u64::from(member));
+                }
             }
             self.names(&read.names);
             self.names(&read.uses);
@@ -2246,11 +2508,16 @@ impl Writer {
             Dep::Requested(_, hash) => (6, *hash),
             Dep::Module(_, hash) => (9, *hash),
             Dep::Link(_, hash) => (10, *hash),
+            Dep::Mentions(m) => (11, m.hash),
             Dep::Part(..) => unreachable!("written above"),
         };
         self.out.push(tag);
         self.path(d.path());
         self.out.extend_from_slice(&a.to_le_bytes());
+        if let Dep::Mentions(m) = d {
+            self.out.push(u8::from(m.found));
+            self.str(&m.needle);
+        }
         if let Dep::Discovered(found) = d {
             self.str(found.name);
         }
@@ -2429,15 +2696,17 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
         let program = r.program(deps.len(), groups.len(), scans.len())?;
         Some((program, r.bytes[at..r.at].into()))
     }).collect::<Option<Vec<_>>>()?;
+    let summaries_at = r.at;
+    let module_summaries = (0..r.count()?).map(|_| r.module_summary()).collect::<Option<Vec<_>>>()?;
     if std::env::var_os("DXLINT_CACHE_STATS").is_some() {
         let mb = |bytes: usize| bytes as f64 / 1048576.0;
         let strings: usize = written.strings.iter().map(String::len).sum();
-        eprintln!("cache: strings {} ({:.1} MB), parts {} ({:.1} MB), deps {} ({:.1} MB), groups {} ({:.1} MB), scans {} ({:.1} MB), entries {} ({:.1} MB), answers {} ({:.1} MB), programs {} ({:.1} MB)",
+        eprintln!("cache: strings {} ({:.1} MB), parts {} ({:.1} MB), deps {} ({:.1} MB), groups {} ({:.1} MB), scans {} ({:.1} MB), entries {} ({:.1} MB), answers {} ({:.1} MB), programs {} ({:.1} MB), summaries {} ({:.1} MB)",
             written.strings.len(), mb(strings), written.parts.len(), mb(written.part_bytes.len()), deps.len(), mb(written.dep_bytes.len()),
             groups.len(), mb(written.group_bytes.len()), scans.len(), mb(written.scan_bytes.len()), entries.len(), mb(start - entries_at),
-            answers.len(), mb(answer_bytes.len()), programs.len(), mb(r.at - programs_at));
+            answers.len(), mb(answer_bytes.len()), programs.len(), mb(summaries_at - programs_at), module_summaries.len(), mb(r.at - summaries_at));
     }
-    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers, answer_bytes, answer_index, programs })
+    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers, answer_bytes, answer_index, programs, module_summaries })
 }
 
 struct Reader<'a> {
@@ -2531,7 +2800,10 @@ impl<'a> Reader<'a> {
         if let Some(found) = self.interned.get(&(flag, dir, name)) { return Some(found.clone()) }
         let text = |id: u64| self.strings.get(usize::try_from(id).ok()?).map(String::as_str);
         let mut p = match flag {
-            0 => self.root.join(text(dir)?),
+            0 => {
+                let d = text(dir)?;
+                if d.is_empty() { self.root.to_path_buf() } else { self.root.join(d) }
+            }
             1 => PathBuf::from(text(dir)?),
             _ => return None,
         };
@@ -2577,7 +2849,7 @@ impl<'a> Reader<'a> {
             let count = self.count()?;
             let list = (0..count).map(|_| {
                 let (start, end) = (u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?);
-                let hash = self.u64()?;
+                let (hash, raw_hash) = (self.u64()?, self.u64()?);
                 let computed = self.u8()? != 0;
                 let (declares, mentions) = (self.names()?, self.names()?);
                 let refers_count = self.count()?;
@@ -2586,11 +2858,12 @@ impl<'a> Reader<'a> {
                 let member_count = self.count()?;
                 let members = (0..member_count).map(|_| {
                     let (start, end) = (u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?);
-                    let hash = self.u64()?;
+                    let (hash, raw_hash) = (self.u64()?, self.u64()?);
+                    let computed = self.u8()? != 0;
                     let (declares, mentions) = (self.names()?, self.names()?);
-                    Some(crate::parts::Member { start, end, hash, declares, mentions })
+                    Some(crate::parts::Member { start, end, hash, raw_hash, computed, declares, mentions })
                 }).collect::<Option<Box<[_]>>>()?;
-                Some(crate::parts::Part { start, end, hash, declares, computed, mentions, refers, shell, members })
+                Some(crate::parts::Part { start, end, hash, raw_hash, declares, computed, mentions, refers, shell, members })
             }).collect::<Option<Vec<_>>>()?;
             lists.push(list);
         }
@@ -2607,19 +2880,22 @@ impl<'a> Reader<'a> {
         if tag == 8 {
             let version = parts.get(usize::try_from(self.var()?).ok()?)?.clone();
             let mut indices = Vec::new();
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let count = self.count()?;
                 indices.push((0..count).map(|_| u32::try_from(self.var()?).ok()).collect::<Option<Box<[u32]>>>()?);
             }
             let count = self.count()?;
             let members = (0..count).map(|_| Some((u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?))).collect::<Option<Box<[_]>>>()?;
+            let count = self.count()?;
+            let raw_members = (0..count).map(|_| Some((u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?))).collect::<Option<Box<[_]>>>()?;
             let (names, uses) = (self.names()?, self.names()?);
             let whole = self.u8()? != 0;
+            let raw_statements = indices.pop()?;
             let shells = indices.pop()?;
             let uses_of = indices.pop()?;
             let bodies = indices.pop()?;
             let statements = indices.pop()?;
-            let read = crate::parts::PartReads { statements, shells, members, bodies, names, uses, uses_of, whole };
+            let read = crate::parts::PartReads { statements, shells, members, raw_statements, raw_members, bodies, names, uses, uses_of, whole };
             return Some(Dep::Part(version, Arc::new(read)));
         }
         let a = self.u64()?;
@@ -2651,6 +2927,11 @@ impl<'a> Reader<'a> {
                 Dep::Module(std::sync::Arc::new(ask), a)
             }
             10 => Dep::Link(path, a),
+            11 => {
+                let found = self.u8()? != 0;
+                let needle = self.str()?.into();
+                Dep::Mentions(Arc::new(super::reads::TextMention { path, hash: a, needle, found }))
+            }
             _ => return None,
         })
     }
@@ -2711,6 +2992,25 @@ impl<'a> Reader<'a> {
             }
             _ => return None,
         })
+    }
+
+    fn module_summary(&mut self) -> Option<super::module_graph::SavedSummary> {
+        let path = self.dep_path()?;
+        let hash = self.u64()?;
+        let specifiers: Arc<[Box<str>]> = self.string_list()?.into();
+        let links = match self.u8()? {
+            0 => None,
+            1 => {
+                let uses = (0..self.count()?).map(|_| Some((self.str()?.into(), self.str()?.into()))).collect::<Option<Vec<_>>>()?;
+                let whole = self.string_list()?;
+                let published = self.string_list()?;
+                let stars = self.string_list()?;
+                let forwards = (0..self.count()?).map(|_| Some((self.str()?.into(), self.str()?.into(), self.str()?.into()))).collect::<Option<Vec<_>>>()?;
+                Some(Arc::new(super::module_graph::Links { uses, whole, published, forwards, stars }))
+            }
+            _ => return None,
+        };
+        Some((path, hash, specifiers, links))
     }
 
     fn string_list(&mut self) -> Option<Vec<Box<str>>> {
@@ -3147,8 +3447,8 @@ mod tests {
     fn part_reads_keep_what_they_read_and_of_which_version_when_saved() {
         use crate::parts::{name_hash, FileParts, Member, Part, PartReads, Read};
         let root = Path::new("/root/cached-parts");
-        let member = Member { start: 2, end: 8, hash: 4, declares: [name_hash("m")].into(), mentions: [name_hash("b")].into() };
-        let statement = Part { start: 0, end: 9, hash: 1, declares: [name_hash("a")].into(), mentions: [name_hash("a"), name_hash("b")].into(), refers: [1].into(), computed: false,
+        let member = Member { start: 2, end: 8, hash: 4, raw_hash: 4, computed: false, declares: [name_hash("m")].into(), mentions: [name_hash("b")].into() };
+        let statement = Part { start: 0, end: 9, hash: 1, raw_hash: 1, declares: [name_hash("a")].into(), mentions: [name_hash("a"), name_hash("b")].into(), refers: [1].into(), computed: false,
             shell: 5, members: [member].into() };
         let file = super::super::reads::dep_path(&root.join("f.ts"));
         let parts = Arc::new(FileParts::new((file.clone(), 7), 8, vec![statement, Part { start: 9, end: 20, hash: 2, ..Part::default() }], Vec::new(), (true, false),

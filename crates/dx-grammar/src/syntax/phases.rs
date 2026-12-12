@@ -31,6 +31,10 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
 pub fn set_phase_profiling(enabled: bool) {
     ENABLED.store(enabled, Ordering::Relaxed);
     STATE.with(|state| *state.borrow_mut() = None);

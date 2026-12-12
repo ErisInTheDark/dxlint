@@ -127,6 +127,12 @@ pub struct Rule {
     locals: Vec<CExpr>,
     /// `locals` lowered to the VM, read from a [`crate::vm::Session`].
     locals_vm: Vec<crate::vm::VExpr>,
+    #[serde(skip)]
+    node_when_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
+    #[serde(skip)]
+    when_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
+    #[serde(skip)]
+    locals_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
     message: Option<CExpr>,
     /// Explicit message source, or the rule name's source for its fallback.
     pub(crate) message_file: FileId,
@@ -339,6 +345,10 @@ pub struct Compiled {
     /// Per rule of `rules`: a hash of the config items that touch it, which
     /// the fingerprint leaves out.
     pub(crate) rule_states: Vec<u64>,
+    #[serde(skip)]
+    condition_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
+    #[serde(skip)]
+    operand_code: std::sync::OnceLock<Box<[Option<crate::vm::Program>]>>,
 }
 
 /// A project's linter: its [`Compiled`] config, where it lies, and what
@@ -353,9 +363,9 @@ pub struct Linter {
     /// an edit of a file that stays changes no directory listing.
     existed: std::sync::Mutex<crate::fx_hash::FxHashMap<PathBuf, bool>>,
     units: std::sync::Mutex<crate::fx_hash::FxHashMap<PathBuf, std::sync::Arc<units::Unit>>>,
-    discoveries: std::sync::Mutex<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, reads::Cached<Option<Vec<PathBuf>>>>>,
+    discoveries: std::sync::RwLock<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, reads::Cached<Option<Vec<PathBuf>>>>>,
     programs: program::Programs,
-    module_graphs: module_graph::ModuleGraphs,
+    module_graphs: std::sync::Arc<module_graph::ModuleGraphs>,
     /// Part reads judged against files as they read now ([`Linter::holds`]).
     parts: file_parts::Judged,
     pub sources: std::sync::Arc<SourceMap>,
@@ -369,7 +379,9 @@ pub struct Linter {
     pub profile: Option<Profile>,
     /// Files at least this big run their rules in groups on several threads.
     pub(crate) split_at: usize,
-    rule_jobs: usize,
+    rule_jobs: std::sync::atomic::AtomicUsize,
+    /// Parallelism for whole-project graph/summary work when worker threads wait on it.
+    graph_jobs: usize,
 }
 
 impl std::ops::Deref for Linter {
@@ -456,14 +468,14 @@ impl Stale {
             let name = path.file_name();
             return match dep {
                 Dep::Module(..) => true,
-                Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) => self.changed.iter().any(|changed| changed.file_name() == name && changed == path),
+                Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..) => self.changed.iter().any(|changed| changed.file_name() == name && changed == path),
                 Dep::IsFile(..) => self.listed.iter().any(|changed| changed.file_name() == name && changed == path),
                 _ => self.listed.iter().any(|changed| changed.starts_with(path)),
             };
         }
         match dep {
             Dep::Module(..) => true,
-            Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) => self.files.contains(path),
+            Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..) => self.files.contains(path),
             Dep::IsFile(..) => self.listed.iter().any(|changed| changed == path),
             _ => self.holding.contains(path),
         }
@@ -537,7 +549,7 @@ pub struct LintRun<'a> {
     linter: &'a Linter,
     programs: program::Snapshot,
     /// Threads one big file's rule groups may use.
-    rule_jobs: usize,
+    rule_jobs: std::sync::atomic::AtomicUsize,
 }
 
 impl<'a> LintRun<'a> {
@@ -552,6 +564,12 @@ impl LintRun<'_> {
     pub fn retiring(self) -> Self {
         self.programs.retire_idle();
         self
+    }
+
+    /// Registers files queued to be linted in this run so unit loads stash
+    /// their full native parse for the subsequent lint of the same file.
+    pub fn expect_lints<'p>(&self, paths: impl IntoIterator<Item = &'p Path>) {
+        self.programs.register_pending_lints(paths);
     }
 
     /// A run whose shared answers outlive it in `cache`: a module answer a
@@ -578,7 +596,13 @@ impl LintRun<'_> {
     /// Each file on one thread: for background work, where splitting a big
     /// file only duplicates its facts in memory.
     pub fn serial(self) -> Self {
-        LintRun { rule_jobs: 1, ..self }
+        self.rule_jobs.store(1, std::sync::atomic::Ordering::Relaxed);
+        self
+    }
+
+    /// Updates how many threads one file's rule groups may use in this run.
+    pub fn set_rule_jobs(&self, jobs: usize) {
+        self.rule_jobs.store(jobs.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The problems `text` of `path` has.
@@ -588,7 +612,8 @@ impl LintRun<'_> {
 
     /// Its problems and what its `index` rules filed.
     pub fn linted(&self, path: &Path, text: &str) -> Linted {
-        let found = crate::parts::linting(path, || self.linter.lint_in(&self.programs, self.rule_jobs, path, text));
+        let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
+        let found = crate::parts::linting(path, || self.linter.lint_in(&self.programs, jobs, path, text));
         self.linter.split(found)
     }
 
@@ -598,18 +623,21 @@ impl LintRun<'_> {
 
     /// [`Self::lint`] with only the rules `only` marks.
     pub(crate) fn lint_only(&self, path: &Path, text: &str, only: &[bool]) -> Vec<Diagnostic> {
-        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), None))
+        let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
+        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, jobs, path, text, Some(only), None))
     }
 
     /// [`Self::lint_only`], marking in `met` each rule that met a node of
     /// the file: one that met none had nothing to say about it.
     pub(crate) fn lint_meeting(&self, path: &Path, text: &str, only: &[bool], meeting: &Meeting) -> Vec<Diagnostic> {
-        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), Some(meeting)))
+        let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
+        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, jobs, path, text, Some(only), Some(meeting)))
     }
 
     /// [`Self::lint_tracked`] with only the rules `only` marks.
     pub(crate) fn lint_rules_tracked(&self, path: &Path, text: &str, only: &[bool]) -> (Vec<Diagnostic>, Reads) {
-        reads::track(|| crate::parts::linting(path, || self.linter.lint_rules(&self.programs, self.rule_jobs, path, text, Some(only), None)))
+        let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
+        reads::track(|| crate::parts::linting(path, || self.linter.lint_rules(&self.programs, jobs, path, text, Some(only), None)))
     }
 
     /// The run's answers, for [`Linter::run_after`].
@@ -629,7 +657,7 @@ const INVALIDATIONS_KEPT: usize = 64;
 impl Linter {
     pub fn run(&self) -> LintRun<'_> {
         let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
-        LintRun { linter: self, programs: program::Snapshot::new(revision), rule_jobs: self.rule_jobs }
+        LintRun { linter: self, programs: program::Snapshot::new(revision), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
     }
 
     /// A run starting from `previous`'s answers that no invalidation since
@@ -651,7 +679,7 @@ impl Linter {
             path.is_none_or(|path| !stale.files.contains(path) && !stale.holding.contains(path)) && reads.is_none_or(|reads| !self.is_stale(stale, reads))
         });
         programs.editor.get_or_insert_with(Default::default);
-        LintRun { linter: self, programs, rule_jobs: self.rule_jobs }
+        LintRun { linter: self, programs, rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
     }
 
     /// The editor's memory of `path`, when nothing but edits of `path`
@@ -834,14 +862,41 @@ impl Linter {
             commands,
             search_data: Default::default(),
             profile: None,
-            split_at: 128 * 1024,
-            rule_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            split_at: 32 * 1024,
+            rule_jobs: std::sync::atomic::AtomicUsize::new(std::thread::available_parallelism().map_or(1, |n| n.get())),
+            graph_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
         }
     }
 
+    pub(super) fn condition_code(&self, id: u32) -> Option<&crate::vm::Program> {
+        let table = self.compiled.condition_code.get_or_init(|| {
+            self.compiled.names.conditions.iter()
+                .map(|c| c.lowered.get().and_then(crate::vm::Program::compile))
+                .collect()
+        });
+        table.get(id as usize).and_then(Option::as_ref)
+    }
+
+    pub(super) fn operand_code(&self, id: u32) -> Option<&crate::vm::Program> {
+        let table = self.compiled.operand_code.get_or_init(|| {
+            self.compiled.names.operands.iter()
+                .map(|o| o.lowered.get().and_then(crate::vm::Program::compile))
+                .collect()
+        });
+        table.get(id as usize).and_then(Option::as_ref)
+    }
+
     /// Whether a rule's `i`th condition holds.
-    fn condition_holds(&self, session: &crate::vm::Session<'_, Ctx>, item: Option<crate::vm::V>, vm: &[crate::vm::VExpr], i: usize) -> Result<bool, String> {
-        vm.get(i).and_then(|lowered| session.holds(lowered, item)).ok_or_else(|| session.error())
+    fn condition_holds(
+        &self,
+        session: &crate::vm::Session<'_, Ctx>,
+        item: Option<crate::vm::V>,
+        vm: &[crate::vm::VExpr],
+        codes: &[Option<crate::vm::Program>],
+        i: usize,
+    ) -> Result<bool, String> {
+        let code = codes.get(i).and_then(Option::as_ref);
+        vm.get(i).and_then(|lowered| session.holds_code(lowered, code, item)).ok_or_else(|| session.error())
     }
     /// A rule clause's VM value.
     fn clause(&self, session: &crate::vm::Session<'_, Ctx>, item: Option<crate::vm::V>, vm: Option<&crate::vm::VExpr>) -> Result<Value<'static>, String> {
@@ -851,7 +906,22 @@ impl Linter {
 
     /// Limit parallel rule groups per file; zero selects serial evaluation.
     pub fn set_rule_jobs(&mut self, jobs: usize) {
-        self.rule_jobs = jobs.max(1);
+        self.rule_jobs.store(jobs.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Updates [`Linter::set_rule_jobs`] through a shared reference (e.g. after
+    /// cache filtering discovers how many files actually need linting).
+    pub fn set_rule_jobs_live(&self, jobs: usize) {
+        self.rule_jobs.store(jobs.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn rule_jobs(&self) -> usize {
+        self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Parallelism for whole-project module graph summary builds.
+    pub fn set_graph_jobs(&mut self, jobs: usize) {
+        self.graph_jobs = jobs.max(1);
     }
 
     /// Collect `--profile` counters from now on.
@@ -897,6 +967,14 @@ impl Linter {
             Dep::Outside(path, bodies) => self.outside_holds(path, bodies),
             Dep::Part(parts, read) => self.part_holds(&parts.path, parts, read, strict),
             Dep::Module(ask, hash) => module_graph::ModuleAnswer::hash(self.module_answer(ask).as_deref()) == *hash,
+            Dep::Requested(request, hash) => {
+                if let Some(cached) = self.discoveries.read().expect("unit discoveries").get(&**request) {
+                    if let Some(Dep::Requested(_, current)) = cached.reads.deps.iter().find(|d| matches!(d, Dep::Requested(r, _) if r == request)) {
+                        return *current == *hash;
+                    }
+                }
+                dep.holds()
+            }
             dep => dep.holds(),
         }
     }
@@ -904,9 +982,25 @@ impl Linter {
     /// The files `request` finds, recorded; walked once until one of them
     /// comes or goes.
     fn discovered(&self, request: &crate::names::modules::resolution::DiscoveryRequest) -> crate::names::question::Known<Vec<PathBuf>> {
+        self.discovered_with(request, None)
+    }
+
+    fn discovered_with(
+        &self,
+        request: &crate::names::modules::resolution::DiscoveryRequest,
+        run: Option<&program::Snapshot>,
+    ) -> crate::names::question::Known<Vec<PathBuf>> {
         use crate::names::question::Known;
-        let mut discoveries = self.discoveries.lock().expect("unit discoveries");
-        let paths = discoveries.entry(request.clone()).or_insert_with(|| reads::Cached::compute(|| reads::requested(request))).get();
+        if let Some(cached) = self.discoveries.read().expect("unit discoveries").get(request) {
+            return cached.get().map_or(Known::Unknown, Known::Yes);
+        }
+        let revision = self.revision();
+        let computed = reads::Cached::compute(|| match run {
+            Some(snapshot) => reads::requested_listed(request, &|dir| snapshot.listing(revision, dir)),
+            None => reads::requested(request),
+        });
+        let paths = computed.get();
+        self.discoveries.write().expect("unit discoveries").entry(request.clone()).or_insert(computed);
         paths.map_or(Known::Unknown, Known::Yes)
     }
 
@@ -925,10 +1019,48 @@ impl Linter {
         let holding = |needles: &[Box<str>]| text.is_some_and(|text| needles.iter().any(|needle| text.contains(&**needle)));
         match (test, text) {
             (reads::ScanTest::Pulls { settings, found }, text) => self.names.settings_at(*settings).is_some_and(|settings| {
-                let was = found.binary_search_by(|(at, _)| Path::cmp(at, path)).ok().map(|at| found[at].1);
-                let text = text.unwrap_or_default();
+                let Some(was) = found.binary_search_by(|(at, _)| Path::cmp(at, path)).ok().map(|at| found[at].1) else {
+                    return false;
+                };
+                let contributes = (was & 1) != 0;
+                let pulled_in = (was & 2) != 0;
+                let Some(text) = text else {
+                    // A deleted/renamed file that neither joined as a non-root
+                    // nor uniquely pushed any new file into the walk cannot
+                    // drop any program input.
+                    return !contributes;
+                };
                 let pulled = settings.globals.pulled(text);
-                was.is_some_and(|was| was == pulls_hash(&pulled, None) || was == pulls_hash(&pulled, Some(settings.globals.joins(text))))
+                let joins = pulled_in.then(|| settings.globals.joins(text));
+                if was == pulls_hash(&pulled, joins, contributes) {
+                    return true;
+                }
+                if contributes || joins == Some(true) {
+                    return false;
+                }
+                // Adding or removing imports of files already walked in `found`
+                // (or library / unresolved / non-readable imports) changes no pulled input.
+                let Some(dir) = path.parent() else { return pulled.is_empty() };
+                let host = PullsCheckHost::new(path);
+                let resolver = crate::names::modules::resolution::Resolver { host: &host, settings };
+                let question = crate::names::question::QueryContext::default();
+                let mut checked = crate::fx_hash::FxHashSet::default();
+                pulled.iter().all(|specifier| {
+                    if !checked.insert(specifier.as_str()) { return true }
+                    match resolver.file_of(dir, specifier, &question) {
+                        Err(()) => false,
+                        Ok(None) => true,
+                        Ok(Some(target)) => {
+                            if settings.origin(&target) == crate::names::modules::resolution::Origin::Library {
+                                return true;
+                            }
+                            let readable = settings.extensions.iter().any(|ext| target.to_string_lossy().ends_with(&**ext));
+                            if !readable { return true }
+                            let target = reads::dep_path(&target);
+                            found.binary_search_by(|(at, _)| Path::cmp(at, &target)).is_ok()
+                        }
+                    }
+                })
             }),
             (_, None) => true,
             (reads::ScanTest::Ambient { hints, classes }, Some(_)) => !hints.is_empty() && !holding(hints) || !self.opens_scopes(path, *classes),
@@ -1049,7 +1181,7 @@ impl Linter {
             }).collect()
         };
         self.units.lock().expect("unit cache").retain(|path, _| !changed.contains(path));
-        self.discoveries.lock().expect("unit discoveries")
+        self.discoveries.write().expect("unit discoveries")
             .retain(|request, _| !changed.iter().zip(&stayed).any(|(path, &stayed)| !stayed && path.starts_with(&request.root)));
         {
             let mut invalidated = self.invalidated.lock().expect("invalidations");
@@ -1095,6 +1227,21 @@ impl Linter {
         seeing.then(|| seen.into_inner().unwrap_or_else(|| "a listing".into()))
     }
 
+    /// Code token spans of `unit`'s front-end parse, if its language uses one.
+    fn unit_tokens(&self, unit: &units::Unit) -> Option<std::rc::Rc<crate::grammar::frontend::Tokens>> {
+        let front = unit.parsed.front?;
+        let native = &self.grammar.natives[front];
+        let options: Vec<_> = self.language_options.values(unit.lang, Path::new(&unit.rel)).collect();
+        native.frontend.file(FileInput {
+            tree: &unit.parsed.tree,
+            text: &unit.text,
+            front: native,
+            path: &unit.path,
+            options: &options,
+            state: unit.parsed.state.clone(),
+        }).tokens()
+    }
+
     /// One parsed file's native facts, from front end `front`.
     fn native_facts<'t>(
         &'t self,
@@ -1124,6 +1271,17 @@ impl Linter {
         let found = self.lint_rules(programs, rule_jobs, path, text, None, None);
         programs.lint_ended(&self.units);
         found
+    }
+
+    /// Whether any rule marked in `only` can apply to `rel` (ignoring text-only
+    /// `requires` gates, so callable without reading `rel` from disk).
+    pub(super) fn any_rule_applies(&self, rel: &Path, only: &[bool]) -> bool {
+        if self.ignores.matches(rel) { return false }
+        let Some(lang) = self.grammar.lang_for(rel) else { return false };
+        let settings = self.scopes.for_file(rel, &self.rules);
+        let severity = |i: usize| settings.as_ref().map_or(self.rules[i].severity, |s| s.severity[i]);
+        let occurs = &self.occurs[lang];
+        self.rules.iter().enumerate().any(|(i, f)| only[i] && f.applies_to(rel, lang, occurs, severity(i)))
     }
 
     /// A lint with the rules `only` marks (`None`: all).
@@ -1244,7 +1402,7 @@ impl Linter {
         let mut pattern_tree = wants_layers;
         let mut fallback_active = None;
         if let Some((index, _)) = front {
-            let parsed = self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds, recover: true });
+            let parsed = self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds, recover: true, seed_unit: true, run: Some(programs) });
             match parsed {
                 Ok(parsed) => {
                     // Only rules reading the tree lose anything in an unread stretch.
@@ -1352,7 +1510,7 @@ impl Linter {
 
         if pattern_tree {
             let run = Run { active: fallback_active.as_deref().unwrap_or(&active), ..run };
-            let tree = self.parse(path, text, units::ParsePlan { lang, front: None, layers: true, overlays: &overlays, child_layers: false, tokens: &[], recover: false }).expect("pattern parse").tree;
+            let tree = self.parse(path, text, units::ParsePlan { lang, front: None, layers: true, overlays: &overlays, child_layers: false, tokens: &[], recover: false, seed_unit: false, run: None }).expect("pattern parse").tree;
             let rules_started = std::time::Instant::now();
             self.check_tree(&tree, &run, programs, None, &mut out, None, crate::footprint::Dirty::default());
             if tree.too_deep {
@@ -1457,7 +1615,7 @@ impl Linter {
     /// and fact work.
     fn rule_groups(&self, active: &[bool], len: usize, jobs: usize) -> Vec<Vec<bool>> {
         let on: Vec<usize> = (0..active.len()).filter(|&i| active[i]).collect();
-        let k = if len < self.split_at { 1 } else { (len / self.split_at.max(1)).clamp(2, 4).min(jobs).min(on.len().max(1)) };
+        let k = if jobs <= 1 || len < self.split_at { 1 } else { (len / self.split_at.max(1)).clamp(2, 8).min(jobs).min(on.len().max(1)) };
         if k <= 1 {
             return vec![active.to_vec()];
         }
@@ -1743,7 +1901,8 @@ impl Linter {
         #[cfg(feature = "work")]
         let _owner = crate::work::owner(&f.name);
         // Rule `let`s never read the item: one session serves every item.
-        let session = crate::vm::Session::new(ctx, ctx.node, &f.locals_vm);
+        let locals_code = f.locals_code.get_or_init(|| f.locals_vm.iter().map(crate::vm::Program::compile).collect());
+        let session = crate::vm::Session::with_locals_code(ctx, ctx.node, &f.locals_vm, locals_code);
         if f.each.is_none() { return self.apply(f, ctx, &session).into_iter().collect() }
         let failed = |e: String| {
             let node = ctx.tree.node(ctx.node);
@@ -1753,9 +1912,10 @@ impl Linter {
         if !f.node_when.is_empty() {
             // Guard lambdas are compiled after the rule's item slot even
             // though these guards do not read that item yet.
+            let node_when_code = f.node_when_code.get_or_init(|| f.node_when_vm.iter().map(crate::vm::Program::compile).collect());
             let ready = (|| {
                 for i in 0..f.node_when.len() {
-                    if !self.condition_holds(&session, Some(crate::vm::V::Null), &f.node_when_vm, i)? {
+                    if !self.condition_holds(&session, Some(crate::vm::V::Null), &f.node_when_vm, node_when_code, i)? {
                         return Ok(false);
                     }
                 }
@@ -1791,8 +1951,9 @@ impl Linter {
         let node = ctx.tree.node(ctx.node);
         let (start, end) = (node.start as usize, node.end as usize);
         let failed = |e: String| Diagnostic::new(f.name.clone(), Severity::Error, format!("rule `{}` failed here: {e}", f.name), None, start, end);
+        let when_code = f.when_code.get_or_init(|| f.when_vm.iter().map(crate::vm::Program::compile).collect());
         for i in 0..f.when.len() {
-            match self.condition_holds(session, item, &f.when_vm, i) {
+            match self.condition_holds(session, item, &f.when_vm, when_code, i) {
                 Ok(true) => {}
                 Ok(false) => return None,
                 Err(e) => return Some(failed(e)),
@@ -1960,11 +2121,78 @@ impl Drop for Noting<'_> {
     }
 }
 
+/// Minimal cached resolution host for verifying whether a changed file's
+/// `pulled` specifiers all land inside the already-walked program set.
+struct PullsCheckHost<'a> {
+    path: &'a Path,
+    listings: RefCell<crate::fx_hash::FxHashMap<std::ffi::OsString, Option<std::sync::Arc<reads::Listing>>>>,
+    configs: RefCell<crate::fx_hash::FxHashMap<PathBuf, std::sync::Arc<crate::names::modules::resolution::Configuration>>>,
+    links: RefCell<crate::fx_hash::FxHashMap<PathBuf, Option<PathBuf>>>,
+}
+
+impl<'a> PullsCheckHost<'a> {
+    fn new(path: &'a Path) -> Self {
+        Self { path, listings: Default::default(), configs: Default::default(), links: Default::default() }
+    }
+
+    fn listing(&self, dir: &Path) -> Option<std::sync::Arc<reads::Listing>> {
+        let key = dir.as_os_str();
+        if let Some(found) = self.listings.borrow().get(key) { return found.clone() }
+        let listing = reads::list_known(dir, &|parent| self.listing(parent)).map(std::sync::Arc::new);
+        self.listings.borrow_mut().insert(key.to_os_string(), listing.clone());
+        listing
+    }
+}
+
+impl crate::names::modules::resolution::Host for PullsCheckHost<'_> {
+    fn program(&self) -> crate::names::question::Known<u32> { crate::names::question::Known::Yes(0) }
+    fn path(&self, _: u32) -> crate::names::question::Known<PathBuf> { crate::names::question::Known::Yes(self.path.to_path_buf()) }
+    fn text(&self, path: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<Option<String>> {
+        crate::names::question::Known::Yes(reads::read_unrecorded(path).0.map(|t| (*t).to_owned()))
+    }
+    fn is_file(&self, path: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<bool> {
+        let found = match path.parent().and_then(|dir| self.listing(dir)) {
+            Some(listing) => reads::is_file_listed(path, &listing),
+            None => reads::is_file_unrecorded(path),
+        };
+        crate::names::question::Known::Yes(found)
+    }
+    fn scope(&self, _: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<Option<crate::names::question::ScopeRef>> {
+        crate::names::question::Known::Yes(None)
+    }
+    fn ambient(&self, _: u32, _: &str, _: u64, _: &crate::names::question::QueryContext) -> crate::names::question::Known<Option<crate::names::question::ScopeRef>> {
+        crate::names::question::Known::Yes(None)
+    }
+    fn configuration(
+        &self,
+        _: &crate::names::modules::resolution::Settings,
+        directory: &Path,
+        load: &mut dyn FnMut() -> Result<std::sync::Arc<crate::names::modules::resolution::Configuration>, ()>,
+    ) -> Result<std::sync::Arc<crate::names::modules::resolution::Configuration>, ()> {
+        if let Some(found) = self.configs.borrow().get(directory) {
+            return Ok(found.clone());
+        }
+        let loaded = load()?;
+        self.configs.borrow_mut().insert(directory.to_path_buf(), loaded.clone());
+        Ok(loaded)
+    }
+    fn link(&self, dir: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<Option<PathBuf>> {
+        if let Some(found) = self.links.borrow().get(dir) {
+            return crate::names::question::Known::Yes(found.clone());
+        }
+        let found = reads::resolve_link_unrecorded(dir);
+        self.links.borrow_mut().insert(dir.to_path_buf(), found.clone());
+        crate::names::question::Known::Yes(found)
+    }
+}
+
 /// What a [`reads::ScanTest::Pulls`] keeps per file: its pulled specifiers
 /// and whether it would join a program (`None`: a root, in regardless),
-/// hashed.
-pub(crate) fn pulls_hash(specifiers: &[String], joins: Option<bool>) -> u64 {
-    reads::hash_bytes(format!("{joins:?}\n{}", specifiers.join("\n")).as_bytes())
+/// hashed, with bit 0 encoding `contributes` (`(pulled_in && joins) || pulled_any_new`)
+/// and bit 1 encoding `pulled_in`.
+pub(crate) fn pulls_hash(specifiers: &[String], joins: Option<bool>, contributes: bool) -> u64 {
+    let raw = reads::hash_bytes(format!("{joins:?}\n{}", specifiers.join("\n")).as_bytes());
+    (raw & !3) | (u64::from(joins.is_some()) << 1) | u64::from(contributes)
 }
 
 /// One file's problems as `defer to` weighs them ([`Linter::defer`]).

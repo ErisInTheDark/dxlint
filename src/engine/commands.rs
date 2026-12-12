@@ -287,10 +287,17 @@ impl Commands {
     /// changed and whose marker `asked` says a saved result read: the lints
     /// that ask wait on them instead of starting them late in the run.
     pub fn prefetch(self: &Arc<Self>, asked: impl Fn(&Path) -> bool) -> Prefetch {
+        self.prefetch_checking(asked, |path, hash| reads::disk_hash(path) == hash)
+    }
+
+    /// [`Self::prefetch`], using `holds` to test whether each recorded input
+    /// still matches its saved hash (e.g. via a run's unchanged-directory
+    /// stamps or memoized file hashes).
+    pub fn prefetch_checking(self: &Arc<Self>, asked: impl Fn(&Path) -> bool, holds: impl Fn(&Path, u64) -> bool) -> Prefetch {
         if !matches!(*self.mode.lock().expect("command mode"), Mode::Inline) { return Prefetch(Vec::new()) }
         let mut runs = self.runs.lock().expect("command runs");
         let stale: Vec<Key> = runs.iter().filter_map(|(key, slot)| match slot {
-            Slot::Done(run) if !run.inputs.iter().all(|(path, hash)| reads::disk_hash(path) == *hash) && asked(&self.marker(key)) => Some(key.clone()),
+            Slot::Done(run) if !run.inputs.iter().all(|(path, hash)| holds(path, *hash)) && asked(&self.marker(key)) => Some(key.clone()),
             _ => None,
         }).collect();
         let mut threads = Vec::new();

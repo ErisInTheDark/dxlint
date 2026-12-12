@@ -120,6 +120,8 @@ pub(super) struct Run<'a> {
     /// `recover` lists skip what they cannot read (a diagnosing run of a
     /// text that failed, when the caller asked for recovery).
     recover: bool,
+    /// Whether `DXLINT_SYNTAX_PHASES` is active (gates per-instruction counters).
+    profiling: bool,
 }
 
 #[derive(Default)]
@@ -227,7 +229,7 @@ impl<'a> Run<'a> {
         let program = &parser.program;
         let mut caches = parser.caches.lease(program);
         let scratch = std::mem::take(&mut caches.scratch);
-        Self { parser, program, text, caches, scratch, diagnose: false, recover: false }
+        Self { parser, program, text, caches, scratch, diagnose: false, recover: false, profiling: super::phases::enabled() }
     }
 
     pub fn parse(mut self, context: Context, registration: &Registration, recover: bool) -> Result<Parsed, ParseError> {

@@ -16,6 +16,8 @@ impl KeySet {
     /// {[k: string]: T}` is `string | number`).
     fn add(&mut self, members: &[Member]) -> bool {
         let mut indexed = false;
+        let mut seen: Option<dx_core::fx_hash::FxHashSet<Key>> = (self.literals.len() + members.len() > 16)
+            .then(|| self.literals.iter().cloned().collect());
         for member in members {
             match &member.key {
                 Key::Domain(domain) => {
@@ -25,23 +27,54 @@ impl KeySet {
                         if !self.domains.contains(domain) { self.domains.push(*domain) }
                     }
                 }
-                key => if !self.literals.contains(key) { self.literals.push(key.clone()) },
+                key => match &mut seen {
+                    Some(set) => {
+                        if set.insert(key.clone()) { self.literals.push(key.clone()) }
+                    }
+                    None => if !self.literals.contains(key) { self.literals.push(key.clone()) },
+                },
             }
         }
         indexed
     }
 
-    fn accepts(&self, key: &Key) -> bool {
-        self.literals.contains(key) || self.domains.contains(&key.domain())
+    fn accepts_domain(&self, key: &Key) -> bool {
+        self.domains.contains(&key.domain())
             || key.ordinal().is_some() && self.domains.contains(&KeyDomain::Ordinal)
     }
 
+    fn accepts(&self, key: &Key) -> bool {
+        self.literals.contains(key) || self.accepts_domain(key)
+    }
+
     fn intersect(&self, other: &Self) -> Self {
-        let mut literals: Vec<Key> = self.literals.iter().filter(|key| other.accepts(key)).cloned().collect();
-        for key in &other.literals {
-            if !literals.contains(key) && self.accepts(key) { literals.push(key.clone()) }
-        }
-        KeySet { literals, domains: self.domains.iter().filter(|domain| other.domains.contains(domain)).copied().collect() }
+        let domains: Vec<KeyDomain> = self.domains.iter().filter(|domain| other.domains.contains(domain)).copied().collect();
+        let literals = if self.literals.len().max(other.literals.len()) <= 16 {
+            let mut literals: Vec<Key> = self.literals.iter().filter(|key| other.accepts(key)).cloned().collect();
+            for key in &other.literals {
+                if !literals.contains(key) && self.accepts(key) { literals.push(key.clone()) }
+            }
+            literals
+        } else {
+            let other_set: dx_core::fx_hash::FxHashSet<&Key> = other.literals.iter().collect();
+            let mut literals = Vec::new();
+            let mut out_set: dx_core::fx_hash::FxHashSet<&Key> = dx_core::fx_hash::FxHashSet::default();
+            for key in &self.literals {
+                if other_set.contains(key) || other.accepts_domain(key) {
+                    if out_set.insert(key) { literals.push(key.clone()) }
+                }
+            }
+            if !self.domains.is_empty() {
+                for key in &other.literals {
+                    if !out_set.contains(key) && self.accepts_domain(key) {
+                        out_set.insert(key);
+                        literals.push(key.clone());
+                    }
+                }
+            }
+            literals
+        };
+        KeySet { literals, domains }
     }
 
     /// One alternative per key: a domain absorbs its literals. `None` when
@@ -80,7 +113,7 @@ impl Values<'_> {
             }
         }
         let Known::Yes((node, view)) = self.member_context(at) else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Unknown };
         let classes = view.map_or(kind.member_defaults, |(_, classes)| classes);
@@ -111,7 +144,7 @@ impl Values<'_> {
             Target::Traits(_) | Target::Key(_) => Known::Yes(true),
             Target::Product(_) | Target::Scope(_) | Target::Modified(_) => Known::Yes(false),
             Target::Node(node) => {
-                let Some(data) = self.world.tree(node.file).and_then(|tree| tree.nodes.get(node.node as usize)) else { return Known::Unknown };
+                let Some(data) = self.semantic.tree(node.file).and_then(|tree| tree.nodes.get(node.node as usize)) else { return Known::Unknown };
                 let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Unknown };
                 Known::Yes(kind.member_defaults == 0 && kind.indexed.is_empty() && kind.member_bases.is_empty() && kind.member_links.is_empty())
             }
@@ -218,7 +251,7 @@ impl Values<'_> {
             }
         }
         let Known::Yes((node, view)) = self.member_context(at) else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(syntax) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(syntax.matcher as usize) else { return Known::Unknown };
         let classes = view.map_or(kind.member_defaults, |(_, classes)| classes);
@@ -441,7 +474,7 @@ impl Values<'_> {
         }
         if matches!(at.target, Target::Traits(_) | Target::Key(_)) { return Known::Yes(Vec::new()) }
         let Known::Yes((node, view)) = self.member_context(at) else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Unknown };
         let classes = view.map_or(kind.member_defaults, |(_, classes)| classes);
@@ -475,7 +508,7 @@ impl Values<'_> {
                 self.tables.apparent.iter().find(|(apparent, _)| bits & apparent != 0).map(|(_, recipe)| recipe)
             }
             Target::Node(node) => {
-                let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+                let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
                 let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
                 let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Yes(None) };
                 if kind.member_defaults != 0 || !kind.indexed.is_empty() || !kind.member_bases.is_empty() || !kind.member_links.is_empty() {
@@ -572,7 +605,7 @@ impl Values<'_> {
             Known::Yes(None) => {}
         }
         let Known::Yes((node, view)) = self.member_context(at) else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Unknown };
         let mut members = Vec::new();

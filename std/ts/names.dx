@@ -29,13 +29,11 @@ fn ts_arguments_owner(n) =
 # Where a function or class is a declaration (else an expression).
 fn ts_declared_statement(node) = node is (ts_program.body, ts_block.body, ts_case.body, ts_export.declaration, ts_labeled.body)
 group ts_namespace_runtime_nodes ts_variable_declaration, ts_function, ts_class, ts_enum, ts_empty, ts_export_assignment, ts_export
-in ts_block let ts_namespace_runtime_entries = descendants(ts_namespace_runtime_nodes)
-fn ts_namespace_runtime(n) = {
-  value n.body.ts_namespace_runtime_entries ?? []
-  any (item) !(item is ts_export)
+in ts_block let ts_namespace_has_runtime = any(descendants(ts_namespace_runtime_nodes), item =>
+  !(item is ts_export)
     || item.declaration.node == null
-    || item.declaration.node is ts_import_equals
-}
+    || item.declaration.node is ts_import_equals)
+fn ts_namespace_runtime(n) = n.body.ts_namespace_has_runtime == true
 
 # Scopes; several on one node nest, outermost first. A function's body
 # shares the function's scope (parameters and body declarations together,
@@ -148,12 +146,12 @@ in ts_identifier {
         ts_interface.name, ts_import.default_import, ts_import.namespace, ts_export.namespace, ts_import_specifier.local, ts_import_equals.name)
       || is ts_property.key && parent.value != null && !parent.flow_shorthand_default
       || is ts_parameter.name && parent is ts_index_signature.parameter then null
-    ts_name_outside_method != null then "outside"
+    containing(ts_decorator) != null && ts_name_outside_method != null then "outside"
     # `import X = A.B`, `export = A.B`: `A` names a namespace in every meaning.
     is ts_member.object && ts_name_entity_path(parent.node) then "entity"
     # A computed key inside type syntax reads like `typeof`: type-only
     # imports count.
-    ts_name_type_key then "query"
+    containing(ts_computed_key) != null && name_type_access then "query"
     else then "value"
   }
   when ts_name_resolution == "outside" { resolves value outside ts_name_outside_method }
@@ -163,7 +161,6 @@ in ts_identifier {
 }
 fn ts_name_entity_path(n) = n is (ts_export_assignment.expression, ts_import_equals.value)
   || n is ts_member.object && ts_name_entity_path(n.parent.node)
-in ts_identifier let ts_name_type_key = containing(ts_computed_key) != null && name_type_access
 in ts_type_reference { resolves type name }
 # `export { x }` uses `x`; `export { x } from "m"` does not.
 in ts_export_specifier { when parent.from == null { resolves value, type local } }

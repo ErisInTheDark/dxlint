@@ -114,6 +114,10 @@ pub struct KindNames {
     /// Traits (bits) the node directly has, each under its condition.
     pub fits: Vec<(u64, u64, Option<u32>)>,
     pub open_fits: Vec<(u64, Option<u32>)>,
+    /// Precomputed `(unconditional, possible)` trait bitmasks for `views == 0`
+    /// fits (`Some` when built by [`Names::build`], `None` for hand-built test
+    /// tables).
+    pub fits_summary: Option<(u64, u64)>,
     pub carriers: Vec<values::CarrierRecipe>,
     pub arguments: Vec<(Vec<u16>, Option<u32>)>,
     pub indexed: Vec<values::IndexedRecipe>,

@@ -512,6 +512,19 @@ impl Names {
         recipe_fields.sort_unstable();
         recipe_fields.dedup();
         names.recipe_fields = recipe_fields;
+        for kind in &mut names.kinds {
+            let mut unconditional = 0u64;
+            let mut possible = 0u64;
+            for &(bits, views, when) in &kind.fits {
+                if views != 0 { continue }
+                possible |= bits;
+                if when.is_none() { unconditional |= bits; }
+            }
+            if kind.open_fits.iter().any(|&(views, _)| views == 0) {
+                possible = u64::MAX;
+            }
+            kind.fits_summary = Some((unconditional, possible));
+        }
         names
     }
 

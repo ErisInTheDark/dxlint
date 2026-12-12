@@ -110,7 +110,7 @@ impl Runtime<'_> {
     pub fn declarations(&self, at: Leaf, effect: Option<EffectId>) -> Known<Vec<Emission>> {
         let Some(at) = self.semantic.leaf(at).known() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(syntax) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.semantic.tables.kinds.get(syntax.matcher as usize) else { return Known::Yes(Vec::new()) };
         if !kind.unwraps.iter().any(|unwrap| unwrap.effect.is_some()) { return Known::Yes(Vec::new()) }
@@ -179,7 +179,7 @@ impl Runtime<'_> {
     pub fn writes(&self, at: Leaf, effect: Option<EffectId>) -> Known<Vec<(EffectId, Option<u32>, Effect)>> {
         let Some(at) = self.semantic.leaf(at).known() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(syntax) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.semantic.tables.kinds.get(syntax.matcher as usize) else { return Known::Yes(Vec::new()) };
         if kind.effects.is_empty() { return Known::Yes(Vec::new()) }
@@ -250,7 +250,7 @@ impl Runtime<'_> {
         let Some(label) = self.semantic.leaf(label).known() else { return Known::Unknown };
         let (Target::Node(node), Target::Node(label_node)) = (at.target, label.target) else { return Known::Unknown };
         if label.frame != at.frame || label_node.file != node.file { return Known::Unknown }
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(text) = self.semantic.world.text(node.file) else { return Known::Unknown };
         let Some(label_syntax) = tree.nodes.get(label_node.node as usize) else { return Known::Unknown };
         let Some(label_text) = text.get(label_syntax.start as usize..label_syntax.end as usize) else { return Known::Unknown };
@@ -310,7 +310,7 @@ impl Runtime<'_> {
     fn shape(&self, at: Leaf) -> Known<Shape> {
         let Some(at) = self.semantic.leaf(at).known() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(syntax) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.semantic.tables.kinds.get(syntax.matcher as usize) else {
             return Known::Yes(Shape { flow: Flow::Children, effects: Vec::new(), catches: Vec::new(), after: Vec::new() });
@@ -394,7 +394,7 @@ impl Runtime<'_> {
     fn children(&self, at: Leaf) -> Known<Vec<Leaf>> {
         let Some(at) = self.semantic.leaf(at).known() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         if tree.nodes.get(node.node as usize).is_none() { return Known::Unknown }
         tree.children(node.node).iter().map(|edge| self.semantic.leaf(Leaf {
             target: Target::Node(NodeRef { node: edge.node, ..node }), ..at

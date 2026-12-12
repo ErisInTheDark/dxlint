@@ -5,7 +5,7 @@
 
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, RwLock};
 
 use crate::fx_hash::{FxHashMap, FxHashSet};
 use crate::names::modules::resolution::{parse_metadata, program_sources, Configuration, DiscoveryRequest, Host, Json, Origin, Resolver, Settings};
@@ -20,11 +20,32 @@ type Specifiers = Arc<[Box<str>]>;
 /// The graphs of a linter's programs, and what each file's text says.
 #[derive(Default)]
 pub(super) struct ModuleGraphs {
-    graphs: Mutex<FxHashMap<(DepPath, u32), Graph>>,
+    graphs: RwLock<FxHashMap<(DepPath, u32), Arc<RwLock<Graph>>>>,
     /// What each program's graph depends on, as of its last build or
     /// update: asked without waiting for a graph being built.
-    reach: std::sync::RwLock<FxHashMap<(DepPath, u32), Reach>>,
-    summaries: Mutex<FxHashMap<DepPath, Summary>>,
+    reach: RwLock<FxHashMap<(DepPath, u32), Reach>>,
+    summaries: RwLock<FxHashMap<DepPath, Summary>>,
+}
+
+pub(super) type SavedSummary = (DepPath, u64, Specifiers, Option<Arc<Links>>);
+
+impl ModuleGraphs {
+    pub(super) fn preload_summaries(&self, entries: impl IntoIterator<Item = SavedSummary>) {
+        let mut summaries = self.summaries.write().expect("module summaries");
+        for (path, hash, specifiers, links) in entries {
+            summaries.entry(path).or_insert(Summary { hash, specifiers, links });
+        }
+    }
+
+    pub(super) fn export_summaries(&self) -> Vec<SavedSummary> {
+        self.summaries.read().expect("module summaries").iter()
+            .map(|(path, summary)| (path.clone(), summary.hash, summary.specifiers.clone(), summary.links.clone()))
+            .collect()
+    }
+
+    pub(super) fn has_summaries(&self) -> bool {
+        !self.summaries.read().expect("module summaries").is_empty()
+    }
 }
 
 /// What a program's graph depends on ([`Linter::module_sees`]).
@@ -37,6 +58,7 @@ enum Reach {
 }
 
 /// What a version of a file says of other files; `links` only once asked.
+#[derive(Clone)]
 struct Summary {
     hash: u64,
     specifiers: Specifiers,
@@ -44,7 +66,7 @@ struct Summary {
 }
 
 /// What a file says of modules' names, with specifiers as written.
-#[derive(Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub(super) struct Links {
     /// Specifier and the name read from it.
     pub uses: Vec<(Box<str>, Box<str>)>,
@@ -206,6 +228,29 @@ impl Graph {
         }).collect()
     }
 
+    /// Answers `ask` under a shared read lock when already cached or its
+    /// reachability table is ready; `None` means a write lock is needed.
+    fn answer_read(&self, ask: &ModuleAsk) -> Option<Option<Arc<ModuleAnswer>>> {
+        if let Some(found) = self.answers.get(ask) { return Some(Some(found.clone())) }
+        let Some(&module) = self.by_module.get(&ask.module) else { return Some(None) };
+        if ask.exports { return None }
+        let module = module as usize;
+        let key = (ask.stop.clone(), ask.ignore.clone());
+        let reaches = self.reaches.get(&key)?;
+        let mut importers: Vec<Box<str>> = self.importers[module].iter().map(|&at| at as usize)
+            .filter(|&at| !reaches.ignored[at]).map(|at| self.modules[at].clone()).collect();
+        importers.sort_unstable();
+        Some(Some(Arc::new(ModuleAnswer {
+            importers,
+            is_stop: reaches.stops[module],
+            is_entry: self.importers[module].is_empty(),
+            is_ignored: reaches.ignored[module],
+            reaches_stop: reaches.stop[module],
+            reaches_entry: reaches.entry[module],
+            exports: Vec::new(),
+        })))
+    }
+
     fn answer(&mut self, ask: &ModuleAsk) -> Option<Arc<ModuleAnswer>> {
         if let Some(found) = self.answers.get(ask) { return Some(found.clone()) }
         let module = *self.by_module.get(&ask.module)? as usize;
@@ -346,11 +391,20 @@ struct GraphHost<'l> {
     metadata: RefCell<FxHashMap<PathBuf, Option<Arc<Json>>>>,
     /// Module resolution probes many candidates per directory.
     listings: RefCell<FxHashMap<PathBuf, Option<Arc<reads::Listing>>>>,
+    /// Directory link targets resolved once per graph build.
+    links: RefCell<FxHashMap<PathBuf, Option<PathBuf>>>,
 }
 
 impl<'l> GraphHost<'l> {
     fn new(linter: &'l Linter, root: &Path) -> Self {
-        GraphHost { linter, program: RefCell::new(root.join("_")), configurations: RefCell::default(), metadata: RefCell::default(), listings: RefCell::default() }
+        GraphHost {
+            linter,
+            program: RefCell::new(root.join("_")),
+            configurations: RefCell::default(),
+            metadata: RefCell::default(),
+            listings: RefCell::default(),
+            links: RefCell::default(),
+        }
     }
 
     /// `directory`'s listing, read once ([`reads::list_known`]).
@@ -389,7 +443,17 @@ impl Host for GraphHost<'_> {
     }
 
     fn link(&self, dir: &Path, _: &QueryContext) -> Known<Option<PathBuf>> {
-        Known::Yes(reads::link_target(dir))
+        if let Some(found) = self.links.borrow().get(dir) {
+            reads::note_link(dir, found.as_deref());
+            return Known::Yes(found.clone());
+        }
+        let target = match dir.parent().and_then(|parent| self.listing(parent)) {
+            Some(listing) if !reads::may_be_link(dir, &listing) => None,
+            _ => reads::resolve_link_unrecorded(dir),
+        };
+        reads::note_link(dir, target.as_deref());
+        self.links.borrow_mut().insert(dir.to_path_buf(), target.clone());
+        Known::Yes(target)
     }
 
     fn metadata(&self, path: &Path, question: &QueryContext) -> Result<Option<Arc<Json>>, ()> {
@@ -425,27 +489,102 @@ impl Linter {
     pub(super) fn module_answer(&self, ask: &ModuleAsk) -> Option<Arc<ModuleAnswer>> {
         let settings = self.names.settings_at(ask.settings)?;
         let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
-        let mut graphs = self.module_graphs.graphs.lock().expect("module graphs");
         let key = (ask.root.clone(), ask.settings);
+        let slot = self.module_graphs.graphs.read().expect("module graphs").get(&key).cloned();
+        if let Some(slot) = &slot {
+            let graph = slot.read().expect("module graph");
+            if graph.revision == revision && (!ask.exports || graph.name_uses.is_some()) {
+                if let Some(answer) = graph.answer_read(ask) {
+                    return answer;
+                }
+            }
+        }
         let publish = |reach: Reach| { self.module_graphs.reach.write().expect("program reach").insert(key.clone(), reach); };
-        let (mut graph, fresh) = match graphs.remove(&key) {
-            Some(graph) if graph.revision == revision => (graph, false),
-            old => match self.fresh_graph(old, settings, &ask.root, revision, ask.exports) {
-                Ok(graph) => (graph, true),
+        let slot = match slot {
+            Some(slot) => {
+                let mut graph = slot.write().expect("module graph");
+                if graph.revision != revision {
+                    let placeholder = Graph {
+                        revision: 0, listing: Arc::default(), resolving: Arc::default(), paths: Vec::new(), modules: Vec::new(),
+                        by_path: Arc::default(), by_module: FxHashMap::default(), specifiers: Vec::new(), links: None, name_uses: None,
+                        answers: FxHashMap::default(), targets: FxHashMap::default(), imports: Vec::new(), importers: Vec::new(), reaches: FxHashMap::default(),
+                    };
+                    let old = std::mem::replace(&mut *graph, placeholder);
+                    match self.fresh_graph(Some(old), settings, &ask.root, revision, ask.exports) {
+                        Ok(next) => {
+                            *graph = next;
+                            if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
+                            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
+                        }
+                        Err(listing) => {
+                            drop(graph);
+                            self.module_graphs.graphs.write().expect("module graphs").remove(&key);
+                            publish(Reach::Unlisted(Arc::new(listing)));
+                            return None;
+                        }
+                    }
+                } else {
+                    let resolved = Arc::as_ptr(&graph.resolving);
+                    if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
+                    if Arc::as_ptr(&graph.resolving) != resolved {
+                        publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
+                    }
+                }
+                return graph.answer(ask);
+            }
+            None => {
+                let mut graphs = self.module_graphs.graphs.write().expect("module graphs");
+                if let Some(existing) = graphs.get(&key).cloned() {
+                    drop(graphs);
+                    let mut graph = existing.write().expect("module graph");
+                    if graph.revision == revision {
+                        let resolved = Arc::as_ptr(&graph.resolving);
+                        if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
+                        if Arc::as_ptr(&graph.resolving) != resolved {
+                            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
+                        }
+                        return graph.answer(ask);
+                    }
+                    drop(graph);
+                    existing
+                } else {
+                    match self.fresh_graph(None, settings, &ask.root, revision, ask.exports) {
+                        Ok(mut graph) => {
+                            if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
+                            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
+                            let answer = graph.answer(ask);
+                            graphs.insert(key, Arc::new(RwLock::new(graph)));
+                            return answer;
+                        }
+                        Err(listing) => {
+                            publish(Reach::Unlisted(Arc::new(listing)));
+                            return None;
+                        }
+                    }
+                }
+            }
+        };
+        let mut graph = slot.write().expect("module graph");
+        if graph.revision != revision {
+            let placeholder = Graph {
+                revision: 0, listing: Arc::default(), resolving: Arc::default(), paths: Vec::new(), modules: Vec::new(),
+                by_path: Arc::default(), by_module: FxHashMap::default(), specifiers: Vec::new(), links: None, name_uses: None,
+                answers: FxHashMap::default(), targets: FxHashMap::default(), imports: Vec::new(), importers: Vec::new(), reaches: FxHashMap::default(),
+            };
+            let old = std::mem::replace(&mut *graph, placeholder);
+            match self.fresh_graph(Some(old), settings, &ask.root, revision, ask.exports) {
+                Ok(next) => *graph = next,
                 Err(listing) => {
+                    drop(graph);
+                    self.module_graphs.graphs.write().expect("module graphs").remove(&key);
                     publish(Reach::Unlisted(Arc::new(listing)));
                     return None;
                 }
-            },
-        };
-        let resolved = Arc::as_ptr(&graph.resolving);
-        if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
-        if fresh || Arc::as_ptr(&graph.resolving) != resolved {
+            }
+            if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
             publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
         }
-        let answer = graph.answer(ask);
-        graphs.insert(key, graph);
-        answer
+        graph.answer(ask)
     }
 
     /// Brings `graph` to where it answers who reads which name.
@@ -560,7 +699,7 @@ impl Linter {
     /// threads what changed. Links lists are empty when not asked.
     fn summaries_of_all(&self, settings: &Settings, paths: &[DepPath], links: bool) -> (Vec<Specifiers>, Vec<Arc<Links>>) {
         type Found = (Specifiers, Option<Arc<Links>>);
-        let workers = self.rule_jobs.clamp(1, paths.len().max(1));
+        let workers = self.graph_jobs.clamp(1, paths.len().max(1));
         let mut all: Vec<Found> = vec![(Arc::from([]), None); paths.len()];
         if workers == 1 {
             for (at, path) in paths.iter().enumerate() { all[at] = self.summary_of(settings, path, links) }
@@ -594,13 +733,13 @@ impl Linter {
     /// `links` are newly asked. `Some` links exactly when asked.
     fn summary_of(&self, settings: &Settings, path: &DepPath, links: bool) -> (Specifiers, Option<Arc<Links>>) {
         let (text, hash) = reads::read_unrecorded(path);
-        if let Some(found) = self.module_graphs.summaries.lock().expect("module summaries").get(path) {
+        if let Some(found) = self.module_graphs.summaries.read().expect("module summaries").get(path) {
             if found.hash == hash && (!links || found.links.is_some()) {
                 return (found.specifiers.clone(), found.links.clone().filter(|_| links));
             }
         }
         let (specifiers, found) = text.map_or_else(|| (Arc::from([]), links.then(Arc::default)), |text| self.parse_summary(settings, path, text, hash, links));
-        self.module_graphs.summaries.lock().expect("module summaries")
+        self.module_graphs.summaries.write().expect("module summaries")
             .insert(path.clone(), Summary { hash, specifiers: specifiers.clone(), links: found.clone() });
         (specifiers, found)
     }

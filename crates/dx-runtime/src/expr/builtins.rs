@@ -172,16 +172,109 @@ impl<'a> Ctx<'a> {
                 // An editor's file keeps each answer with what it read, for
                 // the next lint's names ([`AttrMemo::name_conditions`]).
                 let tracked = self.tree.regions().is_some();
-                let holds = |node: u32, condition: u32, e: &crate::vm::VExpr| {
-                    if tracked {
-                        if let Some(&(held, _)) = self.memo.name_conditions.borrow().get(&(node, condition)) { return held }
+                // Per-node stack cache across one node's `when` checks (Names::resolve
+                // visits nodes one at a time): deduplicates repeated condition ids
+                // and avoids re-entering the VM for sibling `attr == const` / `field == const`
+                // checks on the same node.
+                struct NodeCache {
+                    node: u32,
+                    conds: [(u32, bool); 8],
+                    conds_len: usize,
+                    attr: Option<(u16, Option<crate::vm::V>)>,
+                }
+                let cache = std::cell::RefCell::new(NodeCache {
+                    node: u32::MAX,
+                    conds: [(0, false); 8],
+                    conds_len: 0,
+                    attr: None,
+                });
+                let eval_untracked = |node: u32, condition: u32, e: &crate::vm::VExpr| -> Option<bool> {
+                    use dx_config::ast::BinOp;
+                    use crate::vm::{V, VExpr};
+                    {
+                        let mut c = cache.borrow_mut();
+                        if c.node != node {
+                            c.node = node;
+                            c.conds_len = 0;
+                            c.attr = None;
+                        } else {
+                            for &(cid, held) in &c.conds[..c.conds_len] {
+                                if cid == condition { return Some(held) }
+                            }
+                        }
                     }
-                    let outer = tracked.then(crate::footprint::begin);
-                    let held = session.holds_on(node, e);
-                    let read = outer.map(crate::footprint::end);
+                    let get_attr = |attr: u16| -> Option<V> {
+                        if let Some((cached_attr, val)) = cache.borrow().attr {
+                            if cached_attr == attr { return val }
+                        }
+                        let val = session.attr_on(node, attr);
+                        let mut c = cache.borrow_mut();
+                        if c.node == node { c.attr = Some((attr, val)); }
+                        val
+                    };
+                    let held = match e {
+                        VExpr::Attr(attr) => get_attr(*attr).map(|v| session.truthy_on(v)),
+                        VExpr::Not(inner) => match &**inner {
+                            VExpr::Attr(attr) => get_attr(*attr).map(|v| !session.truthy_on(v)),
+                            _ => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                        },
+                        VExpr::Binary(op @ (BinOp::Eq | BinOp::Ne), a, b) => match (&**a, &**b) {
+                            (VExpr::Attr(attr), VExpr::Const(k)) | (VExpr::Const(k), VExpr::Attr(attr)) => {
+                                get_attr(*attr).map(|v| {
+                                    let eq = session.equal_on(v, *k);
+                                    if matches!(op, BinOp::Eq) { eq } else { !eq }
+                                })
+                            }
+                            (VExpr::Field(label), VExpr::Const(k)) | (VExpr::Const(k), VExpr::Field(label)) => {
+                                match self.tree.field_one(node, *label) {
+                                    dx_tree::FieldOne::None => {
+                                        let eq = V::Null.loose_eq(*k, self.tree, self.source);
+                                        Some(if matches!(op, BinOp::Eq) { eq } else { !eq })
+                                    }
+                                    dx_tree::FieldOne::One(one) => {
+                                        let eq = V::Node(one).loose_eq(*k, self.tree, self.source);
+                                        Some(if matches!(op, BinOp::Eq) { eq } else { !eq })
+                                    }
+                                    dx_tree::FieldOne::Many => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                                }
+                            }
+                            _ => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                        },
+                        VExpr::InField(kinds, label) => Some(
+                            self.tree.label(node) == Some(*label)
+                                && self.tree.owner(node).is_some_and(|o| {
+                                    let m = self.tree.node(o).matcher;
+                                    m != dx_tree::ROOT && m != dx_tree::TEXT && kinds.iter().any(|&k| self.grammar.is_a(m, k))
+                                })
+                        ),
+                        _ => session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition))),
+                    };
+                    if let Some(held) = held {
+                        let mut c = cache.borrow_mut();
+                        if c.node == node && c.conds_len < c.conds.len() {
+                            let len = c.conds_len;
+                            c.conds[len] = (condition, held);
+                            c.conds_len = len + 1;
+                        }
+                        Some(held)
+                    } else {
+                        None
+                    }
+                };
+                let holds = |node: u32, condition: u32, e: &crate::vm::VExpr| {
+                    if !tracked {
+                        return match eval_untracked(node, condition, e) {
+                            Some(held) => held,
+                            None => { incomplete.set(true); self.memo.vm.clear_error(); false }
+                        };
+                    }
+                    if let Some(&(held, _)) = self.memo.name_conditions.borrow().get(&(node, condition)) { return held }
+                    let outer = crate::footprint::begin();
+                    let held = session.holds_on_code(node, e, self.world.and_then(|w| w.condition_code(condition)));
+                    let read = crate::footprint::end(outer);
                     match held {
                         Some(held) => {
-                            if let Some(read) = read { self.memo.name_conditions.borrow_mut().insert((node, condition), (held, read)); }
+                            self.memo.name_conditions.borrow_mut().insert((node, condition), (held, read));
                             held
                         }
                         None => { incomplete.set(true); self.memo.vm.clear_error(); false }

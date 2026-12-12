@@ -80,6 +80,11 @@ impl<'de> serde::Deserialize<'de> for Arena {
 }
 
 impl Arena {
+    #[inline]
+    pub(super) fn is_empty(&self) -> bool {
+        self.cells.is_empty() && self.texts.is_empty()
+    }
+
     /// Empties the arena, keeping its capacity for reuse.
     pub(super) fn clear(&mut self) {
         self.cells.clear();
@@ -95,7 +100,7 @@ impl Arena {
     }
 
     fn len(&self, handle: Handle) -> usize { self.cells[handle.offset()] as usize }
-    fn item(&self, handle: Handle, at: usize) -> V {
+    pub(super) fn item(&self, handle: Handle, at: usize) -> V {
         super::records::stored(self.cells[handle.offset() + 1 + at])
     }
     pub(super) fn bytes(&self) -> usize { self.cells.capacity() * 8 }
@@ -180,15 +185,24 @@ impl Arena {
             scalar => return Ok(scalar),
         };
         if handle.region() != Region::Scratch { return Ok(value); }
-        let items = (0..self.len(handle)).map(|at| self.try_promote(self.item(handle, at), target)).collect::<Result<Vec<_>, _>>()?;
-        let handle = target.try_allocate(Region::File, &items)?;
+        let len = self.len(handle);
+        let handle = if len <= 16 {
+            let mut buf = [V::Null; 16];
+            for (at, slot) in buf[..len].iter_mut().enumerate() {
+                *slot = self.try_promote(self.item(handle, at), target)?;
+            }
+            target.try_allocate(Region::File, &buf[..len])?
+        } else {
+            let items = (0..len).map(|at| self.try_promote(self.item(handle, at), target)).collect::<Result<Vec<_>, _>>()?;
+            target.try_allocate(Region::File, &items)?
+        };
         Ok(shape.map_or(V::List(handle), |shape| V::Record(shape, handle)))
     }
 }
 
 /// Keys retain written order, including duplicates: reads use the first.
 /// One registry is shared by all lowered attributes and rule conditions.
-#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct Config {
     pub(crate) lowering_errors: Vec<String>,
     shapes: Vec<Box<[Key]>>,
@@ -204,6 +218,36 @@ pub struct Config {
     /// the lint threads.
     #[serde(skip)]
     runtime_shapes: std::sync::RwLock<RuntimeShapes>,
+    /// Globally unique epoch per `Config` instance (and incremented on
+    /// `clear_runtime`), so thread-local runtime shape caches never alias
+    /// across dropped and newly-allocated `Config`s at the same address.
+    #[serde(skip, default = "next_runtime_epoch")]
+    runtime_epoch: std::sync::atomic::AtomicU64,
+    /// Compiled flat bytecode for each `fn` body, indexed densely by `fn` id.
+    #[serde(skip)]
+    fn_programs: std::sync::OnceLock<Box<[Option<super::Program>]>>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            lowering_errors: Vec::new(),
+            shapes: Vec::new(),
+            shape_ids: Default::default(),
+            constants: Arena::default(),
+            fact_shapes: Default::default(),
+            functions: Default::default(),
+            function_errors: Default::default(),
+            runtime_shapes: Default::default(),
+            runtime_epoch: next_runtime_epoch(),
+            fn_programs: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+fn next_runtime_epoch() -> std::sync::atomic::AtomicU64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    std::sync::atomic::AtomicU64::new(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
 }
 
 /// The first id of a shape registered while linting.
@@ -213,6 +257,61 @@ const RUNTIME_SHAPE: u16 = 0x8000;
 struct RuntimeShapes {
     keys: Vec<std::sync::Arc<[Key]>>,
     ids: crate::fx_hash::FxHashMap<u64, Vec<u16>>,
+}
+
+struct RuntimeShapeEntry {
+    cfg: (usize, u64),
+    hash: u64,
+    id: u16,
+    keys: std::sync::Arc<[Key]>,
+}
+
+struct RuntimeShapeCache {
+    entries: Vec<RuntimeShapeEntry>,
+    next: usize,
+}
+
+thread_local! {
+    static RUNTIME_SHAPE_CACHE: std::cell::RefCell<RuntimeShapeCache> =
+        const { std::cell::RefCell::new(RuntimeShapeCache { entries: Vec::new(), next: 0 }) };
+}
+
+fn runtime_shape_cache_find<'k>(
+    cfg: (usize, u64),
+    hash: u64,
+    names: impl ExactSizeIterator<Item = &'k str> + Clone,
+) -> Option<u16> {
+    RUNTIME_SHAPE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.entries.iter()
+            .find(|e| e.cfg == cfg && e.hash == hash && same_keys(&e.keys, names.clone()))
+            .map(|e| e.id)
+    })
+}
+
+fn runtime_shape_cache_get_keys(cfg: (usize, u64), id: u16) -> Option<std::sync::Arc<[Key]>> {
+    RUNTIME_SHAPE_CACHE.with(|cache| {
+        let cache = cache.borrow();
+        cache.entries.iter()
+            .find(|e| e.cfg == cfg && e.id == id)
+            .map(|e| e.keys.clone())
+    })
+}
+
+fn runtime_shape_cache_put(cfg: (usize, u64), hash: u64, id: u16, keys: std::sync::Arc<[Key]>) {
+    const CAP: usize = 32;
+    let _ = RUNTIME_SHAPE_CACHE.try_with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.entries.iter().any(|e| e.cfg == cfg && e.id == id) { return }
+        let entry = RuntimeShapeEntry { cfg, hash, id, keys };
+        if cache.entries.len() < CAP {
+            cache.entries.push(entry);
+        } else {
+            let slot = cache.next % CAP;
+            cache.entries[slot] = entry;
+            cache.next = slot + 1;
+        }
+    });
 }
 
 /// A hash of a shape's key names, in order: records are looked up by it
@@ -254,6 +353,10 @@ enum FactShape {
 impl Config {
     pub fn clear_runtime(&self) {
         *self.runtime_shapes.write().expect("shape registry") = RuntimeShapes::default();
+        self.runtime_epoch.store(
+            next_runtime_epoch().into_inner(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
     }
 
     pub fn take_lowering_errors(&mut self, owner: &str) -> Vec<String> {
@@ -288,16 +391,34 @@ impl Config {
                         let keys = config.shape_keys(*shape);
                         entries.len() == keys.len() && entries.iter().zip(keys.iter()).all(|((key, _), expected)| key == expected)
                     } => {
-                        let items = entries.iter().zip(fields.iter()).map(|((_, value), field)| convert(config, value, field, arena, source)).collect::<Result<Vec<_>, _>>()?;
-                        V::Record(*shape, arena.try_allocate(Region::File, &items)?)
+                        let handle = if entries.len() <= 16 {
+                            let mut buf = [V::Null; 16];
+                            for ((slot, (_, value)), field) in buf.iter_mut().zip(entries.iter()).zip(fields.iter()) {
+                                *slot = convert(config, value, field, arena, source)?;
+                            }
+                            arena.try_allocate(Region::File, &buf[..entries.len()])?
+                        } else {
+                            let items = entries.iter().zip(fields.iter()).map(|((_, value), field)| convert(config, value, field, arena, source)).collect::<Result<Vec<_>, _>>()?;
+                            arena.try_allocate(Region::File, &items)?
+                        };
+                        V::Record(*shape, handle)
                     }
                     // Undeclared or differing: packed as it comes.
                     _ => config.try_value_into(value, arena, Region::File, source)?,
                 },
                 Value::List(items) => match shape {
                     FactShape::List(shape) => {
-                        let items = items.iter().map(|value| convert(config, value, shape, arena, source)).collect::<Result<Vec<_>, _>>()?;
-                        V::List(arena.try_allocate(Region::File, &items)?)
+                        let handle = if items.len() <= 16 {
+                            let mut buf = [V::Null; 16];
+                            for (slot, value) in buf.iter_mut().zip(items.iter()) {
+                                *slot = convert(config, value, shape, arena, source)?;
+                            }
+                            arena.try_allocate(Region::File, &buf[..items.len()])?
+                        } else {
+                            let items = items.iter().map(|value| convert(config, value, shape, arena, source)).collect::<Result<Vec<_>, _>>()?;
+                            arena.try_allocate(Region::File, &items)?
+                        };
+                        V::List(handle)
                     }
                     _ => config.try_value_into(value, arena, Region::File, source)?,
                 },
@@ -323,13 +444,31 @@ impl Config {
             Value::Str(text) => V::Text(arena.try_text_read(text, source, matches!(text, Text::Read(_)))? | if region == Region::Scratch { SCRATCH_TEXT } else { 0 }),
             Value::Node(node, _) => V::Node(*node),
             Value::List(items) => {
-                let items = items.iter().map(|item| self.try_value_into(item, arena, region, source)).collect::<Result<Vec<_>, _>>()?;
-                V::List(arena.try_allocate(region, &items)?)
+                let handle = if items.len() <= 16 {
+                    let mut buf = [V::Null; 16];
+                    for (slot, item) in buf.iter_mut().zip(items.iter()) {
+                        *slot = self.try_value_into(item, arena, region, source)?;
+                    }
+                    arena.try_allocate(region, &buf[..items.len()])?
+                } else {
+                    let items = items.iter().map(|item| self.try_value_into(item, arena, region, source)).collect::<Result<Vec<_>, _>>()?;
+                    arena.try_allocate(region, &items)?
+                };
+                V::List(handle)
             }
             Value::Record(entries) => {
                 let shape = self.record_shape(entries)?;
-                let items = entries.iter().map(|(_, item)| self.try_value_into(item, arena, region, source)).collect::<Result<Vec<_>, _>>()?;
-                V::Record(shape, arena.try_allocate(region, &items)?)
+                let handle = if entries.len() <= 16 {
+                    let mut buf = [V::Null; 16];
+                    for (slot, (_, item)) in buf.iter_mut().zip(entries.iter()) {
+                        *slot = self.try_value_into(item, arena, region, source)?;
+                    }
+                    arena.try_allocate(region, &buf[..entries.len()])?
+                } else {
+                    let items = entries.iter().map(|(_, item)| self.try_value_into(item, arena, region, source)).collect::<Result<Vec<_>, _>>()?;
+                    arena.try_allocate(region, &items)?
+                };
+                V::Record(shape, handle)
             }
             Value::Null => V::Null,
             Value::Bool(value) => V::Bool(*value),
@@ -365,13 +504,37 @@ impl Config {
         self.functions.get(&i)?.as_ref()
     }
 
+    /// `fn` `i`'s compiled flat bytecode, built lazily once per config.
+    pub(super) fn function_program(&self, i: u32) -> Option<&super::Program> {
+        let table = self.fn_programs.get_or_init(|| {
+            let max = self.functions.keys().copied().max().map_or(0, |m| m as usize + 1);
+            let mut progs: Vec<Option<super::Program>> = (0..max).map(|_| None).collect();
+            for (&id, body) in &self.functions {
+                if let Some(expr) = body {
+                    progs[id as usize] = super::Program::compile(expr);
+                }
+            }
+            progs.into_boxed_slice()
+        });
+        table.get(i as usize).and_then(Option::as_ref)
+    }
+
     /// A shape's keys.
     pub(super) fn shape_keys(&self, shape: u16) -> Keys<'_> {
         if shape < RUNTIME_SHAPE {
             return Keys::Config(&self.shapes[shape as usize]);
         }
-        let shapes = self.runtime_shapes.read().expect("shape registry");
-        Keys::Runtime(shapes.keys[(shape - RUNTIME_SHAPE) as usize].clone())
+        let cfg = (self as *const Config as usize, self.runtime_epoch.load(std::sync::atomic::Ordering::Relaxed));
+        if let Some(keys) = runtime_shape_cache_get_keys(cfg, shape) {
+            return Keys::Runtime(keys);
+        }
+        let keys = {
+            let shapes = self.runtime_shapes.read().expect("shape registry");
+            shapes.keys[(shape - RUNTIME_SHAPE) as usize].clone()
+        };
+        let hash = shape_hash(keys.iter().map(|k| &**k));
+        runtime_shape_cache_put(cfg, hash, shape, keys.clone());
+        Keys::Runtime(keys)
     }
 
     /// The id of a record's shape, registering it at run time when the
@@ -382,14 +545,28 @@ impl Config {
         let config = self.shape_ids.get(&hash).into_iter().flatten()
             .find(|&&id| same_keys(&self.shapes[id as usize], names()));
         if let Some(&id) = config { return Ok(id); }
+        let cfg = (self as *const Config as usize, self.runtime_epoch.load(std::sync::atomic::Ordering::Relaxed));
+        if let Some(id) = runtime_shape_cache_find(cfg, hash, names()) {
+            return Ok(id);
+        }
         let runtime = |shapes: &RuntimeShapes| shapes.ids.get(&hash).into_iter().flatten()
-            .find(|&&id| same_keys(&shapes.keys[(id - RUNTIME_SHAPE) as usize], names())).copied();
-        if let Some(id) = runtime(&self.runtime_shapes.read().expect("shape registry")) { return Ok(id); }
+            .find(|&&id| same_keys(&shapes.keys[(id - RUNTIME_SHAPE) as usize], names()))
+            .map(|&id| (id, shapes.keys[(id - RUNTIME_SHAPE) as usize].clone()));
+        if let Some((id, keys)) = runtime(&self.runtime_shapes.read().expect("shape registry")) {
+            runtime_shape_cache_put(cfg, hash, id, keys);
+            return Ok(id);
+        }
         let mut shapes = self.runtime_shapes.write().expect("shape registry");
-        if let Some(id) = runtime(&shapes) { return Ok(id); }
+        if let Some((id, keys)) = runtime(&shapes) {
+            runtime_shape_cache_put(cfg, hash, id, keys);
+            return Ok(id);
+        }
         let id = runtime_shape_id(shapes.keys.len())?;
-        shapes.keys.push(entries.iter().map(|(key, _)| key.clone()).collect());
+        let keys: std::sync::Arc<[Key]> = entries.iter().map(|(key, _)| key.clone()).collect();
+        shapes.keys.push(keys.clone());
         shapes.ids.entry(hash).or_default().push(id);
+        drop(shapes);
+        runtime_shape_cache_put(cfg, hash, id, keys);
         Ok(id)
     }
 
@@ -461,6 +638,7 @@ impl View<'_> {
     pub fn len(&self, handle: Handle) -> usize { self.arena(handle).len(handle) }
     pub fn item(&self, handle: Handle, at: usize) -> V { self.arena(handle).item(handle, at) }
 
+    #[cfg(test)]
     pub fn key(&self, shape: u16, handle: Handle, key: &str) -> V {
         self.config.shape_keys(shape).iter().position(|k| &**k == key)
             .map_or(V::Null, |at| self.item(handle, at))

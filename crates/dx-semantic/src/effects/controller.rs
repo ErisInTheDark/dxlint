@@ -141,7 +141,7 @@ impl Effects<'_> {
     fn reads(&self, at: Leaf) -> Known<Rc<Reads>> {
         let Some(at) = self.semantic.leaf(at).known() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let root = Leaf { target: Target::Node(NodeRef { node: tree.root, ..node }), ..at };
         let Some(root) = self.semantic.leaf(root).known() else { return Known::Unknown };
         let effects = &self.semantic.effects;
@@ -200,7 +200,7 @@ impl Effects<'_> {
     pub fn entries(&self, owner: Leaf) -> Known<Vec<Leaf>> {
         let Some(owner) = self.semantic.leaf(owner).known() else { return Known::Unknown };
         let Target::Node(node) = owner.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(syntax) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.semantic.tables.kinds.get(syntax.matcher as usize) else { return Known::Yes(Vec::new()) };
         if kind.execution.entries.is_empty() { return Known::Yes(Vec::new()) }
@@ -226,7 +226,7 @@ impl Effects<'_> {
         let Some(binding) = self.semantic.leaf(binding).known() else { return Known::Unknown };
         if binding.frame != super::super::question::FrameId::ROOT { return Known::Unknown }
         let Target::Node(node) = binding.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(names) = self.semantic.world.names(node.file) else { return Known::Unknown };
         if !names.declared.contains_key(&node.node) { return Known::Unknown }
         // A whole-file catalogue: readers record the binding they look up
@@ -248,7 +248,7 @@ impl Effects<'_> {
     pub(crate) fn recheck(&self, root: Leaf, declaration: &impl Fn(Leaf) -> Known<Option<NodeRef>>, changed: &mut Dirty) {
         let Some(root) = self.semantic.leaf(root).known() else { *changed = Dirty::all(); return };
         let Target::Node(file) = root.target else { return };
-        let Some(tree) = self.semantic.world.tree(file.file) else { return };
+        let Some(tree) = self.semantic.tree(file.file) else { return };
         let state = &self.semantic.effects;
         state.file_writes.borrow_mut().remove(&file.file);
         let written = state.written_bindings.borrow_mut().remove(&file.file);
@@ -340,7 +340,7 @@ impl Effects<'_> {
         // every question that asked).
         let allowance = u32::try_from(nodes).unwrap_or(u32::MAX).saturating_mul(Self::FILE_WALK_STEPS_PER_NODE)
             .max(super::super::question::Budget::per_question());
-        let Some(tree) = self.semantic.world.tree(file.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(file.file) else { return Known::Unknown };
         self.file_fact(&self.semantic.effects.file_writes, file.file, allowance, || {
             let writing: Vec<bool> = self.semantic.tables.kinds.iter()
                 .map(|kind| kind.effects.iter().any(|item| self.semantic.tables.effect_roles.get(item.effect as usize) == Some(&super::EffectRole::Event { writes: true })))
@@ -370,7 +370,7 @@ impl Effects<'_> {
         let Some(entry) = self.semantic.leaf(entry).known() else { return Known::Unknown };
         if entry.frame != super::super::question::FrameId::ROOT { return Known::Unknown }
         let Target::Node(node) = entry.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         if tree.nodes.get(node.node as usize).is_none() { return Known::Unknown }
         if self.entry_for(entry) != Known::Yes(entry) { return Known::Unknown }
         let mut owner = Some(node.node);
@@ -414,7 +414,7 @@ impl Effects<'_> {
 
     fn search_entry(&self, at: Leaf) -> Known<Leaf> {
         let Target::Node(node) = at.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         if tree.nodes.get(node.node as usize).is_none() { return Known::Unknown }
         let mut ancestry = Vec::new();
         let mut owner = Some(node.node);
@@ -517,7 +517,7 @@ impl Effects<'_> {
         // has left (big bodies were cut and rebuilt question after question,
         // and a small per-question budget could never build them).
         let nodes = match entry.target {
-            Target::Node(node) => self.semantic.world.tree(node.file).map_or(0, |tree| tree.nodes.len()),
+            Target::Node(node) => self.semantic.tree(node.file).map_or(0, |tree| tree.nodes.len()),
             _ => 0,
         };
         let allowance = u32::try_from(nodes).unwrap_or(u32::MAX).saturating_mul(Self::BUILD_STEPS_PER_NODE)
@@ -620,7 +620,7 @@ impl Effects<'_> {
     fn declared_in(&self, entry: Leaf, effect: EffectId) -> Known<Vec<DeclaredEffect>> {
         let Some(entry) = self.semantic.leaf(entry).known() else { return Known::Unknown };
         let Target::Node(node) = entry.target else { return Known::Unknown };
-        let Some(tree) = self.semantic.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         if tree.nodes.get(node.node as usize).is_none() { return Known::Unknown }
         let runtime = super::source::Runtime::new(self.semantic);
         let mut pending = vec![node.node];

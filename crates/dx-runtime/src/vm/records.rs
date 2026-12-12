@@ -19,7 +19,7 @@ pub struct FileVm {
     shared_queries: RefCell<crate::fx_hash::FxHashMap<SharedValueKey, (crate::expr::Value<'static>, V)>>,
     kept: RefCell<crate::fx_hash::FxHashMap<(u32, u16), Option<V>>>,
     /// Buffers of finished rule runs ([`super::Session`]), reused.
-    pub(crate) spare: RefCell<Vec<super::Spare>>,
+    pub(crate) spare: RefCell<Vec<Box<super::Spare>>>,
     /// [`super::VExpr::Hoisted`] values, by expression.
     pub(super) hoisted: RefCell<crate::fx_hash::FxHashMap<usize, V>>,
     fact_packs: RefCell<crate::fx_hash::FxHashMap<FactPackKey, FactPackStats>>,
@@ -27,6 +27,7 @@ pub struct FileVm {
     uncached: RefCell<Vec<(u32, u16)>>,
     /// Attributes whose answers read something unknown, kept like complete
     /// ones: what they asked are facts that answer the same on every ask.
+    has_incomplete: std::cell::Cell<bool>,
     incomplete: RefCell<crate::fx_hash::FxHashMap<(u32, u16), Option<V>>>,
     /// For an editor's file, what computing each kept cell and kept
     /// attribute read of it ([`crate::footprint`]): handed to every reader.
@@ -144,6 +145,7 @@ impl FileVm {
                 self.kept.borrow_mut().clear();
                 self.shared_queries.borrow_mut().clear();
                 self.incomplete.borrow_mut().clear();
+                self.has_incomplete.set(false);
                 self.cell_reads.borrow_mut().clear();
                 self.cell_footprints.borrow_mut().clear();
                 self.kept_reads.borrow_mut().clear();
@@ -229,6 +231,7 @@ impl FileVm {
 
     /// The kept incomplete answer of (node, attribute), if it has one.
     pub(crate) fn kept_incomplete(&self, node: u32, attr: u16) -> Option<Option<V>> {
+        if !self.has_incomplete.get() { return None }
         let kept = self.incomplete.borrow().get(&(node, attr)).copied()?;
         self.reread(node, attr);
         Some(kept)
@@ -238,6 +241,7 @@ impl FileVm {
     /// work in progress (what it read so far stands for what computing
     /// the answer read).
     pub(crate) fn keep_incomplete(&self, node: u32, attr: u16, value: Option<V>) {
+        self.has_incomplete.set(true);
         self.incomplete.borrow_mut().insert((node, attr), value);
         if footprint::is_tracking() && self.wall(node, attr).is_none() {
             let read = footprint::current();

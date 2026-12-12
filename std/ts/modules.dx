@@ -77,6 +77,7 @@ import .ts/comments
       # or forwarding through a reference); ambient modules need a keyword.
       name_hints ["\\u", "<reference"]
       ambient_hints ["module", "namespace"]
+      ambient_patterns ["(?m)(?:^|[\\s;}}{{]|\\*/)(?:module|namespace)(?:[ \\t]|/\\*[^\\r\\n]*?\\*/)*[\"']"]
       # What pulls another file into the program, as tsc follows imports and
       # references; a cheap text scan, so imports in comments count too.
       pulls {

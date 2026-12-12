@@ -182,7 +182,7 @@ impl Values<'_> {
     pub fn unwrap_recipe(&self, leaf: Leaf) -> Known<Option<&Value>> {
         let Known::Yes(leaf) = self.semantic.leaf(leaf) else { return Known::Unknown };
         let Target::Node(node) = leaf.target else { return Known::Yes(None) };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Yes(None) };
         let classes = self.question.get(leaf.frame).filter(|frame| frame.owner == node).map_or(0, |frame| frame.classes);
@@ -438,6 +438,26 @@ impl Values<'_> {
     /// match, but never make an intersection impossible (`number & {brand}`
     /// stays a number though shapes imply `object`).
     pub(crate) fn declared_trait(&self, leaf: Leaf, trait_id: u16) -> Known<bool> {
+        if trait_id < 64 {
+            match leaf.target {
+                Target::Traits(bits) => return Known::Yes(bits & (1u64 << trait_id) != 0),
+                Target::Node(node) => {
+                    let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
+                    let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
+                    if data.matcher != dx_tree::TEXT {
+                        let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Yes(false) };
+                        let mask = 1u64 << trait_id;
+                        if let Some((unconditional, possible)) = kind.fits_summary {
+                            if unconditional & mask != 0 { return Known::Yes(true) }
+                            if possible & mask == 0 { return Known::Yes(false) }
+                        } else if let Some(answer) = self.fixed_fits_kind(kind, None, trait_id) {
+                            return answer;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let Known::Yes(leaf) = self.semantic.leaf(leaf) else { return Known::Unknown };
         if let Some(answer) = self.fixed_trait(leaf, trait_id) { return answer }
         // A scope's fits are what its declaration declares: one answer for
@@ -474,8 +494,20 @@ impl Values<'_> {
     /// without one, or no fit (nor open fit) applying at all. View-filtered
     /// fits apply only to a scope whose `classes` meet their views.
     fn fixed_fits(&self, node: NodeRef, classes: Option<u64>, trait_id: u16) -> Option<Known<bool>> {
-        let data = self.world.tree(node.file)?.nodes.get(node.node as usize)?;
+        let data = self.semantic.tree(node.file)?.nodes.get(node.node as usize)?;
         let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Some(Known::Yes(false)) };
+        self.fixed_fits_kind(kind, classes, trait_id)
+    }
+
+    fn fixed_fits_kind(&self, kind: &crate::KindNames, classes: Option<u64>, trait_id: u16) -> Option<Known<bool>> {
+        if classes.is_none() {
+            if let Some((unconditional, possible)) = kind.fits_summary {
+                let mask = 1u64 << trait_id;
+                if unconditional & mask != 0 { return Some(Known::Yes(true)) }
+                if possible & mask == 0 { return Some(Known::Yes(false)) }
+                return None;
+            }
+        }
         let applies = |views: u64| views == 0 || classes.is_some_and(|classes| classes & views != 0);
         let mut declared = false;
         for &(bits, views, when) in &kind.fits {
@@ -517,7 +549,7 @@ impl Values<'_> {
     }
 
     fn direct_fits(&self, leaf: Leaf, node: NodeRef, trait_id: u16, open: bool) -> Known<bool> {
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(node_data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(node_data.matcher as usize) else { return Known::Yes(false) };
         let mut unknown = false;
@@ -753,7 +785,7 @@ impl Values<'_> {
                 }
             };
             let Some(names) = self.world.names(node.file) else { return Known::Unknown };
-            let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+            let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
             let Some(text) = self.world.text(node.file) else { return Known::Unknown };
             let index = names.index(tree, text, &|text| self.world.name_key(node.file, text));
             let opened = |declared: u32| index.opened(declared).filter(|&scope| names.scopes[scope as usize].classes & classes != 0);
@@ -828,7 +860,7 @@ impl Values<'_> {
         let name = names.declaration_in(node.node, classes);
         let owner = names.bindings.get(&name).copied()
             .or_else(|| names.declared.get(&name).map(|&(_, owner, ..)| owner)).unwrap_or(name);
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         if tree.nodes.get(owner as usize).is_none() { return Known::Unknown }
         Known::Yes(NodeRef { file: node.file, node: owner })
     }
@@ -973,7 +1005,7 @@ impl Values<'_> {
         let first = names.merged.get(&name.node).copied().unwrap_or(name.node);
         let later = names.merged_into(first);
         if later.is_empty() { return Known::Yes(vec![found]) }
-        let Some(tree) = self.world.tree(name.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(name.file) else { return Known::Unknown };
         // A value also takes the members a merged declaration's own scope
         // gives (a namespace merged into a class or function).
         let value = classes == 0 || classes & self.tables.vocabulary.declaration_class("value") != 0;
@@ -995,7 +1027,7 @@ impl Values<'_> {
     fn definitions(&self, leaf: Leaf, through: Leaf) -> Known<Vec<Leaf>> {
         let Target::Node(node) = leaf.target else { return Known::Unknown };
         let Some(_nested) = self.question.budget.nest() else { return Known::Unknown };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(data) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         if let Some(kind) = self.tables.kinds.get(data.matcher as usize) {
             for (recipe, when) in &kind.defines {
@@ -1036,7 +1068,7 @@ impl Values<'_> {
                     let definition = Leaf { target, frame };
                     // An alias of an alias (`import Again = Alias`) defines
                     // what its target defines.
-                    let aliases = owner != node && matches!(target, Target::Node(_)) && self.world.tree(owner.file)
+                    let aliases = owner != node && matches!(target, Target::Node(_)) && self.semantic.tree(owner.file)
                         .and_then(|tree| tree.nodes.get(owner.node as usize))
                         .and_then(|data| self.tables.kinds.get(data.matcher as usize))
                         .is_some_and(|kind| !kind.defines.is_empty());
@@ -1091,7 +1123,7 @@ impl Values<'_> {
                 },
                 None => {
                     let Some(classes) = classes else { return Known::Yes(Vec::new()) };
-                    let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+                    let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
                     let Some(text) = self.world.text(node.file) else { return Known::Unknown };
                     let at = tree.node(node.node);
                     let key = match names.keys.get(&node.node) {
@@ -1151,10 +1183,61 @@ impl Values<'_> {
         self.question.bind_definition(parent, owner, through, None, classes)
     }
 
+    /// Whether `owner` is generic only in its own formal parameters (not an
+    /// alias forwarding arguments from `through` and not nested inside another
+    /// generic scope).
+    pub fn is_self_generic(&self, owner: NodeRef) -> bool {
+        !self.reads_arguments(owner) && self.semantic.generic_scope(owner) == Some(owner.node)
+    }
+
+    /// Already-memoized value of `leaf`, if computed in this session.
+    pub fn values_kept(&self, leaf: Leaf) -> Option<NodeValue> {
+        self.semantic.values.values.get(&leaf)
+    }
+
+    /// Evaluates the explicit type arguments `through` gives to self-generic
+    /// `owner`, when `through` is a non-call reference supplying every formal
+    /// parameter without triggering a cycle. Lets cross-file caches share
+    /// generic instantiations like `Array<Item>` or `Map<K, V>`.
+    pub fn canonical_through_args(&self, owner: NodeRef, through: Leaf) -> Option<Vec<Option<NodeValue>>> {
+        let Target::Node(through_node) = through.target else { return None };
+        let through_tree = self.semantic.tree(through_node.file)?;
+        let through_data = through_tree.nodes.get(through_node.node as usize)?;
+        let through_kind = self.tables.kinds.get(through_data.matcher as usize)?;
+        // Calls/constructs may read `through` via `through.callee.object` or call selection.
+        if !through_kind.calls.invokes.is_empty() || !through_kind.calls.signatures.is_empty() { return None }
+        let owner_tree = self.semantic.tree(owner.file)?;
+        let owner_data = owner_tree.nodes.get(owner.node as usize)?;
+        let owner_kind = self.tables.kinds.get(owner_data.matcher as usize)?;
+        let owner_leaf = Leaf { target: Target::Node(owner), frame: FrameId::ROOT };
+        let mut formal_count = 0usize;
+        for (path, when) in &owner_kind.generics {
+            match when.map_or(Known::Yes(true), |c| self.world.condition(owner_leaf, c, self.semantic)) {
+                Known::Yes(false) => continue,
+                Known::Unknown => return None,
+                Known::Yes(true) => {}
+            }
+            let Known::Yes(params) = self.follow(owner_leaf, path) else { return None };
+            formal_count += params.len();
+        }
+        if formal_count == 0 { return None }
+        let Known::Yes(Some(sites)) = self.declared_argument_sites(through) else { return None };
+        if sites.is_empty() || sites.len() != formal_count { return None }
+        let mut slots = Vec::with_capacity(sites.len());
+        for site in sites {
+            // Only use already-evaluated argument values here so `stable_frame`
+            // never triggers extra evaluation work or cycles.
+            let value = self.values_kept(site)?;
+            if matches!(value, NodeValue::Unknown) { return None }
+            slots.push(Some(value));
+        }
+        Some(slots)
+    }
+
     /// Whether `owner`'s kind declares `arguments` of its own (an alias
     /// passing a reference's type arguments on).
     fn reads_arguments(&self, owner: NodeRef) -> bool {
-        self.world.tree(owner.file).and_then(|tree| tree.nodes.get(owner.node as usize))
+        self.semantic.tree(owner.file).and_then(|tree| tree.nodes.get(owner.node as usize))
             .and_then(|data| self.tables.kinds.get(data.matcher as usize))
             .is_some_and(|kind| !kind.arguments.is_empty())
     }
@@ -1163,7 +1246,7 @@ impl Values<'_> {
     /// when no type parameters are around it: nothing it holds depends on
     /// where it was reached from. `None` for owners that may instantiate.
     pub(super) fn shared_frame(&self, owner: NodeRef, classes: u64) -> Option<super::question::FrameId> {
-        (self.world.tree(owner.file).is_some() && (self.semantic.generic_scope(owner).is_none() || self.semantic.shares_one_frame(owner)))
+        (self.semantic.tree(owner.file).is_some() && (self.semantic.generic_scope(owner).is_none() || self.semantic.shares_one_frame(owner)))
             .then(|| self.question.bind_definition(super::question::FrameId::ROOT, owner, None, None, classes))
     }
 
@@ -1173,7 +1256,7 @@ impl Values<'_> {
         'frames: while frame != super::question::FrameId::ROOT {
             if !self.question.budget.step() { return Known::Unknown }
             let Some(binding) = self.question.get(frame) else { return Known::Unknown };
-            let Some(tree) = self.world.tree(binding.owner.file) else { return Known::Unknown };
+            let Some(tree) = self.semantic.tree(binding.owner.file) else { return Known::Unknown };
             let Some(node) = tree.nodes.get(binding.owner.node as usize) else { return Known::Unknown };
             if let Some(kind) = self.tables.kinds.get(node.matcher as usize) {
                 let owner = Leaf { target: Target::Node(binding.owner), frame };
@@ -1242,7 +1325,7 @@ impl Values<'_> {
         let Known::Yes(at) = self.semantic.leaf(at) else { return Known::Unknown };
         let Some(_nested) = self.question.budget.nest() else { return Known::Unknown };
         let Target::Node(node) = at.target else { return Known::Yes(None) };
-        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
         let Some(node) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
         let Some(kind) = self.tables.kinds.get(node.matcher as usize) else { return Known::Unknown };
         let mut answer = None;
@@ -1286,7 +1369,7 @@ impl Values<'_> {
                         NodeRef { file: scope.file, node: scope_info.node }
                     }
                 };
-                let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+                let Some(tree) = self.semantic.tree(node.file) else { return Known::Unknown };
                 if tree.nodes.get(node.node as usize).is_none() {
                     return Known::Unknown;
                 }

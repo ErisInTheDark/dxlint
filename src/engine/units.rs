@@ -25,6 +25,12 @@ pub(super) struct ParsePlan<'a> {
     /// Read a file that does not parse as far as its grammar recovers: only
     /// a file's own lint does; other files' views of it stay unparsed.
     pub recover: bool,
+    /// Seed `Linter::units` from the native parse before attaching rule-only
+    /// tokens/layers, so later unit loads reuse the parse without re-parsing.
+    pub seed_unit: bool,
+    /// Active run snapshot for sharing full native parses between unit loads
+    /// and subsequent lints of the same file.
+    pub run: Option<&'a super::program::Snapshot>,
 }
 
 pub(super) struct Unit {
@@ -36,6 +42,9 @@ pub(super) struct Unit {
     pub hash: u64,
     pub parsed: ParsedFile,
     pub names: OnceLock<reads::Cached<Arc<crate::names::Resolved>>>,
+    /// Invalidation revision at which `names` was created or last verified to
+    /// hold, so loads within the same revision skip re-checking `names.reads`.
+    names_revision: std::sync::atomic::AtomicU64,
     lines: OnceLock<crate::line_index::LineIndex>,
     /// The bodies other files read only by entering them.
     bodies: OnceLock<Option<Arc<reads::Bodies>>>,
@@ -54,14 +63,19 @@ impl Linter {
     /// A unit over an already parsed file, kept by nobody.
     pub(super) fn bare_unit(&self, path: &Path, lang: usize, text: Arc<str>, hash: u64, parsed: ParsedFile) -> Unit {
         let rel = self.relative(path).to_string_lossy().replace('\\', "/");
-        Unit { path: reads::dep_path(path), rel, lang, text, hash, parsed, names: OnceLock::new(), lines: OnceLock::new(), bodies: OnceLock::new(), entered: OnceLock::new() }
+        let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
+        Unit { path: reads::dep_path(path), rel, lang, text, hash, parsed, names: OnceLock::new(), names_revision: std::sync::atomic::AtomicU64::new(revision), lines: OnceLock::new(), bodies: OnceLock::new(), entered: OnceLock::new() }
     }
 
     /// `text` parsed as a unit is: the layers and tokens other files read.
     pub(super) fn unit_tree(&self, path: &Path, lang: usize, text: &str) -> Option<ParsedFile> {
+        self.unit_tree_in(path, lang, text, None)
+    }
+
+    fn unit_tree_in(&self, path: &Path, lang: usize, text: &str, run: Option<&super::program::Snapshot>) -> Option<ParsedFile> {
         let front = self.grammar.native_for(lang);
         let tokens = front.and_then(|index| self.unit_token_kinds.get(index)).map_or(&[][..], Vec::as_slice);
-        let plan = ParsePlan { lang, front, layers: true, overlays: &self.unit_overlays, child_layers: self.unit_child_layers, tokens, recover: false };
+        let plan = ParsePlan { lang, front, layers: true, overlays: &self.unit_overlays, child_layers: self.unit_child_layers, tokens, recover: false, seed_unit: false, run };
         self.parse(path, text, plan).ok()
     }
 
@@ -70,8 +84,9 @@ impl Linter {
     /// with nothing answered over the whole tree.
     fn kept_unit(&self, unit: Unit) -> Arc<Unit> {
         let Unit { path, rel, lang, text, hash, mut parsed, .. } = unit;
+        let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
         parsed.tree.owner = Some(Arc::new(crate::parts::Owner::new(path.clone(), hash)));
-        let mut unit = Unit { path, rel, lang, text, hash, parsed, names: OnceLock::new(), lines: OnceLock::new(), bodies: OnceLock::new(), entered: OnceLock::new() };
+        let mut unit = Unit { path, rel, lang, text, hash, parsed, names: OnceLock::new(), names_revision: std::sync::atomic::AtomicU64::new(revision), lines: OnceLock::new(), bodies: OnceLock::new(), entered: OnceLock::new() };
         self.without_bodies(&mut unit);
         Arc::new(unit)
     }
@@ -131,8 +146,44 @@ impl Linter {
                 let front = &self.grammar.natives[index];
                 let rel = self.relative(path);
                 let options: Vec<_> = self.language_options.values(plan.lang, &rel).collect();
-                let mut parsed = front.frontend.parse(text, &rel, &options, plan.recover)?;
+                let reused = if plan.seed_unit {
+                    plan.run.and_then(|r| r.take_pending_parse(path, reads::hash_bytes(text.as_bytes())))
+                } else {
+                    None
+                };
+                let was_reused = reused.is_some();
+                let mut parsed = match reused {
+                    Some(parsed) => parsed,
+                    None => front.frontend.parse(text, &rel, &options, plan.recover)?,
+                };
                 let native_done = std::time::Instant::now();
+                if !plan.seed_unit && parsed.broken.is_empty() {
+                    if let Some(run) = plan.run.filter(|r| r.wants_pending_parse(path)) {
+                        run.store_pending_parse(path, reads::hash_bytes(text.as_bytes()), crate::grammar::frontend::Parsed {
+                            nodes: parsed.nodes.clone(),
+                            root: parsed.root,
+                            state: parsed.state.clone(),
+                            broken: Vec::new(),
+                        });
+                    }
+                }
+                if plan.seed_unit && !was_reused && parsed.broken.is_empty() && !self.units.lock().expect("unit cache").contains_key(path) {
+                    let mut unit_parsed = crate::grammar::frontend::Parsed {
+                        nodes: parsed.nodes.clone(),
+                        root: parsed.root,
+                        state: parsed.state.clone(),
+                        broken: Vec::new(),
+                    };
+                    let unit_tokens = self.unit_token_kinds.get(index).map_or(&[][..], Vec::as_slice);
+                    if unit_tokens.iter().any(|&wanted| wanted) {
+                        front.frontend.attach_tokens(text, &mut unit_parsed, unit_tokens);
+                    }
+                    let unit_nodes = front.remap(unit_parsed.nodes);
+                    let unit_tree = self.grammar.graft_tree(plan.lang, text, unit_nodes, unit_parsed.root, Some(&self.unit_overlays), self.unit_child_layers, None);
+                    let unit_file = ParsedFile { tree: unit_tree, front: Some(index), state: unit_parsed.state, broken: Vec::new() };
+                    let unit = self.bare_unit(path, plan.lang, Arc::from(text), reads::hash_bytes(text.as_bytes()), unit_file);
+                    self.keep_unit(unit);
+                }
                 if plan.tokens.iter().any(|&wanted| wanted) {
                     front.frontend.attach_tokens(text, &mut parsed, plan.tokens);
                 }
@@ -183,8 +234,8 @@ impl Linter {
         // Inside a run the text comes from the run's read of it, which name
         // candidate scans may already have made.
         match run {
-            Some(run) => run.unit(revision, path, || self.load_unit(path, run.text(revision, path))),
-            None => self.load_unit(path, reads::read_unrecorded(path)),
+            Some(run) => run.unit(revision, path, || self.load_unit(revision, path, run.text(revision, path), Some(run))),
+            None => self.load_unit(revision, path, reads::read_unrecorded(path), None),
         }
     }
 
@@ -193,7 +244,7 @@ impl Linter {
     /// worker drains its share of the loaded units through `worker`.
     pub(super) fn prefetch_units(&self, paths: &[PathBuf], run: &super::program::Snapshot,
         worker: impl Fn(&mut dyn Iterator<Item = Arc<Unit>>) + Sync) {
-        let workers = self.rule_jobs.min(paths.len());
+        let workers = self.graph_jobs.max(self.rule_jobs()).min(paths.len());
         if workers <= 1 { return }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let family = crate::alloc::family();
@@ -212,17 +263,24 @@ impl Linter {
 
     /// `path`'s unit from its read `(text, hash)` ([`reads::MISSING`] when
     /// unreadable), reusing the previous run's unit while it still holds.
-    fn load_unit(&self, path: &Path, (text, hash): (Option<Arc<str>>, u64)) -> (u64, Option<Arc<Unit>>) {
+    fn load_unit(&self, revision: u64, path: &Path, (text, hash): (Option<Arc<str>>, u64), run: Option<&super::program::Snapshot>) -> (u64, Option<Arc<Unit>>) {
         let Some(text) = text else { return (hash, None) };
         let cached = self.units.lock().expect("unit cache").get(path).cloned();
-        if let Some(unit) = cached.filter(|unit| unit.text == text
-            && unit.names.get().is_none_or(|names| self.reads_hold(&names.reads))) {
+        if let Some(unit) = cached.filter(|unit| unit.hash == hash && unit.text == text
+            && unit.names.get().is_none_or(|names| {
+                if unit.names_revision.load(std::sync::atomic::Ordering::Acquire) == revision {
+                    return true;
+                }
+                let ok = self.reads_hold(&names.reads);
+                if ok { unit.names_revision.store(revision, std::sync::atomic::Ordering::Release); }
+                ok
+            })) {
             return (hash, Some(unit));
         }
         let parse = || -> Option<Arc<Unit>> {
             let _owner = crate::alloc::heap::Owner::enter(crate::alloc::heap::UNITS);
             let lang = self.grammar.lang_for(&self.relative(path))?;
-            let parsed = self.unit_tree(path, lang, &text)?;
+            let parsed = self.unit_tree_in(path, lang, &text, run)?;
             let unit = self.kept_unit(self.bare_unit(path, lang, text, hash, parsed));
             self.units.lock().expect("unit cache").insert(path.to_owned(), unit.clone());
             Some(unit)

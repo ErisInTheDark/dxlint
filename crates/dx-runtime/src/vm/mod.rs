@@ -7,8 +7,10 @@ use crate::expr::{Builtin, CExpr, Each, FactOf, IsTest, NodeSel, Position, Relat
 use crate::grammar::{FieldOne, Grammar, Tree, UserFn, ROOT, TEXT};
 use std::sync::OnceLock;
 
+mod bytecode;
 mod records;
 mod values;
+pub use bytecode::Program;
 pub use records::{Begin, FileVm};
 pub use records::wall_atom;
 pub use values::Config as Values;
@@ -397,8 +399,21 @@ fn lower_in<'a>(e: &'a CExpr, g: &Scope<'a, '_>, args: &[Lowered], bound: u16) -
         {
             let parent = matches!(&**subject, CExpr::Builtin(Builtin::Parent));
             let kinds: Vec<u32> = tests.iter().flat_map(|t| match t { IsTest::Kind(ids) => ids.clone(), _ => Vec::new() }).collect();
-            let fields: Vec<(u16, Box<[u32]>)> =
-                tests.iter().filter_map(|t| match t { IsTest::Field(ids, label) => Some((*label, ids.clone().into())), _ => None }).collect();
+            let mut merged: Vec<(u16, Vec<u32>)> = Vec::new();
+            for t in tests {
+                if let IsTest::Field(ids, label) = t {
+                    match merged.iter_mut().find(|(l, _)| *l == *label) {
+                        Some((_, existing)) => {
+                            for &id in ids {
+                                if !existing.contains(&id) { existing.push(id); }
+                            }
+                        }
+                        None => merged.push((*label, ids.clone())),
+                    }
+                }
+            }
+            merged.sort_unstable_by_key(|(label, _)| *label);
+            let fields: Vec<(u16, Box<[u32]>)> = merged.into_iter().map(|(l, ids)| (l, ids.into())).collect();
             let kinds = (!kinds.is_empty()).then(|| VExpr::Is { parent, kinds: kinds.into() });
             let fields = match fields.len() {
                 0 => None,
@@ -626,8 +641,13 @@ fn parent_layer(tree: &Tree, node: u32) -> Option<u32> {
     p
 }
 
+#[inline]
 fn is_a(g: &Grammar, m: u32, kinds: &[u32]) -> bool {
-    m != ROOT && m != TEXT && kinds.iter().any(|&k| g.is_a(m, k))
+    if m == ROOT || m == TEXT { return false }
+    match kinds {
+        [k] => g.is_a(m, *k),
+        _ => kinds.iter().any(|&k| g.is_a(m, k)),
+    }
 }
 
 /// An evaluated value and the scratch holding its temporary payloads.
@@ -666,14 +686,12 @@ impl Evaluated {
 
 struct Runtime<'h, H> {
     host: &'h H,
-    scratch: std::cell::RefCell<values::Arena>,
     /// The rule's node, where its `let`s are read.
     home: u32,
     locals: &'h [VExpr],
-    local_values: std::cell::RefCell<Vec<LocalSlot>>,
-    /// Frames of finished `fn` calls, reused; and how deep calls are.
-    frames: std::cell::RefCell<Vec<Vec<V>>>,
+    locals_code: &'h [Option<Program>],
     calls: std::cell::Cell<u32>,
+    spare: Option<Box<Spare>>,
 }
 
 #[derive(Clone)]
@@ -689,39 +707,39 @@ enum LocalSlot {
 /// return to) the file's pool, so runs allocate only while they grow.
 pub struct Session<'h, H: Host> {
     runtime: Runtime<'h, H>,
-    /// The evaluation frame, reused across this run's clauses.
-    frame: std::cell::RefCell<Vec<V>>,
 }
 
 /// A finished run's buffers, kept by the file for the next run.
 #[derive(Default)]
 pub(crate) struct Spare {
-    scratch: values::Arena,
-    local_values: Vec<LocalSlot>,
-    frames: Vec<Vec<V>>,
-    frame: Vec<V>,
+    scratch: std::cell::RefCell<values::Arena>,
+    local_values: std::cell::RefCell<Vec<LocalSlot>>,
+    frames: std::cell::RefCell<Vec<Vec<V>>>,
+    frame: std::cell::RefCell<Vec<V>>,
 }
 
 impl<'h, H: Host> Session<'h, H> {
     pub fn new(host: &'h H, node: u32, locals: &'h [VExpr]) -> Self {
+        Self::with_locals_code(host, node, locals, &[])
+    }
+
+    pub fn with_locals_code(host: &'h H, node: u32, locals: &'h [VExpr], locals_code: &'h [Option<Program>]) -> Self {
         let spare = host.file_vm().and_then(|vm| vm.spare.borrow_mut().pop()).unwrap_or_default();
-        let mut runtime = Runtime::new(host, node, locals);
-        runtime.scratch = std::cell::RefCell::new(spare.scratch);
-        runtime.local_values = std::cell::RefCell::new(spare.local_values);
-        runtime.frames = std::cell::RefCell::new(spare.frames);
-        Session { runtime, frame: std::cell::RefCell::new(spare.frame) }
+        Session { runtime: Runtime::with_spare(host, node, locals, locals_code, spare) }
     }
 
     /// `e` on the rule's node with the rule's `each` item (if any) in frame
     /// slot 0.
     fn run(&self, e: &VExpr, item: Option<V>) -> Option<V> {
+        self.run_code(e, None, item)
+    }
+
+    fn run_code(&self, e: &VExpr, code: Option<&Program>, item: Option<V>) -> Option<V> {
         if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
-        let mut f = self.frame.take();
+        let mut f = self.runtime.spare().frame.borrow_mut();
         f.clear();
-        f.extend(item);
-        let v = ev(&self.runtime, self.runtime.home, e, &mut f);
-        self.frame.replace(f);
-        v
+        if let Some(item) = item { f.push(item); }
+        ev_code(&self.runtime, self.runtime.home, e, code, &mut f)
     }
 
     /// Whether `e` holds on the rule's node, with the rule's `each` item (if
@@ -731,32 +749,67 @@ impl<'h, H: Host> Session<'h, H> {
         Some(self.runtime.truthy(v))
     }
 
+    pub fn holds_code(&self, e: &VExpr, code: Option<&Program>, item: Option<V>) -> Option<bool> {
+        let v = self.run_code(e, code, item)?;
+        Some(self.runtime.truthy(v))
+    }
+
     /// Whether `e` holds on `node`, for one session serving many nodes
     /// (name conditions): its scratch is cleared after each.
     pub fn holds_on(&self, node: u32, e: &VExpr) -> Option<bool> {
+        self.holds_on_code(node, e, None)
+    }
+
+    pub fn holds_on_code(&self, node: u32, e: &VExpr, code: Option<&Program>) -> Option<bool> {
         if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
-        let mut f = self.frame.take();
-        f.clear();
-        let held = ev(&self.runtime, node, e, &mut f).map(|v| self.runtime.truthy(v));
-        self.frame.replace(f);
-        self.runtime.scratch.borrow_mut().clear();
+        let spare = self.runtime.spare();
+        let held = {
+            let mut f = spare.frame.borrow_mut();
+            f.clear();
+            ev_code(&self.runtime, node, e, code, &mut f).map(|v| self.runtime.truthy(v))
+        };
+        let mut scratch = spare.scratch.borrow_mut();
+        if !scratch.is_empty() { scratch.clear(); }
         held
+    }
+
+    /// Evaluates attribute `attr` on `node` directly without entering `ev_inner`.
+    pub fn attr_on(&self, node: u32, attr: u16) -> Option<V> {
+        if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
+        self.runtime.host.attr(node, attr)
+    }
+
+    #[inline]
+    pub fn truthy_on(&self, v: V) -> bool {
+        self.runtime.truthy(v)
+    }
+
+    #[inline]
+    pub fn equal_on(&self, a: V, b: V) -> bool {
+        self.runtime.equal(a, b)
     }
 
     pub fn value_on(&self, node: u32, e: &VExpr, item: Option<u32>) -> Option<Value<'static>> {
         if let Some(vm) = self.runtime.host.file_vm() { vm.clear_error(); }
-        let mut frame = self.frame.take();
-        frame.clear();
-        frame.extend(item.map(V::Node));
-        let value = ev(&self.runtime, node, e, &mut frame).map(|value| self.runtime.unpack(value).into_owned());
-        self.frame.replace(frame);
-        self.runtime.scratch.borrow_mut().clear();
+        let spare = self.runtime.spare();
+        let value = {
+            let mut frame = spare.frame.borrow_mut();
+            frame.clear();
+            if let Some(item) = item { frame.push(V::Node(item)); }
+            ev(&self.runtime, node, e, &mut frame).map(|value| self.runtime.unpack(value).into_owned())
+        };
+        let mut scratch = spare.scratch.borrow_mut();
+        if !scratch.is_empty() { scratch.clear(); }
         value
     }
 
     /// `e`'s value on the rule's node.
     pub fn value(&self, e: &VExpr, item: Option<V>) -> Option<Value<'_>> {
-        let v = self.run(e, item)?;
+        self.value_code(e, None, item)
+    }
+
+    pub fn value_code(&self, e: &VExpr, code: Option<&Program>, item: Option<V>) -> Option<Value<'_>> {
+        let v = self.run_code(e, code, item)?;
         Some(self.runtime.unpack(v))
     }
 
@@ -788,14 +841,11 @@ impl<'h, H: Host> Session<'h, H> {
 impl<H: Host> Drop for Session<'_, H> {
     fn drop(&mut self) {
         let Some(vm) = self.runtime.host.file_vm() else { return };
-        let mut spare = Spare {
-            scratch: self.runtime.scratch.take(),
-            local_values: self.runtime.local_values.take(),
-            frames: self.runtime.frames.take(),
-            frame: self.frame.take(),
-        };
-        spare.scratch.clear();
-        spare.local_values.clear();
+        let Some(mut spare) = self.runtime.spare.take() else { return };
+        let scratch = spare.scratch.get_mut();
+        if !scratch.is_empty() { scratch.clear(); }
+        let locals = spare.local_values.get_mut();
+        if !locals.is_empty() { locals.clear(); }
         vm.spare.borrow_mut().push(spare);
     }
 }
@@ -818,24 +868,31 @@ impl<'h, H: Host> Runtime<'h, H> {
         }
     }
 
+    #[inline(always)]
+    fn spare(&self) -> &Spare {
+        self.spare.as_deref().expect("live runtime spare")
+    }
+
+    #[inline(always)]
+    fn scratch(&self) -> &std::cell::RefCell<values::Arena> {
+        &self.spare().scratch
+    }
+
+    fn with_spare(host: &'h H, home: u32, locals: &'h [VExpr], locals_code: &'h [Option<Program>], spare: Box<Spare>) -> Self {
+        Runtime { host, home, locals, locals_code, calls: Default::default(), spare: Some(spare) }
+    }
+
     fn new(host: &'h H, home: u32, locals: &'h [VExpr]) -> Self {
-        Runtime {
-            host,
-            scratch: Default::default(),
-            home,
-            locals,
-            // Most rule runs read no lowered `let`: no allocation until one does.
-            local_values: Default::default(),
-            frames: Default::default(),
-            calls: Default::default(),
-        }
+        Self::with_spare(host, home, locals, &[], Box::default())
     }
 
     /// `fn` `i` on `args`, bounded by [`MAX_CALL_DEPTH`].
     fn call(&self, node: u32, i: u32, args: &[VExpr], f: &mut Vec<V>) -> Option<V> {
         if let Some(vm) = self.host.file_vm() { vm.note_function(i) }
-        let body = self.values().function(i)?;
-        let mut frame = self.frames.borrow_mut().pop().unwrap_or_default();
+        let code = self.values().function_program(i);
+        let body = if code.is_some() { None } else { Some(self.values().function(i)?) };
+        let spare = self.spare();
+        let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
         frame.clear();
         let mut result = None;
         if args.iter().try_for_each(|arg| { frame.push(ev(self, node, arg, f)?); Some(()) }).is_some() {
@@ -844,12 +901,41 @@ impl<'h, H: Host> Runtime<'h, H> {
             } else {
                 self.calls.set(self.calls.get() + 1);
                 let timed = self.host.profile().and_then(|profile| profile.begin_function(i as usize));
-                result = ev(self, node, body, &mut frame);
+                result = match (code, body) {
+                    #[cfg(not(feature = "work"))]
+                    (Some(prog), _) => bytecode::exec(self, node, prog, &mut frame),
+                    _ => ev(self, node, body.or_else(|| self.values().function(i))?, &mut frame),
+                };
                 drop(timed);
                 self.calls.set(self.calls.get() - 1);
             }
         }
-        self.frames.borrow_mut().push(frame);
+        spare.frames.borrow_mut().push(frame);
+        result
+    }
+
+    /// `fn` `i` on already-evaluated `args`, bounded by [`MAX_CALL_DEPTH`].
+    pub(super) fn call_values(&self, node: u32, i: u32, args: &[V]) -> Option<V> {
+        if let Some(vm) = self.host.file_vm() { vm.note_function(i) }
+        let code = self.values().function_program(i);
+        let body = if code.is_some() { None } else { Some(self.values().function(i)?) };
+        if self.calls.get() >= MAX_CALL_DEPTH {
+            return self.fail(format!("`{}` calls itself too deeply", self.grammar().functions[i as usize].name));
+        }
+        let spare = self.spare();
+        let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
+        frame.clear();
+        frame.extend_from_slice(args);
+        self.calls.set(self.calls.get() + 1);
+        let timed = self.host.profile().and_then(|profile| profile.begin_function(i as usize));
+        let result = match (code, body) {
+            #[cfg(not(feature = "work"))]
+            (Some(prog), _) => bytecode::exec(self, node, prog, &mut frame),
+            _ => ev(self, node, body.or_else(|| self.values().function(i))?, &mut frame),
+        };
+        drop(timed);
+        self.calls.set(self.calls.get() - 1);
+        spare.frames.borrow_mut().push(frame);
         result
     }
 
@@ -857,8 +943,10 @@ impl<'h, H: Host> Runtime<'h, H> {
     fn local(&self, local: u16) -> Option<V> {
         let at = local as usize;
         let body = self.locals.get(at)?;
+        let code = self.locals_code.get(at).and_then(Option::as_ref);
+        let spare = self.spare();
         {
-            let mut slots = self.local_values.borrow_mut();
+            let mut slots = spare.local_values.borrow_mut();
             if slots.is_empty() {
                 slots.resize(self.locals.len(), LocalSlot::Unset);
             }
@@ -869,33 +957,48 @@ impl<'h, H: Host> Runtime<'h, H> {
                 LocalSlot::Unset => {}
             }
         }
-        self.local_values.borrow_mut()[at] = LocalSlot::Busy;
-        let v = ev(self, self.home, body, &mut Vec::new());
-        self.local_values.borrow_mut()[at] = v.map_or_else(|| LocalSlot::Failed(
+        spare.local_values.borrow_mut()[at] = LocalSlot::Busy;
+        let mut frame = spare.frames.borrow_mut().pop().unwrap_or_default();
+        frame.clear();
+        let v = ev_code(self, self.home, body, code, &mut frame);
+        spare.frames.borrow_mut().push(frame);
+        spare.local_values.borrow_mut()[at] = v.map_or_else(|| LocalSlot::Failed(
             self.host.file_vm().map_or_else(|| "expression evaluation failed".into(), FileVm::error).into()
         ), LocalSlot::Ready);
         v
     }
 
+    #[inline]
     fn truthy(&self, value: V) -> bool {
         match value {
-            V::List(_) | V::Record(..) | V::Text(_) => with_view(self.host, &self.scratch.borrow(), |view| view.truthy(value, self.tree())),
+            V::List(_) | V::Record(..) | V::Text(_) => self.truthy_arena(value),
             scalar => scalar.truthy(self.tree()),
         }
     }
+    #[cold]
+    #[inline(never)]
+    fn truthy_arena(&self, value: V) -> bool {
+        with_view(self.host, &self.scratch().borrow(), |view| view.truthy(value, self.tree()))
+    }
+    #[inline]
     fn equal(&self, a: V, b: V) -> bool {
         match (a, b) {
             (V::List(_) | V::Record(..) | V::Text(_), _) | (_, V::List(_) | V::Record(..) | V::Text(_)) => {
-                with_view(self.host, &self.scratch.borrow(), |view| view.equal(a, b, self.tree(), self.source()))
+                self.equal_arena(a, b)
             }
             (a, b) => a.loose_eq(b, self.tree(), self.source()),
         }
+    }
+    #[cold]
+    #[inline(never)]
+    fn equal_arena(&self, a: V, b: V) -> bool {
+        with_view(self.host, &self.scratch().borrow(), |view| view.equal(a, b, self.tree(), self.source()))
     }
     /// A hash values [`Self::equal`] calls equal share.
     fn fingerprint(&self, value: V) -> u64 {
         match value {
             V::List(_) | V::Record(..) | V::Text(_) => {
-                with_view(self.host, &self.scratch.borrow(), |view| view.fingerprint(value, self.tree(), self.source()))
+                with_view(self.host, &self.scratch().borrow(), |view| view.fingerprint(value, self.tree(), self.source()))
             }
             scalar => scalar.fingerprint(self.tree(), self.source()),
         }
@@ -912,7 +1015,7 @@ impl<'h, H: Host> Runtime<'h, H> {
     }
     fn with_text<R>(&self, value: V, run: impl FnOnce(&str) -> Option<R>) -> Option<R> {
         match value {
-            V::Text(_) => with_view(self.host, &self.scratch.borrow(), |view| run(view.text(value, self.tree(), self.source())?)),
+            V::Text(_) => with_view(self.host, &self.scratch().borrow(), |view| run(view.text(value, self.tree(), self.source())?)),
             V::Null | V::Bool(_) | V::Num(_) => run(&scalar_text(value)),
             V::List(_) | V::Record(..) => run(&self.unpack(value).text()),
             scalar => run(scalar.text(self.tree(), self.source())?),
@@ -933,37 +1036,41 @@ impl<'h, H: Host> Runtime<'h, H> {
         if !matches!(a, V::Text(_)) && !matches!(b, V::Text(_)) {
             return Some(run(a.text(self.tree(), self.source())?, b.text(self.tree(), self.source())?));
         }
-        with_view(self.host, &self.scratch.borrow(), |view| {
+        with_view(self.host, &self.scratch().borrow(), |view| {
             Some(run(view.text(a, self.tree(), self.source())?, view.text(b, self.tree(), self.source())?))
         })
     }
     fn key(&self, value: V, key: &str) -> V {
-        match value {
-            V::Record(shape, handle) => with_view(self.host, &self.scratch.borrow(), |view| view.key(shape, handle, key)),
-            _ => V::Null,
+        let V::Record(shape, handle) = value else { return V::Null };
+        let config = self.values();
+        let Some(at) = config.shape_keys(shape).iter().position(|k| &**k == key) else { return V::Null };
+        match handle.region() {
+            values::Region::Config => config.constants.item(handle, at),
+            values::Region::Scratch => self.scratch().borrow().item(handle, at),
+            values::Region::File => self.host.file_vm().map_or(V::Null, |vm| vm.values.borrow().item(handle, at)),
         }
     }
     fn list(&self, items: &[V]) -> Option<V> {
         Some(V::List(self.allocate(items)?))
     }
     fn allocate(&self, items: &[V]) -> Option<values::Handle> {
-        self.result(self.scratch.borrow_mut().try_allocate(values::Region::Scratch, items).map_err(|error| error.to_string()))
+        self.result(self.scratch().borrow_mut().try_allocate(values::Region::Scratch, items).map_err(|error| error.to_string()))
     }
     /// A value for shared value functions.
     fn unpack(&self, value: V) -> Value<'_> {
         match value {
-            V::List(_) | V::Record(..) | V::Text(_) => with_view(self.host, &self.scratch.borrow(), |view| view.value(value, self.tree(), self.source())),
+            V::List(_) | V::Record(..) | V::Text(_) => with_view(self.host, &self.scratch().borrow(), |view| view.value(value, self.tree(), self.source())),
             scalar => scalar.value(self.tree(), self.source()),
         }
     }
     /// Packs a value into evaluation scratch.
     fn pack(&self, value: &Value) -> Option<V> {
-        self.result(self.values().try_value_into(value, &mut self.scratch.borrow_mut(), values::Region::Scratch, self.source()).map_err(|error| error.to_string()))
+        self.result(self.values().try_value_into(value, &mut self.scratch().borrow_mut(), values::Region::Scratch, self.source()).map_err(|error| error.to_string()))
     }
     fn items(&self, value: V) -> Vec<V> {
         match value {
             V::Null => Vec::new(),
-            V::List(handle) => with_view(self.host, &self.scratch.borrow(), |view| {
+            V::List(handle) => with_view(self.host, &self.scratch().borrow(), |view| {
                 (0..view.len(handle)).map(|at| view.item(handle, at)).collect()
             }),
             value => vec![value],
@@ -983,7 +1090,44 @@ impl<'h, H: Host> Runtime<'h, H> {
 pub fn eval(h: &impl Host, node: u32, e: &VExpr) -> Option<Evaluated> {
     let runtime = Runtime::new(h, node, &[]);
     let value = ev(&runtime, node, e, &mut Vec::new())?;
-    Some(Evaluated { value, scratch: runtime.scratch.into_inner() })
+    Some(Evaluated { value, scratch: runtime.spare.expect("live runtime spare").scratch.into_inner() })
+}
+
+/// Evaluates `e` on `node` using `file`'s pooled session buffers and promotes
+/// any compound result into `file`'s arena before returning the buffers.
+pub fn eval_persist(h: &impl Host, node: u32, e: &VExpr, file: &FileVm) -> Option<V> {
+    eval_persist_code(h, node, e, None, file)
+}
+
+/// Like [`eval_persist`], running compiled flat bytecode when available.
+pub fn eval_persist_code(h: &impl Host, node: u32, e: &VExpr, code: Option<&Program>, file: &FileVm) -> Option<V> {
+    let session = Session::new(h, node, &[]);
+    let spare = session.runtime.spare();
+    let value = {
+        let mut f = spare.frame.borrow_mut();
+        f.clear();
+        ev_code(&session.runtime, node, e, code, &mut f)?
+    };
+    match value {
+        V::List(handle) | V::Record(_, handle) if handle.region() == values::Region::Scratch => {
+            file.packing(spare.scratch.borrow().try_promote(value, &mut file.values.borrow_mut()))
+        }
+        V::Text(handle) if handle & values::SCRATCH_TEXT != 0 => {
+            file.packing(spare.scratch.borrow().try_promote(value, &mut file.values.borrow_mut()))
+        }
+        value => Some(value),
+    }
+}
+
+#[inline(always)]
+fn ev_code<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, code: Option<&Program>, f: &mut Vec<V>) -> Option<V> {
+    #[cfg(not(feature = "work"))]
+    if let Some(prog) = code {
+        return bytecode::exec(h, node, prog, f);
+    }
+    #[cfg(feature = "work")]
+    let _ = code;
+    ev(h, node, e, f)
 }
 
 /// Calls `each` with the items of `s` until it returns `false`; whether
@@ -1199,9 +1343,9 @@ fn walk_value<H: Host>(h: &Runtime<'_, H>, value: V, f: &mut Vec<V>, each: &mut 
     match value {
         V::Null => Some(true),
         V::List(handle) => {
-            let len = with_view(h.host, &h.scratch.borrow(), |view| view.len(handle));
+            let len = with_view(h.host, &h.scratch().borrow(), |view| view.len(handle));
             for at in 0..len {
-                let value = with_view(h.host, &h.scratch.borrow(), |view| view.item(handle, at));
+                let value = with_view(h.host, &h.scratch().borrow(), |view| view.item(handle, at));
                 if !each(value, f)? { return Some(false); }
             }
             Some(true)
@@ -1250,11 +1394,11 @@ fn scalar_text(value: V) -> String {
 /// out (same results as the `FUNCTIONS` entries); `None`: not handled here.
 fn list_call<H: Host>(h: &Runtime<'_, H>, name: &str, args: &[V]) -> Option<Option<V>> {
     let &[V::List(handle), ..] = args else { return None };
-    let len = with_view(h.host, &h.scratch.borrow(), |view| view.len(handle));
+    let len = with_view(h.host, &h.scratch().borrow(), |view| view.len(handle));
     Some(match (name, args) {
         ("len", [_]) => Some(V::Num(len as f64)),
         ("compact", [_]) => {
-            let items: Vec<V> = with_view(h.host, &h.scratch.borrow(), |view| (0..len).map(|at| view.item(handle, at)).collect());
+            let items: Vec<V> = with_view(h.host, &h.scratch().borrow(), |view| (0..len).map(|at| view.item(handle, at)).collect());
             let kept: Vec<V> = items.into_iter().filter(|&item| match item {
                 V::Null => false,
                 V::Bool(_) | V::Num(_) | V::Record(..) => true,
@@ -1266,11 +1410,11 @@ fn list_call<H: Host>(h: &Runtime<'_, H>, name: &str, args: &[V]) -> Option<Opti
             let resolve = |i: f64| if i < 0.0 { len.saturating_sub((-i) as usize) } else { (i as usize).min(len) };
             let from = resolve(h.num(*from)?);
             let to = match rest { [to] => resolve(h.num(*to)?), _ => len }.max(from);
-            let items: Vec<V> = with_view(h.host, &h.scratch.borrow(), |view| (from..to).map(|at| view.item(handle, at)).collect());
+            let items: Vec<V> = with_view(h.host, &h.scratch().borrow(), |view| (from..to).map(|at| view.item(handle, at)).collect());
             h.list(&items)
         })(),
         ("index_of", [_, needle]) => {
-            let items: Vec<V> = with_view(h.host, &h.scratch.borrow(), |view| (0..len).map(|at| view.item(handle, at)).collect());
+            let items: Vec<V> = with_view(h.host, &h.scratch().borrow(), |view| (0..len).map(|at| view.item(handle, at)).collect());
             Some(V::Num(items.iter().position(|&item| h.equal(item, *needle)).map_or(-1.0, |at| at as f64)))
         }
         _ => return None,
@@ -1291,120 +1435,134 @@ fn ev<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) -> Opti
     }
 }
 
-fn ev_inner<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) -> Option<V> {
-    #[cfg(feature = "work")]
-    crate::work::vm();
-    #[cfg(feature = "work")]
-    let _site = crate::work::site(e as *const VExpr as usize, || census_label(e, h.host, 3));
+fn ev_inner<H: Host>(h: &Runtime<'_, H>, mut node: u32, mut e: &VExpr, f: &mut Vec<V>) -> Option<V> {
     let tree = h.tree();
-    Some(match e {
-        VExpr::Const(v) => *v,
-        VExpr::Bound(slot) => *f.get(*slot as usize)?,
-        VExpr::Local(local) if node == h.home => h.local(*local)?,
-        VExpr::Attr(a) => h.attr(node, *a)?,
-        VExpr::ParentAttr(a) => match parent_layer(tree, node) {
-            Some(p) => h.attr(p, *a)?,
-            None => V::Null,
-        },
-        VExpr::Fact { fact, of } => h.fact(node, *fact, *of)?,
-        VExpr::Inlined(i, body, _) if h.calls.get() < MAX_CALL_DEPTH => {
-            if let Some(vm) = h.host.file_vm() { vm.note_function(*i) }
-            ev(h, node, body, f)?
-        }
-        VExpr::Inlined(i, _, args) => {
-            for arg in args.iter() { ev(h, node, arg, f)?; }
-            return h.fail(format!("`{}` calls itself too deeply", h.grammar().functions[*i as usize].name));
-        }
-        VExpr::Is { parent, kinds } => {
-            let subject = if *parent { parent_layer(tree, node) } else { Some(node) };
-            V::Bool(subject.is_some_and(|n| is_a(h.grammar(), tree.node(n).matcher, kinds)))
-        }
-        VExpr::InField(kinds, label) => V::Bool(
-            tree.label(node) == Some(*label) && tree.owner(node).is_some_and(|o| is_a(h.grammar(), tree.node(o).matcher, kinds)),
-        ),
-        VExpr::InFields(fields) => V::Bool(tree.label(node).is_some_and(|label| {
-            let owner = tree.owner(node).map(|o| tree.node(o).matcher);
-            fields.iter().any(|(l, kinds)| *l == label && owner.is_some_and(|m| is_a(h.grammar(), m, kinds)))
-        })),
-        VExpr::FieldPresent(label) => V::Bool(tree.field_one(node, *label) != FieldOne::None),
-        VExpr::FieldCount(label) => {
-            let mut count = 0u32;
-            tree.visit_fields(node, *label, &mut |_| {
-                count += 1;
-                true
-            });
-            V::Num(f64::from(count))
-        }
-        VExpr::Field(label) => match tree.field_one(node, *label) {
-            FieldOne::None => V::Null,
-            FieldOne::One(one) => V::Node(one),
-            FieldOne::Many => return ev_rare(h, node, e, f),
-        },
-        VExpr::OnField(label, inner) => match tree.field_one(node, *label) {
-            FieldOne::None => V::Null,
-            FieldOne::One(one) => ev(h, one, inner, f)?,
-            FieldOne::Many => return ev_rare(h, node, e, f),
-        },
-        VExpr::OnParent(inner) => match parent_layer(tree, node) {
-            Some(p) => ev(h, p, inner, f)?,
-            None => V::Null,
-        },
-        VExpr::OnSibling(after, inner) => match tree.field_sibling(node, *after) {
-            Some(sibling) => ev(h, sibling, inner, f)?,
-            None => V::Null,
-        },
-        VExpr::OnAncestor(matcher, inner) => match tree.ancestor(h.grammar(), node, *matcher) {
-            Some(ancestor) => ev(h, ancestor, inner, f)?,
-            None => V::Null,
-        },
-        VExpr::IsValue(subject, kinds) => match ev(h, node, subject, f)? {
-            V::Node(id) => V::Bool(is_a(h.grammar(), tree.node(id).matcher, kinds)),
-            value => V::Bool(value_kind(h, value)?.is_some_and(|matcher| is_a(h.grammar(), matcher, kinds))),
-        },
-        VExpr::Let(value, slot, body) => {
-            let v = ev(h, node, value, f)?;
-            with_bound(f, *slot, &[v], |f| ev(h, node, body, f))?
-        }
-        VExpr::Not(inner) => V::Bool(!h.truthy(ev(h, node, inner, f)?)),
-        VExpr::Neg(inner) => V::Num(-h.num(ev(h, node, inner, f)?)?),
-        VExpr::If(c, a, b) => if h.truthy(ev(h, node, c, f)?) { ev(h, node, a, f)? } else { ev(h, node, b, f)? },
-        VExpr::Binary(op, a, b) => {
-            let a = ev(h, node, a, f)?;
-            match op {
-                BinOp::And if !h.truthy(a) => return Some(V::Bool(false)),
-                BinOp::Or if h.truthy(a) => return Some(V::Bool(true)),
-                _ => {}
+    loop {
+        #[cfg(feature = "work")]
+        crate::work::vm();
+        #[cfg(feature = "work")]
+        let _site = crate::work::site(e as *const VExpr as usize, || census_label(e, h.host, 3));
+        return Some(match e {
+            VExpr::Const(v) => *v,
+            VExpr::Bound(slot) => *f.get(*slot as usize)?,
+            VExpr::Local(local) if node == h.home => h.local(*local)?,
+            VExpr::Attr(a) => h.attr(node, *a)?,
+            VExpr::ParentAttr(a) => match parent_layer(tree, node) {
+                Some(p) => h.attr(p, *a)?,
+                None => V::Null,
+            },
+            VExpr::Fact { fact, of } => h.fact(node, *fact, *of)?,
+            VExpr::Inlined(i, body, _) if h.calls.get() < MAX_CALL_DEPTH => {
+                if let Some(vm) = h.host.file_vm() { vm.note_function(*i) }
+                e = body;
+                continue;
             }
-            let b = ev(h, node, b, f)?;
-            match op {
-                BinOp::And | BinOp::Or => V::Bool(h.truthy(b)),
-                BinOp::Eq => V::Bool(h.equal(a, b)),
-                BinOp::Ne => V::Bool(!h.equal(a, b)),
-                _ => binary_rest(h, *op, a, b)?,
+            VExpr::Inlined(i, _, args) => {
+                for arg in args.iter() { ev(h, node, arg, f)?; }
+                return h.fail(format!("`{}` calls itself too deeply", h.grammar().functions[*i as usize].name));
             }
-        }
-        VExpr::IsNull(value) => V::Bool(ev(h, node, value, f)? == V::Null),
-        VExpr::NonEmpty(value) => match ev(h, node, value, f)? {
-            V::Str(text) if text.text().is_empty() => V::Null,
-            V::Node(id) | V::Source(id) if tree.node(id).end == tree.node(id).start => V::Null,
-            v @ (V::List(_) | V::Record(..) | V::Text(_)) if !h.truthy(v) => V::Null,
-            v => v,
-        },
-        VExpr::Coalesce(a, b) => match ev(h, node, a, f)? {
-            v @ V::Node(_) => v,
-            _ => ev(h, node, b, f)?,
-        },
-        VExpr::Nullish(a, b) => match ev(h, node, a, f)? {
-            V::Null => ev(h, node, b, f)?,
-            value => value,
-        },
-        VExpr::Node => V::Node(node),
-        VExpr::Text => V::Source(node),
-        VExpr::Parent => parent_layer(tree, node).map_or(V::Null, V::Node),
-        VExpr::Offset => V::Num(f64::from(tree.node(node).start)),
-        VExpr::EndOffset => V::Num(f64::from(tree.node(node).end)),
-        _ => return ev_rare(h, node, e, f),
-    })
+            VExpr::Is { parent, kinds } => {
+                let subject = if *parent { parent_layer(tree, node) } else { Some(node) };
+                V::Bool(subject.is_some_and(|n| is_a(h.grammar(), tree.node(n).matcher, kinds)))
+            }
+            VExpr::InField(kinds, label) => V::Bool(
+                tree.label(node) == Some(*label) && tree.owner(node).is_some_and(|o| is_a(h.grammar(), tree.node(o).matcher, kinds)),
+            ),
+            VExpr::InFields(fields) => V::Bool(tree.label(node).is_some_and(|label| {
+                let found = if fields.len() <= 4 {
+                    fields.iter().find(|(l, _)| *l == label)
+                } else {
+                    fields.binary_search_by_key(&label, |(l, _)| *l).ok().map(|idx| &fields[idx])
+                };
+                found.is_some_and(|(_, kinds)| tree.owner(node).is_some_and(|o| is_a(h.grammar(), tree.node(o).matcher, kinds)))
+            })),
+            VExpr::FieldPresent(label) => V::Bool(tree.field_one(node, *label) != FieldOne::None),
+            VExpr::FieldCount(label) => {
+                let mut count = 0u32;
+                tree.visit_fields(node, *label, &mut |_| {
+                    count += 1;
+                    true
+                });
+                V::Num(f64::from(count))
+            }
+            VExpr::Field(label) => match tree.field_one(node, *label) {
+                FieldOne::None => V::Null,
+                FieldOne::One(one) => V::Node(one),
+                FieldOne::Many => ev_rare(h, node, e, f)?,
+            },
+            VExpr::OnField(label, inner) => match tree.field_one(node, *label) {
+                FieldOne::None => V::Null,
+                FieldOne::One(one) => { node = one; e = inner; continue; }
+                FieldOne::Many => ev_rare(h, node, e, f)?,
+            },
+            VExpr::OnParent(inner) => match parent_layer(tree, node) {
+                Some(p) => { node = p; e = inner; continue; }
+                None => V::Null,
+            },
+            VExpr::OnSibling(after, inner) => match tree.field_sibling(node, *after) {
+                Some(sibling) => { node = sibling; e = inner; continue; }
+                None => V::Null,
+            },
+            VExpr::OnAncestor(matcher, inner) => match tree.ancestor(h.grammar(), node, *matcher) {
+                Some(ancestor) => { node = ancestor; e = inner; continue; }
+                None => V::Null,
+            },
+            VExpr::IsValue(subject, kinds) => match ev(h, node, subject, f)? {
+                V::Node(id) => V::Bool(is_a(h.grammar(), tree.node(id).matcher, kinds)),
+                value => V::Bool(value_kind(h, value)?.is_some_and(|matcher| is_a(h.grammar(), matcher, kinds))),
+            },
+            VExpr::Let(value, slot, body) => {
+                let v = ev(h, node, value, f)?;
+                with_bound(f, *slot, &[v], |f| ev(h, node, body, f))?
+            }
+            VExpr::Not(inner) => V::Bool(!h.truthy(ev(h, node, inner, f)?)),
+            VExpr::Neg(inner) => V::Num(-h.num(ev(h, node, inner, f)?)?),
+            VExpr::If(c, a, b) => {
+                e = if h.truthy(ev(h, node, c, f)?) { a } else { b };
+                continue;
+            }
+            VExpr::Binary(op, a, b) => {
+                let a = ev(h, node, a, f)?;
+                match op {
+                    BinOp::And => V::Bool(h.truthy(a) && h.truthy(ev(h, node, b, f)?)),
+                    BinOp::Or => V::Bool(h.truthy(a) || h.truthy(ev(h, node, b, f)?)),
+                    BinOp::Eq => {
+                        let b = ev(h, node, b, f)?;
+                        V::Bool(h.equal(a, b))
+                    }
+                    BinOp::Ne => {
+                        let b = ev(h, node, b, f)?;
+                        V::Bool(!h.equal(a, b))
+                    }
+                    _ => {
+                        let b = ev(h, node, b, f)?;
+                        binary_rest(h, *op, a, b)?
+                    }
+                }
+            }
+            VExpr::IsNull(value) => V::Bool(ev(h, node, value, f)? == V::Null),
+            VExpr::NonEmpty(value) => match ev(h, node, value, f)? {
+                V::Str(text) if text.text().is_empty() => V::Null,
+                V::Node(id) | V::Source(id) if tree.node(id).end == tree.node(id).start => V::Null,
+                v @ (V::List(_) | V::Record(..) | V::Text(_)) if !h.truthy(v) => V::Null,
+                v => v,
+            },
+            VExpr::Coalesce(a, b) => match ev(h, node, a, f)? {
+                v @ V::Node(_) => v,
+                _ => { e = b; continue; }
+            },
+            VExpr::Nullish(a, b) => match ev(h, node, a, f)? {
+                V::Null => { e = b; continue; }
+                value => value,
+            },
+            VExpr::Node => V::Node(node),
+            VExpr::Text => V::Source(node),
+            VExpr::Parent => parent_layer(tree, node).map_or(V::Null, V::Node),
+            VExpr::Offset => V::Num(f64::from(tree.node(node).start)),
+            VExpr::EndOffset => V::Num(f64::from(tree.node(node).end)),
+            _ => ev_rare(h, node, e, f)?,
+        });
+    }
 }
 
 /// The kind a non-node value names: by its text, or a record's `kind`.
@@ -1464,12 +1622,28 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
     }
     Some(match e {
         VExpr::List(items) => {
-            let items = items.iter().map(|item| ev(h, node, item, f)).collect::<Option<Vec<_>>>()?;
-            h.list(&items)?
+            if items.len() <= 8 {
+                let mut stack = [V::Null; 8];
+                for (slot, item) in stack.iter_mut().zip(items.iter()) {
+                    *slot = ev(h, node, item, f)?;
+                }
+                h.list(&stack[..items.len()])?
+            } else {
+                let items = items.iter().map(|item| ev(h, node, item, f)).collect::<Option<Vec<_>>>()?;
+                h.list(&items)?
+            }
         }
         VExpr::Record(shape, entries) => {
-            let items = entries.iter().map(|entry| ev(h, node, entry, f)).collect::<Option<Vec<_>>>()?;
-            V::Record(*shape, h.allocate(&items)?)
+            if entries.len() <= 8 {
+                let mut stack = [V::Null; 8];
+                for (slot, entry) in stack.iter_mut().zip(entries.iter()) {
+                    *slot = ev(h, node, entry, f)?;
+                }
+                V::Record(*shape, h.allocate(&stack[..entries.len()])?)
+            } else {
+                let items = entries.iter().map(|entry| ev(h, node, entry, f)).collect::<Option<Vec<_>>>()?;
+                V::Record(*shape, h.allocate(&items)?)
+            }
         }
         VExpr::Collect(sequence) => {
             let mut items = Vec::new();
@@ -1569,16 +1743,26 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
         VExpr::QueryCall(id, handle, items) => {
             let Some((subject, items)) = items.split_first() else { return Some(V::Null) };
             let subject = eval!(node, subject)?;
-            let mut args = Vec::with_capacity(items.len());
-            for item in items {
-                args.push(h.unpack(eval!(node, item)?).into_owned());
-            }
+            let mut stack_args = [const { Value::Null }; 4];
+            let mut heap_args;
+            let args: &[Value<'static>] = if items.len() <= stack_args.len() {
+                for (slot, item) in stack_args.iter_mut().zip(items.iter()) {
+                    *slot = h.unpack(eval!(node, item)?).into_owned();
+                }
+                &stack_args[..items.len()]
+            } else {
+                heap_args = Vec::with_capacity(items.len());
+                for item in items {
+                    heap_args.push(h.unpack(eval!(node, item)?).into_owned());
+                }
+                &heap_args
+            };
             let value = match subject {
-                V::Node(target) => h.query_function(target, *id, &args)?,
+                V::Node(target) => h.query_function(target, *id, args)?,
                 other => {
                     let Some(handle_id) = handle else { return Some(V::Null) };
                     let Some(handle) = handle_of(&h.unpack(other)) else { return Some(V::Null) };
-                    h.query_handle(handle, *handle_id, &args)?
+                    h.query_handle(handle, *handle_id, args)?
                 }
             };
             match h.file_vm() {
@@ -1740,7 +1924,7 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
         VExpr::Contains(haystack, needle) => {
             let (haystack, needle) = (eval!(node, haystack)?, eval!(node, needle)?);
             V::Bool(match haystack {
-                V::List(handle) => with_view(h.host, &h.scratch.borrow(), |view| {
+                V::List(handle) => with_view(h.host, &h.scratch().borrow(), |view| {
                     (0..view.len(handle)).any(|at| view.equal(view.item(handle, at), needle, tree, source))
                 }),
                 value => h.text_pair(value, needle, |text, needle| text.contains(needle))?,
@@ -1758,7 +1942,7 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
             let Some(file) = h.file_vm() else { return eval!(node, inner) };
             let key = std::ptr::from_ref(e) as usize;
             if let Some(&known) = file.hoisted.borrow().get(&key) { return Some(known) }
-            let value = eval(h.host, node, inner)?.persist(file)?;
+            let value = eval_persist(h.host, node, inner, file)?;
             file.hoisted.borrow_mut().insert(key, value);
             value
         }
@@ -1806,7 +1990,7 @@ fn ev_rare<H: Host>(h: &Runtime<'_, H>, node: u32, e: &VExpr, f: &mut Vec<V>) ->
             let record = eval!(node, record)?;
             let key = eval!(node, key)?;
             match (record, key) {
-                (V::List(handle), V::Num(at)) => with_view(h.host, &h.scratch.borrow(), |view| {
+                (V::List(handle), V::Num(at)) => with_view(h.host, &h.scratch().borrow(), |view| {
                     (at >= 0.0 && at.fract() == 0.0 && (at as usize) < view.len(handle)).then(|| view.item(handle, at as usize))
                 }).unwrap_or(V::Null),
                 _ => {

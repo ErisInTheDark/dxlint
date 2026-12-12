@@ -72,6 +72,11 @@ impl Moved {
         self.parse.is_empty() && self.ignore.is_empty() && self.layer.is_empty()
     }
 
+    /// Whether any moved item can affect module parsing or graphs.
+    pub fn affects_modules(&self) -> bool {
+        !self.parse.is_empty() || !self.layer.is_empty()
+    }
+
     /// Whether a moved layer or language matches `rel`: it reads anew.
     pub fn layer(&self, rel: &Path) -> bool {
         self.layer.iter().any(|globs| globs.matches(rel))

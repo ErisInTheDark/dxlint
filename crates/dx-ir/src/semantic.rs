@@ -74,9 +74,12 @@ pub enum NodeValue {
     Unknown,
 }
 
+static EMPTY_ROWS: std::sync::OnceLock<std::sync::Arc<Vec<Vec<Leaf>>>> = std::sync::OnceLock::new();
+
 impl NodeValue {
     pub fn never() -> NodeValue {
-        NodeValue::rows(Vec::new())
+        let rows = EMPTY_ROWS.get_or_init(|| std::sync::Arc::new(Vec::new())).clone();
+        NodeValue::Alternatives(Rows { rows, normal: Normal::Raw })
     }
     pub fn leaf(leaf: Leaf) -> NodeValue {
         NodeValue::rows(vec![vec![leaf]])

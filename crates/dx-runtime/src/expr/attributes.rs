@@ -34,6 +34,17 @@ struct CompiledAttr {
     /// Each definition's typed form ([`vm::lower`] is total).
     lowered: Vec<Lowered>,
     routes: Vec<Route>,
+    /// Flat bytecode per definition, compiled lazily once per attribute.
+    #[serde(skip)]
+    compiled: std::sync::OnceLock<Box<[Option<vm::Program>]>>,
+}
+
+impl Lowered {
+    fn expr(&self) -> &VExpr {
+        match self {
+            Lowered::Direct(e) | Lowered::Semantic(e) | Lowered::Cached(e) => e,
+        }
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -133,6 +144,7 @@ impl Attributes {
                 defs: bodies,
                 lowered,
                 routes,
+                compiled: std::sync::OnceLock::new(),
             }
         }).collect();
         let layout = vec![0; grammar.matchers.len()];
@@ -532,10 +544,11 @@ impl vm::Host for Ctx<'_> {
     fn attr(&self, node: u32, attr: u16) -> Option<V> {
         match self.attrs.route(self.tree.node(node).matcher, attr) {
             Route::Missing => Some(V::Null),
-            Route::Forward(label) => match self.tree.fields(node, label).as_slice() {
-                [] => Some(V::Null),
-                [one] => vm::Host::attr(self, *one, attr),
-                many => {
+            Route::Forward(label) => match self.tree.field_one(node, label) {
+                dx_tree::FieldOne::None => Some(V::Null),
+                dx_tree::FieldOne::One(one) => vm::Host::attr(self, one, attr),
+                dx_tree::FieldOne::Many => {
+                    let many = self.tree.fields(node, label);
                     let items = many.iter()
                         .map(|&id| vm::Host::attr(self, id, attr).map(|value| crate::vm::to_value(value, self, self.source)))
                         .collect::<Option<Vec<_>>>()?;
@@ -621,12 +634,17 @@ impl<'a> Ctx<'a> {
             let key = hash.finish();
             (key, key, self.attrs.name_of(attr).to_owned())
         });
-        let (lowered, world) = match &self.attrs.attrs[attr as usize].lowered[index as usize] {
-            Lowered::Direct(body) => return vm::eval(self, node, body)?.persist(&self.memo.vm),
+        let compiled_attr = &self.attrs.attrs[attr as usize];
+        let code = compiled_attr.compiled
+            .get_or_init(|| compiled_attr.lowered.iter().map(|l| vm::Program::compile(l.expr())).collect())
+            .get(index as usize)
+            .and_then(Option::as_ref);
+        let (lowered, world) = match &compiled_attr.lowered[index as usize] {
+            Lowered::Direct(body) => return vm::eval_persist_code(self, node, body, code, &self.memo.vm),
             Lowered::Semantic(body) => match self.world.filter(|world| world.cache_attribute(&self.memo.vm)) {
                 Some(world) => (body, Some(world)),
                 None => return self.memo.vm.uncached(node, attr, || if let Some(world) = self.world { world.note_cycle() }, || {
-                    let mut compute = || vm::eval(self, node, body)?.persist(&self.memo.vm);
+                    let mut compute = || vm::eval_persist_code(self, node, body, code, &self.memo.vm);
                     match self.world {
                         Some(world) => world.semantic_attribute(self.file_id, node, attr, &mut compute),
                         None => compute(),
@@ -654,7 +672,7 @@ impl<'a> Ctx<'a> {
                 (key, u64::from(attr), self.attrs.name_of(attr).to_owned())
             });
             let mut run = || {
-                evaluated = vm::eval(self, node, lowered).and_then(|v| v.persist(&self.memo.vm));
+                evaluated = vm::eval_persist_code(self, node, lowered, code, &self.memo.vm);
                 evaluated
             };
             let answer = match world {

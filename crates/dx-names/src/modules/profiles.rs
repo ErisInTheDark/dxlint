@@ -105,6 +105,7 @@ const GLOBALS: &[Control] = &[
     Control { name: "references", field: Field::Bool(|s| &mut s.globals.references) },
     Control { name: "name_hints", field: Field::Strings(|s| &mut s.globals.name_hints, None) },
     Control { name: "ambient_hints", field: Field::Strings(|s| &mut s.globals.ambient_hints, None) },
+    Control { name: "ambient_patterns", field: Field::Patterns(|s| &mut s.globals.ambient_patterns) },
     Control { name: "pulls", field: Field::Pulls(|s| &mut s.globals.pulls) },
     Control { name: "leading_pulls", field: Field::Pulls(|s| &mut s.globals.leading_pulls) },
     Control { name: "leading", field: Field::Pattern(|s| &mut s.globals.leading) },

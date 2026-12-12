@@ -378,7 +378,7 @@ in ts_function, ts_arrow, ts_method let scoping_return_void_annotation =
     value scoping_return_void(return_type.node, asynchronous)
   }
 in ts_program, ts_function, ts_arrow, ts_method let scoping_return_entry = if is ts_program then node else body.node
-in ts_node let scoping_return_syntax = count(descendants(ts_return)) > 0
+in ts_node let scoping_return_syntax = any(descendants(ts_return), item => true)
 in ts_program, ts_function, ts_arrow, ts_method let scoping_own_returns = if scoping_return_entry.scoping_return_syntax != true then [] else {
   value flow_declared_effects(scoping_return_entry, "returned")
   filter (effect) effect.site is ts_return

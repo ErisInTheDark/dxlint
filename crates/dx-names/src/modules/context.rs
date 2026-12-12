@@ -4,10 +4,14 @@ use super::super::question::{Known, QueryContext};
 use dx_ir::value::Value;
 
 pub fn context<H: Host + ?Sized>(resolver: &Resolver<'_, H>, importer: u32, question: &QueryContext) -> Known<Value<'static>> {
-    context_inner(resolver, importer, question).map_or(Known::Unknown, Known::Yes)
+    context_with(resolver, importer, true, question)
 }
 
-fn context_inner<H: Host + ?Sized>(resolver: &Resolver<'_, H>, importer: u32, question: &QueryContext) -> Result<Value<'static>, ()> {
+pub fn context_with<H: Host + ?Sized>(resolver: &Resolver<'_, H>, importer: u32, need_package: bool, question: &QueryContext) -> Known<Value<'static>> {
+    context_inner(resolver, importer, need_package, question).map_or(Known::Unknown, Known::Yes)
+}
+
+fn context_inner<H: Host + ?Sized>(resolver: &Resolver<'_, H>, importer: u32, need_package: bool, question: &QueryContext) -> Result<Value<'static>, ()> {
     let path = resolver.host.path(importer).known().ok_or(())?;
     let directory = path.parent().ok_or(())?;
     let configuration = resolver.configuration(question)?;
@@ -15,7 +19,7 @@ fn context_inner<H: Host + ?Sized>(resolver: &Resolver<'_, H>, importer: u32, qu
         .map_or(Value::Null, |directory| Value::from(directory.to_string_lossy().replace('\\', "/")));
     let config = Json::Object(configuration.options.iter().map(|(key, value)| (key.clone(), value.value.clone())).collect()).into_value(question)?;
     let mut package = Value::Null;
-    if !resolver.settings.packages.metadata.is_empty() {
+    if need_package && !resolver.settings.packages.metadata.is_empty() {
         for ancestor in directory.ancestors() {
             spend(question)?;
             if let Some(metadata) = resolver.metadata(&ancestor.join(&*resolver.settings.packages.metadata), question)? {

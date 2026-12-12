@@ -409,8 +409,8 @@ pub struct QueryContext {
     /// This context's handle namespace, assigned with its first handle.
     owner: std::cell::Cell<u32>,
     /// Frames by the id the world shares them under across contexts
-    /// (`None`: not shareable), both ways.
-    world_frames: std::cell::RefCell<dx_core::fx_hash::FxHashMap<FrameId, Option<u64>>>,
+    /// (`None`: uncached, `Some(None)`: not shareable), indexed densely by `FrameId`.
+    world_frames: std::cell::RefCell<Vec<Option<Option<u64>>>>,
     frames_by_world: std::cell::RefCell<dx_core::fx_hash::FxHashMap<u64, FrameId>>,
     pub budget: Budget,
 }
@@ -465,7 +465,7 @@ pub struct Interned {
     keys: Interner<super::values::Key>,
     handles: Interner<NodeValue>,
     owner: u32,
-    world_frames: dx_core::fx_hash::FxHashMap<FrameId, Option<u64>>,
+    world_frames: Vec<Option<Option<u64>>>,
     frames_by_world: dx_core::fx_hash::FxHashMap<u64, FrameId>,
 }
 
@@ -581,6 +581,7 @@ impl QueryContext {
     }
 
     /// The frame `id` stands for; `None` for [`FrameId::ROOT`].
+    #[inline]
     pub fn get(&self, id: FrameId) -> Option<Frame> {
         id.0.checked_sub(1).and_then(|at| self.frames.borrow().items.get(at as usize).copied())
     }
@@ -597,10 +598,15 @@ impl QueryContext {
     }
 
     /// `frame`'s world-wide id, computed once per context.
+    #[inline]
     pub fn world_frame(&self, frame: FrameId, compute: impl FnOnce() -> Option<u64>) -> Option<u64> {
-        if let Some(&known) = self.world_frames.borrow().get(&frame) { return known }
+        let idx = frame.0 as usize;
+        if let Some(Some(known)) = self.world_frames.borrow().get(idx).copied() { return known }
         let id = compute();
-        self.world_frames.borrow_mut().insert(frame, id);
+        let mut table = self.world_frames.borrow_mut();
+        if table.len() <= idx { table.resize(idx + 1, None); }
+        table[idx] = Some(id);
+        drop(table);
         if let Some(id) = id { self.frames_by_world.borrow_mut().entry(id).or_insert(frame); }
         id
     }
@@ -610,7 +616,10 @@ impl QueryContext {
         if let Some(&frame) = self.frames_by_world.borrow().get(&id) { return Some(frame) }
         let frame = build()?;
         self.frames_by_world.borrow_mut().insert(id, frame);
-        self.world_frames.borrow_mut().insert(frame, Some(id));
+        let idx = frame.0 as usize;
+        let mut table = self.world_frames.borrow_mut();
+        if table.len() <= idx { table.resize(idx + 1, None); }
+        table[idx] = Some(Some(id));
         Some(frame)
     }
 

@@ -7,7 +7,7 @@ import .ts/scoping/usage
 define {
 
 fn word_list(xs) = if count(xs) == 1 then first(xs) else { value xs; slice 0 -1; join ', ' } " and " last(xs)
-in ts_program let import_decorator_metadata = ts_compiler_option(node, "experimentalDecorators") == true && ts_compiler_option(node, "emitDecoratorMetadata") == true && { value descendants(ts_decorator); count } > 0
+in ts_program let import_decorator_metadata = ts_compiler_option(node, "experimentalDecorators") == true && ts_compiler_option(node, "emitDecoratorMetadata") == true && any(descendants(ts_decorator), d => true)
 in ts_identifier {
   let import_use = when {
     value_uses != null && value_uses > 0 then "value"

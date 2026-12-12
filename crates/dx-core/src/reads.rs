@@ -73,7 +73,7 @@ pub fn dep_path(path: &Path) -> DepPath {
     /// doubles, so it stays proportional to the live paths.
     #[derive(Default)]
     struct Interned {
-        paths: HashSet<InternedPath>,
+        paths: crate::fx_hash::FxHashSet<InternedPath>,
         sweep_at: usize,
     }
     const FIRST_SWEEP: usize = 4096;
@@ -120,6 +120,19 @@ pub enum Dep {
     Module(Arc<ModuleAsk>, u64),
     /// Where a directory link leads, hashed ([`MISSING`] when it is none).
     Link(DepPath, u64),
+    /// Whether a file's text mentions a substring (e.g. `@deprecated`), so
+    /// trivia-immune part hashes stay sound when comment markers appear/vanish.
+    Mentions(Arc<TextMention>),
+}
+
+/// A [`Dep::Mentions`]: whether `path` (hashing `hash` when recorded)
+/// contained `needle`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct TextMention {
+    pub path: DepPath,
+    pub hash: u64,
+    pub needle: Box<str>,
+    pub found: bool,
 }
 
 /// A question to a program's import graph (`module_graph`).
@@ -290,6 +303,7 @@ impl Dep {
             Dep::Part(parts, _) => &parts.path,
             Dep::Requested(request, _) => &request.root,
             Dep::Module(ask, _) => &ask.root,
+            Dep::Mentions(m) => &m.path,
         }
     }
 
@@ -307,7 +321,7 @@ impl Dep {
 
     /// Whether it reads a file's text (rather than which files exist).
     pub fn reads_text(&self) -> bool {
-        matches!(self, Dep::Text(..) | Dep::Outside(..) | Dep::Part(..))
+        matches!(self, Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..))
     }
 
     /// Could `path` appearing or disappearing change this dep's answer?
@@ -337,6 +351,10 @@ impl Dep {
             Dep::Requested(request, hash) => request_walk(request).map_or(MISSING, |(_, current)| current) == *hash,
             // The graph is the engine's: `Linter::holds`.
             Dep::Module(..) => false,
+            Dep::Mentions(m) => {
+                let (text, hash) = content(&m.path);
+                hash == m.hash || text.is_some_and(|t| t.contains(&*m.needle)) == m.found
+            }
         }
     }
 }
@@ -492,6 +510,7 @@ impl Reads {
                 match dep {
                     Dep::Text(path, _) | Dep::Outside(path, _) => names.texts |= Names::bit(path),
                     Dep::Part(parts, _) => names.texts |= Names::bit(&parts.path),
+                    Dep::Mentions(m) => names.texts |= Names::bit(&m.path),
                     Dep::IsFile(path, _) => names.files |= Names::bit(path),
                     Dep::IsDir(..) | Dep::List(..) | Dep::Discovered(..) | Dep::Requested(..) | Dep::Link(..) => names.dirs = true,
                     Dep::Module(..) => names.modules = true,
@@ -679,7 +698,7 @@ pub fn shared(reads: Arc<Reads>) -> Arc<Reads> {
 pub fn kept_census() -> String {
     let Some(kept) = KEPT.get() else { return String::new() };
     let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    const KINDS: [&str; 10] = ["text", "is file", "is dir", "list", "discovered", "requested", "outside", "part", "module", "link"];
+    const KINDS: [&str; 11] = ["text", "is file", "is dir", "list", "discovered", "requested", "outside", "part", "module", "link", "mentions"];
     let (mut held, mut groups, mut scans, mut deps) = (0usize, 0usize, 0usize, [0usize; KINDS.len()]);
     for reads in kept.groups.values().flatten().filter_map(std::sync::Weak::upgrade) {
         held += 1;
@@ -689,7 +708,7 @@ pub fn kept_census() -> String {
             deps[match dep {
                 Dep::Text(..) => 0, Dep::IsFile(..) => 1, Dep::IsDir(..) => 2, Dep::List(..) => 3,
                 Dep::Discovered(..) => 4, Dep::Requested(..) => 5, Dep::Outside(..) => 6, Dep::Part(..) => 7, Dep::Module(..) => 8,
-                Dep::Link(..) => 9,
+                Dep::Link(..) => 9, Dep::Mentions(..) => 10,
             }] += 1;
         }
     }
@@ -754,6 +773,7 @@ impl Kept {
                     | Dep::Link(path, _) => path,
                 Dep::Discovered(found) => &found.dir,
                 Dep::Part(parts, _) => &parts.path,
+                Dep::Mentions(m) => &m.path,
             };
             Arc::as_ptr(&path.0).cast::<u8>().hash(&mut hasher);
         }
@@ -1325,14 +1345,23 @@ pub fn is_file_unrecorded(path: &Path) -> bool {
     file_exists(path)
 }
 
-/// One directory's entries by name, read once: plain files, and names
-/// whose answer needs a real probe (links, entries of unknown type).
+/// One directory's entries by name, read once: plain files, plain directories,
+/// and names whose answer needs a real probe (links, entries of unknown type).
 #[derive(Default)]
 pub struct Listing {
-    files: std::collections::HashSet<std::ffi::OsString>,
-    unsure: std::collections::HashSet<std::ffi::OsString>,
+    files: crate::fx_hash::FxHashSet<std::ffi::OsString>,
+    dirs: crate::fx_hash::FxHashSet<std::ffi::OsString>,
+    unsure: crate::fx_hash::FxHashSet<std::ffi::OsString>,
     /// Lowercased names, for case-insensitive file systems.
-    folded: std::collections::HashSet<String>,
+    folded: crate::fx_hash::FxHashSet<String>,
+}
+
+impl Listing {
+    /// If the directory holds only plain files (no subdirectories or uncertain
+    /// entries like symlinks), yields their names.
+    pub fn flat_files(&self) -> Option<impl Iterator<Item = &std::ffi::OsStr>> {
+        (self.dirs.is_empty() && self.unsure.is_empty()).then(|| self.files.iter().map(std::ffi::OsString::as_os_str))
+    }
 }
 
 /// `dir`'s listing, unrecorded (empty when there is no such directory);
@@ -1351,7 +1380,7 @@ pub fn list_unrecorded(dir: &Path) -> Option<Listing> {
         listing.folded.insert(name.to_string_lossy().to_lowercase());
         match entry.file_type() {
             Ok(kind) if kind.is_file() => { listing.files.insert(name); }
-            Ok(kind) if kind.is_dir() => {}
+            Ok(kind) if kind.is_dir() => { listing.dirs.insert(name); }
             _ => { listing.unsure.insert(name); }
         }
     }
@@ -1411,7 +1440,7 @@ pub fn is_file_listed(path: &Path, listing: &Listing) -> bool {
     }
     let Some(name) = path.file_name() else { return file_exists(path) };
     if listing.files.contains(name) { return true }
-    if lacks_entry(listing, name) { return false }
+    if listing.dirs.contains(name) || lacks_entry(listing, name) { return false }
     file_exists(path)
 }
 
@@ -1427,12 +1456,42 @@ pub fn is_dir(path: &Path) -> bool {
     found
 }
 
+/// Whether `path` may be a symlink or junction, from its parent directory's
+/// `listing`. When `listing` holds no unsure entries (and `path`'s name is
+/// normal), `path` is surely no link, so callers can skip `read_link`.
+pub fn may_be_link(path: &Path, listing: &Listing) -> bool {
+    let Some(name) = path.file_name() else { return true };
+    if name.to_str().is_none_or(|name| name.ends_with(['.', ' '])) { return true }
+    if listing.unsure.is_empty() { return false }
+    if listing.unsure.contains(name) { return true }
+    #[cfg(windows)]
+    {
+        let folded = name.to_string_lossy().to_lowercase();
+        listing.unsure.iter().any(|entry| entry.to_string_lossy().to_lowercase() == folded)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
 /// Where the directory link (symlink or junction) at `dir` finally leads,
 /// recorded; `None` when `dir` is no link.
 pub fn link_target(dir: &Path) -> Option<PathBuf> {
     let target = resolve_link(dir);
     note(Dep::Link(dep_path(dir), link_hash(target.as_deref())));
     target
+}
+
+/// Where the directory link (symlink or junction) at `dir` finally leads,
+/// unrecorded; `None` when `dir` is no link.
+pub fn resolve_link_unrecorded(dir: &Path) -> Option<PathBuf> {
+    resolve_link(dir)
+}
+
+/// Records a previously resolved directory link ([`Dep::Link`]).
+pub fn note_link(dir: &Path, target: Option<&Path>) {
+    note(Dep::Link(dep_path(dir), link_hash(target)));
 }
 
 fn link_hash(target: Option<&Path>) -> u64 {
@@ -1522,6 +1581,40 @@ pub fn requested(request: &DiscoveryRequest) -> Option<Vec<PathBuf>> {
     found.map(|(paths, _)| paths)
 }
 
+/// Like [`requested`], answering single-filename probes (such as default
+/// library lookups) from cached directory listings when certain, avoiding
+/// repeated `GetFileAttributesW` syscalls and glob compilation.
+pub fn requested_listed(request: &DiscoveryRequest, listed: &dyn Fn(&Path) -> Option<Arc<Listing>>) -> Option<Vec<PathBuf>> {
+    if request.include.len() == 1 && request.exclude.is_empty() && request.extensions.is_empty() {
+        let name = &*request.include[0];
+        if !name.is_empty()
+            && !name.contains(['*', '?', '[', ']', '{', '}', '/', '\\'])
+            && buffers().read().ok().is_some_and(|b| b.texts.is_empty())
+        {
+            if let Some(listing) = listed(&request.root) {
+                let name_os = std::ffi::OsStr::new(name);
+                let found = if listing.files.contains(name_os) {
+                    Some(vec![request.root.join(name)])
+                } else if lacks_entry(&listing, name_os) {
+                    Some(Vec::new())
+                } else {
+                    None
+                };
+                if let Some(found) = found {
+                    touch_listed(&request.root);
+                    touch_walk_root(&request.root);
+                    let mut hash = std::collections::hash_map::DefaultHasher::new();
+                    found.hash(&mut hash);
+                    let hash = hash.finish().max(1);
+                    note(Dep::Requested(Arc::new(request.clone()), hash));
+                    return Some(found);
+                }
+            }
+        }
+    }
+    requested(request)
+}
+
 fn request_globs(request: &DiscoveryRequest) -> Option<(crate::path_globs::PathGlobs, crate::path_globs::PathGlobs)> {
     let include = crate::path_globs::PathGlobs::new(request.include.iter().map(|glob| &**glob)).ok()?;
     let exclude = crate::path_globs::PathGlobs::new(request.exclude.iter().flat_map(|glob| [Some(&**glob), glob.strip_suffix("/**")].into_iter().flatten())).ok()?;
@@ -1547,6 +1640,11 @@ fn request_walk(request: &DiscoveryRequest) -> Option<(Vec<PathBuf>, u64)> {
 /// what is at a path: a caller checking many requests probes each path once.
 pub fn request_holds(request: &DiscoveryRequest, hash: u64, probe: &dyn Fn(&Path) -> PathKind) -> bool {
     request_walk_probing(request, &|path| probe(path)).map_or(MISSING, |(_, current)| current) == hash
+}
+
+/// The current files matching `request`, using `probe` to inspect paths.
+pub fn request_paths(request: &DiscoveryRequest, probe: &dyn Fn(&Path) -> PathKind) -> Option<Vec<PathBuf>> {
+    request_walk_probing(request, &|path| probe(path)).map(|(paths, _)| paths)
 }
 
 /// What is at a path, for [`request_holds`]'s probe ([`path_kind`]).
