@@ -334,6 +334,7 @@ impl Server {
     fn flush(&mut self) {
         let rescan = self.reload_configs();
         self.relint_dependents(false);
+        self.relint_index_readers();
         if !self.changed.is_empty() {
             self.arm_settle();
         }
@@ -423,6 +424,38 @@ impl Server {
         self.settle(background);
     }
 
+    /// Hands linters whose rules read `indexed` the project's filings as they
+    /// stand, then relints the files whose last lint read an answer that
+    /// changed: open ones with the next flush, the rest in the background.
+    /// Filings change as lints and the startup index pass go (lenses
+    /// refreshing then brings the next flush).
+    fn relint_index_readers(&mut self) {
+        let linters = self.projects.linters();
+        let unset = linters.all().any(|linter| linter.reads_index && !linter.has_index());
+        if !self.shared.take_index_changed() && !unset { return }
+        let readers: Vec<&Arc<Linter>> = linters.all().filter(|linter| linter.reads_index).collect();
+        if readers.is_empty() { return }
+        for linter in &readers {
+            linter.set_index(self.shared.index_answers(linter, &linters));
+        }
+        let reads: Vec<(PathBuf, Arc<Reads>)> = self.shared.reads.lock().expect("lock").iter().map(|(p, r)| (p.clone(), r.clone())).collect();
+        let mut background = Vec::new();
+        for (path, reads) in reads {
+            let Some(linter) = linters.for_path(&path).filter(|linter| linter.reads_index) else { continue };
+            if linter.index_holds(&reads) { continue }
+            if self.docs.contains_key(&path) {
+                self.dirty.insert(path);
+            } else if self.ignored_tabs.contains(&path) {
+                self.dirty_tabs.insert(path);
+            } else {
+                background.push(path);
+            }
+        }
+        if !background.is_empty() {
+            scan::relint(linters.clone(), background, self.shared.clone(), self.out.clone());
+        }
+    }
+
     /// Whether a scan's walk enters `path`'s folder (gitignored folders it
     /// never does), remembered per folder until a `.gitignore` changes:
     /// build output and test runs change thousands of files a minute.
@@ -491,6 +524,7 @@ impl Server {
         let now = Instant::now();
         if self.timers.settled.is_some_and(|(_, at)| at <= now) {
             self.relint_dependents(true);
+            self.relint_index_readers();
             self.publish_dirty();
             self.timers.settled = None;
             let files = std::mem::take(&mut self.settling);

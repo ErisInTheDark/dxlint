@@ -21,6 +21,7 @@ pub mod highlight;
 mod hover;
 pub use hover::Shown;
 pub mod search;
+pub mod index_answers;
 pub use search::{Filed, Linted};
 mod message;
 mod module_graph;
@@ -342,6 +343,9 @@ pub struct Compiled {
     pub fronts: fronts::Fronts,
     /// The items the fingerprint counts, each with its share of it.
     pub(crate) shared_items: std::sync::Arc<[crate::config::ast::SharedItem]>,
+    /// Whether a lint's rules may read `indexed`: then a run indexes the
+    /// whole project first ([`Linter::set_index`]).
+    pub reads_index: bool,
     /// Per rule of `rules`: a hash of the config items that touch it, which
     /// the fingerprint leaves out.
     pub(crate) rule_states: Vec<u64>,
@@ -375,6 +379,8 @@ pub struct Linter {
     pub commands: std::sync::Arc<commands::Commands>,
     /// What the searches' `with` expressions last gave.
     pub(crate) search_data: search::SearchData,
+    /// The project's whole index, as lints read it ([`Linter::set_index`]).
+    pub(crate) index: index_answers::Current,
     /// Set by [`Linter::enable_profile`].
     pub profile: Option<Profile>,
     /// Files at least this big run their rules in groups on several threads.
@@ -467,14 +473,14 @@ impl Stale {
         if self.changed.len() <= 4 {
             let name = path.file_name();
             return match dep {
-                Dep::Module(..) => true,
+                Dep::Module(..) | Dep::Indexed(..) => true,
                 Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..) => self.changed.iter().any(|changed| changed.file_name() == name && changed == path),
                 Dep::IsFile(..) => self.listed.iter().any(|changed| changed.file_name() == name && changed == path),
                 _ => self.listed.iter().any(|changed| changed.starts_with(path)),
             };
         }
         match dep {
-            Dep::Module(..) => true,
+            Dep::Module(..) | Dep::Indexed(..) => true,
             Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..) => self.files.contains(path),
             Dep::IsFile(..) => self.listed.iter().any(|changed| changed == path),
             _ => self.holding.contains(path),
@@ -861,6 +867,7 @@ impl Linter {
             root,
             commands,
             search_data: Default::default(),
+            index: Default::default(),
             profile: None,
             split_at: 32 * 1024,
             rule_jobs: std::sync::atomic::AtomicUsize::new(std::thread::available_parallelism().map_or(1, |n| n.get())),
@@ -967,6 +974,7 @@ impl Linter {
             Dep::Outside(path, bodies) => self.outside_holds(path, bodies),
             Dep::Part(parts, read) => self.part_holds(&parts.path, parts, read, strict),
             Dep::Module(ask, hash) => module_graph::ModuleAnswer::hash(self.module_answer(ask).as_deref()) == *hash,
+            Dep::Indexed(read) => self.index.holds(read),
             Dep::Requested(request, hash) => {
                 if let Some(cached) = self.discoveries.read().expect("unit discoveries").get(&**request) {
                     if let Some(Dep::Requested(_, current)) = cached.reads.deps.iter().find(|d| matches!(d, Dep::Requested(r, _) if r == request)) {
@@ -1291,6 +1299,10 @@ impl Linter {
             return Vec::new();
         }
         let Some(lang) = self.grammar.lang_for(&rel) else { return Vec::new() };
+        // `index` rules alone (filing) never read the index.
+        let reading = only.is_none_or(|only| self.rules.iter().zip(only).any(|(rule, &on)| on && !rule.files()))
+            .then(|| self.reading_index()).flatten();
+        let reads_index = reading.is_some();
         let settings = self.scopes.for_file(&rel, &self.rules);
         let severity = |i: usize| settings.as_ref().map_or(self.rules[i].severity, |s| s.severity[i]);
         // Transforms and highlights run only when asked for (mapping a file,
@@ -1460,6 +1472,7 @@ impl Linter {
                                     // Reads are tracked per thread: pass them on.
                                     std::thread::Builder::new().stack_size(WORKER_STACK).spawn_scoped(s, move || {
                                         let _pool = crate::alloc::own_pool_in(family);
+                                        let _index = reads_index.then(|| self.reading_index()).flatten();
                                         let carry = carry;
                                         let ((part, world), reads) = crate::parts::linting(path, || reads::track(|| {
                                             let facts = self.native_facts(index, tree, &run, (path, rel), state);

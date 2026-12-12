@@ -114,6 +114,48 @@ impl KeptIndex {
     }
 }
 
+/// What [`Linter::index_now`] found.
+pub struct Indexed {
+    /// Every file's non-empty filings.
+    pub filed: Vec<(PathBuf, Vec<Filed>)>,
+    /// How many files answered from the kept index.
+    pub kept: usize,
+    /// How many files were read for their `index` rules.
+    pub read: usize,
+    /// The texts of read files filing something (for placing search rows).
+    pub texts: HashMap<PathBuf, std::sync::Arc<str>>,
+    /// By relative path, each read file's text hash and filings (for the
+    /// next kept index).
+    pub refiled: HashMap<String, (u64, Vec<Filed>)>,
+}
+
+impl Linter {
+    /// What every one of `files` files now: from `kept` for files whose
+    /// listing `stamp` shows unchanged, else by running just their `index`
+    /// rules.
+    pub fn index_now(&self, files: Vec<PathBuf>, kept: Option<&KeptIndex>, stamp: impl Fn(&Path) -> Option<(u64, u64)>) -> Indexed {
+        let Current { mut filed, kept, stale } = match kept {
+            Some(index) => index.current(&self.root, &files, stamp),
+            None => Current { stale: files, ..Current::default() },
+        };
+        let (read, mut texts, mut refiled) = (stale.len(), HashMap::new(), HashMap::new());
+        if !stale.is_empty() {
+            let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
+            let run = self.run();
+            for path in stale {
+                let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
+                let found = self.split(run.lint_only(&path, &text, &only)).filed;
+                refiled.insert(self.relative(&path).to_string_lossy().replace('\\', "/"), (content, found.clone()));
+                if !found.is_empty() {
+                    filed.push((path.clone(), found));
+                    texts.insert(path, text);
+                }
+            }
+        }
+        Indexed { filed, kept, read, texts, refiled }
+    }
+}
+
 /// What a cache save needs to write the index: what its run opened with.
 pub struct Keeping {
     key: u64,

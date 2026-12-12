@@ -571,6 +571,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         identity,
         fronts: super::fronts::Fronts::new(scoped),
         shared_items: shared_items.into(),
+        reads_index: super::prune::lint_mentions(&config, "indexed"),
         rule_states,
         condition_code: std::sync::OnceLock::new(),
         operand_code: std::sync::OnceLock::new(),

@@ -485,8 +485,51 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
         }
     }
 
-    // Build each dependency set once; closure traversal must not scan the
-    // entire library again for every name.
+    let dependencies = dependencies(config, runtime);
+    close(&mut needed, &dependencies);
+
+    let gone: HashSet<String> = library.iter().filter(|n| !needed.contains(*n)).map(|n| n.to_string()).collect();
+    if gone.is_empty() && !runtime {
+        return None;
+    }
+    let unneeded_attrs = config.attrs.iter().filter(|a| a.library && !needed.contains(a.name.text.as_str())).map(|a| a.name.text.clone()).collect();
+    let functions = if runtime {
+        FunctionPlan::Keep(config.functions.iter().filter(|f| needed.contains(f.name.text.as_str())).map(|f| f.name.text.clone()).collect())
+    } else {
+        FunctionPlan::Check(config.functions.iter().filter(|f| !needed.contains(f.name.text.as_str()))
+            .map(|f| (f.name.text.clone(), dependencies[f.name.text.as_str()].iter().map(|n| n.to_string()).collect()))
+            .collect())
+    };
+    Some(Decision { gone, unneeded_attrs, functions })
+}
+
+/// Whether a turned-on `rule` or `highlight` (what a lint runs) reaches a
+/// call of, or any mention of, `name` through the helpers and `let`s it reads.
+pub(super) fn lint_mentions(config: &Config, name: &str) -> bool {
+    use crate::config::ast::RuleKind;
+    let mut needed = Names::default();
+    for r in config.rules.iter().filter(|r| r.live() && matches!(r.kind, RuleKind::Check | RuleKind::Highlight(_))) {
+        rule_names(r, &mut needed);
+    }
+    close(&mut needed, &dependencies(config, true));
+    needed.contains(name)
+}
+
+/// Adds to `needed` everything its names depend on.
+fn close<'a>(needed: &mut Names<'a>, dependencies: &FxHashMap<&'a str, Names<'a>>) {
+    let mut queue: Vec<&str> = needed.iter().copied().collect();
+    while let Some(name) = queue.pop() {
+        for &n in dependencies.get(name).into_iter().flatten() {
+            if needed.insert(n) {
+                queue.push(n);
+            }
+        }
+    }
+}
+
+/// What each matcher, `let`, helper and group reads, built once: closure
+/// traversal must not scan the entire library again for every name.
+fn dependencies(config: &Config, runtime: bool) -> FxHashMap<&str, Names<'_>> {
     let mut dependencies: FxHashMap<&str, Names> = FxHashMap::default();
     for m in &config.matchers {
         let found = dependencies.entry(&m.name.text).or_default();
@@ -516,29 +559,7 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
             }
         }
     }
-
-    let mut queue: Vec<&str> = needed.iter().copied().collect();
-    while let Some(name) = queue.pop() {
-        for &n in dependencies.get(name).into_iter().flatten() {
-            if needed.insert(n) {
-                queue.push(n);
-            }
-        }
-    }
-
-    let gone: HashSet<String> = library.iter().filter(|n| !needed.contains(*n)).map(|n| n.to_string()).collect();
-    if gone.is_empty() && !runtime {
-        return None;
-    }
-    let unneeded_attrs = config.attrs.iter().filter(|a| a.library && !needed.contains(a.name.text.as_str())).map(|a| a.name.text.clone()).collect();
-    let functions = if runtime {
-        FunctionPlan::Keep(config.functions.iter().filter(|f| needed.contains(f.name.text.as_str())).map(|f| f.name.text.clone()).collect())
-    } else {
-        FunctionPlan::Check(config.functions.iter().filter(|f| !needed.contains(f.name.text.as_str()))
-            .map(|f| (f.name.text.clone(), dependencies[f.name.text.as_str()].iter().map(|n| n.to_string()).collect()))
-            .collect())
-    };
-    Some(Decision { gone, unneeded_attrs, functions })
+    dependencies
 }
 
 /// Adds what `find` adds, found once per item (`slot` is shared by every

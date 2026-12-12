@@ -123,6 +123,20 @@ pub enum Dep {
     /// Whether a file's text mentions a substring (e.g. `@deprecated`), so
     /// trivia-immune part hashes stay sound when comment markers appear/vanish.
     Mentions(Arc<TextMention>),
+    /// What the project's `index` rules filed under one key, hashed: like
+    /// [`Dep::Module`], any file could change it, but only a changed answer
+    /// breaks the read (`Linter::holds`).
+    Indexed(Arc<IndexRead>),
+}
+
+/// A [`Dep::Indexed`]: what `indexed(index, key)` answered for the project
+/// at `root`, hashed.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct IndexRead {
+    pub root: DepPath,
+    pub index: Box<str>,
+    pub key: Box<str>,
+    pub hash: u64,
 }
 
 /// A [`Dep::Mentions`]: whether `path` (hashing `hash` when recorded)
@@ -303,6 +317,7 @@ impl Dep {
             Dep::Part(parts, _) => &parts.path,
             Dep::Requested(request, _) => &request.root,
             Dep::Module(ask, _) => &ask.root,
+            Dep::Indexed(read) => &read.root,
             Dep::Mentions(m) => &m.path,
         }
     }
@@ -311,7 +326,7 @@ impl Dep {
     /// change this dep's answer?
     pub fn touches(&self, changed: &Path) -> bool {
         match self {
-            Dep::Module(..) => true,
+            Dep::Module(..) | Dep::Indexed(..) => true,
             Dep::List(dir, _) | Dep::IsDir(dir, _) => changed.starts_with(dir),
             Dep::Discovered(found) => changed.starts_with(&found.dir),
             Dep::Requested(request, _) => changed.starts_with(&request.root),
@@ -349,8 +364,8 @@ impl Dep {
             Dep::List(p, h) => listing(p).1 == *h,
             Dep::Discovered(found) => discovery(found.name).is_some_and(|d| walk(d, &found.dir, 1).1 == found.hash),
             Dep::Requested(request, hash) => request_walk(request).map_or(MISSING, |(_, current)| current) == *hash,
-            // The graph is the engine's: `Linter::holds`.
-            Dep::Module(..) => false,
+            // The graph and the index are the engine's: `Linter::holds`.
+            Dep::Module(..) | Dep::Indexed(..) => false,
             Dep::Mentions(m) => {
                 let (text, hash) = content(&m.path);
                 hash == m.hash || text.is_some_and(|t| t.contains(&*m.needle)) == m.found
@@ -513,7 +528,7 @@ impl Reads {
                     Dep::Mentions(m) => names.texts |= Names::bit(&m.path),
                     Dep::IsFile(path, _) => names.files |= Names::bit(path),
                     Dep::IsDir(..) | Dep::List(..) | Dep::Discovered(..) | Dep::Requested(..) | Dep::Link(..) => names.dirs = true,
-                    Dep::Module(..) => names.modules = true,
+                    Dep::Module(..) | Dep::Indexed(..) => names.modules = true,
                 }
             }
             for inner in self.groups.iter().map(|group| group.names()).chain(self.scans.iter().map(|scan| scan.files.names())) {
@@ -698,7 +713,7 @@ pub fn shared(reads: Arc<Reads>) -> Arc<Reads> {
 pub fn kept_census() -> String {
     let Some(kept) = KEPT.get() else { return String::new() };
     let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    const KINDS: [&str; 11] = ["text", "is file", "is dir", "list", "discovered", "requested", "outside", "part", "module", "link", "mentions"];
+    const KINDS: [&str; 12] = ["text", "is file", "is dir", "list", "discovered", "requested", "outside", "part", "module", "link", "mentions", "indexed"];
     let (mut held, mut groups, mut scans, mut deps) = (0usize, 0usize, 0usize, [0usize; KINDS.len()]);
     for reads in kept.groups.values().flatten().filter_map(std::sync::Weak::upgrade) {
         held += 1;
@@ -708,7 +723,7 @@ pub fn kept_census() -> String {
             deps[match dep {
                 Dep::Text(..) => 0, Dep::IsFile(..) => 1, Dep::IsDir(..) => 2, Dep::List(..) => 3,
                 Dep::Discovered(..) => 4, Dep::Requested(..) => 5, Dep::Outside(..) => 6, Dep::Part(..) => 7, Dep::Module(..) => 8,
-                Dep::Link(..) => 9, Dep::Mentions(..) => 10,
+                Dep::Link(..) => 9, Dep::Mentions(..) => 10, Dep::Indexed(..) => 11,
             }] += 1;
         }
     }
@@ -769,6 +784,7 @@ impl Kept {
             let path = match dep {
                 Dep::Requested(request, _) => { std::ptr::hash(Arc::as_ptr(request), &mut hasher); continue }
                 Dep::Module(ask, _) => { std::ptr::hash(Arc::as_ptr(ask), &mut hasher); continue }
+                Dep::Indexed(read) => { read.hash(&mut hasher); continue }
                 Dep::Text(path, _) | Dep::IsFile(path, _) | Dep::IsDir(path, _) | Dep::List(path, _) | Dep::Outside(path, _)
                     | Dep::Link(path, _) => path,
                 Dep::Discovered(found) => &found.dir,

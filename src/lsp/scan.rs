@@ -66,6 +66,8 @@ pub struct Shared {
     /// told to (`workspace/*/refresh`).
     pub refresh_shown: AtomicBool,
     filed_changed: AtomicBool,
+    /// Filings changed since the server last handed linters their index.
+    index_changed: AtomicBool,
 }
 
 /// `DXLINT_RELINT_CHECK=1`: files on disk an edit's dependency check let
@@ -227,9 +229,26 @@ impl Shared {
         let mut filed = self.filed.lock().expect("lock");
         let before = if linted.filed.is_empty() { filed.remove(path) } else { filed.insert(path.to_path_buf(), linted.filed.into()) };
         if before.as_deref().unwrap_or_default() != filed.get(path).map_or(&[][..], |now| &now[..]) {
-            self.filed_changed.store(true, Ordering::Relaxed);
+            self.filings_changed();
         }
         linted.diags
+    }
+
+    fn filings_changed(&self) {
+        self.filed_changed.store(true, Ordering::Relaxed);
+        self.index_changed.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether filings changed since last asked.
+    pub fn take_index_changed(&self) -> bool {
+        self.index_changed.swap(false, Ordering::Relaxed)
+    }
+
+    /// What the files `linter` serves filed, as its lints read it.
+    pub fn index_answers(&self, linter: &Linter, linters: &Linters) -> crate::engine::index_answers::IndexAnswers {
+        let filed = self.filed.lock().expect("lock");
+        let own = filed.iter().filter(|(path, _)| linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, linter)));
+        crate::engine::index_answers::IndexAnswers::of(&linter.root, own.map(|(path, filed)| (path.as_path(), &filed[..])))
     }
 
     /// At the end of a batch whose lints changed some filings: other files'
@@ -244,7 +263,7 @@ impl Shared {
 
     /// A file gone from disk files nothing any more.
     pub fn forget_filed(&self, path: &Path) {
-        self.filed.lock().expect("lock").remove(path);
+        if self.filed.lock().expect("lock").remove(path).is_some() { self.filings_changed() }
     }
 }
 
@@ -739,7 +758,7 @@ impl Scan {
             let only: Vec<bool> = linter.rules.iter().map(|rule| rule.files()).collect();
             let filed = linter.split(run.lint_only(path, &text, &only)).filed;
             let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
-            self.caches.lock().expect("lock").of(linter).keep_filed(&rel, &text, &filed);
+            self.caches.lock().expect("lock").of(linter).keep_filed(&rel, crate::engine::reads::hash_bytes(text.as_bytes()), &filed);
             self.shared.keep_filed(path, crate::engine::Linted { diags: Vec::new(), filed });
             crate::alloc::trim();
         }
@@ -792,7 +811,7 @@ impl Scan {
                 filed.entry(path).or_insert_with(|| found.into());
             }
             stale.extend(current.stale);
-            self.shared.filed_changed.store(true, Ordering::Relaxed);
+            self.shared.filings_changed();
         }
         self.shared.refresh_shown(&self.out);
         stale
@@ -849,6 +868,9 @@ impl Scan {
         for u in stale {
             self.shared.publish(&self.out, &u, None, json!([]));
         }
-        self.shared.filed.lock().expect("lock").retain(|path, _| editor.contains(path) || touched.contains(&uri::from_path(path)));
+        let mut filed = self.shared.filed.lock().expect("lock");
+        let before = filed.len();
+        filed.retain(|path, _| editor.contains(path) || touched.contains(&uri::from_path(path)));
+        if filed.len() != before { self.shared.filings_changed() }
     }
 }

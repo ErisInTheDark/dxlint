@@ -399,7 +399,7 @@ pub static FUNCTIONS: &[Function] = &[
     Function {
         name: "indexed",
         signature: "indexed(name, key)",
-        doc: "in a `lens`, `inlay` or `hover` rule: what the `index` rule `name` filed under `key` in every project file, as `[{ file, offset, end, label }]`",
+        doc: "what the `index` rule `name` filed under `key` in every project file, as `[{ file, offset, end, label }]` (not in `index` rules themselves)",
         min: 2,
         max: 2,
         call: |a| super::protocol::with("indexed", |host| host.indexed(&a[0].text(), &a[1].text())),

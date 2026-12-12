@@ -127,6 +127,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
         Dep::Text(..) => "text", Dep::IsFile(..) => "file probe", Dep::IsDir(..) => "dir probe", Dep::List(..) => "listing",
         Dep::Discovered(..) => "discovery", Dep::Requested(..) => "requested files", Dep::Outside(..) => "outside bodies",
         Dep::Module(..) => "module answer", Dep::Part(..) => "parts", Dep::Link(..) => "link", Dep::Mentions(..) => "text mention",
+        Dep::Indexed(..) => "index answer",
     }
 }
 
@@ -530,11 +531,12 @@ impl Cache {
         }
     }
 
-    /// Keeps what a run of only `rel`'s `index` rules filed for `text`: the
-    /// next save's index has it, though nothing else of a lint is kept.
-    pub fn keep_filed(&self, rel: &str, text: &str, filed: &[super::Filed]) {
+    /// Keeps what a run of only `rel`'s `index` rules filed for the text
+    /// hashing `content`: the next save's index has it, though nothing else
+    /// of a lint is kept.
+    pub fn keep_filed(&self, rel: &str, content: u64, filed: &[super::Filed]) {
         if self.keeping.is_none() { return }
-        self.filed_only.lock().expect("cache lock").insert(rel.to_owned(), (hash_bytes(text.as_bytes()), filed.to_vec()));
+        self.filed_only.lock().expect("cache lock").insert(rel.to_owned(), (content, filed.to_vec()));
         self.changed.store(true, Ordering::Relaxed);
     }
 
@@ -1602,6 +1604,8 @@ impl Unchanged {
             // hold when nothing consulted by the last whole-project run moved
             // (edits to `.dx` alone are checked separately via `Moved`).
             Dep::Module(ask, _) => !self.non_config_changed && self.renamed.is_empty() && self.reignored.is_empty() && self.dir(&ask.root).is_some(),
+            // The run's index answers it (`Linter::holds`): a hash compare.
+            Dep::Indexed(..) => false,
         }
     }
 }
@@ -2509,11 +2513,16 @@ impl Writer {
             Dep::Module(_, hash) => (9, *hash),
             Dep::Link(_, hash) => (10, *hash),
             Dep::Mentions(m) => (11, m.hash),
+            Dep::Indexed(read) => (12, read.hash),
             Dep::Part(..) => unreachable!("written above"),
         };
         self.out.push(tag);
         self.path(d.path());
         self.out.extend_from_slice(&a.to_le_bytes());
+        if let Dep::Indexed(read) = d {
+            self.str(&read.index);
+            self.str(&read.key);
+        }
         if let Dep::Mentions(m) = d {
             self.out.push(u8::from(m.found));
             self.str(&m.needle);
@@ -2931,6 +2940,11 @@ impl<'a> Reader<'a> {
                 let found = self.u8()? != 0;
                 let needle = self.str()?.into();
                 Dep::Mentions(Arc::new(super::reads::TextMention { path, hash: a, needle, found }))
+            }
+            12 => {
+                let index = self.str()?.into();
+                let key = self.str()?.into();
+                Dep::Indexed(Arc::new(super::reads::IndexRead { root: path, index, key, hash: a }))
             }
             _ => return None,
         })

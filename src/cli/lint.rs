@@ -880,6 +880,26 @@ pub(super) fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate:
     Walked { files, stamps, nested, folded: Vec::new() }
 }
 
+/// Sets the whole project's index before any lint reads it
+/// ([`Linter::set_index`]), so no answer depends on which file is linted
+/// first. `project`: a whole-project run's files and their walk's stamps;
+/// a run of some files walks the project for them. The kept index answers
+/// files whose listing stayed put; the rest run only their `index` rules,
+/// kept for the next run.
+fn index_project(linter: &Linter, cache: Option<&Cache>, jobs: usize, project: Option<(Vec<PathBuf>, crate::fx_hash::FxHashMap<PathBuf, (u64, u64)>)>) {
+    let (files, stamps) = project.unwrap_or_else(|| {
+        let mut walked = walk(std::slice::from_ref(&linter.root), jobs, &linter.root, &crate::path_globs::PathGlobs::default());
+        let stamps = std::mem::take(&mut walked.stamps);
+        (lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect(), stamps)
+    });
+    let kept = cache.and_then(|_| crate::engine::kept_index::KeptIndex::read(linter));
+    let indexed = linter.index_now(files, kept.as_ref(), |path| stamps.get(path).copied());
+    if let Some(cache) = cache {
+        for (rel, (content, filed)) in &indexed.refiled { cache.keep_filed(rel, *content, filed) }
+    }
+    linter.set_index(crate::engine::index_answers::IndexAnswers::of(&linter.root, indexed.filed.iter().map(|(path, filed)| (path.as_path(), filed.as_slice()))));
+}
+
 /// One built project over its own root (conformance's packed sources).
 pub(super) fn prepared(output: &mut Output<'_>, args: LintArgs, project: &mut Project, sources: Option<&Sources>, started: Instant) -> u8 {
     let mut tally = Tally::new();
@@ -949,10 +969,12 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
         let explicit: Vec<PathBuf> = roots.iter().filter(|r| r.is_file()).cloned().collect();
         let skipping = skipped.clone();
         s.spawn(move || {
+            let mut stamps = None;
             let mut queue = if let Some(queue) = packed {
                 queue
             } else {
-                let walked = walked.unwrap_or_else(|| walk(&roots, jobs, &linter.root, &crate::path_globs::PathGlobs::default()));
+                let mut walked = walked.unwrap_or_else(|| walk(&roots, jobs, &linter.root, &crate::path_globs::PathGlobs::default()));
+                if whole { stamps = Some(std::mem::take(&mut walked.stamps)) }
                 let (files, mut outermost) = lintable(&linter, walked, &explicit);
                 skipping.lock().expect("skipped folders").append(&mut outermost);
                 files
@@ -960,6 +982,10 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             // In path order, a program's files lie together: its answers can
             // go once they are done ([`crate::engine::LintRun::retiring`]).
             queue.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+            if linter.reads_index {
+                let project = stamps.map(|stamps| (queue.iter().map(|(_, path)| path.clone()).collect(), stamps));
+                index_project(linter, cache.map(|cache| &**cache), jobs, project);
+            }
             let next = std::sync::atomic::AtomicUsize::new(0);
             let threads = jobs.min(queue.len().max(1));
             let order = lint_order(&queue, threads);

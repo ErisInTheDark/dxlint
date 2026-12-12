@@ -62,7 +62,7 @@ pub trait Host {
     }
 }
 
-const ASKED: &str = "answers only in what an editor asks for (`lens`, `inlay` and `hover` rules), never while linting";
+const ASKED: &str = "answers in rules once the project is indexed, never in `index` rules themselves";
 
 const COMPUTING: &str = "answers in a `server`'s `document(s) ... as` expression";
 
@@ -92,6 +92,11 @@ fn size(value: &Value<'_>) -> u64 {
 pub fn install(host: Box<dyn Host>) -> Installed {
     HOST.with(|slot| *slot.borrow_mut() = Some(host));
     Installed
+}
+
+/// Whether a host serves this thread.
+pub fn installed() -> bool {
+    HOST.with(|slot| slot.borrow().is_some())
 }
 
 pub struct Installed;

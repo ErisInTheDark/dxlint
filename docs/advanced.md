@@ -1835,8 +1835,22 @@ A part is a text, or `{ text, at?, peek? }`: `at` a place a click goes to,
 lint and their filings are kept in `.dxcache` beside its problems (never
 shown as problems, never suppressed), so give them a `requires` when few
 files hold what they file. `indexed(name, key)` gives what every file of the
-project filed there, as `[{ file, offset, end, label }]`. It answers only in
-lenses, inlays and hovers (what an editor asks for), never while linting:
+project filed there, as `[{ file, offset, end, label }]`, in lenses, inlays
+and hovers, and in rules (never in `index` rules themselves). When a rule
+reads it, `dxlint` first indexes the whole project (the kept index answers
+unchanged files; the rest run only their `index` rules), so no answer depends
+on which file lints first, and a file whose rules read an answer lints again
+when that answer changes, as the editor's server does too:
+
+```dx
+# An entry no file uses.
+in use_line index uses by trim(slice(text, 4))
+in entry_line rule dead-entry warn "nothing uses this" {
+  when count(indexed("uses", trim(slice(text, 6)))) == 0
+}
+```
+
+Lenses list other files' filings the same way:
 
 ```dx
 # `@tags ore metal` files its line under `ore` and `metal`; a `@related ore`

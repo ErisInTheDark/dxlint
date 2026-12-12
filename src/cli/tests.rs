@@ -1295,6 +1295,42 @@ search registration "content registrations" from registrations default
 }
 
 #[test]
+fn rules_read_the_whole_index_and_relint_when_their_answer_changes() {
+    let config = r#"
+lang t "*.t"
+in .t match use /use \w+/
+in use index uses by slice(text, 4)
+in .t match entry /entry \w+/
+in entry rule dead-entry warn "nothing uses {slice(text, 6)}" { when count(indexed("uses", slice(text, 6))) == 0 }
+"#;
+    let files = [(".dx", config), ("a.t", "entry Apple\nentry Pear\n"), ("b.t", "use Apple\n")];
+    let dir = project("cli-index-readers", &files);
+    let lint = |args: &[&str]| {
+        let out = dxlint(&dir, &[&["--stats"][..], args].concat());
+        (stdout(&out), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    // Whichever file lints first, the index is whole: only Pear is unused.
+    let (cold, stats) = lint(&[]);
+    assert!(cold.contains("nothing uses Pear") && !cold.contains("nothing uses Apple"), "{cold}");
+    let files: usize = stats.split(" files (").next().and_then(|head| head.rsplit(char::is_whitespace).next()).and_then(|n| n.parse().ok()).expect("a file count");
+    // A file filing nothing changes no answer: the reader stays cached.
+    std::fs::write(dir.join("c.t"), "nothing here\n").expect("c.t");
+    let (same, stats) = lint(&[]);
+    let problems = |out: &str| out.rsplit_once("\n\n").map_or(out, |(body, _)| body).to_owned();
+    assert_eq!(problems(&same), problems(&cold));
+    assert!(stats.contains(&format!("{} files ({files} from cache)", files + 1)), "{stats}");
+    // Another file now uses Pear: the reader's answer changed, so it lints again.
+    std::fs::write(dir.join("c.t"), "use Pear\n").expect("c.t");
+    let (warm, _) = lint(&[]);
+    assert!(!warm.contains("nothing uses"), "{warm}");
+    assert_eq!(warm, lint(&["--no-cache"]).0);
+    // The same holds linting only the reader: the whole project is indexed.
+    std::fs::write(dir.join("c.t"), "nothing here\n").expect("c.t");
+    let (alone, _) = lint(&["a.t"]);
+    assert!(alone.contains("nothing uses Pear"), "{alone}");
+}
+
+#[test]
 fn search_leaves_out_stand_ins_only_where_a_fuller_entry_shares_their_key() {
     let config = r#"
 lang t "*.t"

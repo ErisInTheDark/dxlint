@@ -116,7 +116,7 @@ fn lenses_and_inlays_give_their_parts_only_when_asked() {
 }
 
 #[test]
-fn indexed_reads_what_the_asker_filed_and_nothing_while_linting() {
+fn indexed_reads_what_the_asker_filed_and_lints_read_the_whole_index() {
     use crate::expr::protocol::{install, Host};
     use crate::expr::Value;
     struct Filings(Vec<(String, String, serde_json::Value)>);
@@ -150,9 +150,21 @@ fn indexed_reads_what_the_asker_filed_and_nothing_while_linting() {
     assert_eq!(lenses[0].parts, serde_json::json!([{ "text": "w:abc", "at": { "file": "/root/other.t", "offset": 0, "end": 3, "label": "w:abc" } }]));
     assert_eq!(l.shown(Path::new("/root/file.t"), "abc", false)[0].parts, serde_json::json!(2));
     drop(_host);
+    assert!(l.reads_index, "a rule's helper calls `indexed`");
     let linted = lint(&l, "abc");
-    assert!(linted.iter().any(|d| d.rule == "linting" && d.message.contains("never while linting")), "{linted:?}");
+    assert!(linted.iter().any(|d| d.rule == "linting" && d.message.contains("once the project is indexed")), "{linted:?}");
     assert!(!linted.iter().any(|d| d.rule == "words"), "filings are never problems: {linted:?}");
+    // With the whole index set, lints read it and note what they read.
+    use super::{reads, Filed};
+    let index =|filed: &[Filed]| crate::engine::index_answers::IndexAnswers::of(Path::new("/root"), [(other, filed)]);
+    l.set_index(index(&filed));
+    let (linted, reads) = reads::track(|| lint(&l, "abc"));
+    assert!(linted.iter().any(|d| d.rule == "linting" && d.message == "2"), "{linted:?}");
+    assert!(reads.deps.iter().any(|dep| matches!(dep, reads::Dep::Indexed(read) if &*read.key == "all")), "{:?}", reads.deps);
+    assert!(l.index_holds(&reads));
+    // Another file filing under the key changes the answer: the read breaks.
+    l.set_index(index(&filed[..1]));
+    assert!(!l.index_holds(&reads));
 }
 
 #[test]
