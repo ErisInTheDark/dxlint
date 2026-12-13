@@ -1209,6 +1209,17 @@ fn a_named_config_stands_in_for_its_folders_config() {
 }
 
 #[test]
+fn a_named_config_beside_the_project_config_keeps_its_own_build() {
+    let root = format!("{RULES}rule no-shout off\n");
+    let dir = project("cli-named-beside", &[(".dx", root.as_str()), ("ci.dx", "import ./.dx\nrule no-shout warn\n"), ("a.t", "LOUD\n")]);
+    // The plain run keeps `.dx`'s compiled config in the folder's cache.
+    let plain = dxlint(&dir, &["--format", "jsonl"]);
+    assert!(!stdout(&plain).contains("no-shout"), "{}", stdout(&plain));
+    let ci = dxlint(&dir, &["--format", "jsonl", "-c", "ci.dx"]);
+    assert!(stdout(&ci).contains("\"rule\":\"no-shout\""), "{}{}", stdout(&ci), String::from_utf8_lossy(&ci.stderr));
+}
+
+#[test]
 fn a_workbench_view_lints_held_files_as_it_has_them() {
     let dir = crate::config::source::normalize_path(&project("cli-workbench-view", &[(".dx", RULES), ("held.t", "quiet\n"), ("gone.t", "LOUD\n"), ("own.t", "LOUD\n")]));
     // Another thread holds `held.t` (LOUD at HEAD, edited on disk) and `gone.t` (new, not at HEAD).

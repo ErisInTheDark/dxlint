@@ -604,7 +604,7 @@ fn load_tree_with(
     // A lint build kept from the last run: used while its sources, and the
     // nested configs found with its ignores, read as they did.
     let keeps = purpose == Purpose::Lint && extra.is_none();
-    let (nested, looked): (Box<dyn FnOnce(&crate::path_globs::PathGlobs) -> Vec<PathBuf> + '_>, _) = match keeps.then(|| crate::engine::kept_build::candidate(&root, &Disk)).flatten() {
+    let (nested, looked): (Box<dyn FnOnce(&crate::path_globs::PathGlobs) -> Vec<PathBuf> + '_>, _) = match keeps.then(|| crate::engine::kept_build::candidate(path, &Disk)).flatten() {
         Some(candidate) => {
             let found = nested(candidate.ignores());
             if let Some((built, folded)) = candidate.built(&root, &found, &Disk) {
@@ -628,7 +628,7 @@ fn load_tree_with(
     let built = build_for(loaded, root, purpose);
     let build_time = built_at.elapsed();
     let kept = looked.and_then(|looked| looked.into_inner())
-        .and_then(|(ignores, found)| crate::engine::kept_build::pending(&built, ignores, found, folded.clone()));
+        .and_then(|(ignores, found)| crate::engine::kept_build::pending(&built, path.to_path_buf(), ignores, found, folded.clone()));
     project(output, built, load_time, lex_time, build_time, kept).map(|project| (project, folded))
 }
 

@@ -26,6 +26,9 @@ enum Source {
 /// What a kept build holds; `C` is the compiled config, borrowed to save.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Kept<C> {
+    /// The config file built: another in the same folder (`-c ci.dx`
+    /// beside `.dx`) shares its `.dxcache`.
+    entry: PathBuf,
     library: Option<PathBuf>,
     sources: Vec<Source>,
     /// What the nested configs below the root were looked for with, and
@@ -61,13 +64,13 @@ fn nested_texts(nested: &[PathBuf], provider: &dyn SourceProvider) -> Vec<(PathB
     nested.iter().map(|path| (path.clone(), provider.read(path).ok().map(|text| hash(&text)))).collect()
 }
 
-/// The build kept beside the config at `root` (its directory), when every
-/// source and the library read as they did then.
-pub fn candidate(root: &Path, provider: &dyn SourceProvider) -> Option<Candidate> {
+/// The build kept beside the config file `entry`, when it is that config's
+/// and every source and the library read as they did then.
+pub fn candidate(entry: &Path, provider: &dyn SourceProvider) -> Option<Candidate> {
     let started = std::time::Instant::now();
-    let bytes = miniz_oxide::inflate::decompress_to_vec(&super::cache::kept_build(root)?).ok()?;
+    let bytes = miniz_oxide::inflate::decompress_to_vec(&super::cache::kept_build(entry.parent()?)?).ok()?;
     let kept = load::<Kept<Compiled>>(&bytes).ok()?;
-    if kept.library.as_deref() != crate::config::std_lib::root() { return None }
+    if kept.entry != entry || kept.library.as_deref() != crate::config::std_lib::root() { return None }
     let mut sources = SourceMap::default();
     for source in &kept.sources {
         let (name, path, text) = match source {
@@ -120,6 +123,7 @@ const KEPT_LEVEL: u8 = 6;
 /// ([`Pending::encode`]): saving a whole compiled config costs, and a
 /// command that saves no cache never pays it.
 pub struct Pending {
+    entry: PathBuf,
     ignores: PathGlobs,
     nested: Vec<PathBuf>,
     folded: Vec<PathBuf>,
@@ -127,10 +131,10 @@ pub struct Pending {
 }
 
 /// `built`'s [`Pending`] keep, with what [`candidate`] checks it against:
-/// the ignores the nested configs were looked for with, those found, and
-/// those folded. `None` for a build with errors.
-pub fn pending(built: &Built, ignores: PathGlobs, nested: Vec<PathBuf>, folded: Vec<PathBuf>) -> Option<Pending> {
-    (built.linter.is_some() && built.errors.is_empty()).then(|| Pending { ignores, nested, folded, notices: built.notices.clone() })
+/// its config file, the ignores the nested configs were looked for with,
+/// those found, and those folded. `None` for a build with errors.
+pub fn pending(built: &Built, entry: PathBuf, ignores: PathGlobs, nested: Vec<PathBuf>, folded: Vec<PathBuf>) -> Option<Pending> {
+    (built.linter.is_some() && built.errors.is_empty()).then(|| Pending { entry, ignores, nested, folded, notices: built.notices.clone() })
 }
 
 impl Pending {
@@ -142,6 +146,7 @@ impl Pending {
             None => Source::Text { name: file.name.clone(), text: file.text.to_string() },
         }).collect();
         let kept = Kept {
+            entry: self.entry,
             library: crate::config::std_lib::root().map(Path::to_path_buf),
             sources,
             nested: nested_texts(&self.nested, provider),
