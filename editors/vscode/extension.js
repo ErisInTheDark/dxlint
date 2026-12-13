@@ -10,11 +10,12 @@ const servers = require("./servers");
 const EXE = process.platform === "win32" ? ".exe" : "";
 const PLATFORM_BINARY = `dxlint-${process.platform}-${process.arch}${EXE}`;
 const PACKAGE = path.join("node_modules", "@inthedark", "dxlint");
-// An install or build may write the binary more than once; restart once it settles.
-const REBUILD_SETTLE_MS = 500;
 // Binaries are polled rather than watched: `files.watcherExclude` often
 // excludes `node_modules`, and polling works before a file exists.
 const BUILD_POLL_MS = 1000;
+// An install or publish writes the binary and many library files: restart
+// once they all settle. Longer than a poll, so one install is one restart.
+const PACKAGE_SETTLE_MS = 1500;
 
 let client;
 // The running client once a start settles (undefined if it failed); a
@@ -24,6 +25,9 @@ let ready = Promise.resolve(undefined);
 let copiesDir;
 // Identity of the package binary the server runs.
 let runningBuild;
+// The server reads its library once, so any change to it needs a new server.
+let libraryWatcher;
+let libraryChanged = false;
 let rebuildTimer;
 // Binary paths currently polled by `watchBuilds`.
 let watchedBuilds = [];
@@ -70,7 +74,7 @@ function watchBuilds() {
   for (const file of watchedBuilds) {
     fs.watchFile(file, { interval: BUILD_POLL_MS }, (curr, prev) => {
       if (curr.mtimeMs !== prev.mtimeMs || curr.size !== prev.size) {
-        onBuildChanged();
+        onPackageChanged();
       }
     });
   }
@@ -152,19 +156,42 @@ function resolveServer(configured) {
   return { library: libraryOf(build.path), command: copyOfBuild(build), build };
 }
 
-// The package binary changed (installed, updated, rebuilt): restart once it
-// settles, if it is now a different binary than the one running.
-function onBuildChanged() {
+// The package changed (installed, updated, rebuilt, published): restart once
+// it settles, if its library changed or it now holds a different binary.
+function onPackageChanged() {
   clearTimeout(rebuildTimer);
   rebuildTimer = setTimeout(() => {
     if (vscode.workspace.getConfiguration("dxlint").get("path")) {
       return;
     }
     const build = workspaceBinary();
-    if (build && build.key !== runningBuild) {
-      restart();
+    if (build && (libraryChanged || build.key !== runningBuild)) {
+      restartServer({ hosted: false });
     }
-  }, REBUILD_SETTLE_MS);
+  }, PACKAGE_SETTLE_MS);
+}
+
+function unwatchLibrary() {
+  libraryWatcher?.dispose();
+  libraryWatcher = undefined;
+  libraryChanged = false;
+}
+
+// The library lies outside the workspace (a package, or a linked checkout),
+// where the server's own file events never reach.
+function watchLibrary(library) {
+  unwatchLibrary();
+  if (!library) {
+    return;
+  }
+  libraryWatcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(library), "{std,rules}/**"));
+  const changed = () => {
+    libraryChanged = true;
+    onPackageChanged();
+  };
+  libraryWatcher.onDidCreate(changed);
+  libraryWatcher.onDidChange(changed);
+  libraryWatcher.onDidDelete(changed);
 }
 
 function createClient({ command, library, shell }) {
@@ -234,9 +261,12 @@ async function start(settle = starting()) {
   const configured = vscode.workspace.getConfiguration("dxlint").get("path");
   let command = configured || "dxlint";
   runningBuild = undefined;
+  unwatchLibrary();
   try {
     const server = resolveServer(configured);
     command = server.command;
+    // Watched before the server reads it: a change meanwhile restarts it too.
+    watchLibrary(server.library);
     client = createClient(server);
     await client.start();
     runningBuild = server.build && server.build.key;
@@ -248,7 +278,7 @@ async function start(settle = starting()) {
     });
     // A newer dxlint owns the cache: restart if that starts another binary
     // (the server shows the error otherwise).
-    client.onNotification("dxlint/outdated", onBuildChanged);
+    client.onNotification("dxlint/outdated", onPackageChanged);
     // A new server may name other token types.
     legend = client.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes ?? [];
     recolour();
@@ -503,14 +533,23 @@ async function renamePlaceholder(uri, position) {
   await vscode.commands.executeCommand("editor.action.rename");
 }
 
-// Hosted servers restart too: they may run dxlint themselves (TypeScript 7
-// maps `.wts` through `dxlint map`), and start brings back the ones declared.
-async function restart() {
+// Asked for (command, settings, trust): hosted servers restart too, as they
+// may run dxlint themselves (TypeScript 7 maps `.wts` through `dxlint map`).
+function restart() {
+  return restartServer({ hosted: true });
+}
+
+// Without `hosted`, start keeps the hosted servers whose entry is unchanged
+// (a library edit), and restarts the rest (a new binary names a new exe):
+// a TypeScript restart costs half a minute.
+async function restartServer({ hosted: stopHosted }) {
   const settle = starting();
   if (client && client.needsStop()) {
     await client.stop();
   }
-  await hosted.update([]);
+  if (stopHosted) {
+    await hosted.update([]);
+  }
   await start(settle);
 }
 
@@ -519,6 +558,7 @@ async function activate(context) {
   watchBuilds();
   context.subscriptions.push(
     { dispose: unwatchBuilds },
+    { dispose: unwatchLibrary },
     vscode.workspace.onDidChangeWorkspaceFolders(watchBuilds),
     vscode.commands.registerCommand("dxlint.restart", restart),
     vscode.commands.registerCommand("dxlint.renamePlaceholder", renamePlaceholder),

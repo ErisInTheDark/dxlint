@@ -120,7 +120,10 @@ function link() {
   if (fs.existsSync(path.join(packageDir, "source.sha256"))) checkStamp();
   const published = path.join(root, "published");
   fs.mkdirSync(published, { recursive: true });
-  for (const name of [...readManifest().files, "package.json"]) {
+  // The binaries last: an editor restarts on seeing a new one, and must find
+  // the library it reads already complete.
+  const files = readManifest().files;
+  for (const name of [...files.filter(name => name !== "bin"), "package.json", "bin"]) {
     const from = [path.join(packageDir, name), path.join(root, name)].find(candidate => fs.existsSync(candidate));
     if (!from) throw new Error(`no ${name} in package/ or the repository root`);
     mirror(from, path.join(published, name));
