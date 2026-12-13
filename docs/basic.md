@@ -136,7 +136,7 @@ These rules need no extra configuration. Where dxlint cannot tell a type for cer
 | `dxlint --no-cache` | ignore and do not write the cache |
 | `dxlint --stats` | timing, and how many files came from the cache |
 | `dxlint --progress 15` | every 15 s, how many files are done (stderr), for long runs whose output comes at the end |
-| `dxlint -c other.dx` | use another config |
+| `dxlint -c other.dx` | start from another config file in place of its folder's `.dx` ([nested configs](#nested-configs) still apply) |
 | `dxlint describe <name>` | explain a rule, option, layer or other name |
 | `dxlint search "reg it wt > 7" [--limit 0]` | search what the config's `index` rules file, through its `search` prefixes, words as loose as you like (advanced.md, "Lenses, inlay hints and indexes"); no query lists the searches; `dxlint --format jsonl search ...` for scripts and agents |
 
@@ -170,7 +170,7 @@ import ../.dx
 rule es-no-console off
 ```
 
-Such a config is a `files` block that lives in its folder: when it holds only what a block can (rule lines, `severity`, ruleset imports), a run of the parent lints the folder in the same pass, with one linter. Any other nested `.dx` is a project of its own: `dxlint` skips its folder and says so; name the folder (`dxlint . packages/app`) to lint it too, with its own config. `-c` lints every named path with that one config and folds nothing.
+Such a config is a `files` block that lives in its folder: when it holds only what a block can (rule lines, `severity`, ruleset imports), a run of the parent lints the folder in the same pass, with one linter. Any other nested `.dx` is a project of its own: `dxlint` skips its folder and says so; name the folder (`dxlint . packages/app`) to lint it too, with its own config. `-c ci.dx` starts from `ci.dx` in place of its folder's `.dx`, and nested configs apply as above: a `ci.dx` holding `import ./.dx` and one extra rule lints the project as usual plus that rule (`import .dx` would be std's `.dx` language).
 
 ## Agents in Workbench
 

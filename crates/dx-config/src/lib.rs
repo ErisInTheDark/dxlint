@@ -106,10 +106,10 @@ pub fn load_tree(
     let mut folded = Vec::new();
     for config in &nested {
         let Some(dir) = config.parent() else { continue };
-        // Its nearest ancestor config, which must itself be part of this tree.
+        // Its nearest ancestor config, which must itself be part of this
+        // tree. The root stands in for its folder's config whatever its name.
         let ancestor = dir.ancestors().skip(1).find_map(|d| {
-            let candidate = d.join(CONFIG_NAME);
-            (candidate == root || nested.contains(&candidate)).then_some(d.to_path_buf())
+            (d == root_dir || nested.contains(&d.join(CONFIG_NAME))).then_some(d.to_path_buf())
         });
         let Some(parent) = ancestor.and_then(|d| read.iter().find(|(r, _)| *r == d).map(|(_, files)| files.clone())) else { continue };
         let Some(own) = parser::Parser::folds(config, &parent, provider) else { continue };
@@ -140,6 +140,16 @@ pub fn loader(config: &Path, provider: &dyn SourceProvider) -> (PathBuf, Vec<Pat
         }
     }
     (config, Vec::new())
+}
+
+/// The configs at or above `dir` and below `root`'s folder: the nested
+/// configs a run of `root` on a path in `dir` may fold ([`load_tree`]).
+pub fn below(root: &Path, dir: &Path) -> Vec<PathBuf> {
+    let root = source::normalize_path(root);
+    let Some(root_dir) = root.parent() else { return Vec::new() };
+    std::iter::successors(find(dir), |c| c.parent()?.parent().and_then(find))
+        .take_while(|c| c.parent().is_some_and(|d| d != root_dir && d.starts_with(root_dir)))
+        .collect()
 }
 
 pub fn load_text(name: &str, text: &str, provider: &dyn SourceProvider) -> Loaded {

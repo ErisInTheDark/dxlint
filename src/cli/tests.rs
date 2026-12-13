@@ -1190,6 +1190,25 @@ fn walks_fold_nested_configs_importing_their_parent_and_skip_other_projects() {
 }
 
 #[test]
+fn a_named_config_stands_in_for_its_folders_config() {
+    let ci = "import ./.dx\nin .t match digits /[0-9]+/ { rule ci-digits warn \"digits\" }\n";
+    let dir = project("cli-named-fold", &[(".dx", RULES), ("ci.dx", ci), ("sub/.dx", NESTED), ("sub/a.t", "LOUD 12\n"),
+        ("other/.dx", "lang t \"*.t\"\n"), ("other/c.t", "LOUD 12\n"), ("b.t", "LOUD\n")]);
+    let found = |lines: &str, file: &str, rule: &str, severity: &str| lines.lines()
+        .any(|l| l.contains(&format!("\"file\":\"{file}\"")) && l.contains(&format!("\"rule\":\"{rule}\"")) && l.contains(&format!("\"severity\":\"{severity}\"")));
+    let whole = dxlint(&dir, &["--format", "jsonl", "--no-cache", "-c", "ci.dx"]);
+    let lines = stdout(&whole);
+    // `sub` builds on `.dx`, which `ci.dx` reads: its settings hold, the CI rule too.
+    assert!(found(&lines, "sub/a.t", "no-shout", "error") && found(&lines, "sub/a.t", "ci-digits", "warn"), "{lines}");
+    assert!(found(&lines, "b.t", "no-shout", "warn"), "{lines}");
+    // `other` builds on nothing `ci.dx` reads: a project of its own, as without `-c`.
+    assert!(!lines.contains("other/c.t"), "{lines}");
+    assert!(String::from_utf8_lossy(&whole.stderr).contains("skipped other"), "{}", String::from_utf8_lossy(&whole.stderr));
+    let named = dxlint(&dir, &["--format", "jsonl", "--no-cache", "-c", "ci.dx", "sub/a.t"]);
+    assert!(found(&stdout(&named), "sub/a.t", "no-shout", "error"), "{}", stdout(&named));
+}
+
+#[test]
 fn a_workbench_view_lints_held_files_as_it_has_them() {
     let dir = crate::config::source::normalize_path(&project("cli-workbench-view", &[(".dx", RULES), ("held.t", "quiet\n"), ("gone.t", "LOUD\n"), ("own.t", "LOUD\n")]));
     // Another thread holds `held.t` (LOUD at HEAD, edited on disk) and `gone.t` (new, not at HEAD).

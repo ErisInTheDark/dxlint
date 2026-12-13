@@ -132,7 +132,7 @@ pub struct Cli {
 
 #[derive(clap::Args, Clone)]
 pub struct ConfigArg {
-    /// Config file for every path (default: each path's nearest `.dx`)
+    /// Config file standing in for its folder's `.dx` (default: each path's nearest `.dx`)
     #[arg(short, long, global = true)]
     pub config: Option<PathBuf>,
 }
@@ -562,19 +562,26 @@ fn load_for_lint(output: &mut Output<'_>, arg: &ConfigArg) -> Result<Project, u8
     load_with(output, arg, None, Purpose::Lint)
 }
 
-/// The explicit `--config` alone, else the config the current directory's
-/// nearest `.dx` loads with ([`config::loader`]), the configs between them
-/// folded in, as linting does. `extra`: see [`config::load_tree`].
+/// The config a run on `dir` loads: the `--config` file (standing in for
+/// its folder's `.dx`), else the one `dir`'s nearest `.dx` loads with
+/// ([`config::loader`]); with the configs between them that may fold in.
+fn root_config(arg: &ConfigArg, cwd: &Path, dir: &Path) -> Option<(PathBuf, Vec<PathBuf>)> {
+    match &arg.config {
+        Some(p) => {
+            let config = normalize_path(&cwd.join(p));
+            let between = config::below(&config, dir);
+            Some((config, between))
+        }
+        None => config::find(dir).map(|nearest| config::loader(&nearest, &Disk)),
+    }
+}
+
+/// The config the current directory loads ([`root_config`]), the configs
+/// between folded in, as linting does. `extra`: see [`config::load_tree`].
 fn load_with(output: &mut Output<'_>, arg: &ConfigArg, extra: Option<(&str, &str)>, purpose: Purpose) -> Result<Project, u8> {
-    let (path, between) = match &arg.config {
-        Some(p) => (normalize_path(&output.cwd.join(p)), Vec::new()),
-        None => match config::find(output.cwd) {
-            Some(nearest) => config::loader(&nearest, &Disk),
-            None => {
-                render::error(output, &config::not_found_message());
-                return Err(2);
-            }
-        },
+    let Some((path, between)) = root_config(arg, output.cwd, output.cwd) else {
+        render::error(output, &config::not_found_message());
+        return Err(2);
     };
     load_tree_with(output, &path, |_| between, extra, purpose).map(|(project, _)| project)
 }
@@ -627,10 +634,7 @@ fn load_tree_with(
 
 /// The config file `arg` names, else the nearest one above `cwd`.
 fn config_path(cwd: &Path, arg: &ConfigArg) -> Option<PathBuf> {
-    match &arg.config {
-        Some(p) => Some(normalize_path(&cwd.join(p))),
-        None => config::find(cwd).map(|nearest| config::loader(&nearest, &Disk).0),
-    }
+    root_config(arg, cwd, cwd).map(|(path, _)| path)
 }
 
 /// `--fix` on a config written in an older form: writes the edits its

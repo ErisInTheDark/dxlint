@@ -511,14 +511,14 @@ struct Configured {
 }
 
 /// Each named path is linted with the config that loads its nearest `.dx`
-/// (or `--config`): a nested config folding into an ancestor is linted as
-/// part of it, so a file gets the same config as in the editor. `None`
-/// roots: the whole project of the current directory's config.
+/// (or `--config`, standing in for its folder's): a nested config folding
+/// into an ancestor is linted as part of it, so a file gets the same config
+/// as in the editor. `None` roots: the whole project of the current
+/// directory's config.
 fn configs(output: &mut Output<'_>, paths: &[PathBuf], arg: &ConfigArg) -> Result<Vec<Configured>, u8> {
-    let explicit = arg.config.as_ref().map(|p| normalize_path(&output.cwd.join(p)));
     if paths.is_empty() {
-        if let Some(config) = explicit {
-            return Ok(vec![Configured { config, roots: None, between: Vec::new() }]);
+        if let Some(config) = &arg.config {
+            return Ok(vec![Configured { config: normalize_path(&output.cwd.join(config)), roots: None, between: Vec::new() }]);
         }
         return match crate::config::find(output.cwd) {
             Some(nearest) => {
@@ -537,15 +537,9 @@ fn configs(output: &mut Output<'_>, paths: &[PathBuf], arg: &ConfigArg) -> Resul
     for path in paths {
         let full = normalize_path(&output.cwd.join(path));
         let dir = if full.is_dir() { full.as_path() } else { full.parent().unwrap_or(&full) };
-        let (config, between) = match &explicit {
-            Some(config) => (config.clone(), Vec::new()),
-            None => match crate::config::find(dir) {
-                Some(nearest) => crate::config::loader(&nearest, &crate::config::source::Disk),
-                None => {
-                    render::error(output, &format!("{}: {}", path.display(), crate::config::not_found_message()));
-                    return Err(2);
-                }
-            },
+        let Some((config, between)) = super::root_config(arg, output.cwd, dir) else {
+            render::error(output, &format!("{}: {}", path.display(), crate::config::not_found_message()));
+            return Err(2);
         };
         let entry = by_config.entry(config).or_default();
         entry.0.push(full);
@@ -576,7 +570,7 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
     };
     let named: Vec<PathBuf> = args.paths.iter().map(|p| normalize_path(&output.cwd.join(p))).collect();
     let Some(ask) = QuickAsk::new(output.cwd, &args, &configs, &named, started_wall) else {
-        return lint_configs(output, &args, config, configs, &named, None, started).0;
+        return lint_configs(output, &args, configs, &named, None, started).0;
     };
     let mut listed = Listings::default();
     let unchanged = match ask.replay(output, args.stats, started, &mut listed) {
@@ -590,7 +584,7 @@ fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Op
         let mut out = Tee { inner: &mut *output.stdout, kept: &mut stdout };
         let mut err = Tee { inner: &mut *output.stderr, kept: &mut stderr };
         let mut teed = Output { cwd: output.cwd, stdout: &mut out, stderr: &mut err };
-        lint_configs(&mut teed, &args, config, configs, &named, unchanged, started)
+        lint_configs(&mut teed, &args, configs, &named, unchanged, started)
     };
     if let Some(left) = left {
         // Timings and progress differ run to run: their output isn't kept.
@@ -741,7 +735,7 @@ impl QuickAsk {
     }
 }
 
-fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, configs: Vec<Configured>, named: &[PathBuf], unchanged: Option<Arc<cache::Unchanged>>, started: Instant) -> (u8, Option<u64>, bool) {
+fn lint_configs(output: &mut Output<'_>, args: &LintArgs, configs: Vec<Configured>, named: &[PathBuf], unchanged: Option<Arc<cache::Unchanged>>, started: Instant) -> (u8, Option<u64>, bool) {
     if configs.len() == 1 {
         super::building_one_config();
     }
@@ -756,8 +750,7 @@ fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, co
         let roots = roots.unwrap_or_else(|| vec![path.parent().map(Path::to_path_buf).unwrap_or_default()]);
         // The walk comes between reading and building the config: it skips
         // what the config ignores, and the nested configs it finds may fold
-        // into this one, which is then built once with them. `--config` is
-        // that one config alone.
+        // into this one, which is then built once with them.
         let base = path.parent().map(Path::to_path_buf).unwrap_or_default();
         if args.fix {
             super::fix_config(output, &path, &base);
@@ -768,7 +761,7 @@ fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, co
             for config in &between {
                 if !found.nested.contains(config) { found.nested.push(config.clone()) }
             }
-            let nested = if config.config.is_some() { Vec::new() } else { found.nested.clone() };
+            let nested = found.nested.clone();
             walked = Some(found);
             nested
         };
@@ -783,7 +776,7 @@ fn lint_configs(output: &mut Output<'_>, args: &LintArgs, config: &ConfigArg, co
         let config_held = loaded.as_ref().is_ok_and(|(project, _)| project.linter.sources.files()
             .any(|(_, file)| file.path.as_deref().is_some_and(super::workbench::holds)));
         let loaded = if config_held {
-            let nested = walked.as_ref().filter(|_| config.config.is_none()).map(|w| w.nested.clone()).unwrap_or_default();
+            let nested = walked.as_ref().map(|w| w.nested.clone()).unwrap_or_default();
             super::load_tree_with(output, &path, |_| nested, None, crate::engine::Purpose::Lint)
         } else {
             loaded

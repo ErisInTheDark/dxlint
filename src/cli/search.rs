@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use super::{render, ConfigArg, Output};
 use crate::config;
-use crate::config::source::{normalize_path, Disk};
+use crate::config::source::Disk;
 use crate::engine::cache;
 use crate::engine::kept_index::{Indexed, KeptIndex, Keeping};
 use crate::engine::search::Filings;
@@ -26,15 +26,9 @@ pub struct Request<'a> {
 
 pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u8 {
     let started = Instant::now();
-    let (path, between) = match &arg.config {
-        Some(p) => (normalize_path(&output.cwd.join(p)), Vec::new()),
-        None => match config::find(output.cwd) {
-            Some(nearest) => config::loader(&nearest, &Disk),
-            None => {
-                render::error(output, &config::not_found_message());
-                return 2;
-            }
-        },
+    let Some((path, between)) = super::root_config(arg, output.cwd, output.cwd) else {
+        render::error(output, &config::not_found_message());
+        return 2;
     };
     let root = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
     let mut walked = None;
@@ -43,7 +37,7 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
         for config in &between {
             if !found.nested.contains(config) { found.nested.push(config.clone()) }
         }
-        let nested = if arg.config.is_some() { Vec::new() } else { found.nested.clone() };
+        let nested = found.nested.clone();
         walked = Some(found);
         nested
     }, None, Purpose::Lint);
