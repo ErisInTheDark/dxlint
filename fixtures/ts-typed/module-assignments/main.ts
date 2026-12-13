@@ -56,3 +56,10 @@ import { default as fsDefault } from "fs";
 fs.existsSync("a");
 nodeFs.existsSync("a");
 fsDefault.existsSync("a");
+
+// An exported const merged with an exported types-only namespace (and a
+// type) is the const, in a module and in an ambient module.
+import { Component } from "./components";
+import { Widget } from "widgets";
+Component("div").tag;
+Widget(1).size;

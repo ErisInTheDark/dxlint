@@ -22,9 +22,9 @@ trait tuple implies object, array_or_tuple
 trait callable implies object
 top unknown
 dynamic any
-keys text string, nonthenable
-keys ordinal number, nonthenable
-keys symbol symbol, nonthenable
+keys text string
+keys ordinal number
+keys symbol symbol
 keys truthiness truthy falsy
 apparent number inherits instance "Number"
 apparent string inherits instance "String"
@@ -53,9 +53,9 @@ in ts_namespace {
   }
   # A namespace holding only types has no value of its own: merged with a
   # `const` of its name (`namespace path { interface P }` + `const path: P`),
-  # the entity's value is the const's.
+  # the entity's value is the const's, exported or not.
   let ts_value_namespace_partner = if ts_value_namespace_runtime || name not ts_identifier then null else {
-    value parent.body.nodes
+    value (if parent is ts_export then parent.parent else parent).body.nodes
     map (item) if item is ts_export then item.declaration.node else item
     filter (item) item is ts_variable_declaration
     map (item) find(item.declaration.nodes, declarator => declarator.name.text == name.text)
@@ -557,10 +557,8 @@ in ts_parameter, ts_rest {
   # An unannotated parameter of a function expression or object-literal
   # method takes its function's contextual parameter (`expected`; class
   # methods get none), else its default's widened value.
-  # Destructured parameters stay out for now: in chained calls their
-  # contextual type re-enters call selection after every budget cut.
   let ts_value_contextual_parameter = (parent is (ts_arrow, ts_function) || parent is ts_method && parent.parent is ts_object)
-    && (name is ts_identifier || name is ts_rest) && count(parent.type_parameter.nodes) == 0
+    && count(parent.type_parameter.nodes) == 0
   when parent not ts_tuple_type && ts_value_implicit_any { fits any open }
   when parent not ts_tuple_type && ts_value_contextual_parameter && !ts_value_pattern_rest && !ts_value_implicit_any {
     when optional != null { unwraps (type ?? expected ?? unknown) | trait undefined, nullable, falsy, nonthenable }
@@ -1322,9 +1320,18 @@ in ts_type_keyword {
       fits falsy when ts_value_intrinsic_formal always falsy
     }
   }
-  # The `this` type (`on(): this`) is the receiver of the call reading the
-  # signature (`store.on(1)`: `store`'s type); elsewhere it stays unknown.
-  when text == "this" { unwraps through.callee.object }
+  # The `this` type a call returns (`on(): this`) is the receiver of the call
+  # reading the signature (`store.on(1)`: `store`'s type); elsewhere in a
+  # declaration (a getter, a property, a type argument) the type declaring
+  # it. Inside a body (`{} as this`) it stays the receiver.
+  let ts_value_this_returned = text == "this" && parent is (ts_method, ts_method_signature, ts_function_type, ts_call_signature)
+    && parent.kind != "get" && parent.return_type.node == node
+  let ts_value_this_type_owner = if text == "this" && !ts_value_this_returned then {
+    value owner: find(walk(node, item => item.parent.node), item => item is (ts_block, ts_class, ts_interface, ts_type_literal))
+    value if owner is ts_block then null else owner
+  } else null
+  when ts_value_this_returned || text == "this" && ts_value_this_type_owner == null { unwraps through.callee.object }
+  when ts_value_this_type_owner != null { unwraps scope members from ts_value_this_type_owner }
   when text == "string" { unwraps (trait string, truthy) | (trait string, falsy) }
   when text == "number" { unwraps (trait number, truthy) | (trait number, falsy) }
   when text == "boolean" { unwraps (trait boolean, truthy) | (trait boolean, falsy) }

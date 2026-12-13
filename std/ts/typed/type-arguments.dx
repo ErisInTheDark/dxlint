@@ -326,10 +326,24 @@ fn reduce_type_argument(n) = {
   value key: if callee is ts_member then callee.static_name
     else if callee is ts_index then ts_runtime_string(callee.index.node) else null
   value call is ts_call && get(call.argument.nodes, 1) == n && key == "reduce"
-    && ts_value_array_like(callee.object.node)
+    && reduce_type_argument_receiver(callee.object.node)
     && reduce_type_argument_signature(call)
     && value_accepts(n.type.node, n.expression.node, "value", "value") == true
     && reduce_type_argument_fresh(n.expression.node, n.type.node)
+}
+# Arrays and tuples only, as TypeScript ESLint's `isArrayType` on the
+# constrained type: an array intersected with another shape
+# (`number[] & Reducer`) is no array; a type parameter's own part stands
+# beside its constraint's.
+fn reduce_type_argument_receiver(n) = {
+  value arms: value_parts(n)
+  value arms != null && count(arms) > 0 && all(arms, arm => {
+    value parts: filter(arm.parts, part => part.traits != ["intersection"] && !contains(part.traits, "parameter"))
+    value count(parts) > 0 && all(parts, part => {
+      value shape: ts_value_array_part(part, n)
+      value shape.known && (shape.array || shape.tuple)
+    })
+  })
 }
 fn reduce_type_argument_signature(call) = {
   value selection: call_selection(call)

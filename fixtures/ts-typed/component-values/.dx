@@ -1,0 +1,9 @@
+import .ts
+ignore "tsconfig.json"
+
+# A UI library's component values: an overload taking a `keyof` tag, a getter
+# typed by `this`, and destructured parameters of a contextually typed callback.
+in ts_expression_statement rule ts-oracle {
+  warn "value " (ts_value_print_handle(expression.node) ?? "null")
+}
+rule ts-oracle

@@ -5,8 +5,8 @@ use dx_config::ast::values::KeyDomain;
 impl Values<'_> {
     /// A key fits exactly its domain's traits, as a node fits what it
     /// declares, and a literal key the truthiness trait of its identity
-    /// (`keys truthiness`). Only an exclusive group naming none of those (a
-    /// domain key's truthiness) stays undecided.
+    /// (`keys truthiness`); no other trait, as a literal type declares none.
+    /// Only a domain key's truthiness stays undecided.
     pub(super) fn key_trait(&self, id: KeyId, trait_id: u16) -> Known<bool> {
         let Some(key) = self.question.key(id) else { return Known::Unknown };
         if trait_id >= 64 { return Known::Unknown }
@@ -22,8 +22,11 @@ impl Values<'_> {
         }
         let bit = 1u64 << trait_id;
         if own & bit != 0 { return Known::Yes(true) }
-        let undecided = self.tables.exclusive.iter().any(|&group| group & bit != 0 && group & own == 0);
-        if undecided { Known::Unknown } else { Known::Yes(false) }
+        let open = match key {
+            Key::Domain(_) => self.tables.key_truthiness.map_or(0, |(truthy, falsy)| truthy | falsy),
+            _ => 0,
+        };
+        if open & bit != 0 { Known::Unknown } else { Known::Yes(false) }
     }
 
     fn key_domain(&self, leaf: Leaf) -> Known<Option<KeyDomain>> {

@@ -174,8 +174,13 @@ pub(super) fn instantiate(header: Header, call: Leaf, mapping: &[(Leaf, Vec<Leaf
                 } else {
                     values.values(parameter)
                 };
-                match values.calls().accepts(&expected, &values.values(actual)) {
+                let actual = values.values(actual);
+                match values.calls().accepts(&expected, &actual) {
                     Known::Yes(false) => return Known::Yes(None),
+                    // As in TypeScript, a callback the first pass can't
+                    // relate yet (one this call types) decides no overload:
+                    // the other arguments choose it.
+                    Known::Unknown if pass == Pass::Context && callable(&actual, values) => {}
                     Known::Unknown => fits = Known::Unknown,
                     Known::Yes(true) => {}
                 }
