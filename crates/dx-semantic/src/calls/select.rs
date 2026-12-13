@@ -273,12 +273,10 @@ fn agreed_outputs(call: Leaf, values: &Values<'_>) -> Option<NodeValue> {
                 // The frame a selected overload is read in (as `candidate`).
                 // A header with no type parameters reads its result in its
                 // own frame: one result per declaration, not per call site.
-                let reads_before = values.question.frame_reads();
                 let result = super::result::header_result(header, values).known()?;
-                let read_frame = values.question.frame_reads() != reads_before;
                 // Type parameters only matter when the result can hold them
                 // (`on<K>(type: K, ...): void` always returns `void`).
-                if generic && !holds_nothing_bound(&result, !read_frame, values)? { return None }
+                if generic && !holds_nothing_bound(&result, values)? { return None }
                 // The very same result only: mutually assignable results
                 // (`void`, `undefined`) still tell overloads apart.
                 match &agreed {
@@ -298,15 +296,12 @@ fn agreed_outputs(call: Leaf, values: &Values<'_>) -> Option<NodeValue> {
 /// Whether `value` can't depend on a type argument: only trait sets, and
 /// nodes with nothing inside them (`void`). A result read before inference
 /// has unbound formals in a frame binding nothing, so its frame says nothing.
-fn holds_nothing_bound(value: &NodeValue, frame_free: bool, values: &Values<'_>) -> Option<bool> {
+fn holds_nothing_bound(value: &NodeValue, values: &Values<'_>) -> Option<bool> {
     let NodeValue::Alternatives(rows) = value else { return Some(false) };
     for &leaf in rows.iter().flatten() {
         let fixed = match leaf.target {
             Target::Traits(_) => true,
-            Target::Node(node) => {
-                values.semantic.tree(node.file)?.children(node.node).is_empty()
-                    || (frame_free && values.semantic.generic_scope(node).is_none())
-            }
+            Target::Node(node) => values.semantic.tree(node.file)?.children(node.node).is_empty(),
             _ => false,
         };
         if !fixed { return Some(false) }
@@ -543,7 +538,6 @@ fn candidate(header: Header, call: Leaf, arguments: &[Leaf], receiver: Option<&N
 }
 
 pub(super) fn argument_sites(binding: Leaf, values: &Values<'_>) -> Known<Option<Vec<Leaf>>> {
-    values.question.note_frame_read();
     let Target::Node(name) = binding.target else { return Known::Yes(None) };
     let Some(names) = values.world.names(name.file) else { return Known::Unknown };
     let Some(&(_, owner, ..)) = names.declared.get(&name.node) else { return Known::Yes(None) };

@@ -144,7 +144,6 @@ fn parameter_expected(parent: Leaf, at: Leaf, values: &Values<'_>) -> Known<Opti
     // Frames binding no arguments (a definition's own, a reference's) are
     // dropped up to one that binds arguments.
     let mut written = parent;
-    values.question.note_frame_read();
     while written.frame != crate::question::FrameId::ROOT {
         let Some(frame) = values.question.get(written.frame) else { break };
         if frame.args.is_some() { break }

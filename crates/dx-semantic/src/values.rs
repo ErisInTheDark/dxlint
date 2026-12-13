@@ -31,10 +31,7 @@ pub(crate) struct State {
     /// leaf's value is a fact of its own.
     /// Each also keeps what the work around it had read
     /// ([`dx_tree::footprint::begin`]): a leaf's value records only its own reads.
-    evaluating: std::cell::RefCell<Vec<(Leaf, u64, u64, super::question::Asker, dx_tree::footprint::Reading)>>,
-    /// Kept leaves in `values` whose evaluation read a frame binding: hitting
-    /// one propagates `note_frame_read` to its caller.
-    frame_dependent: std::cell::RefCell<dx_core::fx_hash::FxHashSet<Leaf>>,
+    evaluating: std::cell::RefCell<Vec<(Leaf, u64, super::question::Asker, dx_tree::footprint::Reading)>>,
     /// Reads of a leaf still being evaluated (its seed). An unknown value
     /// computed after such a read may only reflect the unfinished cycle, so
     /// it is not kept.
@@ -99,7 +96,6 @@ impl State {
         self.global_keys.forget(dirty);
         self.ran_out.borrow_mut().clear();
         self.provisional.borrow_mut().clear();
-        self.frame_dependent.borrow_mut().clear();
     }
 
     /// The innermost leaf still being evaluated: where a question cut short
@@ -142,21 +138,6 @@ impl<'a> std::ops::Deref for Values<'a> {
 fn share_values() -> bool {
     static LOCAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !*LOCAL.get_or_init(|| std::env::var_os("DXLINT_LOCAL_VALUES").is_some())
-}
-
-#[inline]
-fn scalar_eq(a: dx_ir::vm::V, b: dx_ir::vm::V) -> Option<bool> {
-    use dx_ir::vm::V;
-    Some(match (a, b) {
-        (V::Str(a), V::Str(b)) => a == b,
-        (V::Null, V::Null) => true,
-        (V::Bool(a), V::Bool(b)) => a == b,
-        (V::Num(a), V::Num(b)) => a == b,
-        (V::Null, V::Bool(_) | V::Num(_) | V::Str(_)) | (V::Bool(_) | V::Num(_) | V::Str(_), V::Null) => false,
-        (V::Bool(_), V::Num(_) | V::Str(_)) | (V::Num(_) | V::Str(_), V::Bool(_)) => false,
-        (V::Num(n), V::Str(s)) | (V::Str(s), V::Num(n)) => s.text().trim().parse::<f64>().is_ok_and(|x| x == n),
-        _ => return None,
-    })
 }
 
 impl Values<'_> {
@@ -211,31 +192,11 @@ impl Values<'_> {
         let classes = self.question.get(leaf.frame).filter(|frame| frame.owner == node).map_or(0, |frame| frame.classes);
         let unwraps = kind.unwraps.iter().filter(|unwrap| unwrap.classes & classes != 0)
             .chain(kind.unwraps.iter().filter(|unwrap| unwrap.classes == 0));
-        let mut last_attr: Option<(u16, Known<dx_ir::vm::V>)> = None;
         for unwrap in unwraps {
             if unwrap.effect.is_some() { continue }
             let matched = match unwrap.when {
                 None => Known::Yes(true),
-                Some(condition) => match self.world.condition_attr_cmp(condition) {
-                    Some((attr, expected, negate)) => {
-                        let got = match last_attr {
-                            Some((cached, val)) if cached == attr => val,
-                            _ => {
-                                let val = self.world.attr_v(leaf, attr, self.semantic);
-                                last_attr = Some((attr, val));
-                                val
-                            }
-                        };
-                        match got {
-                            Known::Unknown => Known::Unknown,
-                            Known::Yes(v) => match scalar_eq(v, expected) {
-                                Some(eq) => Known::Yes(if negate { !eq } else { eq }),
-                                None => self.world.condition(leaf, condition, self.semantic),
-                            },
-                        }
-                    }
-                    None => self.world.condition(leaf, condition, self.semantic),
-                },
+                Some(condition) => self.world.condition(leaf, condition, self.semantic),
             };
             match matched {
                 Known::Yes(false) => continue,
@@ -882,7 +843,6 @@ impl Values<'_> {
     }
 
     pub fn origin(&self, at: Leaf) -> Known<Option<Leaf>> {
-        self.question.note_frame_read();
         let mut frame = at.frame;
         while frame != super::question::FrameId::ROOT {
             if !self.question.budget.step() { return Known::Unknown }
@@ -932,7 +892,6 @@ impl Values<'_> {
     }
 
     pub fn bound_argument(&self, formal: Leaf) -> Known<Option<NodeValue>> {
-        self.question.note_frame_read();
         let Known::Yes(formal) = self.semantic.leaf(formal) else { return Known::Unknown };
         self.memoized(&self.semantic.values.bound_arguments, formal, || self.find_bound_argument(formal))
     }
@@ -1319,7 +1278,6 @@ impl Values<'_> {
     }
 
     fn find_bound_argument(&self, formal: Leaf) -> Known<Option<NodeValue>> {
-        self.question.note_frame_read();
         if !self.question.budget.step() { return Known::Unknown }
         let mut frame = formal.frame;
         'frames: while frame != super::question::FrameId::ROOT {
@@ -1444,7 +1402,6 @@ impl Values<'_> {
                 }
                 match label {
                     super::THROUGH => {
-                        self.question.note_frame_read();
                         let mut frame = leaf.frame;
                         while let Some(binding) = self.question.get(frame) {
                             if !self.question.budget.step() {

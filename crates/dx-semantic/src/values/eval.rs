@@ -62,9 +62,6 @@ fn kept(values: &Values<'_>, leaf: Leaf) -> Option<NodeValue> {
     let tag = super::fact_tag(&state.values, &leaf);
     if value != NodeValue::Unknown {
         values.read_kept(tag);
-        if state.frame_dependent.borrow().contains(&leaf) {
-            values.question.note_frame_read();
-        }
     } else if state.evaluating.borrow().iter().any(|&(active, ..)| active == leaf) {
         state.cycle_reads.set(state.cycle_reads.get() + 1);
     } else {
@@ -270,8 +267,7 @@ impl<'a, 'world> Run<'a, 'world> {
         state.values.insert_read(leaf, NodeValue::Unknown, dx_tree::footprint::Footprint::NONE);
         // The leaf's value is a fact of its own, on its own allowance.
         let asker = self.values.question.budget.begin_fact(super::super::question::Budget::per_question());
-        let frame_reads = self.values.question.frame_reads();
-        state.evaluating.borrow_mut().push((leaf, self.values.cycle_mark(), frame_reads, asker, dx_tree::footprint::begin()));
+        state.evaluating.borrow_mut().push((leaf, self.values.cycle_mark(), asker, dx_tree::footprint::begin()));
         // Its own place counts for its value.
         self.values.world.note_entered(leaf);
         self.opened.push((leaf, self.tasks.len(), self.answers.len()));
@@ -324,12 +320,12 @@ impl<'a, 'world> Run<'a, 'world> {
             match evaluating.iter().rposition(|&(active, ..)| active == leaf) {
                 Some(index) => {
                     // Leaves opened inside it and never settled end with it.
-                    for (_, _, _, inner, outer) in evaluating.drain(index + 1..).rev() {
+                    for (_, _, inner, outer) in evaluating.drain(index + 1..).rev() {
                         budget.end_fact(inner);
                         dx_tree::footprint::resume(outer);
                     }
-                    let (_, started, fr_before, asker, outer) = evaluating.pop().expect("the settled leaf");
-                    Some((started, fr_before, asker, outer))
+                    let (_, started, asker, outer) = evaluating.pop().expect("the settled leaf");
+                    Some((started, asker, outer))
                 }
                 None => None,
             }
@@ -337,18 +333,15 @@ impl<'a, 'world> Run<'a, 'world> {
         let tag = super::fact_tag(&state.values, &leaf);
         // A leaf that ran out cuts its asker, as it does every later reader
         // of its kept value.
-        if let Some((_, fr_before, asker, _)) = opened {
+        if let Some((_, asker, _)) = opened {
             let cut = budget.end_fact(asker);
             #[cfg(feature = "work")]
             dx_core::work::fact_steps("value", budget.last_spent(), || self.values.census_leaf(leaf).2);
             self.values.note_ended(tag, cut);
             if cut == Some(super::super::question::Cut::RanOut) { budget.exhaust() }
-            if self.values.question.frame_reads() > fr_before {
-                state.frame_dependent.borrow_mut().insert(leaf);
-            }
         }
         match opened {
-            Some((started, _, asker, _)) if value == NodeValue::Unknown && self.values.cycled_since(started) => {
+            Some((started, asker, _)) if value == NodeValue::Unknown && self.values.cycled_since(started) => {
                 state.values.insert(leaf, value);
                 self.values.keep_provisional(tag, asker.epoch);
             }
@@ -358,7 +351,7 @@ impl<'a, 'world> Run<'a, 'world> {
                 state.values.insert(leaf, value);
             }
         }
-        if let Some((_, _, _, outer)) = opened { dx_tree::footprint::resume(outer); }
+        if let Some((_, _, outer)) = opened { dx_tree::footprint::resume(outer); }
     }
 
     fn expression(&mut self, at: Leaf, expression: &'a Value) {

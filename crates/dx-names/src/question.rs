@@ -425,11 +425,6 @@ pub struct QueryContext {
     /// ([`WORLD_UNSET`]: uncached, [`WORLD_NONE`]: not shareable), indexed densely by `FrameId`.
     world_frames: std::cell::RefCell<Vec<u64>>,
     frames_by_world: std::cell::RefCell<dx_core::fx_hash::FxHashMap<u64, FrameId>>,
-    /// Monotonic count of semantic frame inspections (formal arguments,
-    /// `through`, view classes, call context): a foreign node evaluation
-    /// whose count stays unchanged and returns frame-free leaves answers
-    /// identically under any enclosing frame.
-    frame_reads: Cell<u64>,
     pub budget: Budget,
 }
 
@@ -522,16 +517,6 @@ impl QueryContext {
     /// and every later question would redo it.
     pub fn once() -> QueryContext {
         QueryContext { budget: Budget::new(Budget::DEFAULT), ..QueryContext::default() }
-    }
-
-    #[inline]
-    pub fn frame_reads(&self) -> u64 {
-        self.frame_reads.get()
-    }
-
-    #[inline]
-    pub fn note_frame_read(&self) {
-        self.frame_reads.set(self.frame_reads.get() + 1);
     }
 
     /// One handle per distinct value; callers canonicalise frames first.

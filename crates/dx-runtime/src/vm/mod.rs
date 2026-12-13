@@ -2393,6 +2393,62 @@ mod tests {
     }
 
     #[test]
+    fn holds_fast_agrees_with_the_vm_wherever_it_answers() {
+        use crate::grammar::{Edge, Node};
+        struct TestHost { tree: Tree, lines: crate::line_index::LineIndex, attrs: Vec<V> }
+        impl Host for TestHost {
+            fn tree(&self) -> &Tree { &self.tree }
+            fn grammar(&self) -> &Grammar { panic!("no grammar queries") }
+            fn source(&self) -> &str { "1" }
+            fn lines(&self) -> &crate::line_index::LineIndex { &self.lines }
+            fn attr(&self, _: u32, attr: u16) -> Option<V> { self.attrs.get(usize::from(attr)).copied() }
+            fn fact(&self, _: u32, _: usize, _: FactOf) -> Option<V> { None }
+            fn values(&self) -> &Values {
+                static VALUES: OnceLock<Values> = OnceLock::new();
+                VALUES.get_or_init(Values::default)
+            }
+        }
+        let text = |s| V::Str(dx_ir::vm::intern(s));
+        let constants = [V::Null, V::Bool(true), V::Bool(false), V::Num(1.0), V::Num(0.0), text("1"), text("true"), text("")];
+        let host = TestHost {
+            // Node 1 has one field (node 0, text "1"); node 0 has none.
+            tree: Tree::from_native(vec![
+                Node { matcher: TEXT, start: 0, end: 1, children: vec![] },
+                Node { matcher: ROOT, start: 0, end: 1, children: vec![Edge { node: 0, label: 0 }] },
+            ], 1),
+            lines: crate::line_index::LineIndex::new("1"),
+            attrs: constants.iter().copied().chain([V::Node(0)]).collect(),
+        };
+        let attrs = (0..host.attrs.len() as u16).map(VExpr::Attr);
+        let mut shapes: Vec<VExpr> = constants.iter().map(|&k| VExpr::Const(k)).collect();
+        shapes.extend([VExpr::FieldPresent(0), VExpr::Not(Box::new(VExpr::FieldPresent(0))), VExpr::FieldPresent(1)]);
+        for attr in attrs {
+            shapes.push(attr.clone());
+            shapes.push(VExpr::Not(Box::new(attr.clone())));
+            for &k in &constants {
+                for op in [BinOp::Eq, BinOp::Ne] {
+                    shapes.push(VExpr::Binary(op, Box::new(attr.clone()), Box::new(VExpr::Const(k))));
+                    shapes.push(VExpr::Binary(op, Box::new(VExpr::Const(k)), Box::new(attr.clone())));
+                }
+            }
+        }
+        for &k in &constants {
+            for op in [BinOp::Eq, BinOp::Ne] {
+                shapes.push(VExpr::Binary(op, Box::new(VExpr::Field(0)), Box::new(VExpr::Const(k))));
+            }
+        }
+        let mut answered = 0;
+        for node in [0, 1] {
+            for shape in &shapes {
+                let Some(fast) = holds_fast(&host, node, shape) else { continue };
+                answered += 1;
+                assert_eq!(fast, Session::new(&host, node, &[]).holds_on(node, shape), "node {node}: {shape:?}");
+            }
+        }
+        assert!(answered > shapes.len(), "holds_fast answered only {answered} shapes");
+    }
+
+    #[test]
     fn grouping_preserves_loose_keys_and_first_seen_order() {
         use crate::grammar::Node;
         struct TestHost { tree: Tree, lines: crate::line_index::LineIndex, values: Values }

@@ -563,6 +563,11 @@ type ProgramKey = (usize, u64, Option<PathBuf>);
 /// lint workers while keeping per-program memory and retirement cheap.
 const ANSWER_SHARDS: usize = 4;
 
+/// Budget steps past which a shared answer is kept from its first asking
+/// rather than its second: one that costly is cheaper to hold than to
+/// redo even if few files ask it (about 1% of cold CPU on wayward).
+pub(super) const KEEP_FIRST_STEPS: u64 = 12;
+
 fn key_hash(key: &impl std::hash::Hash) -> u64 {
     std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), key)
 }
@@ -575,7 +580,7 @@ fn shard_for(hash: u64) -> usize {
 /// keeps its keys short, and goes whole when the program is done.
 #[derive(Default)]
 pub(super) struct ProgramAnswers {
-    values: [RwLock<FxHashMap<ValueKey, (Cached<Option<StableValue>>, bool)>>; ANSWER_SHARDS],
+    values: [RwLock<FxHashMap<ValueKey, Cached<Option<StableValue>>>>; ANSWER_SHARDS],
     /// Facts derived from those values, the same way.
     facts: [RwLock<FxHashMap<RunFactKey, Cached<StableFact>>>; ANSWER_SHARDS],
     /// Hashes of keys answered once (sharded alongside values/facts): an answer
@@ -589,21 +594,16 @@ impl ProgramAnswers {
         !self.asked[shard].lock().expect("run asks").insert(hash)
     }
 
-    pub(super) fn value_answer(&self, key: &ValueKey) -> Option<(Cached<Option<StableValue>>, bool)> {
+    pub(super) fn value_answer(&self, key: &ValueKey) -> Option<Cached<Option<StableValue>>> {
         self.values[shard_for(key_hash(key))].read().expect("run values").get(key).cloned()
     }
 
-    pub(super) fn value_answer_free(&self, key: &ValueKey) -> Option<Cached<Option<StableValue>>> {
-        self.values[shard_for(key_hash(key))].read().expect("run values").get(key)
-            .filter(|(_, free)| *free)
-            .map(|(v, _)| v.clone())
-    }
-
-    pub(super) fn keep_value(&self, key: ValueKey, answer: Cached<Option<StableValue>>, frame_free: bool, eager: bool) {
+    /// `eager`: kept from its first asking (see [`KEEP_FIRST_STEPS`]).
+    pub(super) fn keep_value(&self, key: ValueKey, answer: Cached<Option<StableValue>>, eager: bool) {
         let hash = key_hash(&key);
         let shard = shard_for(hash);
         if !eager && !self.asked_again(hash, shard) { return }
-        self.values[shard].write().expect("run values").insert(key, (answer, frame_free));
+        self.values[shard].write().expect("run values").insert(key, answer);
     }
 
     pub(super) fn fact_answer(&self, key: &RunFactKey) -> Option<Cached<StableFact>> {
@@ -620,11 +620,11 @@ impl ProgramAnswers {
     fn carry(&self, to: u64, keep: &mut Keep<'_>) -> ProgramAnswers {
         let mut out = ProgramAnswers::default();
         for shard in &self.values {
-            for ((at, leaf), (answer, free)) in shard.read().expect("run values").iter() {
+            for ((at, leaf), answer) in shard.read().expect("run values").iter() {
                 if keep(*at, Some(&answer.reads), None) {
                     let key = (to, leaf.clone());
                     let shard = shard_for(key_hash(&key));
-                    out.values[shard].get_mut().expect("run values").insert(key, (answer.clone(), *free));
+                    out.values[shard].get_mut().expect("run values").insert(key, answer.clone());
                 }
             }
         }

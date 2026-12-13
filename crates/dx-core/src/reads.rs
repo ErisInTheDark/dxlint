@@ -566,6 +566,8 @@ impl Reads {
 
 #[derive(Default)]
 struct Frame {
+    /// This frame's [`frame_id`].
+    id: u64,
     /// Fx-hashed: deterministic order, so recorded reads need no sort.
     deps: crate::fx_hash::FxHashSet<Dep>,
     groups: Vec<Arc<Reads>>,
@@ -577,12 +579,21 @@ struct Frame {
 
 thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
+    static FRAME_IDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// Whether a [`track`] frame is active on this thread.
 #[inline]
 pub fn is_tracking() -> bool {
     FRAMES.with(|f| !f.borrow().is_empty())
+}
+
+/// The innermost [`track`] frame on this thread, unique among every frame
+/// this thread opened; 0 with none. Skipping a read already recorded is
+/// safe only within one frame: each keeps its own.
+#[inline]
+pub fn frame_id() -> u64 {
+    FRAMES.with(|f| f.borrow().last().map_or(0, |frame| frame.id))
 }
 
 /// Runs `f`, returning what it read. An enclosing `track` does not see
@@ -598,7 +609,8 @@ pub fn track<R>(f: impl FnOnce() -> R) -> (R, Reads) {
             }
         }
     }
-    FRAMES.with(|f| f.borrow_mut().push(Frame::default()));
+    let id = FRAME_IDS.with(|ids| { ids.set(ids.get() + 1); ids.get() });
+    FRAMES.with(|f| f.borrow_mut().push(Frame { id, ..Frame::default() }));
     crate::parts::begin();
     let mut unwinding = Unwinding(true);
     let r = f();
@@ -1829,6 +1841,19 @@ mod tests {
         assert!(disk_kind(&root.join("src")) == DiskKind::Directory);
         assert!(disk_kind(&root.join("no-such-entry")) == DiskKind::Missing);
         assert!(disk_kind(&root.join("Cargo.toml/below-a-file")) == DiskKind::Missing);
+    }
+
+    #[test]
+    fn every_tracking_frame_has_its_own_id_and_the_outer_one_returns() {
+        let ((outer, first, second, back), _) = track(|| {
+            let outer = frame_id();
+            let (first, _) = track(frame_id);
+            let (second, _) = track(frame_id);
+            (outer, first, second, frame_id())
+        });
+        assert!(outer != 0 && first != outer && second != outer && first != second);
+        assert_eq!(back, outer);
+        assert_eq!(frame_id(), 0);
     }
 
     #[test]

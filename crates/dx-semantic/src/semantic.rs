@@ -73,7 +73,6 @@ pub struct AttributeKey {
 
 const ATTR_UNKNOWN: u8 = 1;
 const ATTR_FRAME_FREE: u8 = 2;
-const ATTR_NO_FRAME_READ: u8 = 4;
 
 impl std::ops::Deref for Semantic<'_> {
     type Target = State;
@@ -429,21 +428,19 @@ impl<'a> Semantic<'a> {
         super::narrowing::Narrowing { semantic: self }
     }
 
-    /// A kept attribute answer: `(value, unknown, value_free, no_frame_read)`.
-    pub fn attribute(&self, key: &AttributeKey) -> Option<(dx_ir::vm::V, bool, bool, bool)> {
+    /// A kept attribute answer: `(value, unknown, value_free)`.
+    pub fn attribute(&self, key: &AttributeKey) -> Option<(dx_ir::vm::V, bool, bool)> {
         self.attributes.get(key).map(|(value, flags)| (
             value.get(),
             flags & ATTR_UNKNOWN != 0,
             flags & ATTR_FRAME_FREE != 0,
-            flags & ATTR_NO_FRAME_READ != 0,
         ))
     }
 
     /// Keeps an attribute answer with what computing it read.
-    pub fn remember_attribute(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, frame_free: bool, no_frame_read: bool, read: dx_tree::footprint::Footprint) {
+    pub fn remember_attribute(&self, key: AttributeKey, value: dx_ir::vm::V, unknown: bool, frame_free: bool, read: dx_tree::footprint::Footprint) {
         let flags = (u8::from(unknown) * ATTR_UNKNOWN)
-            | (u8::from(frame_free) * ATTR_FRAME_FREE)
-            | (u8::from(no_frame_read) * ATTR_NO_FRAME_READ);
+            | (u8::from(frame_free) * ATTR_FRAME_FREE);
         self.attributes.insert_read(key, (dx_ir::vm::Packed::new(value), flags), read);
     }
 
