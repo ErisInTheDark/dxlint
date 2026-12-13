@@ -163,15 +163,18 @@ in ts_program {
 }
 in ts_type_query { resolves query name }
 
-# A default import of a module assigning a whole value (`export = x`) is
-# that value (`esModuleInterop`).
+# The keys an imported name reads, first one the module provides: a default
+# import of a module assigning a whole value (`export = x`) is that value
+# (`esModuleInterop`), and of a module with neither its namespace (a
+# synthetic default, always allowed in TS 7).
+fn ts_module_import_keys(name) = if name == "default" then ["default", "=", "*"] else [name, "="]
 in ts_import {
   when kind != "type" {
-    resolves value, type, query default_import.node in module js_string(from.text) as ["default", "="]
+    resolves value, type, query default_import.node in module js_string(from.text) as ts_module_import_keys("default")
     resolves value, type, query namespace.node in module js_string(from.text) as "*"
   }
   when kind == "type" {
-    resolves type, query default_import.node in module js_string(from.text) as ["default", "="] asking all
+    resolves type, query default_import.node in module js_string(from.text) as ts_module_import_keys("default") asking all
     resolves type, query namespace.node in module js_string(from.text) as "*" asking all
   }
 }
@@ -190,7 +193,7 @@ in ts_import_call {
 # from "path"` of `export = path`, in `.ts/values`).
 in ts_import_specifier {
   when kind != "type" && parent.kind != "type" {
-    resolves value local.node ?? imported.node in module js_string(parent.from.text) as [ts_module_name(imported.node), "="]
+    resolves value local.node ?? imported.node in module js_string(parent.from.text) as ts_module_import_keys(ts_module_name(imported.node))
     resolves type, query local.node ?? imported.node in module js_string(parent.from.text) as ts_module_name(imported.node)
   }
   when kind == "type" || parent.kind == "type" {

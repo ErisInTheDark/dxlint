@@ -47,3 +47,12 @@ path.join("a");
 nodePath.sep;
 join("a");
 eventsDefault.defaultMaxListeners;
+
+// A module with neither a default nor `export =`: a default import is its
+// namespace (a synthetic default).
+import fs from "fs";
+import nodeFs from "node:fs";
+import { default as fsDefault } from "fs";
+fs.existsSync("a");
+nodeFs.existsSync("a");
+fsDefault.existsSync("a");

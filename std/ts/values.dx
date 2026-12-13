@@ -420,6 +420,10 @@ in ts_regex { unwraps instance "RegExp" }
 # `class X extends B<number>`: the heritage arguments sit on the class and
 # instantiate the base its name reads.
 in ts_identifier { when parent is ts_class && node == parent.extends.node { arguments parent.type_argument } }
+fn ts_value_import_exported(n, key) = {
+  value classes: name_classes(n, key, js_string(n.ts_value_import_specifier.parent.from.text), ["value"])
+  value if classes == null then null else get(classes, "value")
+}
 in ts_identifier {
   # One answer for which recipe applies: an identifier's value asks once.
   let ts_value_name_route = when {
@@ -448,16 +452,14 @@ in ts_identifier {
   when ts_value_name_route == "unresolved" { fits any, error open }
   # A named import the module doesn't export resolves to what it assigns as
   # a whole (`.ts/modules`): the import is that value's member (`import {
-  # join } from "path"` of `export = path`).
+  # join } from "path"` of `export = path`). A `default` the module neither
+  # exports nor assigns is its namespace itself (`import { default as fs }`).
   let ts_value_import_specifier = (scope_declaration ?? node).parent
   let ts_value_import_key = ts_module_name(ts_value_import_specifier.imported.node)
   let ts_value_import_assigned = ts_value_import_specifier is ts_import_specifier
     && ts_value_import_specifier.kind != "type" && ts_value_import_specifier.parent.kind != "type"
-    && ts_value_import_exported == false
-  let ts_value_import_exported = {
-    value classes: name_classes(node, ts_value_import_key, js_string(ts_value_import_specifier.parent.from.text), ["value"])
-    value if classes == null then null else get(classes, "value")
-  }
+    && ts_value_import_exported(node, ts_value_import_key) == false
+    && (ts_value_import_key != "default" || ts_value_import_exported(node, "=") == true)
   when ts_value_name_route == "import member" { unwraps definition.[ts_value_import_key] }
   when ts_value_name_route == "pattern" {
     when ts_value_pattern_any { unwraps ts_value_pattern_name.parent }

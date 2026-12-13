@@ -7,5 +7,5 @@
     "lib": [],
     "types": []
   },
-  "files": ["lib.d.ts", "paths.d.ts", "main.ts"]
+  "files": ["lib.d.ts", "paths.d.ts", "fs.d.ts", "main.ts"]
 }
