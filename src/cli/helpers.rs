@@ -21,10 +21,13 @@ use crate::lsp::transport;
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// `argv` started from `root` with `env` added, its stdio piped (stderr
-/// passed on): a program written as a path runs from there too.
+/// passed on): a program written as a path runs from there too. On Windows
+/// the `node` it starts runs from `root` too (`node_step`).
 pub(super) fn spawn(argv: &[String], env: &[(String, String)], root: &Path) -> std::io::Result<Child> {
     let program = if argv[0].contains(['/', '\\']) { normalize_path(&root.join(&argv[0])).to_string_lossy().into_owned() } else { argv[0].clone() };
     let mut command = Command::new(program);
+    #[cfg(windows)]
+    command.envs(super::node_step::env(root));
     command.args(&argv[1..]).envs(env.iter().map(|(k, v)| (k, v))).current_dir(root).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::inherit());
     // An editor runs dxlint without a console: a console program it starts
     // would open a window of its own.

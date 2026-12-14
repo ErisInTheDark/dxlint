@@ -2039,7 +2039,11 @@ The extension runs each as `dxlint host <name>`, which starts the program
 and stands between it and the editor (opening its documents, answering its
 protocol's methods), so how a hosted server behaves changes with dxlint and
 the `.dx`, never with the extension. Everything else they offer works as
-with any language client. Turn off the
+with any language client. On Windows, a `node` a hosted server starts
+(TypeScript 7 runs content mappers, dxlint's included, as `node <script>`
+inside their package folder) runs from the root config's folder instead,
+so nothing it leaves running keeps an install from replacing that package.
+Turn off the
 extensions that would start the same server (for TypeScript 7: *TypeScript 7*
 and the built-in *TypeScript and JavaScript Language Features*, for the
 workspace), or both run. **dxlint: Restart hosted servers** restarts them;

@@ -8,6 +8,8 @@ mod host;
 mod info;
 mod lint;
 mod map;
+#[cfg(windows)]
+mod node_step;
 mod render;
 mod search;
 mod suggest;
