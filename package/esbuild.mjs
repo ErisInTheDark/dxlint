@@ -78,15 +78,7 @@ function sharedServer() {
 	return shared;
 }
 
-/**
- * The project's `.dx` transforms as a function, for builds whose own `onLoad`
- * does more with a file. Every open mapper shares one long-lived `dxlint map`,
- * started on first use and ended when the last one closes; it maps each file
- * on its own and picks up `.dx` edits, so any number of builds may use it.
- * `transform` gives TypeScript `contents` with an inline source map, or esbuild
- * `errors` (and no `contents`) when the transform reports problems.
- * @returns {{ transform(fileName: string, content: string): Promise<{ contents?: string, errors: { text: string, location: object }[] }>, close(): void }}
- */
+// Documented and typed in esbuild.d.mts.
 export function dxlintMapper() {
 	let opened = false;
 	return {
@@ -117,12 +109,6 @@ export function dxlintMapper() {
 	};
 }
 
-/**
- * @param {{ filter?: RegExp, readFile?: (path: string) => string | Uint8Array | Promise<string | Uint8Array> }} [options]
- * `filter`: files to map, by default `.wts`. `readFile`: a file's content as
- * the build should see it (an editor buffer, another checkout's view); by
- * default the disk's.
- */
 export function dxlintTransform({ filter = /\.wts$/, readFile: readContent = path => readFile(path, "utf8") } = {}) {
 	return {
 		name: "dxlint-transform",

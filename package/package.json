@@ -36,7 +36,10 @@
     "dx": "bin/dxlint"
   },
   "exports": {
-    "./esbuild": "./esbuild.mjs",
+    "./esbuild": {
+      "types": "./esbuild.d.mts",
+      "default": "./esbuild.mjs"
+    },
     "./package.json": "./package.json"
   },
   "typescript": {
@@ -56,6 +59,7 @@
     "std",
     "rules",
     "esbuild.mjs",
+    "esbuild.d.mts",
     "README.md",
     "LICENSE"
   ]
