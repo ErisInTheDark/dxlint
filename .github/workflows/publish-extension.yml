@@ -74,9 +74,9 @@ jobs:
             -f "client_payload[version]=$VERSION" \
             -f "client_payload[commit]=$commit"
 
-  # Builds the .vsix, attests its provenance and attaches both to a GitHub
-  # release. Upload that .vsix on the Marketplace website until its OIDC
-  # publishing exists; id-token is already granted for that step.
+  # Builds the .vsix, attests its provenance, publishes that exact file to the
+  # Marketplace (Trusted Publishing: the publisher's policy names this
+  # workflow file) and attaches both to a GitHub release.
   publish:
     if: github.event_name == 'repository_dispatch'
     permissions:
@@ -108,6 +108,9 @@ jobs:
         uses: actions/attest-build-provenance@v3
         with:
           subject-path: editors/vscode/dxlint.vsix
+      - name: publish to the marketplace
+        working-directory: editors/vscode
+        run: npx vsce publish --oidc --packagePath dxlint.vsix --skip-duplicate
       - name: attach the vsix and its attestation to a release
         env:
           GH_TOKEN: ${{ github.token }}
