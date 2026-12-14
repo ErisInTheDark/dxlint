@@ -158,6 +158,8 @@ Write these in any comment:
 | `/* dxlint-ignore-start */` ... `/* dxlint-ignore-end */` | everything in between |
 | `// dxlint-ignore-file es-no-console` | the whole file |
 
+A reason goes after `--` or a colon: `// dxlint-ignore es-no-console -- debug output` or `// dxlint-ignore es-no-console: debug output`. A name that is no rule of the config gets a warning on the comment, since it silences nothing.
+
 `eslint-disable` comments are not read.
 
 ## Nested configs

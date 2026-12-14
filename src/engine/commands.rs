@@ -5,7 +5,8 @@
 //! any file a lint read.
 //!
 //! Output protocol: leading `dxlint-input <path>` lines name what the run
-//! read (relative to the root); the rest of stdout is the payload. A
+//! read (relative to the root), `dxlint-env <name>` lines the environment
+//! variables whose values it depends on; the rest of stdout is the payload. A
 //! non-zero exit, output that is not UTF-8, or going [`QUIET_LIMIT`] without
 //! printing one of those lines is an error.
 //! A program that could not start or went quiet is this machine's failure,
@@ -34,6 +35,7 @@ use super::reads;
 /// counts as hung: a batch gets this long per section, however many.
 const QUIET_LIMIT: Duration = Duration::from_secs(60);
 const INPUT_PREFIX: &str = "dxlint-input ";
+const ENV_PREFIX: &str = "dxlint-env ";
 const PAYLOAD_PREFIX: &str = "dxlint-payload ";
 const ERROR_PREFIX: &str = "dxlint-error ";
 /// Lines of stderr an error keeps.
@@ -53,11 +55,19 @@ pub enum Answer {
 
 type Key = (String, Vec<String>);
 
-/// A finished run: the payload or error, and each reported input's text
-/// hash on disk.
+/// A finished run: the payload or error, each reported input's text hash on
+/// disk, and each reported variable's ([`reads::env_hash`]).
 struct Run {
     result: Result<Arc<str>, Arc<str>>,
     inputs: Vec<(PathBuf, u64)>,
+    env: Vec<(String, u64)>,
+}
+
+impl Run {
+    /// Whether what it read still reads the same.
+    fn holds(&self, file_holds: impl Fn(&Path, u64) -> bool) -> bool {
+        self.inputs.iter().all(|(path, hash)| file_holds(path, *hash)) && self.env.iter().all(|(name, hash)| reads::env_hash(name) == *hash)
+    }
 }
 
 enum Slot {
@@ -72,6 +82,7 @@ pub struct KeptRun {
     pub args: Vec<String>,
     pub payload: Arc<str>,
     pub inputs: Vec<(String, u64)>,
+    pub env: Vec<(String, u64)>,
 }
 
 /// Called with a finished background run's marker path.
@@ -268,7 +279,7 @@ impl Commands {
             let inputs = run.inputs.iter().map(|(path, hash)| {
                 (path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/"), *hash)
             }).collect();
-            Some(KeptRun { name: name.clone(), argv, args: args.clone(), payload, inputs })
+            Some(KeptRun { name: name.clone(), argv, args: args.clone(), payload, inputs, env: run.env.clone() })
         }).collect()
     }
 
@@ -279,7 +290,7 @@ impl Commands {
         for run in kept {
             if self.declared.get(&run.name).is_none_or(|declared| declared.argv != run.argv) { continue }
             let inputs = run.inputs.into_iter().map(|(path, hash)| (crate::config::source::normalize_path(&self.root.join(path)), hash)).collect();
-            runs.entry((run.name, run.args)).or_insert_with(|| Slot::Done(Arc::new(Run { result: Ok(run.payload), inputs })));
+            runs.entry((run.name, run.args)).or_insert_with(|| Slot::Done(Arc::new(Run { result: Ok(run.payload), inputs, env: run.env })));
         }
     }
 
@@ -297,7 +308,7 @@ impl Commands {
         if !matches!(*self.mode.lock().expect("command mode"), Mode::Inline) { return Prefetch(Vec::new()) }
         let mut runs = self.runs.lock().expect("command runs");
         let stale: Vec<Key> = runs.iter().filter_map(|(key, slot)| match slot {
-            Slot::Done(run) if !run.inputs.iter().all(|(path, hash)| holds(path, *hash)) && asked(&self.marker(key)) => Some(key.clone()),
+            Slot::Done(run) if !run.holds(&holds) && asked(&self.marker(key)) => Some(key.clone()),
             _ => None,
         }).collect();
         let mut threads = Vec::new();
@@ -385,7 +396,7 @@ impl Commands {
         let mut runs = self.runs.lock().expect("command runs");
         loop {
             match runs.get(&key) {
-                Some(Slot::Done(run)) if run.inputs.iter().all(|(path, hash)| reads::disk_hash(path) == *hash) => {
+                Some(Slot::Done(run)) if run.holds(|path, hash| reads::disk_hash(path) == hash) => {
                     let run = run.clone();
                     drop(runs);
                     return self.recorded(&run, &marker, mode.is_none());
@@ -445,6 +456,9 @@ impl Commands {
     fn recorded(&self, run: &Run, marker: &Path, inline: bool) -> Answer {
         reads::read(marker);
         for (path, _) in &run.inputs { reads::read(path); }
+        for (name, hash) in &run.env {
+            reads::note(reads::Dep::Env(Arc::new(reads::EnvRead { root: reads::dep_path(&self.root), name: name.as_str().into(), hash: *hash })));
+        }
         if let (Err(error), true) = (&run.result, inline) {
             reads::note(reads::Dep::Text(reads::dep_path(marker), reads::hash_bytes(error.as_bytes())));
         }
@@ -460,19 +474,20 @@ impl Commands {
         self.times.lock().expect("command times").push((name.to_owned(), started.elapsed()));
         match output {
             Ok(stdout) => {
-                let (inputs, payload) = if declared.reads.is_empty() {
+                let Reported { inputs, env, payload } = if declared.reads.is_empty() {
                     split_output(&stdout)
                 } else {
-                    (declared.reads.iter().map(String::as_str).collect(), stdout.as_str())
+                    Reported { inputs: declared.reads.iter().map(String::as_str).collect(), env: Vec::new(), payload: stdout.as_str() }
                 };
                 let inputs = inputs.into_iter().map(|path| {
                     let path = crate::config::source::normalize_path(&self.root.join(path));
                     let hash = reads::disk_hash(&path);
                     (path, hash)
                 }).collect();
-                Run { result: Ok(payload.into()), inputs }
+                let env = env.into_iter().map(|name| (name.to_owned(), reads::env_hash(name))).collect();
+                Run { result: Ok(payload.into()), inputs, env }
             }
-            Err(why) => Run { result: Err(why.into()), inputs: Vec::new() },
+            Err(why) => Run { result: Err(why.into()), inputs: Vec::new(), env: Vec::new() },
         }
     }
 }
@@ -494,16 +509,25 @@ fn section(payload: &str, args: &str) -> Option<Answer> {
     found.map(|(ok, text)| if ok { Answer::Ready(text.into()) } else { Answer::Failed(text.trim_end().to_owned().into()) })
 }
 
-/// The paths a run reported reading, and its payload.
-fn split_output(stdout: &str) -> (Vec<&str>, &str) {
-    let mut inputs = Vec::new();
-    let mut rest = stdout;
-    while let Some(line) = rest.strip_prefix(INPUT_PREFIX) {
-        let (path, after) = line.split_once('\n').unwrap_or((line, ""));
-        inputs.push(path.trim_end_matches('\r'));
-        rest = after;
+/// What a run's leading lines say it read, and the payload after them.
+#[derive(Debug, PartialEq)]
+struct Reported<'a> {
+    inputs: Vec<&'a str>,
+    env: Vec<&'a str>,
+    payload: &'a str,
+}
+
+fn split_output(stdout: &str) -> Reported<'_> {
+    let mut reported = Reported { inputs: Vec::new(), env: Vec::new(), payload: stdout };
+    loop {
+        let rest = reported.payload;
+        let (list, line) = if let Some(line) = rest.strip_prefix(INPUT_PREFIX) { (&mut reported.inputs, line) }
+            else if let Some(line) = rest.strip_prefix(ENV_PREFIX) { (&mut reported.env, line) }
+            else { return reported };
+        let (name, after) = line.split_once('\n').unwrap_or((line, ""));
+        list.push(name.trim_end_matches('\r'));
+        reported.payload = after;
     }
-    (inputs, rest)
 }
 
 /// Told each stderr line of a run as it arrives.
@@ -512,7 +536,7 @@ pub type News = Arc<dyn Fn(&str) + Send + Sync>;
 /// Whether a stdout line shows a run moving on: it names an input or starts
 /// a section.
 fn is_progress(line: &[u8]) -> bool {
-    [INPUT_PREFIX, PAYLOAD_PREFIX, ERROR_PREFIX].iter().any(|prefix| line.starts_with(prefix.as_bytes()))
+    [INPUT_PREFIX, ENV_PREFIX, PAYLOAD_PREFIX, ERROR_PREFIX].iter().any(|prefix| line.starts_with(prefix.as_bytes()))
 }
 
 /// All of `stdout`, calling `each` with each line as it arrives and whether
@@ -596,9 +620,9 @@ mod tests {
 
     #[test]
     fn output_splits_into_reported_inputs_and_payload() {
-        assert_eq!(split_output("dxlint-input a.ts\r\ndxlint-input b/c.ts\nline 1\ndxlint-input not-an-input\n"),
-            (vec!["a.ts", "b/c.ts"], "line 1\ndxlint-input not-an-input\n"));
-        assert_eq!(split_output("payload only"), (vec![], "payload only"));
+        assert_eq!(split_output("dxlint-input a.ts\r\ndxlint-env SCOPE\ndxlint-input b/c.ts\nline 1\ndxlint-input not-an-input\n"),
+            Reported { inputs: vec!["a.ts", "b/c.ts"], env: vec!["SCOPE"], payload: "line 1\ndxlint-input not-an-input\n" });
+        assert_eq!(split_output("payload only"), Reported { inputs: vec![], env: vec![], payload: "payload only" });
     }
 
     #[test]

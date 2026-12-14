@@ -377,6 +377,8 @@ Write these inside any comment:
 | `dxlint-ignore-start [rules]` ... `dxlint-ignore-end` | every line in between |
 | `dxlint-ignore-file [rules]` | the whole file |
 
+The rule list ends at `--` or at a name ending in `:`; the rest of the comment is the reason (`dxlint-ignore rule-a: why`, `dxlint-ignore rule-a -- why`). A name (not a glob) that matches no rule of the config, on or off, and no family, gets a `dxlint` warning at the directive. A directive inside a code span (`` `dxlint-ignore x` ``, `` `// dxlint-ignore x` ``) is an example, not a directive.
+
 ## Expressions
 
 **Fallbacks.** `a ?? b` evaluates `a` once and evaluates `b` only when `a` is `null`. Unlike truthiness, it preserves `false`, `0`, `""`, `[]` and `{}`. Use `a.nonempty ?? b` when empty text, lists or records should also fall back. `.nonempty` and `.nodes` are reserved suffixes; read record keys with those names using `get(record, "nonempty")` or `get(record, "nodes")`. Grammar fields cannot use these names.
@@ -772,6 +774,9 @@ The program first prints a `dxlint-input <path>` line per file it read
 (relative to the root); everything after is the payload. dxlint keeps each
 run with those files' contents and runs it again only when one changes;
 lints record them as reads, so caches and the language server follow them.
+A `dxlint-env <name>` line among them names an environment variable the
+output depends on (a per-user or per-agent setting): the run is kept with its
+value too and runs again when it differs.
 `command name batch "..."` runs once, without arguments, for every argument
 list: after its `dxlint-input` lines it prints a section per list, starting
 with a `dxlint-payload <args joined by spaces>` line, or `dxlint-error <args>`
@@ -2057,4 +2062,3 @@ each has its own output channel. VS Code features still behind proposed APIs
 Only supplied files matching the config are linted: no disk discovery. Use `--sources - --format jsonl --no-cache --jobs 1` to lint an in-memory project without writing source files or a cache. Positional paths and `--fix` cannot be combined with `--sources`. Malformed records and duplicate normalised paths report their input line and exit with a configuration/input error. Buffers last only for that invocation.
 
 Tooling commands also accept packed configs and files: for example, `dxlint rules --sources - --config project/.dx`. `tree` and `eval` still take their target file arguments. `lsp` rejects `--sources` because it owns stdin as a protocol stream.
-

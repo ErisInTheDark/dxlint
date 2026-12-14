@@ -671,6 +671,12 @@ impl QuickAsk {
     fn replay(&self, output: &mut Output<'_>, stats: bool, started: Instant, listed: &mut Listings) -> Replay {
         let why = std::env::var_os("DXLINT_QUICK_WHY").is_some();
         let Some(kept) = cache::Quick::read(&self.root).filter(|kept| kept.key == self.key && kept.paths == self.paths) else { return Replay::Unknown };
+        // A variable a command read changed: its runs and whatever read them
+        // answer again, so neither the output nor the listings vouch.
+        if let Some((name, _)) = kept.env.iter().find(|(name, hash)| reads::env_hash(name) != *hash) {
+            if why { eprintln!("kept run not replayed: environment variable {name} changed") }
+            return Replay::Unknown;
+        }
         let consulted = kept.consulted();
         let Some((now, _)) = cache::Quick::listings_now(&consulted, false) else { return Replay::Unknown };
         listed.extend(consulted.into_iter().zip(&now).map(|((dir, read), listing)| (dir, (read, listing.clone()))));
@@ -729,7 +735,7 @@ impl QuickAsk {
             Some(listing) => Some((dir, read, listing)),
             None => listed.remove(&dir).map(|(was, listing)| (dir, was, listing)),
         }).collect();
-        let kept = cache::Quick { key: self.key, dirs, paths: self.paths, paths_stamp: self.paths_stamp, whole, output };
+        let kept = cache::Quick { key: self.key, dirs, paths: self.paths, paths_stamp: self.paths_stamp, env: reads::env_reads(), whole, output };
         // Best effort: without it the next run checks its saved results.
         let _ = kept.save(&self.root, left);
     }

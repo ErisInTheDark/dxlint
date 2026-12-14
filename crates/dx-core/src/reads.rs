@@ -127,6 +127,17 @@ pub enum Dep {
     /// [`Dep::Module`], any file could change it, but only a changed answer
     /// breaks the read (`Linter::holds`).
     Indexed(Arc<IndexRead>),
+    /// An environment variable a program dxlint ran said it read.
+    Env(Arc<EnvRead>),
+}
+
+/// A [`Dep::Env`]: variable `name`'s value hashed ([`env_hash`]), read for
+/// the project at `root`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EnvRead {
+    pub root: DepPath,
+    pub name: Box<str>,
+    pub hash: u64,
 }
 
 /// A [`Dep::Indexed`]: what `indexed(index, key)` answered for the project
@@ -319,6 +330,7 @@ impl Dep {
             Dep::Module(ask, _) => &ask.root,
             Dep::Indexed(read) => &read.root,
             Dep::Mentions(m) => &m.path,
+            Dep::Env(read) => &read.root,
         }
     }
 
@@ -327,6 +339,7 @@ impl Dep {
     pub fn touches(&self, changed: &Path) -> bool {
         match self {
             Dep::Module(..) | Dep::Indexed(..) => true,
+            Dep::Env(..) => false,
             Dep::List(dir, _) | Dep::IsDir(dir, _) => changed.starts_with(dir),
             Dep::Discovered(found) => changed.starts_with(&found.dir),
             Dep::Requested(request, _) => changed.starts_with(&request.root),
@@ -370,8 +383,28 @@ impl Dep {
                 let (text, hash) = content(&m.path);
                 hash == m.hash || text.is_some_and(|t| t.contains(&*m.needle)) == m.found
             }
+            Dep::Env(read) => env_hash(&read.name) == read.hash,
         }
     }
+}
+
+/// Environment variable `name`'s value hashed ([`MISSING`] when unset), as
+/// a program this process starts would see it; noted among the variables
+/// this process read ([`env_reads`]).
+pub fn env_hash(name: &str) -> u64 {
+    let hash = std::env::var_os(name).map_or(MISSING, |value| hash_bytes(value.as_encoded_bytes()).max(1));
+    env_read_set().lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(name.into(), hash);
+    hash
+}
+
+fn env_read_set() -> &'static std::sync::Mutex<std::collections::BTreeMap<String, u64>> {
+    static READ: OnceLock<std::sync::Mutex<std::collections::BTreeMap<String, u64>>> = OnceLock::new();
+    READ.get_or_init(Default::default)
+}
+
+/// Every variable [`env_hash`] read so far, by name, with its hash.
+pub fn env_reads() -> Vec<(String, u64)> {
+    env_read_set().lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter().map(|(name, hash)| (name.clone(), *hash)).collect()
 }
 
 /// The hash of something that is not there.
@@ -529,6 +562,7 @@ impl Reads {
                     Dep::IsFile(path, _) => names.files |= Names::bit(path),
                     Dep::IsDir(..) | Dep::List(..) | Dep::Discovered(..) | Dep::Requested(..) | Dep::Link(..) => names.dirs = true,
                     Dep::Module(..) | Dep::Indexed(..) => names.modules = true,
+                    Dep::Env(..) => {}
                 }
             }
             for inner in self.groups.iter().map(|group| group.names()).chain(self.scans.iter().map(|scan| scan.files.names())) {
@@ -731,7 +765,7 @@ pub fn shared(reads: Arc<Reads>) -> Arc<Reads> {
 pub fn kept_census() -> String {
     let Some(kept) = KEPT.get() else { return String::new() };
     let kept = kept.lock().unwrap_or_else(|e| e.into_inner());
-    const KINDS: [&str; 12] = ["text", "is file", "is dir", "list", "discovered", "requested", "outside", "part", "module", "link", "mentions", "indexed"];
+    const KINDS: [&str; 13] = ["text", "is file", "is dir", "list", "discovered", "requested", "outside", "part", "module", "link", "mentions", "indexed", "env"];
     let (mut held, mut groups, mut scans, mut deps) = (0usize, 0usize, 0usize, [0usize; KINDS.len()]);
     for reads in kept.groups.values().flatten().filter_map(std::sync::Weak::upgrade) {
         held += 1;
@@ -741,7 +775,7 @@ pub fn kept_census() -> String {
             deps[match dep {
                 Dep::Text(..) => 0, Dep::IsFile(..) => 1, Dep::IsDir(..) => 2, Dep::List(..) => 3,
                 Dep::Discovered(..) => 4, Dep::Requested(..) => 5, Dep::Outside(..) => 6, Dep::Part(..) => 7, Dep::Module(..) => 8,
-                Dep::Link(..) => 9, Dep::Mentions(..) => 10, Dep::Indexed(..) => 11,
+                Dep::Link(..) => 9, Dep::Mentions(..) => 10, Dep::Indexed(..) => 11, Dep::Env(..) => 12,
             }] += 1;
         }
     }
@@ -803,6 +837,7 @@ impl Kept {
                 Dep::Requested(request, _) => { std::ptr::hash(Arc::as_ptr(request), &mut hasher); continue }
                 Dep::Module(ask, _) => { std::ptr::hash(Arc::as_ptr(ask), &mut hasher); continue }
                 Dep::Indexed(read) => { read.hash(&mut hasher); continue }
+                Dep::Env(read) => { read.hash(&mut hasher); continue }
                 Dep::Text(path, _) | Dep::IsFile(path, _) | Dep::IsDir(path, _) | Dep::List(path, _) | Dep::Outside(path, _)
                     | Dep::Link(path, _) => path,
                 Dep::Discovered(found) => &found.dir,

@@ -464,6 +464,7 @@ impl Stale {
             let name = path.file_name();
             return match dep {
                 Dep::Module(..) | Dep::Indexed(..) => true,
+                Dep::Env(..) => false,
                 Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..) => self.changed.iter().any(|changed| changed.file_name() == name && changed == path),
                 Dep::IsFile(..) => self.listed.iter().any(|changed| changed.file_name() == name && changed == path),
                 _ => self.listed.iter().any(|changed| changed.starts_with(path)),
@@ -471,6 +472,7 @@ impl Stale {
         }
         match dep {
             Dep::Module(..) | Dep::Indexed(..) => true,
+            Dep::Env(..) => false,
             Dep::Text(..) | Dep::Outside(..) | Dep::Part(..) | Dep::Mentions(..) => self.files.contains(path),
             Dep::IsFile(..) => self.listed.iter().any(|changed| changed == path),
             _ => self.holding.contains(path),
@@ -720,6 +722,13 @@ impl Linter {
 }
 
 impl Compiled {
+    /// Whether `name` names a rule (or a family of `name:variant` rules)
+    /// this config defines, on or off, or the engine's own reports.
+    pub fn names_rule(&self, name: &str) -> bool {
+        let names = |rule: &str| rule == name || rule.strip_prefix(name).is_some_and(|rest| rest.starts_with(':'));
+        name == ENGINE_RULE || self.rules.iter().any(|rule| names(&rule.name)) || self.inert.iter().any(|rule| names(&rule.name))
+    }
+
     /// Lowers every enabled rule's expressions and reports config errors.
     pub(crate) fn lower_conditions(&mut self, config: &crate::config::ast::Config) -> Vec<crate::config::error::ConfigError> {
         use crate::config::error::ConfigError;
@@ -1517,6 +1526,9 @@ impl Linter {
         }
         let suppressions = Suppressions::parse(text, &lines);
         if !suppressions.is_empty() {
+            for (at, rule) in suppressions.unknown(|name| self.names_rule(name)) {
+                out.push(engine_warning(at, format!("`{rule}` is no rule, so this `dxlint-ignore` silences nothing for it; a reason goes after `--`")));
+            }
             // A filing is no problem: suppressions never drop one.
             let filing: Vec<&str> = self.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();
             out.retain(|d| filing.contains(&d.rule.as_str()) || suppressions.allows(d, &lines));

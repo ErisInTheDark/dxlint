@@ -127,7 +127,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
         Dep::Text(..) => "text", Dep::IsFile(..) => "file probe", Dep::IsDir(..) => "dir probe", Dep::List(..) => "listing",
         Dep::Discovered(..) => "discovery", Dep::Requested(..) => "requested files", Dep::Outside(..) => "outside bodies",
         Dep::Module(..) => "module answer", Dep::Part(..) => "parts", Dep::Link(..) => "link", Dep::Mentions(..) => "text mention",
-        Dep::Indexed(..) => "index answer",
+        Dep::Indexed(..) => "index answer", Dep::Env(..) => "environment variable",
     }
 }
 
@@ -234,6 +234,18 @@ struct SavedAnswer {
     refs: Refs,
     /// Its bytes in [`Saved::answer_bytes`].
     written: std::ops::Range<usize>,
+}
+
+impl SavedAnswer {
+    /// The numberings its question and targets count in.
+    fn layouts(&self) -> impl Iterator<Item = &super::program::Layout> {
+        use super::program::{StableQuestion as Q, StableTarget as T};
+        let asked = match &self.question {
+            Q::Publication { path, .. } | Q::Scopes { path, .. } | Q::GlobalReach { path, .. } => Some(path),
+            Q::Global { .. } | Q::Resolve { .. } | Q::ResolveProgram { .. } | Q::Augmentations { .. } => None,
+        };
+        asked.into_iter().chain(self.targets.iter().map(|target| match target { T::Node(layout, _) | T::Scope(layout, _) => layout }))
+    }
 }
 
 /// [`Cache::touched`]'s verdicts by saved group and scan.
@@ -1047,7 +1059,10 @@ impl Cache {
         let mut touched = Touched::default();
         let mut dropped = false;
         for saved in unasked {
-            if self.touched(&saved.refs, &mut touched) && !self.holds(linter, &saved.refs) {
+            // One numbering a since-edited text no longer has is never
+            // asked again: its file's questions carry the new text.
+            let renumbered = saved.layouts().any(|layout| !self.text_matches(&layout.path, layout.text));
+            if renumbered || self.touched(&saved.refs, &mut touched) && !self.holds(linter, &saved.refs) {
                 dropped = true;
                 continue;
             }
@@ -1381,6 +1396,9 @@ pub struct Quick {
     pub dirs: Vec<(PathBuf, bool, Vec<super::reads::Listed>)>,
     pub paths: Vec<PathBuf>,
     pub paths_stamp: u64,
+    /// Environment variables the run's commands read, each hashed
+    /// ([`super::reads::env_hash`]).
+    pub env: Vec<(String, u64)>,
     /// Whether the run linted the whole project, so every saved result is
     /// its own and its unchanged directories vouch for them ([`Unchanged`]).
     pub whole: bool,
@@ -1441,12 +1459,17 @@ impl Quick {
             Some((dir, read, entries))
         }).collect::<Option<Vec<_>>>()?;
         let paths = (0..r.count()?).map(|_| path(&mut r)).collect::<Option<Vec<_>>>()?;
+        let env = (0..r.count()?).map(|_| {
+            let len = usize::try_from(r.var()?).ok()?;
+            let name = std::str::from_utf8(r.take(len)?).ok()?.to_owned();
+            Some((name, r.u64()?))
+        }).collect::<Option<Vec<_>>>()?;
         let blob = |r: &mut Reader<'_>| { let len = usize::try_from(r.var()?).ok()?; r.take(len).map(<[u8]>::to_vec) };
         let output = match r.u8()? {
             0 => None,
             _ => Some((r.u8()?, blob(&mut r)?, blob(&mut r)?)),
         };
-        Some(Quick { key, dirs, paths, paths_stamp, whole, output })
+        Some(Quick { key, dirs, paths, paths_stamp, env, whole, output })
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -1474,6 +1497,12 @@ impl Quick {
         }
         write_var(&mut out, self.paths.len() as u64);
         for file in &self.paths { path(&mut out, file) }
+        write_var(&mut out, self.env.len() as u64);
+        for (name, hash) in &self.env {
+            write_var(&mut out, name.len() as u64);
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(&hash.to_le_bytes());
+        }
         match &self.output {
             None => out.push(0),
             Some((code, stdout, stderr)) => {
@@ -1633,7 +1662,8 @@ impl Unchanged {
             // (edits to `.dx` alone are checked separately via `Moved`).
             Dep::Module(ask, _) => !self.non_config_changed && self.renamed.is_empty() && self.reignored.is_empty() && self.dir(&ask.root).is_some(),
             // The run's index answers it (`Linter::holds`): a hash compare.
-            Dep::Indexed(..) => false,
+            // No listing shows a variable: read it again.
+            Dep::Indexed(..) | Dep::Env(..) => false,
         }
     }
 }
@@ -2279,6 +2309,11 @@ impl Writer {
         self.var(u64::from(id));
     }
 
+    fn layout(&mut self, layout: &super::program::Layout) {
+        self.path(&layout.path);
+        self.out.extend_from_slice(&layout.text.to_le_bytes());
+    }
+
     /// A directory and a name; paths below the root are kept relative.
     fn path(&mut self, p: &Path) {
         let root = std::mem::take(&mut self.root);
@@ -2333,23 +2368,23 @@ impl Writer {
         match question {
             Q::Publication { kind: of, path, scope, name, class } => {
                 self.out.extend_from_slice(&[0, kind(of)]);
-                self.path(path);
+                self.layout(path);
                 self.var(u64::from(*scope));
                 self.str(name);
                 self.out.extend_from_slice(&class.to_le_bytes());
             }
             Q::Global { name, class } => { self.out.push(1); self.str(name); self.out.extend_from_slice(&class.to_le_bytes()) }
-            Q::Scopes { path, scope } => { self.out.push(2); self.path(path); self.var(u64::from(*scope)) }
-            Q::GlobalReach { path, scope, class } => { self.out.push(3); self.path(path); self.var(u64::from(*scope)); self.out.extend_from_slice(&class.to_le_bytes()) }
+            Q::Scopes { path, scope } => { self.out.push(2); self.layout(path); self.var(u64::from(*scope)) }
+            Q::GlobalReach { path, scope, class } => { self.out.push(3); self.layout(path); self.var(u64::from(*scope)); self.out.extend_from_slice(&class.to_le_bytes()) }
             Q::Resolve { directory, specifier } => { self.out.push(4); self.path(directory); self.str(specifier) }
             Q::Augmentations { classes } => { self.out.push(5); self.out.extend_from_slice(&classes.to_le_bytes()) }
             Q::ResolveProgram { specifier } => { self.out.push(6); self.str(specifier) }
         }
         self.var(targets.len() as u64);
         for target in targets {
-            let (tag, path, at) = match target { T::Node(path, at) => (0, path, at), T::Scope(path, at) => (1, path, at) };
+            let (tag, layout, at) = match target { T::Node(layout, at) => (0, layout, at), T::Scope(layout, at) => (1, layout, at) };
             self.out.push(tag);
-            self.path(path);
+            self.layout(layout);
             self.var(u64::from(*at));
         }
         self.refs(refs);
@@ -2543,6 +2578,7 @@ impl Writer {
             Dep::Link(_, hash) => (10, *hash),
             Dep::Mentions(m) => (11, m.hash),
             Dep::Indexed(read) => (12, read.hash),
+            Dep::Env(read) => (13, read.hash),
             Dep::Part(..) => unreachable!("written above"),
         };
         self.out.push(tag);
@@ -2551,6 +2587,9 @@ impl Writer {
         if let Dep::Indexed(read) = d {
             self.str(&read.index);
             self.str(&read.key);
+        }
+        if let Dep::Env(read) = d {
+            self.str(&read.name);
         }
         if let Dep::Mentions(m) = d {
             self.out.push(u8::from(m.found));
@@ -2646,10 +2685,12 @@ fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
         texts(&mut out, &run.argv);
         texts(&mut out, &run.args);
         text(&mut out, &run.payload);
-        write_var(&mut out, run.inputs.len() as u64);
-        for (path, hash) in &run.inputs {
-            text(&mut out, path);
-            out.extend_from_slice(&hash.to_le_bytes());
+        for list in [&run.inputs, &run.env] {
+            write_var(&mut out, list.len() as u64);
+            for (name, hash) in list {
+                text(&mut out, name);
+                out.extend_from_slice(&hash.to_le_bytes());
+            }
         }
     }
     out
@@ -2664,12 +2705,16 @@ fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
     fn texts(r: &mut Reader<'_>) -> Option<Vec<String>> {
         (0..r.var()?).map(|_| text(r)).collect()
     }
+    fn hashed(r: &mut Reader<'_>) -> Option<Vec<(String, u64)>> {
+        (0..r.var()?).map(|_| Some((text(r)?, r.u64()?))).collect()
+    }
     (0..r.var()?).map(|_| Some(super::commands::KeptRun {
         name: text(&mut r)?,
         argv: texts(&mut r)?,
         args: texts(&mut r)?,
         payload: text(&mut r)?.into(),
-        inputs: (0..r.var()?).map(|_| Some((text(&mut r)?, r.u64()?))).collect::<Option<Vec<_>>>()?,
+        inputs: hashed(&mut r)?,
+        env: hashed(&mut r)?,
     })).collect()
 }
 
@@ -2831,6 +2876,11 @@ impl<'a> Reader<'a> {
         Some(SavedScan { files, test })
     }
 
+    /// A written [`super::program::Layout`].
+    fn layout(&mut self) -> Option<super::program::Layout> {
+        Some(super::program::Layout { path: self.dep_path()?, text: self.u64()? })
+    }
+
     /// A written path, interned ([`super::reads::dep_path`]).
     fn dep_path(&mut self) -> Option<super::reads::DepPath> {
         let flag = self.u8()?;
@@ -2975,6 +3025,7 @@ impl<'a> Reader<'a> {
                 let key = self.str()?.into();
                 Dep::Indexed(Arc::new(super::reads::IndexRead { root: path, index, key, hash: a }))
             }
+            13 => Dep::Env(Arc::new(super::reads::EnvRead { root: path, name: self.str()?.into(), hash: a })),
             _ => return None,
         })
     }
@@ -2991,18 +3042,18 @@ impl<'a> Reader<'a> {
             _ => None,
         };
         let question = match self.u8()? {
-            0 => Q::Publication { kind: kind(self.u8()?)?, path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()?, name: self.str()?.into(), class: self.u64()? },
+            0 => Q::Publication { kind: kind(self.u8()?)?, path: self.layout()?, scope: u32::try_from(self.var()?).ok()?, name: self.str()?.into(), class: self.u64()? },
             1 => Q::Global { name: self.str()?.into(), class: self.u64()? },
-            2 => Q::Scopes { path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()? },
-            3 => Q::GlobalReach { path: self.dep_path()?, scope: u32::try_from(self.var()?).ok()?, class: self.u64()? },
+            2 => Q::Scopes { path: self.layout()?, scope: u32::try_from(self.var()?).ok()? },
+            3 => Q::GlobalReach { path: self.layout()?, scope: u32::try_from(self.var()?).ok()?, class: self.u64()? },
             4 => Q::Resolve { directory: self.dep_path()?, specifier: self.str()?.into() },
             5 => Q::Augmentations { classes: self.u64()? },
             6 => Q::ResolveProgram { specifier: self.str()?.into() },
             _ => return None,
         };
         let targets = (0..self.count()?).map(|_| match self.u8()? {
-            0 => Some(T::Node(self.dep_path()?, u32::try_from(self.var()?).ok()?)),
-            1 => Some(T::Scope(self.dep_path()?, u32::try_from(self.var()?).ok()?)),
+            0 => Some(T::Node(self.layout()?, u32::try_from(self.var()?).ok()?)),
+            1 => Some(T::Scope(self.layout()?, u32::try_from(self.var()?).ok()?)),
             _ => None,
         }).collect::<Option<Vec<_>>>()?;
         let refs = self.refs(deps, groups, scans)?;
@@ -3125,7 +3176,7 @@ mod tests {
         let file = |name: &str, len: u64| Listed { name: name.into(), kind: ListedKind::File, len, modified: 7 };
         let (top, sub) = (PathBuf::from("/p"), PathBuf::from("/p/sub"));
         let then = vec![vec![file(".ignore", 8), file("a.ts", 3)], vec![file("g.d.ts", 5), file("h.ts", 2)]];
-        let kept = Quick { key: 0, dirs: vec![(top.clone(), true, then[0].clone()), (sub.clone(), true, then[1].clone())], paths: Vec::new(), paths_stamp: 0, whole: true, output: None };
+        let kept = Quick { key: 0, dirs: vec![(top.clone(), true, then[0].clone()), (sub.clone(), true, then[1].clone())], paths: Vec::new(), paths_stamp: 0, env: Vec::new(), whole: true, output: None };
         let walk = |root: &Path| Dep::Requested(Arc::new(crate::names::modules::resolution::DiscoveryRequest { root: root.to_path_buf(), include: Vec::new(), exclude: Vec::new(), extensions: Vec::new() }), 1);
         let text = |path: &str| Dep::Text(super::super::reads::dep_path(Path::new(path)), 1);
         // One file's length moved: reads of it break, its neighbours' and walks hold.

@@ -1341,9 +1341,9 @@ impl<'a> Files<'a> {
         let mut merged = vec![scope];
         if name.is_none() && scope.file != 0 {
             if let Known::Yes(Some(index)) = self.timed("modules.scopes.augmentations", || self.augmentations(selected, classes, &catalog, semantic)) {
-                let found = self.shared_path(scope.file).and_then(|path| index.get(&(path, scope.scope)).cloned()).unwrap_or_default();
+                let found = self.shared_layout(scope.file).and_then(|layout| index.get(&(layout, scope.scope)).cloned()).unwrap_or_default();
                 let candidates: Option<Vec<ScopeRef>> = found.iter()
-                    .map(|(path, scope)| self.0.file(path).filter(|&file| file != 0).map(|file| ScopeRef { file, scope: *scope }))
+                    .map(|(layout, scope)| self.laid_out(layout).map(|file| ScopeRef { file, scope: *scope }))
                     .collect();
                 if let Some(candidates) = candidates {
                     for candidate in candidates {
@@ -1417,7 +1417,7 @@ impl<'a> Files<'a> {
                 Known::Yes(None) => continue,
                 Known::Unknown => return Known::Unknown,
             };
-            let (Some(target_path), Some(candidate_path)) = (self.shared_path(target.file), self.shared_path(candidate.file)) else {
+            let (Some(target_path), Some(candidate_path)) = (self.shared_layout(target.file), self.shared_layout(candidate.file)) else {
                 return Known::Yes(None);
             };
             index.entry((target_path, target.scope)).or_default().push((candidate_path, candidate.scope));
@@ -1453,10 +1453,18 @@ impl<'a> Files<'a> {
         found
     }
 
-    /// A run unit's path, for questions about it shared across worlds; `None`
-    /// for the linted file (see [`World::shared_modules`]).
-    fn shared_path(self, file: u32) -> Option<super::reads::DepPath> {
-        Some(self.0.views.get(file.checked_sub(1)?)?.unit.path.clone())
+    /// A run unit's layout, for questions about it shared across worlds;
+    /// `None` for the linted file (see [`World::shared_modules`]).
+    fn shared_layout(self, file: u32) -> Option<super::program::Layout> {
+        let unit = &self.0.views.get(file.checked_sub(1)?)?.unit;
+        Some(super::program::Layout { path: unit.path.clone(), text: unit.hash })
+    }
+
+    /// The run unit a kept layout numbers, while its text is still the one
+    /// numbered; `None` for the linted file and for a text since edited.
+    fn laid_out(self, layout: &super::program::Layout) -> Option<u32> {
+        let file = self.0.file(&layout.path).filter(|&file| file != 0)?;
+        (self.0.views.get(file - 1)?.unit.hash == layout.text).then_some(file)
     }
 
     /// The run-shared answer to `question` under this world's program. A
@@ -1655,20 +1663,20 @@ impl<'a> Files<'a> {
 
     fn stable_targets(self, targets: &[Target]) -> Option<Arc<[super::program::StableTarget]>> {
         targets.iter().map(|target| match *target {
-            Target::Node(node) => Some(super::program::StableTarget::Node(self.shared_path(node.file)?, node.node)),
-            Target::Scope(scope) => Some(super::program::StableTarget::Scope(self.shared_path(scope.file)?, scope.scope)),
+            Target::Node(node) => Some(super::program::StableTarget::Node(self.shared_layout(node.file)?, node.node)),
+            Target::Scope(scope) => Some(super::program::StableTarget::Scope(self.shared_layout(scope.file)?, scope.scope)),
             _ => None,
         }).collect()
     }
 
     /// Shared targets in this world's file ids; `None` when one is in the
-    /// linted file (see [`World::shared_modules`]).
+    /// linted file (see [`World::shared_modules`]) or in a text since edited.
     fn local_targets(self, targets: &[super::program::StableTarget]) -> Option<Vec<Target>> {
         targets.iter().map(|target| {
-            let (path, index) = match target {
-                super::program::StableTarget::Node(path, index) | super::program::StableTarget::Scope(path, index) => (path, *index),
+            let (layout, index) = match target {
+                super::program::StableTarget::Node(layout, index) | super::program::StableTarget::Scope(layout, index) => (layout, *index),
             };
-            let file = self.0.file(path).filter(|&file| file != 0)?;
+            let file = self.laid_out(layout)?;
             Some(match target {
                 super::program::StableTarget::Node(..) => Target::Node(NodeRef { file, node: index }),
                 super::program::StableTarget::Scope(..) => Target::Scope(ScopeRef { file, scope: index }),
@@ -1712,8 +1720,8 @@ impl<'a> Files<'a> {
         use super::program::StableLeaf;
         let frame = self.stable_frame(leaf.frame, semantic)?;
         match leaf.target {
-            Target::Node(node) => Some(StableLeaf::Node(self.shared_path(node.file)?, node.node, frame)),
-            Target::Scope(scope) => Some(StableLeaf::Scope(self.shared_path(scope.file)?, scope.scope, frame)),
+            Target::Node(node) => Some(StableLeaf::Node(self.shared_layout(node.file)?, node.node, frame)),
+            Target::Scope(scope) => Some(StableLeaf::Scope(self.shared_layout(scope.file)?, scope.scope, frame)),
             Target::Traits(bits) => Some(StableLeaf::Traits(bits, frame)),
             _ => None,
         }
@@ -1725,7 +1733,7 @@ impl<'a> Files<'a> {
         let snapshot = self.0.snapshot?;
         let id = semantic.question.world_frame(frame, || {
             let binding = semantic.question.get(frame)?;
-            let owner_path = self.shared_path(binding.owner.file)?;
+            let owner_path = self.shared_layout(binding.owner.file)?;
             let through = match binding.through {
                 Some(leaf) => Some(self.stable_leaf(leaf, semantic)?),
                 None => None,
@@ -1759,7 +1767,7 @@ impl<'a> Files<'a> {
         semantic.question.frame_for_world(u64::from(id), || {
             let binding = snapshot.stable_binding(id)?;
             let parent = self.local_frame(binding.parent, semantic)?;
-            let owner = NodeRef { file: self.0.file(&binding.owner.0).filter(|&file| file != 0)?, node: binding.owner.1 };
+            let owner = NodeRef { file: self.laid_out(&binding.owner.0)?, node: binding.owner.1 };
             let through = match &binding.through {
                 Some(leaf) => Some(self.local_leaf(leaf, semantic)?),
                 None => None,
@@ -1790,8 +1798,8 @@ impl<'a> Files<'a> {
     fn local_leaf(self, leaf: &super::program::StableLeaf, semantic: &Semantic<'_>) -> Option<Leaf> {
         use super::program::StableLeaf;
         let (target, frame) = match leaf {
-            StableLeaf::Node(path, node, frame) => (Target::Node(NodeRef { file: self.0.file(path).filter(|&file| file != 0)?, node: *node }), frame),
-            StableLeaf::Scope(path, scope, frame) => (Target::Scope(ScopeRef { file: self.0.file(path).filter(|&file| file != 0)?, scope: *scope }), frame),
+            StableLeaf::Node(layout, node, frame) => (Target::Node(NodeRef { file: self.laid_out(layout)?, node: *node }), frame),
+            StableLeaf::Scope(layout, scope, frame) => (Target::Scope(ScopeRef { file: self.laid_out(layout)?, scope: *scope }), frame),
             StableLeaf::Traits(bits, frame) => (Target::Traits(*bits), frame),
         };
         Some(Leaf { target, frame: self.local_frame(*frame, semantic)? })
@@ -1827,7 +1835,7 @@ impl<'a> Files<'a> {
         Some(match key {
             Key::Text(text) => Stable::Text(text.clone()),
             Key::Ordinal(at) => Stable::Ordinal(*at),
-            Key::Symbol(node) => Stable::Symbol(self.shared_path(node.file)?, node.node),
+            Key::Symbol(node) => Stable::Symbol(self.shared_layout(node.file)?, node.node),
             Key::Domain(domain) => Stable::Domain(domain.clone()),
         })
     }
@@ -1838,7 +1846,7 @@ impl<'a> Files<'a> {
         Some(match key {
             Stable::Text(text) => Key::Text(text.clone()),
             Stable::Ordinal(at) => Key::Ordinal(*at),
-            Stable::Symbol(path, node) => Key::Symbol(NodeRef { file: self.0.file(path).filter(|&file| file != 0)?, node: *node }),
+            Stable::Symbol(layout, node) => Key::Symbol(NodeRef { file: self.laid_out(layout)?, node: *node }),
             Stable::Domain(domain) => Key::Domain(domain.clone()),
         })
     }
@@ -2465,11 +2473,11 @@ impl World for Files<'_> {
         let ask = |neutral: &Semantic<'_>| neutral.modules().ask_shared(question);
         let question = match question {
             SharedQuestion::Publication { kind, scope, name, class } => {
-                let Some(path) = self.shared_path(scope.file) else { return compute() };
+                let Some(path) = self.shared_layout(scope.file) else { return compute() };
                 super::program::StableQuestion::Publication { kind, path, scope: scope.scope, name: name.into(), class }
             }
             SharedQuestion::GlobalReach { scope, class } => {
-                let Some(path) = self.shared_path(scope.file) else { return compute() };
+                let Some(path) = self.shared_layout(scope.file) else { return compute() };
                 super::program::StableQuestion::GlobalReach { path, scope: scope.scope, class }
             }
             SharedQuestion::Global { name, class } => {
@@ -2492,7 +2500,7 @@ impl World for Files<'_> {
     }
 
     fn module_scopes(&self, scope: ScopeRef, semantic: &Semantic<'_>) -> Known<Vec<ScopeRef>> {
-        let Some(path) = self.shared_path(scope.file) else { return self.merged_scopes(scope, semantic) };
+        let Some(path) = self.shared_layout(scope.file) else { return self.merged_scopes(scope, semantic) };
         let question = super::program::StableQuestion::Scopes { path, scope: scope.scope };
         let ask = |neutral: &Semantic<'_>| { let _ = World::module_scopes(self, scope, neutral); };
         let shared = self.shared(question, &ask, &mut || match self.merged_scopes(scope, semantic) {
@@ -2551,7 +2559,7 @@ impl World for Files<'_> {
     }
 
     fn shared_tested_roots(&self, file: u32, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> Option<Vec<(NodeRef, Vec<u32>)>>) -> Option<Vec<(NodeRef, Vec<u32>)>> {
-        let Some(path) = self.shared_path(file) else { return compute() };
+        let Some(path) = self.shared_layout(file) else { return compute() };
         let Some(snapshot) = self.0.snapshot.filter(|&snapshot| snapshot.editor.is_none() && self.shares(snapshot)) else { return compute() };
         let Known::Yes(Some(selected)) = self.program_selected() else { return compute() };
         // A file's own syntax and names: no program changes them.
@@ -2559,8 +2567,8 @@ impl World for Files<'_> {
         // A root in this world's linted file has other ids here: scan.
         let taken = || {
             let found = snapshot.tested_answer(&key)?;
-            let local: Vec<_> = found.value.iter().map(|(path, node, owners)| {
-                let file = self.0.file(path).filter(|&file| file != 0)?;
+            let local: Vec<_> = found.value.iter().map(|(layout, node, owners)| {
+                let file = self.laid_out(layout)?;
                 Some((NodeRef { file, node: *node }, owners.clone()))
             }).collect::<Option<_>>()?;
             super::reads::note_group(&found.reads);
@@ -2582,7 +2590,7 @@ impl World for Files<'_> {
         super::reads::note_group(&answer.reads);
         if !semantic.question.budget.limited() && !values.cycled_since(mark) {
             let stable: Option<Vec<_>> = answer.value.as_ref().and_then(|roots| roots.iter()
-                .map(|(root, owners)| Some((self.shared_path(root.file)?, root.node, owners.clone()))).collect());
+                .map(|(root, owners)| Some((self.shared_layout(root.file)?, root.node, owners.clone()))).collect());
             if let Some(stable) = stable {
                 snapshot.keep_tested(key, super::reads::Cached { value: stable.into(), reads: super::reads::shared(answer.reads.clone()) });
             }

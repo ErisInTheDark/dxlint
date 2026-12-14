@@ -47,7 +47,7 @@ in ts_comment rule es-ban-linter-comment {
   fix at edit if edit != null as edit.text
 }
 
-# `eslint-disable-next-line a, b -- why` as `dxlint-ignore es-a es-b`; the
+# `eslint-disable-next-line a, b -- why` as `dxlint-ignore es-a es-b -- why`; the
 # block forms become `dxlint-ignore-start` / `-end`. `dxlint-ignore` alone on
 # its line covers the next line, after code its own: a next-line directive
 # after code has no equivalent ("keep": reported, not fixed), and a same-line
@@ -60,13 +60,14 @@ fn eslint_suppression(source, n, content, renames) = {
   value rest: re_replace(re_replace(content, /^eslint-[a-z-]+/, ""), /\s--[\s\S]*$/, "")
   value ids: filter(split(trim(re_replace(rest, /[\s,]+/, " ")), " "), id => id != "")
   value names: { value ids; map (id) " " eslint_rule_name(id, renames); join }
+  value reason: if re_test(content, /\s--\s*\S/) then " -- " re_replace(content, /^[\s\S]*?\s--\s*/, "") else ""
   value word: get({ disable: "dxlint-ignore-start", enable: "dxlint-ignore-end" }, kind ?? "")
     ?? (if kind == "disable-next-line" && alone || kind == "disable-line" && !alone then "dxlint-ignore" else null)
   value when {
     kind == "disable-next-line" && !alone then "keep"
     word == null then null
-    n is ts_line_comment then "// " word names
-    else then "/* " word names " */"
+    n is ts_line_comment then "// " word names reason
+    else then "/* " word names reason " */"
   }
 }
 

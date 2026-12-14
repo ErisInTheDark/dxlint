@@ -34,7 +34,7 @@ Correct:
 
 ```ts
 // This comment mentions tslint and eslint without being a directive.
-// dxlint-ignore es-no-console
+// dxlint-ignore shared-max-len
 someCode();
 ```
 
@@ -56,7 +56,7 @@ Conversions:
 
 | ESLint | dxlint |
 | --- | --- |
-| `// eslint-disable-next-line a, b -- why` (alone on its line) | `// dxlint-ignore es-a es-b` |
+| `// eslint-disable-next-line a, b -- why` (alone on its line) | `// dxlint-ignore es-a es-b -- why` |
 | `code(); // eslint-disable-line a` | `code(); // dxlint-ignore es-a` |
 | `/* eslint-disable a */` … `/* eslint-enable a */` | `/* dxlint-ignore-start es-a */` … `/* dxlint-ignore-end es-a */` |
 | `// eslint-disable-line` alone on its line | removed (it suppresses nothing) |

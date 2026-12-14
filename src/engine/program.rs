@@ -525,11 +525,21 @@ const UNIT_IDLE_LINTS: u64 = 512;
 /// Lints between sweeps of the run's units.
 const UNIT_SWEEP_LINTS: u64 = 16;
 
+/// A file as its node and scope numbers count it: its path and the text
+/// they were numbered in. An edit renumbers the file, so a number kept under
+/// one text never names a node of another (kept answers hold by what they
+/// read, which an edit elsewhere in the file leaves standing).
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct Layout {
+    pub path: reads::DepPath,
+    pub text: u64,
+}
+
 /// A leaf by file path: the same node in another world's file ids.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum StableLeaf {
-    Node(reads::DepPath, u32, StableFrame),
-    Scope(reads::DepPath, u32, StableFrame),
+    Node(Layout, u32, StableFrame),
+    Scope(Layout, u32, StableFrame),
     Traits(u64, StableFrame),
 }
 
@@ -546,7 +556,7 @@ pub(super) enum StableFrame {
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct StableBinding {
     pub parent: StableFrame,
-    pub owner: (reads::DepPath, u32),
+    pub owner: (Layout, u32),
     pub through: Option<StableLeaf>,
     /// (overlay, slots).
     pub args: Option<(bool, Box<[Option<StableValue>]>)>,
@@ -653,7 +663,7 @@ pub(super) type RunFactKey = (u64, StableFactKey);
 pub(super) enum StableKey {
     Text(Box<str>),
     Ordinal(u32),
-    Symbol(reads::DepPath, u32),
+    Symbol(Layout, u32),
     Domain(crate::config::ast::values::KeyDomain),
 }
 
@@ -679,8 +689,8 @@ pub(super) enum StableFact {
 }
 
 /// (revision, settings, scanned file).
-pub(super) type TestedKey = (u64, usize, reads::DepPath);
-pub(super) type TestedRoot = (reads::DepPath, u32, Vec<u32>);
+pub(super) type TestedKey = (u64, usize, Layout);
+pub(super) type TestedRoot = (Layout, u32, Vec<u32>);
 
 type PackageProbe = crate::names::modules::resolution::Probe<std::path::PathBuf>;
 
@@ -703,12 +713,12 @@ pub(super) struct ModuleKey {
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum StableQuestion {
-    Publication { kind: crate::names::modules::index::PublicationKind, path: reads::DepPath, scope: u32, name: Box<str>, class: u64 },
+    Publication { kind: crate::names::modules::index::PublicationKind, path: Layout, scope: u32, name: Box<str>, class: u64 },
     Global { name: Box<str>, class: u64 },
     /// Every scope merged into module scope `scope` of `path`.
-    Scopes { path: reads::DepPath, scope: u32 },
+    Scopes { path: Layout, scope: u32 },
     /// The files `scope` of `path` pulls in through its global links.
-    GlobalReach { path: reads::DepPath, scope: u32, class: u64 },
+    GlobalReach { path: Layout, scope: u32, class: u64 },
     /// The module scope `specifier` names, imported from a file in `directory`.
     Resolve { directory: reads::DepPath, specifier: Box<str> },
     /// The module scope `specifier` names anywhere in the program (resolved
@@ -894,13 +904,13 @@ pub(super) fn sketch_texts(survey: &Survey) -> Words {
 }
 
 /// Module scope (path, scope) -> the scopes that augment it.
-pub(super) type Augmentations = FxHashMap<(reads::DepPath, u32), Vec<(reads::DepPath, u32)>>;
+pub(super) type Augmentations = FxHashMap<(Layout, u32), Vec<(Layout, u32)>>;
 
 /// A module answer's target with its file by path.
 #[derive(Clone)]
 pub(super) enum StableTarget {
-    Node(reads::DepPath, u32),
-    Scope(reads::DepPath, u32),
+    Node(Layout, u32),
+    Scope(Layout, u32),
 }
 
 /// One file's run unit: its text hash and the unit, when it parses.

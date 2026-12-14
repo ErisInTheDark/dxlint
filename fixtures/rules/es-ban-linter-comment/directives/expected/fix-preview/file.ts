@@ -12,7 +12,7 @@
 // global configuration lives elsewhere
 // dxlint-ignore es-no-console
 const value = 1;
-// dxlint-ignore es-no-explicit-any es-import-no-deprecated
+// dxlint-ignore es-no-explicit-any es-import-no-deprecated -- legacy
 let loose: any = value; // dxlint-ignore es-semi
 /* dxlint-ignore-start shared-eol-last es-no-sync */
 loose = 2;

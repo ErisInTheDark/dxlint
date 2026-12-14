@@ -92,5 +92,6 @@ if (!flags.has("--no-fixtures") && fixtures.length === 0 && fs.existsSync(path.j
 
 const lint = cli("self-lint", "--jobs 1 --no-workbench-view");
 lint.stdout.split("\n").filter(line => line.trim() && !line.startsWith("running") && !line.startsWith("test result")).slice(-3).forEach(line => console.log(`     ${line.trim()}`));
-lint.done(lint.status === 0);
+// The project stays clean: a warning fails it too (dxlint exits 0 on warnings).
+lint.done(lint.status === 0 && /\bfiles? clean\b/.test(lint.stdout));
 process.exit(failed ? 1 : 0);

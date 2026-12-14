@@ -600,6 +600,76 @@ fn dx_library_reads_the_built_in_library_from_disk() {
 }
 
 #[test]
+fn ignores_take_reasons_and_name_only_known_rules() {
+    let config = format!("{RULES}\nin .t match whisper /\\bpst\\b/ {{\n  rule whisper off \"whisper\"\n}}\n");
+    let text = "LOUD # dxlint-ignore no-shout: it is a heading\nLOUD # dxlint-ignore no-shuot -- typo\nLOUD # dxlint-ignore whisper\n";
+    let dir = project("cli-ignore-names", &[(".dx", config.as_str()), ("a.t", text)]);
+    let out = dxlint(&dir, &["--no-cache", "--format", "jsonl", "a.t"]);
+    let found: Vec<String> = stdout(&out).lines().map(|line| {
+        let d: serde_json::Value = serde_json::from_str(line).expect("json");
+        format!("{}:{}", d["line"], d["rule"].as_str().expect("rule"))
+    }).collect();
+    // The reason silences nothing more; the typo silences nothing and says
+    // so; an off rule is still a rule.
+    assert_eq!(found, ["2:no-shout", "2:dxlint", "3:no-shout"], "{}", stdout(&out));
+}
+
+#[test]
+fn answers_kept_for_a_file_never_outlive_its_numbering() {
+    let lib = "interface PromiseLike<T> { then<R>(done?: (value: T) => R): PromiseLike<R> }\ninterface Promise<T> { then<R>(done?: (value: T) => R): Promise<R> }\n\
+        interface Array<T> { length: number }\ninterface Boolean {}\ninterface Function {}\ninterface IArguments {}\ninterface Number {}\ninterface Object {}\ninterface RegExp {}\ninterface String {}\n";
+    let capture = "export namespace Capture {\n\texport const first = 1\n\texport function hold (): void {}\n\texport async function offer (): Promise<void> {}\n}\n";
+    let entry = "import { Capture } from './cap'\n\nexport async function run (): Promise<void> {\n\tCapture.hold()\n\tawait Capture.offer()\n}\n";
+    let dir = project("cli-renumbered", &[
+        (".dx", "import .ts\nrule es-await-thenable\nrule es-no-floating-promises\n"),
+        ("tsconfig.json", r#"{"compilerOptions":{"strict":true,"noLib":true,"lib":[],"types":[]},"files":["lib.d.ts","cap.ts","entry.ts"]}"#),
+        ("lib.d.ts", lib), ("cap.ts", capture), ("entry.ts", entry),
+    ]);
+    assert_eq!(dxlint(&dir, &["--jobs", "1"]).code, 0);
+    // A member inserted before `hold` and `offer` renumbers both; what their
+    // saved answers read still holds.
+    for inserted in ["\texport const caughtUp = first\n", "\texport function caughtUp (): Promise<void> { return offer() }\n"] {
+        std::fs::write(dir.join("cap.ts"), capture.replacen("\texport function hold", &format!("{inserted}\texport function hold"), 1)).expect("edit");
+        let warm = dxlint(&dir, &["--jobs", "1"]);
+        assert_eq!(warm.code, 0, "{}", stdout(&warm));
+    }
+}
+
+#[test]
+fn a_command_runs_again_when_a_variable_it_reported_changes() {
+    const CHILD: &str = "DXLINT_CLI_ENV_TEST_CHILD";
+    const SCOPE: &str = "DXLINT_CLI_ENV_TEST_SCOPE";
+    let config = r#"
+lang t "*.t"
+command scope "node scope.js"
+in .t match mark /mark/ {
+  let out = command_output(node, "scope", [])
+  rule scoped warn "{out.output}"
+}
+"#;
+    let script = format!("const fs = require('fs'); const file = 'scopes/' + process.env.{SCOPE} + '.txt'; process.stdout.write('dxlint-env {SCOPE}\\ndxlint-input ' + file + '\\n' + fs.readFileSync(file, 'utf8'))");
+    let files = [(".dx", config), ("scope.js", script.as_str()), ("a.t", "mark\n"), ("scopes/a.txt", "from-a"), ("scopes/b.txt", "from-b")];
+    if std::env::var_os(CHILD).is_some() {
+        let dir = std::env::temp_dir().join("dxlint-cli-tests").join("cli-command-env");
+        print!("{}", stdout(&dxlint(&dir, &["--jobs", "1"])));
+        return;
+    }
+    project("cli-command-env", &files);
+    let run = |scope: &str| {
+        let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
+            .args(["--exact", "cli::tests::a_command_runs_again_when_a_variable_it_reported_changes", "--nocapture"])
+            .env(CHILD, "1").env(SCOPE, scope)
+            .output().expect("run isolated env test");
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    assert!(run("a").contains("from-a"));
+    // The kept run (and the quick replay of the whole lint) read `a`'s file.
+    assert!(run("b").contains("from-b"));
+    assert!(run("a").contains("from-a"));
+}
+
+#[test]
 fn lint_defers_unreachable_bodies_but_check_and_activation_validate_them() {
     for definition in [
         "define {\n  in token rule deferred warn \"bad\" { when dormant() }\n}",
