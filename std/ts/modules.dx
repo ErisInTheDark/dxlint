@@ -66,6 +66,12 @@ import .ts/comments
       # roots first, then the packages seen from the file.
       type_reference_prefix "types:"
       library_option "lib"
+      # TypeScript's lib names for files of another name: `lib.es6.d.ts` is
+      # the default bundle for target es6 (DOM included), not the `es6` lib.
+      library_names {
+        "es6" "es2015"
+        "es7" "es2016"
+      }
       default_libraries ["es2023", "dom"]
       types_option "types"
       type_roots_option "typeRoots"

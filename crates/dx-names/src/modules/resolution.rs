@@ -106,6 +106,9 @@ pub struct Globals {
     /// own name, found in the program's type roots first.
     pub type_reference_prefix: Box<str>,
     pub library_option: Box<str>,
+    /// Library names (option values and references, any case) that name
+    /// another one's file: TypeScript's `es6` is `es2015`.
+    pub library_names: Vec<(Box<str>, Box<str>)>,
     pub default_libraries: Vec<Box<str>>,
     pub types_option: Box<str>,
     pub type_roots_option: Box<str>,
@@ -381,6 +384,8 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
     /// The default library `name`: the first `libraries` template that
     /// names an existing file, in the nearest package directory above `dir`.
     pub(super) fn library(&self, dir: &Path, name: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
+        let name = self.settings.globals.library_names.iter()
+            .find(|(alias, _)| alias.eq_ignore_ascii_case(name)).map_or(name, |(_, file)| file);
         for ancestor in dir.ancestors() {
             for package in &self.settings.packages.directories {
                 let package_dir = ancestor.join(&**package);

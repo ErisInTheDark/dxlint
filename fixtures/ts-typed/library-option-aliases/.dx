@@ -1,0 +1,9 @@
+import .ts
+ignore "tsconfig.json"
+
+# The `lib` option's `es6` is `lib.es2015.d.ts`; `lib.es6.d.ts` is target
+# es6's default bundle, which also brings in DOM.
+in ts_expression_statement rule ts-oracle {
+  warn "value " (ts_value_print_handle(expression.node) ?? "null")
+}
+rule ts-oracle

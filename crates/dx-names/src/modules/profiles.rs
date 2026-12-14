@@ -44,6 +44,8 @@ enum Field {
     References,
     /// Specifier templates, each with the patterns finding it (group 1).
     Pulls(fn(&mut Settings) -> &mut Vec<(Box<str>, Vec<Box<str>>)>),
+    /// Names, each with the name it stands for.
+    Names(fn(&mut Settings) -> &mut Vec<(Box<str>, Box<str>)>),
     Pattern(fn(&mut Settings) -> &mut Box<str>),
     Patterns(fn(&mut Settings) -> &mut Vec<Box<str>>),
     Format,
@@ -97,6 +99,7 @@ const GLOBALS: &[Control] = &[
     Control { name: "library_prefix", field: Field::Text(|s| &mut s.globals.library_prefix, None) },
     Control { name: "type_reference_prefix", field: Field::Text(|s| &mut s.globals.type_reference_prefix, None) },
     Control { name: "library_option", field: Field::Text(|s| &mut s.globals.library_option, None) },
+    Control { name: "library_names", field: Field::Names(|s| &mut s.globals.library_names) },
     Control { name: "default_libraries", field: Field::Strings(|s| &mut s.globals.default_libraries, None) },
     Control { name: "types_option", field: Field::Text(|s| &mut s.globals.types_option, None) },
     Control { name: "type_roots_option", field: Field::Text(|s| &mut s.globals.type_roots_option, None) },
@@ -156,6 +159,17 @@ impl Compiler<'_> {
                 } else {
                     settings.substitutions.push((setting.key.text.clone().into(), values));
                 }
+            }
+            return Ok(());
+        }
+        if let Field::Names(target) = field {
+            let SettingValue::Block(source) = &setting.value else { return Err(ConfigError::new(span, "expected a block of names")) };
+            target(settings).clear();
+            for setting in source {
+                let Value::Str(name) = self.value(&setting.value, setting.key.span, false)? else {
+                    return Err(ConfigError::new(setting.key.span, "expected the name it stands for"));
+                };
+                target(settings).push((setting.key.text.clone().into(), name.to_string().into()));
             }
             return Ok(());
         }
@@ -236,7 +250,7 @@ impl Compiler<'_> {
             Field::Format => {
                 if !matches!(value, Value::Str(ref value) if &**value == "jsonc") { return Err(ConfigError::new(span, "unsupported metadata format")) }
             }
-            Field::Block(_) | Field::Substitutions | Field::References | Field::Pulls(_) => unreachable!(),
+            Field::Block(_) | Field::Substitutions | Field::References | Field::Pulls(_) | Field::Names(_) => unreachable!(),
         }
         Ok(())
     }
