@@ -157,7 +157,7 @@ in ts_call rule es-prefer-promise-reject-errors {
   when rejection_call
   let reason = first([...argument.rejection_reason])
   when reason != null || !allowEmptyReject
-  when reason == null || (if re_test(file, /\.[cm]?tsx?$/) then rejection_reason_known(reason.subject) && reason.kind != "error" && !(allowThrowingAny && reason.kind == "any") && !(allowThrowingUnknown && reason.kind == "unknown") && type_value_allowed(allow, reason.subject) == false else !reason.possible)
+  when reason == null || (if re_test(file, /\.[cm]?tsx?$/) then rejection_reason_known(reason.subject) && reason.kind != null && reason.kind != "error" && !(allowThrowingAny && reason.kind == "any") && !(allowThrowingUnknown && reason.kind == "unknown") && type_value_allowed(allow, reason.subject) == false else !reason.possible)
   when prefer_promise_reject_errors_checked
   warn "Expected the Promise rejection reason to be an Error."
 }
