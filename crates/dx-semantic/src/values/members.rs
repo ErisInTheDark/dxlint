@@ -105,6 +105,7 @@ impl Values<'_> {
             };
         }
         if matches!(at.target, Target::Traits(_) | Target::Key(_)) { return Known::Yes(false) }
+        if matches!(at.target, Target::Globals(_)) { return Known::Yes(true) }
         if let Target::Scope(scope) = at.target {
             match self.semantic.modules().publication_names(scope) {
                 Known::Yes(Some(_)) => return Known::Yes(true),
@@ -142,7 +143,7 @@ impl Values<'_> {
         let Known::Yes(at) = self.semantic.leaf(at) else { return Known::Unknown };
         match at.target {
             Target::Traits(_) | Target::Key(_) => Known::Yes(true),
-            Target::Product(_) | Target::Scope(_) | Target::Modified(_) => Known::Yes(false),
+            Target::Product(_) | Target::Scope(_) | Target::Modified(_) | Target::Globals(_) => Known::Yes(false),
             Target::Node(node) => {
                 let Some(data) = self.semantic.tree(node.file).and_then(|tree| tree.nodes.get(node.node as usize)) else { return Known::Unknown };
                 let Some(kind) = self.tables.kinds.get(data.matcher as usize) else { return Known::Unknown };
@@ -239,7 +240,7 @@ impl Values<'_> {
             Known::Yes(None) => {}
             Known::Unknown => return Known::Unknown,
         }
-        if matches!(at.target, Target::Traits(_) | Target::Key(_)) { return Known::Yes(false) }
+        if matches!(at.target, Target::Traits(_) | Target::Key(_) | Target::Globals(_)) { return Known::Yes(false) }
         if let Target::Scope(scope) = at.target {
             match self.semantic.modules().publication_names(scope) {
                 Known::Yes(Some(_)) => return match self.leaf_members(at) {
@@ -524,7 +525,7 @@ impl Values<'_> {
                 }
                 found
             }
-            Target::Scope(_) | Target::Product(_) | Target::Modified(_) => None,
+            Target::Scope(_) | Target::Product(_) | Target::Modified(_) | Target::Globals(_) => None,
         };
         let Some(recipe) = recipe else { return Known::Yes(None) };
         // Apparent members are a layer under the value's own: a program
@@ -543,7 +544,7 @@ impl Values<'_> {
 
     pub(super) fn member_context(&self, at: Leaf) -> Known<(NodeRef, Option<(u32, u64)>)> {
         match at.target {
-            Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => Known::Unknown,
+            Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => Known::Unknown,
             Target::Node(node) => Known::Yes((node, None)),
             Target::Scope(scope) => {
                 let Some(info) = self.world.names(scope.file).and_then(|names| names.scopes.get(scope.scope as usize)) else {
@@ -749,7 +750,63 @@ impl Values<'_> {
         Known::Yes(members)
     }
 
+    /// The program's globals as an object: a named member is what that
+    /// global declares; the whole list is never known.
+    fn globals_members(&self, at: Leaf, globals: super::super::question::GlobalsRef, wanted: Option<&Key>) -> Known<Vec<Member>> {
+        let Some(Key::Text(key)) = wanted else { return Known::Unknown };
+        let mut pending = u64::from(globals.classes);
+        let mut targets = Vec::<(Target, u64)>::new();
+        while pending != 0 {
+            if !self.question.budget.step() { return Known::Unknown }
+            let class = pending & pending.wrapping_neg();
+            let Known::Yes(found) = self.semantic.modules().global(globals.file, key, class) else { return Known::Unknown };
+            for target in found { Self::add_target(&mut targets, target, class) }
+            pending &= !class;
+        }
+        let Known::Yes(sources) = self.member_sources(at, targets) else { return Known::Unknown };
+        Known::Yes(if sources.is_empty() { Vec::new() } else { vec![Member { key: Key::Text(key.clone()), sources, required: Known::Yes(true) }] })
+    }
+
+    fn add_target(targets: &mut Vec<(Target, u64)>, target: Target, class: u64) {
+        match targets.iter_mut().find(|(existing, _)| *existing == target) {
+            Some((_, classes)) => *classes |= class,
+            None => targets.push((target, class)),
+        }
+    }
+
+    /// Member sources for declarations a name reads in some classes, each
+    /// read through its declaration's own frame.
+    fn member_sources(&self, at: Leaf, targets: Vec<(Target, u64)>) -> Known<Vec<MemberSource>> {
+        let mut sources = Vec::new();
+        for (target, classes) in targets {
+            if !self.question.budget.step() { return Known::Unknown }
+            let (target, owner) = match target {
+                Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
+                Target::Node(node) => {
+                    let Known::Yes(owner) = self.declaration_owner(node) else { return Known::Unknown };
+                    (Target::Node(owner), owner)
+                },
+                Target::Scope(scope) => {
+                    let Some(info) = self.world.names(scope.file).and_then(|names| names.scopes.get(scope.scope as usize)) else {
+                        return Known::Unknown;
+                    };
+                    (target, NodeRef { file: scope.file, node: info.node })
+                },
+            };
+            let frame = self.shared_frame(owner, classes)
+                .unwrap_or_else(|| self.question.bind_definition(at.frame, owner, None, None, classes));
+            sources.push(MemberSource::normal(Leaf { target, frame }));
+        }
+        Known::Yes(sources)
+    }
+
     fn publication_members(&self, at: Leaf, wanted: Option<&Key>) -> Known<Option<Vec<Member>>> {
+        if let Target::Globals(globals) = at.target {
+            return match self.globals_members(at, globals, wanted) {
+                Known::Yes(members) => Known::Yes(Some(members)),
+                Known::Unknown => Known::Unknown,
+            };
+        }
         let Target::Scope(scope) = at.target else { return Known::Yes(None) };
         let modules = self.semantic.modules();
         let classes = self.question.get(at.frame).map_or(0, |frame| frame.classes);
@@ -778,37 +835,12 @@ impl Values<'_> {
                 match modules.namespace_members(scope, &key, class) {
                     Known::Yes(None) => return Known::Yes(None),
                     Known::Unknown => return Known::Unknown,
-                    Known::Yes(Some(found)) => for target in found {
-                        if let Some((_, classes)) = targets.iter_mut().find(|(existing, _)| *existing == target) {
-                            *classes |= class;
-                        } else {
-                            targets.push((target, class));
-                        }
-                    },
+                    Known::Yes(Some(found)) => for target in found { Self::add_target(&mut targets, target, class) },
                 }
                 pending &= !class;
                 if pending == 0 { break }
             }
-            let mut sources = Vec::new();
-            for (target, classes) in targets {
-                if !self.question.budget.step() { return Known::Unknown }
-                let (target, owner) = match target {
-                    Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
-                    Target::Node(node) => {
-                        let Known::Yes(owner) = self.declaration_owner(node) else { return Known::Unknown };
-                        (Target::Node(owner), owner)
-                    },
-                    Target::Scope(scope) => {
-                        let Some(info) = self.world.names(scope.file).and_then(|names| names.scopes.get(scope.scope as usize)) else {
-                            return Known::Unknown;
-                        };
-                        (target, NodeRef { file: scope.file, node: info.node })
-                    },
-                };
-                let frame = self.shared_frame(owner, classes)
-                    .unwrap_or_else(|| self.question.bind_definition(at.frame, owner, None, None, classes));
-                sources.push(MemberSource::normal(Leaf { target, frame }));
-            }
+            let Known::Yes(sources) = self.member_sources(at, targets) else { return Known::Unknown };
             if !sources.is_empty() {
                 members.push(Member { key: Key::Text(key), sources, required: Known::Yes(true) });
             }

@@ -183,11 +183,7 @@ pub(super) fn query_key(semantic: &Semantic<'_>, at: Leaf, value: &Value<'static
     if let Some(key) = member_key(value) { return Known::Yes(key) }
     let values = semantic.values();
     if let Value::Node(node, _) = value {
-        let file = match at.target {
-            Target::Node(node) => node.file,
-            Target::Scope(scope) => scope.file,
-            Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
-        };
+        let Some(file) = at.target.file() else { return Known::Unknown };
         return values.value_key(&values.values(Leaf { target: Target::Node(NodeRef { file, node: *node }), frame: at.frame }));
     }
     if let Some((name, classes, path)) = parse_global_spec(semantic, value) {
@@ -502,11 +498,7 @@ fn globals(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<
     let [Value::Str(name), Value::Str(class)] = args else { return Known::Unknown };
     let classes = semantic.tables.vocabulary.declaration_class(class);
     if classes == 0 { return Known::Unknown }
-    let file = match at.target {
-        Target::Node(node) => node.file,
-        Target::Scope(scope) => scope.file,
-        Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
-    };
+    let Some(file) = at.target.file() else { return Known::Unknown };
     let Known::Yes(targets) = semantic.modules().global(file, name, classes) else { return Known::Unknown };
     let mut declarations = Vec::new();
     for target in targets {
@@ -519,7 +511,7 @@ fn globals(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<
                 };
                 NodeRef { file: scope.file, node: info.node }
             }
-            Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
+            Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
         };
         let Known::Yes(node) = semantic.values().declaration_owner(node) else { return Known::Unknown };
         let declaration = Value::record(vec![
@@ -540,7 +532,7 @@ fn declaration(semantic: &Semantic<'_>, at: Leaf, _: &[Value<'static>]) -> Known
             };
             NodeRef { file: scope.file, node: info.node }
         }
-        Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
+        Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
     };
     let Known::Yes(node) = semantic.values().resolved_declaration(node) else { return Known::Unknown };
     Known::Yes(Value::record(vec![

@@ -204,7 +204,9 @@ define {
   in ts_assignment { in right expects left }
   in ts_parenthesized { in expression expects it.expected }
   in ts_as, ts_type_assertion { in expression expects type }
-  in ts_array { in element expects each (parent.expected \ nullable).[position] }
+  in ts_array {
+    when ts_value_typed_context(node) { in element expects each (parent.expected \ nullable).[position] }
+  }
   in ts_method, ts_class_property, ts_property {
     let calls_member_key = if key is ts_computed_key then key.expression.node else ts_value_key(key.node)
     # A union context types a property by the alternatives that have it (TypeScript).

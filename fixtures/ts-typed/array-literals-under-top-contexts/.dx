@@ -1,0 +1,10 @@
+import .ts
+ignore "tsconfig.json"
+
+# An `any` or `unknown` context gives an array literal no tuple and keeps no
+# literal: it is typed as it would be with no context (TypeScript).
+in ts_array rule ts-oracle {
+  when parent not ts_array
+  warn "value " (ts_value_print_handle(node) ?? "null")
+}
+rule ts-oracle

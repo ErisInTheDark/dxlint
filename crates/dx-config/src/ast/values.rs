@@ -102,6 +102,9 @@ pub enum Unwrap {
     Ordinal(u32),
     /// An ordinary global declaration with ordered evaluated arguments.
     Instance { name: Name, class: Name, arguments: Vec<Unwrap> },
+    /// `globals in <class>`: the program's globals as one object, each
+    /// member what that global declares in the class (`globalThis`).
+    Globals { class: Name },
     Select {
         check: Box<Unwrap>,
         pattern: Box<Unwrap>,

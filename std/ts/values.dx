@@ -211,9 +211,15 @@ fn ts_value_destructuring_receiver(n) = {
 }
 fn ts_value_tuple_context(n) = {
   value receiver: ts_value_destructuring_receiver(n)
+  value expected: if ts_value_typed_context(n) then n.expected could tuple else false
   value n.flow_destructuring_target || receiver is (ts_array, ts_array_pattern)
-    || !any(n.element.nodes, item => item is ts_spread)
-      && (ts_value_const_context(n) || value_has_expected(n) && n.expected could tuple)
+    || !any(n.element.nodes, item => item is ts_spread) && (ts_value_const_context(n) || expected)
+}
+# `any` and `unknown` give an expression no context: no tuple, no kept literal
+# (TypeScript). Read from declared traits: either fits every trait openly.
+fn ts_value_typed_context(n) = value_has_expected(n) && {
+  value arms: value_parts(value_expected_handle(n))
+  value arms != null && !any(arms, arm => any(arm.parts, part => contains(part.traits, "any") || contains(part.traits, "unknown")))
 }
 fn ts_value_scalar_part(n) = {
   value parts: value_constituents(n)
@@ -282,9 +288,10 @@ fn ts_value_contextual_literal(n, part) = {
   value wanted: if category == "boolean" then ["boolean"] else if category == null then null else [category, "literal"]
   # A type parameter in the context (one being inferred) stands for its
   # constraint only, as in TypeScript: an unconstrained one keeps no literal.
-  value arms: if wanted == null || !value_has_expected(n) then null else value_parts(value_expected_handle(n))
+  value typed: wanted != null && ts_value_typed_context(n)
+  value arms: if typed then value_parts(value_expected_handle(n)) else null
   value when {
-    wanted == null || !value_has_expected(n) then false
+    !typed then false
     arms != null && any(arms, arm => any(arm.parts, item => contains(item.traits, "parameter")))
       then any(arms, arm => all(wanted, trait => any(arm.parts, item => !contains(item.traits, "parameter") && contains(item.traits, trait))))
     category == "boolean" then n.expected could boolean
@@ -428,6 +435,7 @@ in ts_identifier {
   # One answer for which recipe applies: an identifier's value asks once.
   let ts_value_name_route = when {
     text == "undefined" && scope_declaration == null && contains(name_role_classes(node, "reference"), "value") then "undefined"
+    text == "globalThis" && ts_value_missing_name(node, "value") then "global object"
     ts_value_missing_name(node, "value") then "unresolved"
     ts_value_import_assigned then "import member"
     ts_value_pattern_name != null then "pattern"
@@ -450,6 +458,9 @@ in ts_identifier {
     identity { type: "undefined" }
   }
   when ts_value_name_route == "unresolved" { fits any, error open }
+  # `globalThis` (undeclared: TypeScript makes it): its members are the
+  # program's value globals by name; its whole key list is never known.
+  when ts_value_name_route == "global object" { unwraps globals in value & trait object, truthy, nonthenable }
   # A named import the module doesn't export resolves to what it assigns as
   # a whole (`.ts/modules`): the import is that value's member (`import {
   # join } from "path"` of `export = path`). A `default` the module neither
@@ -1074,8 +1085,9 @@ in ts_type_reference {
 in ts_type_query {
   # `typeof f<T>` instantiates `f`'s own type parameters.
   arguments type_argument
-  when name is ts_qualified_name { unwraps name }
-  when name not ts_qualified_name && count(type_argument.nodes) == 0 { unwraps name.definition }
+  let ts_value_query_global = name is ts_identifier && name.node.ts_value_name_route == "global object"
+  when name is ts_qualified_name || ts_value_query_global { unwraps name }
+  when name not ts_qualified_name && !ts_value_query_global && count(type_argument.nodes) == 0 { unwraps name.definition }
   # A value whose type is generic (`declare const take: <T>(fn: T) => T`) too.
   when name not ts_qualified_name && count(type_argument.nodes) > 0 { unwraps instantiate name.definition with type_argument }
 }

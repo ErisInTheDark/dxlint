@@ -494,6 +494,9 @@ impl Values<'_> {
                 let info = self.world.names(scope.file)?.scopes.get(scope.scope as usize)?;
                 self.fixed_fits(NodeRef { file: scope.file, node: info.node }, Some(info.classes), trait_id)
             }
+            // The global object fits nothing itself: std pairs it with a
+            // trait set naming its traits.
+            Target::Globals(_) => Some(Known::Yes(false)),
             _ => None,
         }
     }
@@ -542,6 +545,7 @@ impl Values<'_> {
                 None => Known::Unknown,
             },
             Target::Node(node) => self.direct_fits(leaf, node, trait_id, true),
+            Target::Globals(_) => Known::Yes(false),
         }
     }
 
@@ -783,7 +787,7 @@ impl Values<'_> {
         for site in sites {
             if !self.question.budget.step() { return Known::Unknown }
             let node = match site.target {
-                Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
+                Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
                 Target::Node(node) => node,
                 Target::Scope(scope) => {
                     let Some(info) = self.world.names(scope.file).and_then(|names| names.scopes.get(scope.scope as usize)) else {
@@ -903,6 +907,7 @@ impl Values<'_> {
             Target::Traits(_) | Target::Key(_) => 0,
             Target::Node(node) => node.file,
             Target::Scope(scope) => scope.file,
+            Target::Globals(globals) => globals.file,
             Target::Product(_) => {
                 let Known::Yes(Some(product)) = self.product_info(at) else { return None };
                 match product.source.target {
@@ -1050,7 +1055,7 @@ impl Values<'_> {
                 for site in sites {
                     if !self.question.budget.step() { return Known::Unknown }
                     let (target, owner) = match site.target {
-                        Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
+                        Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
                         Target::Node(node) => {
                             let Known::Yes(owner) = self.declaration_owner(node) else { return Known::Unknown };
                             (Target::Node(owner), owner)
@@ -1150,7 +1155,7 @@ impl Values<'_> {
         for target in targets {
             if !self.question.budget.step() { return Known::Unknown }
             let (target, owner) = match target {
-                Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
+                Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
                 Target::Node(node) => {
                     let Known::Yes(owner) = self.declaration_owner(node) else { return Known::Unknown };
                     (Target::Node(owner), owner)
@@ -1388,7 +1393,7 @@ impl Values<'_> {
                     continue;
                 }
                 let node = match leaf.target {
-                    Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => return Known::Unknown,
+                    Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) | Target::Globals(_) => return Known::Unknown,
                     Target::Node(node) => node,
                     Target::Scope(scope) => {
                         let Some(names) = self.world.names(scope.file) else { return Known::Unknown };

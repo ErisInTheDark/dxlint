@@ -1,0 +1,9 @@
+import .ts
+ignore "tsconfig.json"
+
+# `globalThis` reads the program's value globals by name, from scripts and
+# `declare global` blocks alike; `typeof globalThis` carries them too.
+in ts_expression_statement rule ts-oracle {
+  warn "value " (ts_value_print_handle(expression.node) ?? "null")
+}
+rule ts-oracle

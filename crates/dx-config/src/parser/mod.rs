@@ -1280,6 +1280,7 @@ impl<'a> Parser<'a> {
             && !matches!(&*first.text, "from" | "excludes" | "includes" | "has" | "scope" | "instance" | "instantiate" | "trait" | "select" | "product" | "modified" | "unknown")
             && !(first.is_ident("returned") && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("default")))
             && !(first.is_ident("keys") && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("of")))
+            && !(first.is_ident("globals") && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("in")))
             && (possible || matches!(next, Some(Tk::Ident | Tk::Bang | Tk::Str | Tk::LParen))))
         .then(|| {
             self.ts.next_raw();
@@ -1461,6 +1462,11 @@ impl<'a> Parser<'a> {
             Tk::Ident if &*t.text == "trait" => {
                 self.ts.next_raw();
                 self.traits_value()
+            }
+            Tk::Ident if t.is_ident("globals") && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("in")) => {
+                self.ts.next_raw();
+                self.ts.next_raw();
+                Some(Unwrap::Globals { class: self.ident("a declaration class")? })
             }
             Tk::Ident if t.is_ident("keys") && self.ts.peek_raw(1).is_some_and(|token| token.is_ident("of")) => {
                 self.ts.next_raw();

@@ -99,6 +99,15 @@ pub(in crate) fn lower_value(
             requested_classes.push(class.clone());
             Value::Instance { name: name.text.as_str().into(), classes, arguments }
         }
+        Unwrap::Globals { class } => {
+            let classes = class_bits(&mut vocabulary.declaration_classes, std::slice::from_ref(class), errors)?;
+            let Ok(classes) = u32::try_from(classes) else {
+                errors.push(ConfigError::new(class.span, "`globals` reads one of the first 32 declaration classes"));
+                return None;
+            };
+            requested_classes.push(class.clone());
+            Value::Globals { classes }
+        }
         Unwrap::Select { check, pattern, yes, no, distribute, dynamic_both } => Value::Select(Box::new(Selection {
             check: lower(check, vocabulary, errors)?,
             pattern: lower(pattern, vocabulary, errors)?,

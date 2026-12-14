@@ -46,6 +46,15 @@ pub struct ScopeRef {
     pub scope: u32,
 }
 
+/// The program's globals as one object (JavaScript's `globalThis`), seen
+/// from `file`'s program: its member `x` is whatever global `x` declares in
+/// the declaration `classes`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
+pub struct GlobalsRef {
+    pub file: u32,
+    pub classes: u32,
+}
+
 /// What a leaf stands for: a node, or a scope (a module namespace).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub enum Target {
@@ -55,6 +64,19 @@ pub enum Target {
     Product(ProductId),
     Modified(ModifiedId),
     Key(KeyId),
+    Globals(GlobalsRef),
+}
+
+impl Target {
+    /// The file a node, scope or globals leaf is read in.
+    pub fn file(self) -> Option<u32> {
+        match self {
+            Target::Node(node) => Some(node.file),
+            Target::Scope(scope) => Some(scope.file),
+            Target::Globals(globals) => Some(globals.file),
+            Target::Traits(_) | Target::Product(_) | Target::Modified(_) | Target::Key(_) => None,
+        }
+    }
 }
 
 /// A leaf of a value: a node that fits traits (or a namespace scope), seen
@@ -243,6 +265,8 @@ pub enum Value {
     Argument { index: u32, of: Box<Value> },
     Ordinal(u32),
     Instance { name: Box<str>, classes: u64, arguments: Vec<Value> },
+    /// The program's globals as one object ([`GlobalsRef`]).
+    Globals { classes: u32 },
     Select(Box<Selection>),
     Product(ProductRecipe),
     Captured(Box<NodeValue>),

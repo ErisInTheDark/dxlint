@@ -362,7 +362,7 @@ fn assertion_declared_same(n) = {
 fn assertion_context_skipped(n) = {
   value parent: n.parent.node
   value when {
-    assertion_parts_contain_any(value_trait_parts(n.type.node, ["any"])) then parent is ts_logical || assertion_generic_context(n)
+    assertion_parts_contain_any(value_trait_parts(n.type.node, ["any"])) then assertion_outer(n).parent is ts_logical || assertion_generic_context(n)
     n.expression.node is ts_template && count(n.expression.node.expression.nodes) > 0 then true
     n.expression.node is ts_array then true
     n.type.node is ts_union && (n.expression.node is ts_null || n.expression.node is ts_identifier && n.expression.node.text == "undefined") then true

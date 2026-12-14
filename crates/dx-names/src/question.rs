@@ -4,7 +4,7 @@
 
 use std::cell::Cell;
 
-pub use dx_ir::semantic::{FrameId, KeyId, Leaf, ModifiedId, NodeRef, NodeValue, Normal, ProductId, ProductShapeId, Rows, ScopeRef, Target};
+pub use dx_ir::semantic::{FrameId, GlobalsRef, KeyId, Leaf, ModifiedId, NodeRef, NodeValue, Normal, ProductId, ProductShapeId, Rows, ScopeRef, Target};
 
 /// An answer that may be unknown: the budget ran out, a cycle was cut, or
 /// a declaration could not be read. Rules treat unknown as "cannot tell"

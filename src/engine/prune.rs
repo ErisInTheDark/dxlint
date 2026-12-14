@@ -167,6 +167,7 @@ fn value_names<'a>(value: &'a Unwrap, out: &mut Names<'a>) {
             out.insert(&class.text);
             arguments.iter().for_each(|value| value_names(value, out));
         }
+        Unwrap::Globals { class } => { out.insert(&class.text); }
         Unwrap::Modified { source, required: _, readonly: _, flags } => {
             value_names(source, out);
             for (flag, _) in flags { out.insert(&flag.text); }

@@ -371,6 +371,13 @@ impl<'a, 'world> Run<'a, 'world> {
                 let leaf = Leaf { target: Target::Traits(*traits), frame: at.frame };
                 self.answers.push(Answer { exists: true, value: self.values.normalize(NodeValue::leaf(leaf)) });
             }
+            Value::Globals { classes } => match self.values.importer(at) {
+                Some(file) => {
+                    let leaf = Leaf { target: Target::Globals(super::super::question::GlobalsRef { file, classes: *classes }), frame: super::super::question::FrameId::ROOT };
+                    self.answers.push(Answer { exists: true, value: NodeValue::leaf(leaf) });
+                }
+                None => self.answers.push(Answer::unknown()),
+            },
             Value::Returned { default } => match returned(self.values, at, Some(default)) {
                 Known::Yes(Some(value)) => self.answers.push(Answer { exists: true, value }),
                 Known::Yes(None) => self.answers.push(Answer::absent()),
