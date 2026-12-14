@@ -29,9 +29,9 @@ const step = (name, command, commandArgs, extraEnv = {}, stderr = "inherit") => 
 // Full fixtures ran at ~45 ms per scenario on one core (2026-11).
 const SCENARIO_BUDGET_MS = 90;
 
-// The VS Code extension's own tests (node only, a second or so).
+// The VS Code extension's and npm launcher's own tests (node only, a second or so).
 if (!flags.has("--no-tests")) {
-  const extension = step("extension tests", process.execPath, ["--test", "editors/vscode/*.test.js"], {}, "pipe");
+  const extension = step("node tests", process.execPath, ["--test", "editors/vscode/*.test.js", "scripts/launcher.test.mjs"], {}, "pipe");
   extension.done(extension.status === 0);
   if (extension.status !== 0) console.log(extension.stdout.split("\n").filter(line => /^not ok|Error|expected|actual/.test(line.trim())).slice(0, 20).join("\n"));
 }
