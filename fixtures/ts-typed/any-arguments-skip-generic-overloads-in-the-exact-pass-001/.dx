@@ -1,0 +1,9 @@
+import .ts
+ignore "tsconfig.json"
+
+# TypeScript first tries overloads under the subtype relation, where `any`
+# fits no parameter but `any`/`unknown`; a generic overload is no exception.
+in ts_expression_statement rule ts-oracle {
+  warn "value " (ts_value_print_handle(expression.node) ?? "null")
+}
+rule ts-oracle

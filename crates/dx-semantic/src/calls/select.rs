@@ -57,7 +57,7 @@ fn second_pass(mut candidate: Candidate, call: Leaf, values: &Values<'_>) -> Kno
     let Pending { declaration, mut mapping, explicit, checked } = *pending;
     // The first pass's open parameters never reach results: what the
     // callbacks still leave unbound is unknown.
-    match super::infer::instantiate(declaration, call, &mapping, &explicit, super::infer::Pass::Result, checked == Known::Yes(true), values) {
+    match super::infer::instantiate(declaration, call, &mapping, &explicit, super::infer::Pass::Result, checked == Known::Yes(true), None, values) {
         Known::Yes(Some(instantiated)) => {
             for (parameter, _) in &mut mapping { parameter.frame = instantiated.header.site.frame }
             let compatible = if checked == Known::Yes(true) { instantiated.fits } else { checked };
@@ -147,6 +147,22 @@ fn exact_first(kind: &crate::KindNames, call: Leaf, values: &Values<'_>) -> Know
 
 /// Under exact matching a dynamic (`any`) argument fits only a dynamic or
 /// top parameter.
+/// Whether parameter `expected` accepts argument `actual`, under exact
+/// matching when `exact` is given (noting there whether a dynamic argument
+/// changed or left open the answer).
+pub(super) fn accepts_argument(expected: &NodeValue, actual: &NodeValue, exact: Option<&std::cell::Cell<bool>>, values: &Values<'_>) -> Known<bool> {
+    let mismatch = exact.map(|exact| {
+        let mismatch = dynamic_mismatch(expected, actual, values);
+        if mismatch != Known::Yes(false) { exact.set(true) }
+        mismatch
+    });
+    match mismatch {
+        Some(Known::Yes(true)) => Known::Yes(false),
+        Some(Known::Unknown) => Known::Unknown,
+        _ => values.calls().accepts(expected, actual),
+    }
+}
+
 fn dynamic_mismatch(expected: &NodeValue, actual: &NodeValue, values: &Values<'_>) -> Known<bool> {
     let (NodeValue::Alternatives(expected), NodeValue::Alternatives(actual)) = (expected, actual) else { return Known::Unknown };
     let mut dynamic = false;
@@ -497,17 +513,7 @@ fn candidate(header: Header, call: Leaf, arguments: &[Leaf], receiver: Option<&N
                 } else {
                     values.values(actual)
                 };
-                let mismatch = exact.map(|exact| {
-                    let mismatch = dynamic_mismatch(&expected, &actual, values);
-                    if mismatch != Known::Yes(false) { exact.set(true) }
-                    mismatch
-                });
-                let answer = match mismatch {
-                    Some(Known::Yes(true)) => Known::Yes(false),
-                    Some(Known::Unknown) => Known::Unknown,
-                    _ => values.calls().accepts(&expected, &actual),
-                };
-                match answer {
+                match accepts_argument(&expected, &actual, exact, values) {
                     Known::Yes(false) => compatible = Known::Yes(false),
                     Known::Unknown if compatible != Known::Yes(false) => compatible = Known::Unknown,
                     _ => {}
@@ -522,7 +528,7 @@ fn candidate(header: Header, call: Leaf, arguments: &[Leaf], receiver: Option<&N
     let (header, pending) = if formals.is_empty() {
         (header, None)
     } else {
-        let instantiated = match super::infer::instantiate(declaration, call, &mapping, &explicit, super::infer::Pass::Context, compatible == Known::Yes(true), values) {
+        let instantiated = match super::infer::instantiate(declaration, call, &mapping, &explicit, super::infer::Pass::Context, compatible == Known::Yes(true), exact, values) {
             Known::Yes(Some(instantiated)) => instantiated,
             Known::Yes(None) => return Known::Yes(Candidate { chosen: Chosen { header, mapping }, compatible: Known::Yes(false), instantiated: false, pending: None }),
             Known::Unknown => return Known::Unknown,

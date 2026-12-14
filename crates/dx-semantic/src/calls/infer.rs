@@ -27,7 +27,9 @@ pub(super) enum Pass {
 /// The header with its formals inferred from the call; `None` when an
 /// argument cannot fit it. `check`: whether the arguments' fit is asked
 /// ([`Instantiated::fits`], else unknown): a lone overload's is not.
-pub(super) fn instantiate(header: Header, call: Leaf, mapping: &[(Leaf, Vec<Leaf>)], explicit: &[NodeValue], pass: Pass, check: bool, values: &Values<'_>) -> Known<Option<Instantiated>> {
+/// `exact`: the fit is checked under exact matching, as a non-generic
+/// overload's is ([`super::select::accepts_argument`]).
+pub(super) fn instantiate(header: Header, call: Leaf, mapping: &[(Leaf, Vec<Leaf>)], explicit: &[NodeValue], pass: Pass, check: bool, exact: Option<&std::cell::Cell<bool>>, values: &Values<'_>) -> Known<Option<Instantiated>> {
     values.calls().profile(ProfileQuery::Infer, || {
         let Known::Yes(site) = values.semantic.leaf(header.site) else { return Known::Unknown };
         let header = Header { site, ..header };
@@ -175,7 +177,7 @@ pub(super) fn instantiate(header: Header, call: Leaf, mapping: &[(Leaf, Vec<Leaf
                     values.values(parameter)
                 };
                 let actual = values.values(actual);
-                match values.calls().accepts(&expected, &actual) {
+                match super::select::accepts_argument(&expected, &actual, exact, values) {
                     Known::Yes(false) => return Known::Yes(None),
                     // As in TypeScript, a callback the first pass can't
                     // relate yet (one this call types) decides no overload:
