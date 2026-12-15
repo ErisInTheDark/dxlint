@@ -139,6 +139,11 @@ impl Suppressions {
             .filter(move |(_, rule)| !rule.contains('*') && !known(rule))
     }
 
+    /// Whether a directive naming rules starts at `at`.
+    pub fn names_at(&self, at: usize) -> bool {
+        self.named.iter().any(|(start, _)| *start == at)
+    }
+
     pub fn allows(&self, d: &Diagnostic, lines: &LineIndex) -> bool {
         let line = lines.line_of(d.start);
         if self.ranges.iter().any(|(from, to, rules)| *from <= line && line < *to && covers(rules, &d.rule)) {

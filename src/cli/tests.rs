@@ -614,6 +614,19 @@ fn ignores_take_reasons_and_name_only_known_rules() {
     assert_eq!(found, ["2:no-shout", "2:dxlint", "3:no-shout"], "{}", stdout(&out));
 }
 
+/// A file kept from a lint under other rules has its ignored names judged
+/// by the rules there are now.
+#[test]
+fn kept_results_judge_ignored_names_by_the_current_rules() {
+    let dir = project("cli-ignore-rerun", &[(".dx", RULES), ("a.t", "LOUD # dxlint-ignore whisper\n")]);
+    let unknown = |out: &Output| stdout(out).contains("`whisper` is no rule");
+    assert!(unknown(&dxlint(&dir, &["--jobs", "1"])));
+    std::fs::write(dir.join(".dx"), format!("{RULES}in shout rule whisper warn \"whisper\"\n")).expect("add rule");
+    assert!(!unknown(&dxlint(&dir, &["--jobs", "1"])));
+    std::fs::write(dir.join(".dx"), RULES).expect("drop rule");
+    assert!(unknown(&dxlint(&dir, &["--jobs", "1"])));
+}
+
 #[test]
 fn answers_kept_for_a_file_never_outlive_its_numbering() {
     let lib = "interface PromiseLike<T> { then<R>(done?: (value: T) => R): PromiseLike<R> }\ninterface Promise<T> { then<R>(done?: (value: T) => R): Promise<R> }\n\

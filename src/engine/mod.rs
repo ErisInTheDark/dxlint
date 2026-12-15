@@ -729,6 +729,23 @@ impl Compiled {
         name == ENGINE_RULE || self.rules.iter().any(|rule| names(&rule.name)) || self.inert.iter().any(|rule| names(&rule.name))
     }
 
+    /// A warning on each name `suppressions` give that is no rule of this
+    /// config. Only a whole lint judges them: a run of some rules (a
+    /// mapping's transforms, say) often has another config's rule set.
+    fn ignore_name_warnings<'s>(&'s self, suppressions: &'s Suppressions) -> impl Iterator<Item = Diagnostic> + 's {
+        suppressions.unknown(|name| self.names_rule(name))
+            .map(|(at, rule)| engine_warning(at, format!("`{rule}` is no rule, so this `dxlint-ignore` silences nothing for it; a reason goes after `--`")))
+    }
+
+    /// `found`, kept from a lint of `text` under another rule set, with its
+    /// `dxlint-ignore` names judged again by this config's rules.
+    pub(crate) fn rejudge_ignore_names(&self, found: &mut Vec<Diagnostic>, text: &str) {
+        let lines = LineIndex::new(text);
+        let suppressions = Suppressions::parse(text, &lines);
+        found.retain(|d| !(d.rule == ENGINE_RULE && d.start == d.end && suppressions.names_at(d.start)));
+        found.extend(self.ignore_name_warnings(&suppressions).filter(|d| suppressions.allows(d, &lines)));
+    }
+
     /// Lowers every enabled rule's expressions and reports config errors.
     pub(crate) fn lower_conditions(&mut self, config: &crate::config::ast::Config) -> Vec<crate::config::error::ConfigError> {
         use crate::config::error::ConfigError;
@@ -1526,8 +1543,8 @@ impl Linter {
         }
         let suppressions = Suppressions::parse(text, &lines);
         if !suppressions.is_empty() {
-            for (at, rule) in suppressions.unknown(|name| self.names_rule(name)) {
-                out.push(engine_warning(at, format!("`{rule}` is no rule, so this `dxlint-ignore` silences nothing for it; a reason goes after `--`")));
+            if only.is_none() {
+                out.extend(self.ignore_name_warnings(&suppressions));
             }
             // A filing is no problem: suppressions never drop one.
             let filing: Vec<&str> = self.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();

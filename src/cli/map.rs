@@ -917,6 +917,20 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    /// Only a full lint judges `dxlint-ignore` names: a mapping config
+    /// rarely has the rules a file's ignores name.
+    #[test]
+    fn mapping_never_judges_ignored_rule_names() {
+        let config = "import .ts\nin ts_class_property transform t error \"mapped only\" { }\nin ts_class_property rule r warn \"r\"\n";
+        let text = "// dxlint-ignore elsewhere-rule\nlet y = 1;\n";
+        let dir = dir("ignore-names", config, "");
+        let built = crate::engine::build(crate::config::load_text(".dx", config, &Disk), dir.clone());
+        let linter = built.linter.expect("compiled");
+        assert_eq!(linter.mapped(&dir.join("a.ts"), text).problems, Vec::new());
+        assert!(linter.lint(&dir.join("a.ts"), text).iter().any(|d| d.message.contains("`elsewhere-rule` is no rule")));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A rule repairs with `fix`, a transform maps with `rewrite`; each
     /// word in the other's place is an error, as is a transform's `suggest`.
     #[test]

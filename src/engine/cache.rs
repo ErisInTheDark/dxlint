@@ -709,6 +709,7 @@ impl Cache {
                 self.rules_rerun.fetch_add(rerun.iter().filter(|&&again| again).count(), Ordering::Relaxed);
                 let (mut found, reads) = run.lint_rules_tracked(path, text, &rerun);
                 found.extend(kept);
+                linter.rejudge_ignore_names(&mut found, text);
                 Diagnostic::dedup(&mut found);
                 let linted = linter.split(found);
                 if self.compact {
