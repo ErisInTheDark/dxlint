@@ -131,7 +131,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCQ";
+const MAGIC: &[u8; 4] = b"ZLCS";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -821,7 +821,7 @@ impl Cache {
             Dep::IsFile(path, _) => {
                 linter.passes(path, self.current_text(&super::reads::dep_path(path)).as_deref(), &scan.test)
             }
-            Dep::Requested(request, _) if matches!(scan.test, ScanTest::Ambient { .. } | ScanTest::Global { .. }) => {
+            Dep::Requested(request, _) if !matches!(scan.test, ScanTest::Pulls { .. }) => {
                 let Some(current) = self.request_paths(request) else { return false };
                 let known = scanned_paths.get_or_insert_with(|| self.scanned_text_paths(all_deps));
                 current.iter().all(|path| {
@@ -829,7 +829,7 @@ impl Cache {
                     known.contains(norm.as_os_str()) || linter.passes(&norm, self.current_text(&super::reads::dep_path(&norm)).as_deref(), &scan.test)
                 })
             }
-            Dep::List(dir, _) if matches!(scan.test, ScanTest::Ambient { .. } | ScanTest::Global { .. }) => {
+            Dep::List(dir, _) if !matches!(scan.test, ScanTest::Pulls { .. }) => {
                 let Some(listing) = self.listing(dir) else { return false };
                 let Some(mut files) = listing.flat_files() else { return false };
                 let known = scanned_paths.get_or_insert_with(|| self.scanned_text_paths(all_deps));
@@ -889,7 +889,13 @@ impl Cache {
                 .filter(|&dep| !self.dep_holds(linter, dep))
                 .find(|&dep| !self.scan_dep_holds(linter, scan, dep, &all_deps, &mut scanned_paths))
                 .map(|dep| &self.saved.deps[dep as usize]);
-            let kind = match &scan.test { ScanTest::Global { name, .. } => format!("global {name}"), ScanTest::Ambient { .. } => "ambient".into(), ScanTest::Pulls { .. } => "program pulls".into() };
+            let kind = match &scan.test {
+                ScanTest::Global { name, .. } => format!("global {name}"),
+                ScanTest::Ambient { .. } => "ambient".into(),
+                ScanTest::Declares { name, .. } => format!("module declarations named {name}"),
+                ScanTest::Augments { target, .. } => format!("augmentations of {}", target.display()),
+                ScanTest::Pulls { .. } => "program pulls".into(),
+            };
             return Some(format!("scan for {kind}: {}", file.map_or_else(|| "?".into(), |dep| dep.path().display().to_string())));
         }
         refs.groups.iter().find_map(|&i| self.broken(linter, &self.saved.groups[i as usize]))
@@ -2471,6 +2477,20 @@ impl Writer {
                 }
                 return;
             }
+            ScanTest::Declares { name, classes, hints } => {
+                self.out.push(3);
+                self.str(name);
+                self.var(*classes);
+                hints
+            }
+            ScanTest::Augments { settings, anchor, target, classes, hints } => {
+                self.out.push(4);
+                self.var(u64::from(*settings));
+                self.path(anchor);
+                self.path(target);
+                self.var(*classes);
+                hints
+            }
         };
         self.var(words.len() as u64);
         for word in words {
@@ -2501,8 +2521,9 @@ impl Writer {
         self.path(&parts.path);
         self.out.extend_from_slice(&parts.hash.to_le_bytes());
         self.out.extend_from_slice(&parts.outside.to_le_bytes());
-        self.out.push(u8::from(parts.precise) | u8::from(parts.failed) << 1 | u8::from(parts.coarse.is_some()) << 2);
+        self.out.push(u8::from(parts.precise) | u8::from(parts.failed) << 1 | u8::from(parts.coarse.is_some()) << 2 | u8::from(parts.modules.is_some()) << 3);
         if let Some(bodies) = &parts.coarse { self.bodies(bodies) }
+        if let Some(modules) = parts.modules { self.out.extend_from_slice(&modules.to_le_bytes()) }
         for list in [&parts.statements, &parts.bodies] {
             self.var(list.len() as u64);
             for part in list.iter() {
@@ -2555,7 +2576,7 @@ impl Writer {
             }
             self.names(&read.names);
             self.names(&read.uses);
-            self.out.push(u8::from(read.whole));
+            self.out.push(u8::from(read.whole) | u8::from(read.modules) << 1);
             return;
         }
         let (tag, a) = match d {
@@ -2866,10 +2887,12 @@ impl<'a> Reader<'a> {
     fn scan(&mut self, groups: &[Refs]) -> Option<SavedScan> {
         let files = u32::try_from(self.var()?).ok()?;
         if !groups.get(files as usize)?.scans.is_empty() { return None }
-        enum Head { Ambient(u64), Global(Box<str>) }
+        enum Head { Ambient(u64), Global(Box<str>), Declares(Box<str>, u64), Augments(u32, super::reads::DepPath, super::reads::DepPath, u64) }
         let head = match self.u8()? {
             0 => Head::Ambient(self.var()?),
             1 => Head::Global(self.str()?.into()),
+            3 => Head::Declares(self.str()?.into(), self.var()?),
+            4 => Head::Augments(u32::try_from(self.var()?).ok()?, self.dep_path()?, self.dep_path()?, self.var()?),
             2 => {
                 let settings = u32::try_from(self.var()?).ok()?;
                 let anchor = self.dep_path()?;
@@ -2887,6 +2910,8 @@ impl<'a> Reader<'a> {
         let test = match head {
             Head::Ambient(classes) => ScanTest::Ambient { hints, classes },
             Head::Global(name) => ScanTest::Global { name, hints },
+            Head::Declares(name, classes) => ScanTest::Declares { name, classes, hints },
+            Head::Augments(settings, anchor, target, classes) => ScanTest::Augments { settings, anchor, target, classes, hints },
         };
         Some(SavedScan { files, test })
     }
@@ -2947,6 +2972,7 @@ impl<'a> Reader<'a> {
         let (hash, outside) = (self.u64()?, self.u64()?);
         let flags = self.u8()?;
         let coarse = if flags & 4 != 0 { Some(Arc::new(self.bodies()?)) } else { None };
+        let modules = if flags & 8 != 0 { Some(self.u64()?) } else { None };
         let mut lists = Vec::new();
         for _ in 0..2 {
             let count = self.count()?;
@@ -2974,7 +3000,7 @@ impl<'a> Reader<'a> {
         let statements = lists.pop()?;
         let count = self.count()?;
         let declared = (0..count).map(|_| Some((u32::try_from(self.var()?).ok()?, self.name()?))).collect::<Option<crate::fx_hash::FxHashMap<u32, crate::parts::Name>>>()?;
-        Some(crate::parts::FileParts::new((path, hash), outside, statements, bodies, (flags & 1 != 0, flags & 2 != 0), declared, coarse))
+        Some(crate::parts::FileParts::new((path, hash), outside, statements, bodies, (flags & 1 != 0, flags & 2 != 0), declared, coarse, modules))
     }
 
     fn dep(&mut self, parts: &[Arc<crate::parts::FileParts>]) -> Option<Dep> {
@@ -2992,13 +3018,14 @@ impl<'a> Reader<'a> {
             let count = self.count()?;
             let raw_members = (0..count).map(|_| Some((u32::try_from(self.var()?).ok()?, u32::try_from(self.var()?).ok()?))).collect::<Option<Box<[_]>>>()?;
             let (names, uses) = (self.names()?, self.names()?);
-            let whole = self.u8()? != 0;
+            let flags = self.u8()?;
+            let (whole, modules) = (flags & 1 != 0, flags & 2 != 0);
             let raw_statements = indices.pop()?;
             let shells = indices.pop()?;
             let uses_of = indices.pop()?;
             let bodies = indices.pop()?;
             let statements = indices.pop()?;
-            let read = crate::parts::PartReads { statements, shells, members, raw_statements, raw_members, bodies, names, uses, uses_of, whole };
+            let read = crate::parts::PartReads { statements, shells, members, raw_statements, raw_members, bodies, names, uses, uses_of, modules, whole };
             return Some(Dep::Part(version, Arc::new(read)));
         }
         let a = self.u64()?;
@@ -3562,8 +3589,8 @@ mod tests {
             shell: 5, members: [member].into() };
         let file = super::super::reads::dep_path(&root.join("f.ts"));
         let parts = Arc::new(FileParts::new((file.clone(), 7), 8, vec![statement, Part { start: 9, end: 20, hash: 2, ..Part::default() }], Vec::new(), (true, false),
-            [(3, name_hash("a"))].into_iter().collect(), None));
-        let read = Arc::new(PartReads::new([Read::Statement(1), Read::Shell(0), Read::Member(0, 0), Read::Name(name_hash("a")), Read::UsesOf(3)]));
+            [(3, name_hash("a"))].into_iter().collect(), None, Some(11)));
+        let read = Arc::new(PartReads::new([Read::Statement(1), Read::Shell(0), Read::Member(0, 0), Read::Name(name_hash("a")), Read::UsesOf(3), Read::Modules]));
         let dep = Dep::Part(parts.clone(), read.clone());
         let mut writer = Writer { out: Vec::new(), root: root.to_path_buf(), strings: Vec::new(), string_ids: HashMap::new() };
         writer.parts(&parts);
@@ -3572,11 +3599,11 @@ mod tests {
         let version = Arc::new(reader.parts().expect("cached parts"));
         let Some(Dep::Part(back, reads)) = reader.dep(std::slice::from_ref(&version)) else { panic!("a part read") };
         assert_eq!(*reads, *read);
-        assert!(back.precise && back.hash == 7 && back.statements.len() == 2 && back.path == file);
+        assert!(back.precise && back.hash == 7 && back.statements.len() == 2 && back.path == file && back.modules == Some(11));
         assert_eq!((back.statements[0].shell, &back.statements[0].members), (5, &parts.statements[0].members));
         // The version judges an unrelated new statement as before.
         let added = FileParts::new((file.clone(), 9), 10, vec![Part { hash: 1, ..back.statements[0].clone() }, Part { hash: 2, ..Part::default() }, Part { hash: 3, declares: [name_hash("c")].into(), ..Part::default() }],
-            Vec::new(), (false, false), Default::default(), None);
+            Vec::new(), (false, false), Default::default(), None, Some(11));
         assert!(back.holds_all(&back.diff(&added), &reads, false));
     }
 

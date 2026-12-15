@@ -47,6 +47,51 @@ pub(super) struct Catalog {
     wildcards: Vec<usize>,
     sources: Vec<usize>,
     texts: FxHashMap<reads::DepPath, u64>,
+    /// Groups of reads that built it, split once ([`Catalog::split`]).
+    splits: Mutex<Vec<(Arc<Reads>, Arc<CatalogReads>)>>,
+}
+
+/// What a catalog read, split by who needs it: every asker depends on the
+/// program, but only on the declarations it asked about.
+pub(super) struct CatalogReads {
+    /// Every asker's: the program and its inputs.
+    pub base: Arc<Reads>,
+    /// The files it scanned, for questions about which of them declare
+    /// what (as each reads: a module-declaring one by its declarations).
+    pub files: Vec<Arc<Reads>>,
+    /// Each module-declaring file's read of its module declarations.
+    pub declared: FxHashMap<reads::DepPath, reads::Dep>,
+}
+
+impl CatalogReads {
+    /// `reads` without the catalog's scan and declaration reads, which
+    /// [`CatalogReads::files`] and [`CatalogReads::declared`] collect;
+    /// `group` splits a group.
+    pub fn split(reads: &Reads, group: &mut dyn FnMut(&Arc<Reads>) -> Arc<CatalogReads>) -> CatalogReads {
+        let mut declared = FxHashMap::default();
+        let mut files = Vec::new();
+        let deps = reads.deps.iter().filter(|dep| match dep {
+            reads::Dep::Part(parts, read) if read.modules && read.iter().nth(1).is_none() => {
+                declared.insert(parts.path.clone(), (*dep).clone());
+                false
+            }
+            _ => true,
+        }).cloned().collect();
+        let scans = reads.scans.iter().filter(|scan| match scan.test {
+            reads::ScanTest::Ambient { .. } => {
+                files.push(scan.files.clone());
+                false
+            }
+            _ => true,
+        }).cloned().collect();
+        let groups = reads.groups.iter().map(|inner| {
+            let split = group(inner);
+            files.extend(split.files.iter().cloned());
+            declared.extend(split.declared.iter().map(|(path, dep)| (path.clone(), dep.clone())));
+            split.base.clone()
+        }).collect();
+        CatalogReads { base: Arc::new(Reads { deps, groups, scans, ..Default::default() }), files, declared }
+    }
 }
 
 impl Catalog {
@@ -62,12 +107,35 @@ impl Catalog {
                 wildcards.push(index);
             }
         }
-        Self { base: None, declarations, names, wildcards, sources, texts }
+        Self { base: None, declarations, names, wildcards, sources, texts, splits: Mutex::default() }
     }
 
     /// `base` with `declarations` (of files outside its program) after its own.
     pub fn over(base: Arc<Catalog>, declarations: Vec<Declaration>, texts: FxHashMap<reads::DepPath, u64>) -> Self {
         Self { base: Some(base), ..Self::new(declarations, texts) }
+    }
+
+    /// Whether a module scope named `declared` (with `source` when it
+    /// augments one) answers questions about module `name`.
+    pub fn matches(declared: &str, source: Option<&str>, name: &str) -> bool {
+        declared == name || source.is_none() && declared.contains('*') && crate::path_globs::wildcard(declared, name)
+    }
+
+    /// `group` (of the reads that built it) split, once per group: every
+    /// world asking a shared catalog shares the split.
+    pub fn split(&self, group: &Arc<Reads>) -> Arc<CatalogReads> {
+        if let Some((_, split)) = self.splits.lock().expect("catalog splits").iter().find(|(kept, _)| Arc::ptr_eq(kept, group)) {
+            return split.clone();
+        }
+        let split = CatalogReads::split(group, &mut |inner| self.split(inner));
+        // A group holding nothing of the catalog stays itself (it is shared).
+        let split = Arc::new(if split.files.is_empty() && split.declared.is_empty() {
+            CatalogReads { base: group.clone(), ..split }
+        } else { split });
+        let mut splits = self.splits.lock().expect("catalog splits");
+        if splits.len() >= 64 { splits.clear() }
+        splits.push((group.clone(), split.clone()));
+        split
     }
 
     /// Its declarations and the texts they came from; `None` over a base.

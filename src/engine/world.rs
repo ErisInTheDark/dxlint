@@ -52,7 +52,7 @@ struct ProgramMemo<'a> {
     roots: RefCell<crate::fx_hash::FxHashMap<(*const Settings, Box<str>), super::reads::Cached<Known<Vec<ScopeRef>>>>>,
     /// Per program, each surveyed input's file here plus one (0: not asked).
     survey_files: RefCell<crate::fx_hash::FxHashMap<*const Settings, Vec<u32>>>,
-    catalogs: RefCell<crate::fx_hash::FxHashMap<(*const Settings, u64), super::reads::Cached<Arc<super::program::Catalog>>>>,
+    catalogs: RefCell<crate::fx_hash::FxHashMap<(*const Settings, u64), CatalogAnswer>>,
     modules: RefCell<crate::fx_hash::FxHashMap<(u32, *const Settings), ModuleAnswers>>,
     /// Per program settings, what its linted files share.
     answers: RefCell<crate::fx_hash::FxHashMap<*const Settings, Arc<super::program::ProgramAnswers>>>,
@@ -140,6 +140,27 @@ impl<'a> LintWorld<'a> {
         match self.linted_unit() {
             Some(unit) => self.unit_read(unit),
             None => super::reads::Dep::Text(super::reads::dep_path(self.path), self.linted_hash()),
+        }
+    }
+
+    /// [`LintWorld::linted_read`] of work that took only the linted file's
+    /// module declarations (an ambient catalog): those alone, where its
+    /// run unit's parts tell them.
+    fn linted_modules_read(&self) -> super::reads::Dep {
+        match self.linted_unit() {
+            Some(unit) => self.modules_read(unit),
+            None => self.linted_read(),
+        }
+    }
+
+    /// What work that took only `unit`'s module declarations read of it:
+    /// those, judged by its parts (scans record it even where part reads
+    /// go unrecorded), else its text outside its bodies.
+    fn modules_read(&self, unit: &super::units::Unit) -> super::reads::Dep {
+        let kept = unit.parsed.tree.owner.as_ref().and_then(|owner| owner.parts());
+        match kept.filter(|parts| parts.modules.is_some()).or_else(|| self.linter.parts_now(&unit.path, unit.hash)) {
+            Some(parts) if parts.modules.is_some() => super::reads::Dep::Part(parts, Arc::new(crate::parts::PartReads::new([crate::parts::Read::Modules]))),
+            _ => self.unit_read(unit),
         }
     }
 
@@ -270,8 +291,8 @@ impl<'a> LintWorld<'a> {
         if let Some(kept) = kept.filter(|_| names.is_none()) { return Some(kept) }
         // Judged in a world over the file alone, like its later versions;
         // nothing it reads is this work's.
-        let (published, _) = super::reads::track(|| self.linter.alone_on(unit, |world, unit| publications(world, unit)));
-        Some(owner.offer(self.linter.describe(unit, names.as_deref(), &published).lasting()))
+        let ((published, modules), _) = super::reads::track(|| self.linter.alone_on(unit, |world, unit| (publications(world, unit), module_declarations_hash(world))));
+        Some(owner.offer(self.linter.describe(unit, names.as_deref(), &published, modules).lasting()))
     }
 
     /// Makes sure foreign `file`'s parts know its names once they are resolved.
@@ -806,6 +827,15 @@ struct NamedModule {
     name: String,
     source: Option<String>,
     classes: u64,
+}
+
+/// A program's catalog as one world asks it ([`Files::catalog`]).
+#[derive(Clone)]
+struct CatalogAnswer {
+    catalog: Arc<super::program::Catalog>,
+    reads: Arc<super::program::CatalogReads>,
+    /// Everything it read, for a question no narrower read answers.
+    whole: Arc<super::reads::Reads>,
 }
 
 impl<'a> Files<'a> {
@@ -1349,17 +1379,28 @@ impl<'a> Files<'a> {
         };
         let classes = selected.ambient_scopes;
         if scope.scope != 0 && info.classes & classes == 0 { return Known::Yes(vec![scope]); }
-        let Known::Yes(catalog) = self.timed("modules.scopes.catalog", || self.catalog(selected, classes, semantic)) else { return Known::Unknown };
+        let Known::Yes(answer) = self.timed("modules.scopes.catalog", || self.catalog(selected, classes, semantic)) else { return Known::Unknown };
+        let catalog = &answer.catalog;
         let Known::Yes(own) = self.timed("modules.scopes.named", || self.named_scope(scope, classes, semantic)) else { return Known::Unknown };
         let name = own.iter().find(|module| module.source.is_none()).map(|module| module.name.as_str());
+        let hints = || selected.globals.ambient_hints.clone().into_boxed_slice();
         let mut merged = vec![scope];
-        if name.is_none() && scope.file != 0 {
-            if let Known::Yes(Some(index)) = self.timed("modules.scopes.augmentations", || self.augmentations(selected, classes, &catalog, semantic)) {
-                let found = self.shared_layout(scope.file).and_then(|layout| index.get(&(layout, scope.scope)).cloned()).unwrap_or_default();
+        if let Some(name) = name {
+            // Only the declarations of this name, and which files have them.
+            let test = super::reads::ScanTest::Declares { name: name.into(), classes, hints: hints() };
+            self.note_catalog_question(&answer, test, catalog.candidates(Some(name), classes).map(|declaration| &declaration.path));
+        } else if scope.file != 0 {
+            if let Known::Yes(Some(index)) = self.timed("modules.scopes.augmentations", || self.augmentations(selected, classes, catalog, semantic)) {
+                let layout = self.shared_layout(scope.file);
+                let found = layout.as_ref().and_then(|layout| index.get(&(layout.clone(), scope.scope)).cloned()).unwrap_or_default();
                 let candidates: Option<Vec<ScopeRef>> = found.iter()
                     .map(|(layout, scope)| self.laid_out(layout).map(|file| ScopeRef { file, scope: *scope }))
                     .collect();
-                if let Some(candidates) = candidates {
+                let asked = (layout, self.0.linter.names.settings_index(selected), self.program_dir());
+                if let (Some(candidates), (Some(layout), Some(settings), Some(anchor))) = (candidates, asked) {
+                    // Only the augmentations of this module, and which files have them.
+                    let test = super::reads::ScanTest::Augments { settings, anchor, target: layout.path, classes, hints: hints() };
+                    self.note_catalog_question(&answer, test, found.iter().map(|(layout, _)| &layout.path));
                     for candidate in candidates {
                         if !merged.contains(&candidate) { merged.push(candidate); }
                     }
@@ -1367,6 +1408,8 @@ impl<'a> Files<'a> {
                 }
             }
         }
+        // Augmentations resolved here: any declaration may be one.
+        if name.is_none() { super::reads::note_group(&answer.whole) }
         for declaration in catalog.candidates(name, classes) {
             let Known::Yes(candidate) = self.declaration_scope(declaration) else { return Known::Unknown };
             let same = match name {
@@ -1400,7 +1443,7 @@ impl<'a> Files<'a> {
             Some(shared) => Some(shared),
             None => {
                 let built = super::reads::Cached::compute(|| {
-                    super::reads::note(self.0.linted_read());
+                    super::reads::note(self.0.linted_modules_read());
                     self.build_augmentations(classes, catalog, semantic)
                 });
                 match built.value {
@@ -1969,9 +2012,15 @@ impl<'a> Files<'a> {
         })
     }
 
-    fn catalog(self, selected: &Settings, classes: u64, semantic: &Semantic<'_>) -> Known<Arc<super::program::Catalog>> {
+    /// The program's catalog of `classes`, its reads split: this records
+    /// only what every asker reads ([`super::program::CatalogReads::base`]); each question
+    /// records its own part ([`Files::note_catalog_question`]).
+    fn catalog(self, selected: &Settings, classes: u64, semantic: &Semantic<'_>) -> Known<CatalogAnswer> {
         let key = (selected as *const Settings, classes);
-        if let Some(cached) = self.0.program().catalogs.borrow().get(&key) { return Known::Yes(cached.get()) }
+        if let Some(answer) = self.0.program().catalogs.borrow().get(&key) {
+            super::reads::note_group(&answer.reads.base);
+            return Known::Yes(answer.clone());
+        }
         let reentries = super::program::reentries();
         let cached = super::reads::Cached::compute(|| {
             let Known::Yes((program, outside)) = self.program_identity(selected) else { return Known::Unknown };
@@ -1981,7 +2030,12 @@ impl<'a> Files<'a> {
             let key = super::program::CatalogKey { settings: selected as *const Settings as usize, program, classes };
             let current_hash = super::reads::hash_bytes(self.0.ctx.source.as_bytes());
             // A catalog read another text of the linted file than this lint's.
-            let linted_differs = |dep: &super::reads::Dep| matches!(dep, super::reads::Dep::Text(path, hash) if **path == *self.0.path && *hash != current_hash);
+            let linted_differs = |dep: &super::reads::Dep| match dep {
+                super::reads::Dep::Text(path, hash) => **path == *self.0.path && *hash != current_hash,
+                super::reads::Dep::Part(parts, _) => *parts.path == *self.0.path && parts.hash != current_hash,
+                super::reads::Dep::Outside(path, bodies) => **path == *self.0.path && bodies.hash != current_hash,
+                _ => false,
+            };
             let load = || self.0.linter.programs.catalog(key.clone(), self.0.revision(), self.0.ctx.profile, (self.0.path, current_hash), |reads| reads.holds(
                 &mut |dep| !linted_differs(dep) && dep.holds(),
                 &mut |scan| !scan.files.any(&mut |dep| linted_differs(dep)) && self.0.linter.scan_holds(scan),
@@ -2004,13 +2058,41 @@ impl<'a> Files<'a> {
                 else { return Known::Unknown };
             Known::Yes(Arc::new(super::program::Catalog::over(base, declarations, texts)))
         });
-        let answer = cached.get();
-        if let Known::Yes(catalog) = &answer {
-            self.0.program().catalogs.borrow_mut().insert(key, super::reads::Cached { value: catalog.clone(), reads: cached.reads });
-        }
+        let answer = match cached.value {
+            Known::Yes(catalog) => {
+                let reads = super::program::CatalogReads::split(&cached.reads, &mut |group| catalog.split(group));
+                let answer = CatalogAnswer { catalog, reads: Arc::new(reads), whole: cached.reads };
+                super::reads::note_group(&answer.reads.base);
+                self.0.program().catalogs.borrow_mut().insert(key, answer.clone());
+                Known::Yes(answer)
+            }
+            Known::Unknown => {
+                super::reads::note_group(&cached.reads);
+                Known::Unknown
+            }
+        };
         // Unknown because the catalog was still being built: a cycle.
         if super::program::reentries() != reentries { self.0.note_cycle() }
         answer
+    }
+
+    /// The program's folder: where its module resolution starts.
+    fn program_dir(self) -> Option<super::reads::DepPath> {
+        let Known::Yes(program) = Host::program(&self) else { return None };
+        let Known::Yes(path) = Host::path(&self, program) else { return None };
+        Some(super::reads::dep_path(path.parent()?))
+    }
+
+    /// Records that `answer`'s catalog was asked only which files declare
+    /// what `test` asks: a scan of its files breaking once another file
+    /// starts to, and the module declarations of the `found` files.
+    fn note_catalog_question<'p>(self, answer: &CatalogAnswer, test: super::reads::ScanTest, found: impl IntoIterator<Item = &'p super::reads::DepPath>) {
+        for files in &answer.reads.files {
+            super::reads::note_scan(&Arc::new(super::reads::Scan { files: files.clone(), test: test.clone() }));
+        }
+        for path in found {
+            if let Some(dep) = answer.reads.declared.get(path) { super::reads::note(dep.clone()) }
+        }
     }
 
     /// The ambient declarations of these classes in `paths` (chosen by
@@ -2022,6 +2104,7 @@ impl<'a> Files<'a> {
         // Files whose text cannot declare an ambient scope are read but
         // never parsed: they stay out of it while their text still cannot.
         let mut candidates = Vec::new();
+        let mut candidate_at = Vec::new();
         let mut scanned = Vec::with_capacity(paths.len());
         let workers = self.0.linter.graph_jobs.min(paths.len());
         if let Some(snapshot) = self.0.snapshot.filter(|_| workers > 1 && paths.len() >= 16) {
@@ -2053,8 +2136,11 @@ impl<'a> Files<'a> {
             for (path, item) in paths.iter().zip(results) {
                 let Some((path_read, hash, ambient)) = item else { return Known::Unknown };
                 texts.insert(path_read.clone(), hash);
+                if ambient {
+                    candidate_at.push(scanned.len());
+                    candidates.push(path.clone());
+                }
                 scanned.push(super::reads::Dep::Text(path_read, hash));
-                if ambient { candidates.push(path.clone()) }
             }
         } else {
             for path in paths {
@@ -2067,39 +2153,66 @@ impl<'a> Files<'a> {
                 }) else { return Known::Unknown };
                 let path_read = super::reads::dep_path(path);
                 texts.insert(path_read.clone(), hash);
+                if selected.globals.may_declare_ambient(&text) {
+                    candidate_at.push(scanned.len());
+                    candidates.push(path.clone());
+                }
                 scanned.push(super::reads::Dep::Text(path_read, hash));
-                if selected.globals.may_declare_ambient(&text) { candidates.push(path.clone()) }
             }
+        }
+        self.prefetch_inputs(selected, || candidates.clone());
+        // Only files that open a module scope of these classes contribute;
+        // the scan stands for the others while they still open none.
+        let mut openers = Vec::new();
+        let collected = crate::parts::quiet(|| {
+            for (&at, path) in candidate_at.iter().zip(&candidates) {
+                let Some(file) = self.0.file_quiet(path) else { return None };
+                let Known::Yes(declared) = self.module_declarations(file, classes, semantic) else { return None };
+                let Some(declared) = declared else { continue };
+                openers.push((at, file));
+                let shared_path = super::reads::dep_path(path);
+                declarations.extend(declared.into_iter().map(|(node, item)| super::program::Declaration {
+                    path: shared_path.clone(), scope: item.scope.scope, node,
+                    name: item.name, source: item.source, classes: item.classes,
+                }));
+            }
+            Some(())
+        });
+        // An opener is read for its module declarations only: what the
+        // catalog took from it. Read beside the scan too, which passes a
+        // file that stopped opening scopes.
+        for &(at, file) in &openers {
+            let read = match file.checked_sub(1) {
+                None => self.0.linted_modules_read(),
+                Some(view) => match self.0.views.get(view) {
+                    Some(view) => self.0.modules_read(&view.unit),
+                    None => continue,
+                },
+            };
+            super::reads::note(read.clone());
+            scanned[at] = read;
         }
         let hints = selected.globals.ambient_hints.clone().into_boxed_slice();
         super::reads::note_scan(&Arc::new(super::reads::Scan {
             files: super::reads::Scan::files(scanned, listing),
             test: super::reads::ScanTest::Ambient { hints, classes },
         }));
-        self.prefetch_inputs(selected, || candidates.clone());
-        // Only files that open a module scope of these classes contribute;
-        // the scan stands for the others while they still open none, and
-        // one that does is read whole: nothing here records its parts.
-        let collected = crate::parts::quiet(|| {
-            for path in &candidates {
-                let Some(file) = self.0.file_quiet(path) else { return None };
-                if !self.opens_scopes(file, classes, semantic) { continue }
-                World::depends_on_file(&self, file);
-                let names = World::names(&self, file)?;
-                let shared_path = super::reads::dep_path(path);
-                for (scope, info) in names.scopes.iter().enumerate() {
-                    if classes & info.classes == 0 { continue }
-                    let Known::Yes(items) = self.named_scope(ScopeRef { file, scope: scope as u32 }, classes, semantic) else { return None };
-                    declarations.extend(items.into_iter().map(|item| super::program::Declaration {
-                        path: shared_path.clone(), scope: item.scope.scope, node: info.node,
-                        name: item.name, source: item.source, classes: item.classes,
-                    }));
-                }
-            }
-            Some(())
-        });
         if collected.is_none() { return Known::Unknown }
         Known::Yes((declarations, texts))
+    }
+
+    /// What `file` declares in module scopes of `classes`, each with its
+    /// scope's node; `None` when it opens none.
+    fn module_declarations(self, file: u32, classes: u64, semantic: &Semantic<'_>) -> Known<Option<Vec<(u32, NamedModule)>>> {
+        if !self.opens_scopes(file, classes, semantic) { return Known::Yes(None) }
+        let Some(names) = World::names(&self, file) else { return Known::Unknown };
+        let mut declared = Vec::new();
+        for (scope, info) in names.scopes.iter().enumerate() {
+            if classes & info.classes == 0 { continue }
+            let Known::Yes(items) = self.named_scope(ScopeRef { file, scope: scope as u32 }, classes, semantic) else { return Known::Unknown };
+            declared.extend(items.into_iter().map(|item| (info.node, item)));
+        }
+        Known::Yes(Some(declared))
     }
 
     /// Whether `file` has a node opening a module scope of `classes`; one
@@ -2163,8 +2276,13 @@ impl<'a> Files<'a> {
 
     fn ambient_with(self, name: &str, classes: u64, semantic: &Semantic<'_>) -> Known<Option<ScopeRef>> {
         let Known::Yes(Some(selected)) = self.program_selected() else { return Known::Unknown };
-        let Known::Yes(catalog) = self.timed("modules.resolve.catalog", || self.catalog(selected, classes, semantic)) else { return Known::Unknown };
-        match catalog.ambient(name, classes) {
+        let Known::Yes(answer) = self.timed("modules.resolve.catalog", || self.catalog(selected, classes, semantic)) else { return Known::Unknown };
+        let catalog = &answer.catalog;
+        let found = catalog.ambient(name, classes);
+        // Only the declarations answering for this name, and which files have them.
+        let test = super::reads::ScanTest::Declares { name: name.into(), classes, hints: selected.globals.ambient_hints.clone().into_boxed_slice() };
+        self.note_catalog_question(&answer, test, catalog.named(name, classes).chain(found).map(|declaration| &declaration.path));
+        match found {
             Some(declaration) => match self.declaration_scope(declaration) {
                 Known::Yes(scope) => Known::Yes(Some(scope)),
                 Known::Unknown => Known::Unknown,
@@ -2798,9 +2916,6 @@ pub(super) fn opens_scopes<'a>(world: &'a LintWorld<'a>, classes: u64) -> bool {
     files.opens_scopes(0, classes, &semantic)
 }
 
-/// The parts of `unit` (which `world` holds alone, as its file 0) for
-/// judging an older version's reads: from its tree and words, without
-/// resolving its names (that needs its program).
 /// `unit`'s parts in a world over it alone, with its names: an older
 /// version described with names is judged by them, and a later one
 /// described from its words alone would count every word of each changed
@@ -2808,7 +2923,30 @@ pub(super) fn opens_scopes<'a>(world: &'a LintWorld<'a>, classes: u64) -> bool {
 pub(super) fn describe_alone<'a>(world: &'a LintWorld<'a>, unit: &super::units::Unit) -> crate::parts::FileParts {
     let names = world.on(0, world.ctx.tree.root).filter(|ctx| !ctx.names_resolving()).map(|ctx| ctx.names())
         .filter(|names| names.complete && names.failures.is_empty());
-    world.linter.describe(unit, names, &publications(world, unit))
+    world.linter.describe(unit, names, &publications(world, unit), module_declarations_hash(world))
+}
+
+/// What the world's file declares in its module scopes of `classes`: each
+/// one's module name, source and classes. `None` when that cannot be told.
+pub(super) fn module_declarations_alone<'a>(world: &'a LintWorld<'a>, classes: u64) -> Option<Vec<(String, Option<String>, u64)>> {
+    let files = Files(world);
+    let question = QueryContext::once();
+    let semantic = Semantic::new(&files, &world.ctx.names, &question);
+    let Known::Yes(declared) = files.module_declarations(0, classes, &semantic) else { return None };
+    Some(declared.unwrap_or_default().into_iter().map(|(_, module)| (module.name, module.source, module.classes)).collect())
+}
+
+/// What the world's file declares in its module scopes, hashed: what an
+/// ambient catalog takes from it. `None` when that cannot be told.
+pub(super) fn module_declarations_hash<'a>(world: &'a LintWorld<'a>) -> Option<u64> {
+    // Every catalog asks a profile's ambient scope classes.
+    let classes = world.ctx.names.module_resolutions.iter()
+        .flat_map(|profile| std::iter::once(&profile.settings).chain(profile.modes.iter().map(|mode| &mode.settings)))
+        .fold(0, |classes, settings| classes | settings.ambient_scopes);
+    let mut seen = module_declarations_alone(world, classes)?;
+    seen.sort_unstable();
+    let text: String = seen.iter().map(|(name, source, classes)| format!("{name}\0{}\0{classes}\n", source.as_deref().unwrap_or("\u{1}"))).collect();
+    Some(super::reads::hash_bytes(text.as_bytes()))
 }
 
 /// What the world's file (`unit`) publishes, by name (`None`: names nobody

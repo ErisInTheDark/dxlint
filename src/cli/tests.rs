@@ -909,6 +909,53 @@ fn import_edits_keep_program_lists_until_a_joined_file_loses_its_import() {
 }
 
 #[test]
+fn augmentation_member_edits_keep_readers_of_the_module_cached() {
+    let rules = "import .ts\nin ts_expression_statement rule typed info \"value {ts_value_print_handle(expression.node) ?? 'null'}\"\n";
+    let augmenting = |members: &str, more: &str| format!("import \"./m\";\ndeclare module \"./m\" {{\n\tinterface I {{ {members} }}\n}}\n{more}export {{}};\n");
+    // b reads module m's types, which a augments; b never reads I.
+    let dir = project("cli-kept-augmentations", &[(".dx", rules), ("tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"lib\": [], \"types\": [] } }"),
+        ("m.ts", "export interface I { a: string }\nexport interface Clock { readonly tick: number }\nexport declare const v: Clock;\n"),
+        ("a.ts", &augmenting("b: string", "")), ("b.ts", "import * as M from \"./m\";\nM.v;\ndeclare const x: M.Clock;\nx;\n")]);
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--no-workbench-view", "--stats"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        (stdout(&out), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (cold, _) = run();
+    assert!(cold.contains("value Clock"), "{cold}");
+    // A member of the augmented interface: only a lints again.
+    std::fs::write(dir.join("a.ts"), augmenting("b: string; c: number", "")).expect("write");
+    let (kept, stats) = run();
+    assert!(kept == cold && stats.contains("4 files (3 from cache)"), "{kept} {stats}");
+    // Another augmentation of m: b's module may read otherwise now.
+    std::fs::write(dir.join("a.ts"), augmenting("b: string; c: number", "declare module \"./m\" {\n\tinterface J {}\n}\n")).expect("write");
+    let (_, stats) = run();
+    assert!(stats.contains("4 files (2 from cache)"), "{stats}");
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
+fn a_new_augmentation_relints_only_readers_of_its_module() {
+    let rules = "import .ts\nin ts_expression_statement rule typed info \"value {ts_value_print_handle(expression.node) ?? 'null'}\"\n";
+    // b reads m's types, d reads x's; a new file augments m.
+    let dir = project("cli-new-augmentation", &[(".dx", rules), ("tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"lib\": [], \"types\": [] } }"),
+        ("m.ts", "export interface Clock { readonly tick: number }\n"), ("x.ts", "export interface Other { o: number }\n"),
+        ("b.ts", "import * as M from \"./m\";\ndeclare const x: M.Clock;\nx;\n"), ("d.ts", "import * as X from \"./x\";\ndeclare const y: X.Other;\ny;\n")]);
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--no-workbench-view", "--stats"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        (stdout(&out), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (cold, _) = run();
+    assert!(cold.contains("value Clock") && cold.contains("value Other"), "{cold}");
+    std::fs::write(dir.join("c.ts"), "import \"./m\";\ndeclare module \"./m\" {\n\tinterface Extra { e: string }\n}\nexport {};\n").expect("write");
+    // c and b lint; d, m and x stay cached.
+    let (_, stats) = run();
+    assert!(stats.contains("6 files (4 from cache)"), "{stats}");
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn a_kept_build_serves_runs_until_a_config_source_changes() {
     let rules = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule w warn \"w {text}\"\n";
     let dir = project("cli-kept-build", &[(".dx", rules), ("a.t", "abc")]);
@@ -1126,8 +1173,11 @@ fn cache_global_lookups_relint_only_for_files_that_could_declare_the_name() {
     write("ns.ts", "export namespace N { export const n = 2; }\n");
     expect("a.ts G: number, b.ts y: number", "8 files (7 from cache)");
 
-    // A file starting to declare an ambient module: the module lookup is asked again.
+    // A file starting to declare another ambient module answers neither.
     write("plain.ts", "export const p = 1;\ndeclare module \"other\" {}\n");
+    expect("a.ts G: number, b.ts y: number", "8 files (7 from cache)");
+    // One declaring "pkg" answers the module lookup.
+    write("plain.ts", "export const p = 1;\ndeclare module \"pkg\" {}\n");
     expect("a.ts G: number, b.ts y: number", "8 files (6 from cache)");
 
     write("globals.d.ts", "declare const G: string;\n");

@@ -97,6 +97,9 @@ pub struct FileParts {
     /// The file outside its bodies, as `.dxcache` keeps every read of it
     /// (`None`: a file without bodies, kept as its whole text).
     pub coarse: Option<Arc<crate::reads::Bodies>>,
+    /// What its module scopes declare (each scope's module name, source and
+    /// classes), hashed; `None` when that is unknown.
+    pub modules: Option<u64>,
     /// Per statement: the statements its reads may reach (itself included).
     reach: OnceLock<Box<[Box<[u64]>]>>,
 }
@@ -147,6 +150,9 @@ pub enum Read {
     Uses(Name),
     /// Every use of the declaration at a name node (see [`FileParts::declared`]).
     UsesOf(u32),
+    /// What its module scopes declare ([`FileParts::modules`]), not what is
+    /// inside them.
+    Modules,
     /// Everything outside the bodies it did not step into.
     Whole,
     /// The statements holding bytes `start..end`; recorded as those
@@ -167,12 +173,13 @@ pub struct PartReads {
     pub names: Box<[Name]>,
     pub uses: Box<[Name]>,
     pub uses_of: Box<[u32]>,
+    pub modules: bool,
     pub whole: bool,
 }
 
 impl PartReads {
     pub fn new(reads: impl IntoIterator<Item = Read>) -> PartReads {
-        let mut whole = false;
+        let (mut whole, mut modules) = (false, false);
         let (mut statements, mut shells, mut members, mut raw_statements, mut raw_members, mut bodies, mut names, mut uses, mut uses_of) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         for read in reads {
             match read {
@@ -185,6 +192,7 @@ impl PartReads {
                 Read::Name(name) => names.push(name),
                 Read::Uses(name) => uses.push(name),
                 Read::UsesOf(node) => uses_of.push(node),
+                Read::Modules => modules = true,
                 Read::Whole | Read::Span(..) => whole = true,
             }
         }
@@ -196,7 +204,7 @@ impl PartReads {
         members.retain(|(index, _)| !whole_statement(index));
         let raw_statements = sorted(raw_statements);
         raw_members.retain(|(index, _)| raw_statements.binary_search(index).is_err());
-        PartReads { shells: sorted(shells), members: sorted(members), raw_statements, raw_members: sorted(raw_members), bodies: sorted(bodies), names: sorted(names), uses: sorted(uses), uses_of: sorted(uses_of), statements, whole }
+        PartReads { shells: sorted(shells), members: sorted(members), raw_statements, raw_members: sorted(raw_members), bodies: sorted(bodies), names: sorted(names), uses: sorted(uses), uses_of: sorted(uses_of), statements, modules, whole }
     }
 
     pub fn iter(&self) -> impl Iterator<Item = Read> + '_ {
@@ -209,6 +217,7 @@ impl PartReads {
             .chain(self.names.iter().map(|&n| Read::Name(n)))
             .chain(self.uses.iter().map(|&n| Read::Uses(n)))
             .chain(self.uses_of.iter().map(|&n| Read::UsesOf(n)))
+            .chain(self.modules.then_some(Read::Modules))
             .chain(self.whole.then_some(Read::Whole))
     }
 }
@@ -247,6 +256,8 @@ pub struct Diff {
     /// place; `changed_in_place` lists the bodies whose text changed then.
     same_outside: bool,
     changed_in_place: FxHashSet<u32>,
+    /// What the module scopes declare changed, or is unknown on either side.
+    modules_changed: bool,
 }
 
 impl Diff {
@@ -324,9 +335,10 @@ impl Diff {
 }
 
 impl FileParts {
+    #[allow(clippy::too_many_arguments)]
     pub fn new((path, hash): (crate::reads::DepPath, u64), outside: u64, statements: Vec<Part>, bodies: Vec<Part>, (precise, failed): (bool, bool), declared: crate::fx_hash::FxHashMap<u32, Name>,
-        coarse: Option<Arc<crate::reads::Bodies>>) -> FileParts {
-        FileParts { path, hash, outside, statements: statements.into(), bodies: bodies.into(), precise, failed, declared, coarse, reach: OnceLock::new() }
+        coarse: Option<Arc<crate::reads::Bodies>>, modules: Option<u64>) -> FileParts {
+        FileParts { path, hash, outside, statements: statements.into(), bodies: bodies.into(), precise, failed, declared, coarse, modules, reach: OnceLock::new() }
     }
 
     /// A copy made inside [`crate::alloc::lasting`]: versions live as long
@@ -364,13 +376,14 @@ impl FileParts {
         let changed_in_place = if same_outside {
             self.bodies.iter().zip(new.bodies.iter()).enumerate().filter(|(_, (a, b))| a.hash != b.hash).map(|(index, _)| index as u32).collect()
         } else { FxHashSet::default() };
+        let modules_changed = self.modules.is_none() || self.modules != new.modules;
         // Names that stopped resolving change every answer about them. (An
         // older version described without names is judged by what it
         // publishes alone: see `holds`.)
         if new.failed {
-            return Diff { all: true, statements: true, same_outside, changed_in_place, ..Diff::default() };
+            return Diff { all: true, statements: true, same_outside, changed_in_place, modules_changed: true, ..Diff::default() };
         }
-        let mut diff = Diff { same_outside, changed_in_place, ..Diff::default() };
+        let mut diff = Diff { same_outside, changed_in_place, modules_changed, ..Diff::default() };
         let counts = |parts: &[Part]| {
             let mut counts = crate::fx_hash::FxHashMap::<u64, usize>::default();
             for part in parts { *counts.entry(part.hash).or_default() += 1 }
@@ -468,6 +481,7 @@ impl FileParts {
             };
         }
         if diff.all { return false }
+        if read == Read::Modules { return !diff.modules_changed }
         if !self.precise {
             // Described without names: only what the file publishes is known.
             return match read {
@@ -489,6 +503,7 @@ impl FileParts {
                 && self.reach_holds(diff, self.statements.iter().enumerate().filter(|(_, part)| part.declares.contains(&name)).map(|(index, _)| index as u32)),
             Read::Uses(name) => !diff.mentioned.contains(&name),
             Read::UsesOf(node) => self.declared.get(&node).is_some_and(|name| !diff.mentioned.contains(name)),
+            Read::Modules => !diff.modules_changed,
         }
     }
 
@@ -498,6 +513,7 @@ impl FileParts {
         if strict || diff.all || !self.precise || reads.whole {
             return reads.iter().all(|read| self.holds(diff, read, strict));
         }
+        if reads.modules && diff.modules_changed { return false }
         if reads.bodies.iter().any(|index| diff.removed_bodies.contains(index)) { return false }
         if reads.statements.iter().any(|index| diff.removed.contains(index)) { return false }
         if reads.shells.iter().any(|&index| diff.replaced(index) || diff.member_computed.contains(&index)) { return false }
@@ -702,7 +718,20 @@ mod tests {
     }
 
     fn file(hash: u64, statements: Vec<Part>) -> FileParts {
-        FileParts::new((crate::reads::dep_path(Path::new("/parts/file.ts")), hash), hash, statements, Vec::new(), (true, false), Default::default(), None)
+        FileParts::new((crate::reads::dep_path(Path::new("/parts/file.ts")), hash), hash, statements, Vec::new(), (true, false), Default::default(), None, Some(1))
+    }
+
+    /// A read of what the module scopes declare holds through any edit
+    /// that keeps it, and only those.
+    #[test]
+    fn module_declaration_reads_follow_the_modules_hash() {
+        let with = |hash: u64, modules: Option<u64>| FileParts { modules, ..file(hash, vec![part(hash, &[], &[], &[])]) };
+        let reads = PartReads::new([Read::Modules]);
+        let (old, kept, changed, unknown) = (with(1, Some(5)), with(2, Some(5)), with(3, Some(6)), with(4, None));
+        assert!(old.holds_all(&old.diff(&kept), &reads, false));
+        assert!(!old.holds_all(&old.diff(&changed), &reads, false));
+        assert!(!old.holds_all(&old.diff(&unknown), &reads, false));
+        assert!(!unknown.holds_all(&unknown.diff(&kept), &reads, false));
     }
 
     #[test]

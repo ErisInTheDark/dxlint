@@ -558,6 +558,16 @@ pub enum ScanTest {
     /// `hints` (when there are some), or it opens no module scope of those
     /// classes (the engine answers that, see `Linter::passes`).
     Ambient { hints: Box<[Box<str>]>, classes: u64 },
+    /// It declares no module scope of `classes` answering for module `name`:
+    /// its text holds none of `hints` (when there are some), or none of its
+    /// module scopes is named so (the engine answers that, see
+    /// `Linter::passes`).
+    Declares { name: Box<str>, classes: u64, hints: Box<[Box<str>]> },
+    /// None of its module scopes of `classes` augments `target`: its text
+    /// holds none of `hints` (when there are some), or none of its scopes
+    /// has a source that profile `settings`, in the program at `anchor`,
+    /// resolves to `target` (the engine answers that, see `Linter::passes`).
+    Augments { settings: u32, anchor: DepPath, target: DepPath, classes: u64, hints: Box<[Box<str>]> },
     /// It cannot declare global `name`: its text holds none of `hints`, and
     /// lacks `name` or never mentions it as a global (the engine answers
     /// that, see `Linter::passes`).

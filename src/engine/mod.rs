@@ -1081,6 +1081,10 @@ impl Linter {
             }),
             (_, None) => true,
             (reads::ScanTest::Ambient { hints, classes }, Some(_)) => !hints.is_empty() && !holding(hints) || !self.opens_scopes(path, *classes),
+            (reads::ScanTest::Declares { name, classes, hints }, Some(_)) => !hints.is_empty() && !holding(hints)
+                || self.declared_modules(path, *classes).is_some_and(|declared| !declared.iter().any(|(declared, source)| program::Catalog::matches(declared, source.as_deref(), name))),
+            (reads::ScanTest::Augments { settings, anchor, target, classes, hints }, Some(_)) => !hints.is_empty() && !holding(hints)
+                || self.names.settings_at(*settings).is_some_and(|settings| !self.augments(path, settings, anchor, target, *classes)),
             (reads::ScanTest::Global { name, hints }, Some(text)) => !holding(hints) && (!text.contains(&**name) || !self.mentions_global(path, name)),
         }
     }
@@ -1089,6 +1093,28 @@ impl Linter {
     /// alone decides; true when it does not parse.
     fn opens_scopes(&self, path: &Path, classes: u64) -> bool {
         self.alone(path, |world| world::opens_scopes(world, classes)).unwrap_or(true)
+    }
+
+    /// The module scopes of `classes` `path` declares (name, source), as a
+    /// world over it alone tells; `None` when that cannot be told.
+    fn declared_modules(&self, path: &Path, classes: u64) -> Option<Vec<(String, Option<String>)>> {
+        self.alone(path, |world| world::module_declarations_alone(world, classes)).flatten()
+            .map(|declared| declared.into_iter().map(|(name, source, _)| (name, source)).collect())
+    }
+
+    /// Whether `path` may augment `target`: one of its module scopes of
+    /// `classes` has a source `settings` resolves (in the program at
+    /// `anchor`) to `target`, or cannot tell.
+    fn augments(&self, path: &Path, settings: &crate::names::modules::resolution::Settings, anchor: &Path, target: &Path, classes: u64) -> bool {
+        let (Some(declared), Some(dir)) = (self.declared_modules(path, classes), path.parent()) else { return true };
+        let host = PullsCheckHost::new(anchor);
+        let resolver = crate::names::modules::resolution::Resolver { host: &host, settings };
+        declared.iter().filter_map(|(_, source)| source.as_deref()).any(|source| {
+            match resolver.file_of(dir, source, &crate::names::question::QueryContext::once()) {
+                Err(()) => true,
+                Ok(found) => found.is_some_and(|found| *reads::dep_path(&found) == *target),
+            }
+        })
     }
 
     /// `ask` on a world over `path` alone; `None` when it does not parse.

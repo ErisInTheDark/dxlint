@@ -71,9 +71,10 @@ impl Linter {
     }
 
     /// `unit`'s parts, given its resolved names (`None`: unknown, so every
-    /// read of it is of the whole file) and what its top-level scope
-    /// publishes, by name (`None`: a computed publication).
-    pub(super) fn describe(&self, unit: &Unit, names: Option<&Resolved>, published: &[(Option<String>, u32)]) -> FileParts {
+    /// read of it is of the whole file), what its top-level scope
+    /// publishes, by name (`None`: a computed publication), and what its
+    /// module scopes declare, hashed ([`FileParts::modules`]).
+    pub(super) fn describe(&self, unit: &Unit, names: Option<&Resolved>, published: &[(Option<String>, u32)], modules: Option<u64>) -> FileParts {
         let tree = &unit.parsed.tree;
         let source = &*unit.text;
         let text = source.as_bytes();
@@ -348,7 +349,7 @@ impl Linter {
                 part.refers = indices(std::mem::take(&mut body_refers[index]));
             }
         }
-        FileParts::new((unit.path.clone(), unit.hash), outside, statements, bodies, (precise, failed), declared_names, coarse)
+        FileParts::new((unit.path.clone(), unit.hash), outside, statements, bodies, (precise, failed), declared_names, coarse, modules)
     }
 }
 
