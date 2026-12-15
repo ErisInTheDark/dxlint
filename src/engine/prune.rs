@@ -504,16 +504,36 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
     Some(Decision { gone, unneeded_attrs, functions })
 }
 
-/// Whether a turned-on `rule` or `highlight` (what a lint runs) reaches a
-/// call of, or any mention of, `name` through the helpers and `let`s it reads.
-pub(super) fn lint_mentions(config: &Config, name: &str) -> bool {
+/// Which turned-on `rule` or `highlight` names reach a call of, or any mention
+/// of, `name` through the helpers and `let`s they read.
+pub(super) fn rules_mentioning<'a>(config: &'a Config, name: &str) -> FxHashSet<&'a str> {
     use crate::config::ast::RuleKind;
-    let mut needed = Names::default();
-    for r in config.rules.iter().filter(|r| r.live() && matches!(r.kind, RuleKind::Check | RuleKind::Highlight(_))) {
-        rule_names(r, &mut needed);
+    let deps = dependencies(config, true);
+    let mut reverse: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
+    for (&from, tos) in &deps {
+        for &to in tos {
+            reverse.entry(to).or_default().push(from);
+        }
     }
-    close(&mut needed, &dependencies(config, true));
-    needed.contains(name)
+    let mut reaches = Names::default();
+    reaches.insert(name);
+    let mut queue = vec![name];
+    while let Some(cur) = queue.pop() {
+        for &caller in reverse.get(cur).into_iter().flatten() {
+            if reaches.insert(caller) {
+                queue.push(caller);
+            }
+        }
+    }
+    let mut found = FxHashSet::default();
+    for r in config.rules.iter().filter(|r| r.live() && matches!(r.kind, RuleKind::Check | RuleKind::Highlight(_))) {
+        let mut names = Names::default();
+        rule_names(r, &mut names);
+        if names.iter().any(|n| reaches.contains(n)) {
+            found.insert(r.name.text.as_str());
+        }
+    }
+    found
 }
 
 /// Adds to `needed` everything its names depend on.

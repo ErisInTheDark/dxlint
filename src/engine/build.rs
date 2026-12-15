@@ -567,11 +567,16 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         if unplaced.is_empty() { fingerprint } else { hash.finish() }
     };
     shared_items.extend(unplaced.into_iter().map(|item| crate::config::ast::SharedItem::plain(item.at, item.hash, Default::default())));
+    let index_readers = super::prune::rules_mentioning(&config, "indexed");
+    for rule in &mut rules {
+        rule.reads_index = index_readers.contains(rule.name.as_str());
+    }
+    let reads_index = !index_readers.is_empty();
     let mut compiled = Compiled {
         identity,
         fronts: super::fronts::Fronts::new(scoped),
         shared_items: shared_items.into(),
-        reads_index: super::prune::lint_mentions(&config, "indexed"),
+        reads_index,
         rule_states,
         scopes,
         unit_overlays,
@@ -1482,6 +1487,7 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
         },
         default_severity: def.severity.unwrap_or(Severity::Warn),
         live: def.live(),
+        reads_index: false,
         unfolded: false,
         folded: Vec::new(),
         options,

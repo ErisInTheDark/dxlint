@@ -131,7 +131,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCP";
+const MAGIC: &[u8; 4] = b"ZLCQ";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -666,23 +666,22 @@ impl Cache {
         Some(linted)
     }
 
-    /// `rel`'s filings as its saved lint made them, while its text, its
-    /// `index` rules and everything that lint read still hold: what running
-    /// those rules now would file, as a lint's own result holds. `None` when
-    /// any doesn't, and for a lint that read the index, which holds only
-    /// once the run's index is set.
-    pub fn kept_filings(&self, linter: &Linter, rel: &str, path: &Path) -> Option<Vec<super::Filed>> {
+    /// `rel`'s saved findings, its `filing` rules' among them, while its
+    /// text, those rules and everything that lint read still hold: what
+    /// running them now would file, as a lint's own result holds. `None` when
+    /// any doesn't, and for a lint that read the index, which holds only once
+    /// the run's index is set.
+    pub fn kept_filing_diags<'a>(&'a self, linter: &Linter, rel: &str, path: &Path, filing: &[&str]) -> Option<&'a [Diagnostic]> {
         let entry = self.saved.entries.get(rel)?;
         let then = self.saved.rule_states.get(entry.state as usize)?;
         let state = |states: &RuleStates, name: &str| states.binary_search_by(|(rule, _)| rule.as_str().cmp(name)).ok().map(|at| states[at].1);
-        let filing: Vec<&str> = linter.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();
         let holds = filing.iter().all(|&rule| state(then, rule) == state(&self.rules_now, rule))
             && !self.moved.ignore(&linter.relative(path))
             && self.text_matches(path, entry.content)
             && self.reads_as_saved(linter, path, None)
             && !self.reads_index(&entry.refs)
             && self.holds(linter, &entry.refs);
-        holds.then(|| linter.split(entry.diags.iter().filter(|diag| filing.contains(&diag.rule.as_str())).cloned().collect()).filed)
+        holds.then_some(entry.diags.as_slice())
     }
 
     /// Whether `refs` reach an index answer.
@@ -877,6 +876,7 @@ impl Cache {
                     };
                     format!("outside bodies of {} ({why}; it skipped {} bodies)", path.display(), bodies.len())
                 }
+                Dep::Indexed(read) => format!("index answer {} `{}`", read.index, read.key),
                 dep => format!("{} of {}", dep_kind(dep), dep.path().display()),
             });
         }
@@ -1441,15 +1441,11 @@ impl Quick {
     }
 
     fn decode(bytes: &[u8]) -> Option<Quick> {
-        let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
+        let mut r = Reader::raw(bytes);
         let (key, paths_stamp, whole) = (r.u64()?, r.u64()?, r.u8()? != 0);
-        let path = |r: &mut Reader<'_>| {
-            let len = usize::try_from(r.var()?).ok()?;
-            Some(PathBuf::from(std::str::from_utf8(r.take(len)?).ok()?))
-        };
+        let path = |r: &mut Reader<'_>| r.text().map(PathBuf::from);
         let entry = |r: &mut Reader<'_>| {
-            let len = usize::try_from(r.var()?).ok()?;
-            let name = std::str::from_utf8(r.take(len)?).ok()?.to_owned();
+            let name = r.text()?;
             let kind = *LISTED_KINDS.get(r.u8()? as usize)?;
             Some(super::reads::Listed { name, kind, len: r.var()?, modified: r.var()? })
         };
@@ -1460,8 +1456,7 @@ impl Quick {
         }).collect::<Option<Vec<_>>>()?;
         let paths = (0..r.count()?).map(|_| path(&mut r)).collect::<Option<Vec<_>>>()?;
         let env = (0..r.count()?).map(|_| {
-            let len = usize::try_from(r.var()?).ok()?;
-            let name = std::str::from_utf8(r.take(len)?).ok()?.to_owned();
+            let name = r.text()?;
             Some((name, r.u64()?))
         }).collect::<Option<Vec<_>>>()?;
         let blob = |r: &mut Reader<'_>| { let len = usize::try_from(r.var()?).ok()?; r.take(len).map(<[u8]>::to_vec) };
@@ -1477,11 +1472,7 @@ impl Quick {
         out.extend_from_slice(&self.key.to_le_bytes());
         out.extend_from_slice(&self.paths_stamp.to_le_bytes());
         out.push(u8::from(self.whole));
-        let path = |out: &mut Vec<u8>, path: &Path| {
-            let text = path.to_string_lossy();
-            write_var(out, text.len() as u64);
-            out.extend_from_slice(text.as_bytes());
-        };
+        let path = |out: &mut Vec<u8>, path: &Path| write_text(out, &path.to_string_lossy());
         write_var(&mut out, self.dirs.len() as u64);
         for (dir, read, entries) in &self.dirs {
             path(&mut out, dir);
@@ -1697,7 +1688,7 @@ struct Sections<'a> {
 }
 
 fn sections(bytes: &[u8]) -> Option<Sections<'_>> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
+    let mut r = Reader::raw(bytes);
     if r.take(4)? != MAGIC { return None }
     let build = Build { hash: r.u64()?, made: r.u64()? };
     let mut section = || { let len = usize::try_from(r.u64()?).ok()?; r.take(len) };
@@ -1873,10 +1864,7 @@ impl MappedCache {
 }
 
 fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
-    fn text(out: &mut Vec<u8>, text: &str) {
-        write_var(out, text.len() as u64);
-        out.extend_from_slice(text.as_bytes());
-    }
+    use write_text as text;
     let mut out = key.to_le_bytes().to_vec();
     write_var(&mut out, entries.len() as u64);
     for (rel, MappedEntry { content, parse, met, rest, evaluated, helpers, mapped }) in entries {
@@ -1911,28 +1899,24 @@ fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
 const PIECE_KINDS: [PieceKind; 4] = [PieceKind::Kept, PieceKind::Copy, PieceKind::Mirror, PieceKind::Renamed];
 
 fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
+    let mut r = Reader::raw(bytes);
     if r.u64()? != key { return None }
-    fn text(r: &mut Reader<'_>) -> Option<String> {
-        let len = usize::try_from(r.var()?).ok()?;
-        String::from_utf8(r.take(len)?.to_vec()).ok()
-    }
     let at = |r: &mut Reader<'_>| usize::try_from(r.var()?).ok();
     (0..r.var()?).map(|_| {
-        let rel = text(&mut r)?;
+        let rel = r.text()?;
         let content = r.u64()?;
         let parse = r.u64()?;
-        let met = (0..r.var()?).map(|_| Some((text(&mut r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+        let met = (0..r.var()?).map(|_| Some((r.text()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
         let rest = r.u64()?;
         let evaluated = (0..r.var()?).map(|_| r.u64()).collect::<Option<Vec<_>>>()?;
         let helpers = r.u64()?;
-        let mapped_text = text(&mut r)?;
+        let mapped_text = r.text()?;
         let pieces = (0..r.var()?).map(|_| Some(Piece {
             output: at(&mut r)?..at(&mut r)?,
             source: at(&mut r)?..at(&mut r)?,
             kind: *PIECE_KINDS.get(usize::from(r.u8()?))?,
         })).collect::<Option<Vec<_>>>()?;
-        let problems = (0..r.var()?).map(|_| Some(Problem { message: text(&mut r)?, start: at(&mut r)?, end: at(&mut r)? })).collect::<Option<Vec<_>>>()?;
+        let problems = (0..r.var()?).map(|_| Some(Problem { message: r.text()?, start: at(&mut r)?, end: at(&mut r)? })).collect::<Option<Vec<_>>>()?;
         Some((rel, MappedEntry { content, parse, met, rest, evaluated, helpers, mapped: Mapped { text: mapped_text, pieces, problems } }))
     }).collect()
 }
@@ -1967,10 +1951,7 @@ fn why_cold(bytes: &[u8], key: u64, items: &ConfigItems, root: &Path) -> Cold {
 /// The section naming what the key counts, each config item's label and
 /// hash, then the scoped items the key leaves out.
 fn encode_config(items: &[(String, u64)], scoped: &[ScopedItem]) -> Vec<u8> {
-    fn text(out: &mut Vec<u8>, text: &str) {
-        write_var(out, text.len() as u64);
-        out.extend_from_slice(text.as_bytes());
-    }
+    use write_text as text;
     let mut out = Vec::new();
     write_var(&mut out, items.len() as u64);
     for (label, hash) in items {
@@ -1990,15 +1971,11 @@ fn encode_config(items: &[(String, u64)], scoped: &[ScopedItem]) -> Vec<u8> {
 const SCOPED_KINDS: [ScopedKind; 3] = [ScopedKind::Parse, ScopedKind::Ignore, ScopedKind::Layer];
 
 fn decode_config(bytes: &[u8]) -> Option<(Vec<(String, u64)>, Vec<ScopedItem>)> {
-    let mut r = Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
-    fn text(r: &mut Reader<'_>) -> Option<String> {
-        let len = usize::try_from(r.var()?).ok()?;
-        String::from_utf8(r.take(len)?.to_vec()).ok()
-    }
-    let items = (0..r.var()?).map(|_| Some((text(&mut r)?, r.u64()?))).collect::<Option<Vec<_>>>()?;
+    let mut r = Reader::raw(bytes);
+    let items = (0..r.var()?).map(|_| Some((r.text()?, r.u64()?))).collect::<Option<Vec<_>>>()?;
     let scoped = (0..r.var()?).map(|_| Some(ScopedItem {
         kind: *SCOPED_KINDS.get(usize::from(r.u8()?))?,
-        globs: (0..r.var()?).map(|_| text(&mut r)).collect::<Option<Vec<_>>>()?,
+        globs: (0..r.var()?).map(|_| r.text()).collect::<Option<Vec<_>>>()?,
         hash: r.u64()?,
     })).collect::<Option<Vec<_>>>()?;
     Some((items, scoped))
@@ -2248,7 +2225,7 @@ struct Writer {
     string_ids: HashMap<String, u32>,
 }
 
-fn write_var(out: &mut Vec<u8>, mut v: u64) {
+pub(super) fn write_var(out: &mut Vec<u8>, mut v: u64) {
     loop {
         let byte = (v & 0x7f) as u8;
         v >>= 7;
@@ -2258,6 +2235,12 @@ fn write_var(out: &mut Vec<u8>, mut v: u64) {
         }
         out.push(byte | 0x80);
     }
+}
+
+/// `text`, length first: strings of a section without a string table.
+pub(super) fn write_text(out: &mut Vec<u8>, text: &str) {
+    write_var(out, text.len() as u64);
+    out.extend_from_slice(text.as_bytes());
 }
 
 impl Writer {
@@ -2469,13 +2452,22 @@ impl Writer {
                 self.str(name);
                 hints
             }
-            ScanTest::Pulls { settings, found } => {
+            ScanTest::Pulls { settings, anchor, found, required } => {
                 self.out.push(2);
                 self.var(u64::from(*settings));
+                self.path(anchor);
                 self.var(found.len() as u64);
                 for (path, hash) in found.iter() {
                     self.path(path);
                     self.out.extend_from_slice(&hash.to_le_bytes());
+                }
+                self.var(required.len() as u64);
+                for (path, specs) in required.iter() {
+                    self.path(path);
+                    self.var(specs.len() as u64);
+                    for spec in specs.iter() {
+                        self.str(spec);
+                    }
                 }
                 return;
             }
@@ -2670,10 +2662,7 @@ impl Writer {
 
 /// The file's command runs: they sit before its key, as they outlive it.
 fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
-    fn text(out: &mut Vec<u8>, text: &str) {
-        write_var(out, text.len() as u64);
-        out.extend_from_slice(text.as_bytes());
-    }
+    use write_text as text;
     fn texts(out: &mut Vec<u8>, list: &[String]) {
         write_var(out, list.len() as u64);
         for item in list { text(out, item) }
@@ -2703,23 +2692,19 @@ fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
 const RUNS_FORMAT: u64 = 0x5255_4e53_0002;
 
 fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
-    let mut r = Reader { bytes: sections(bytes)?.runs, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
-    fn text(r: &mut Reader<'_>) -> Option<String> {
-        let len = usize::try_from(r.var()?).ok()?;
-        String::from_utf8(r.take(len)?.to_vec()).ok()
-    }
+    let mut r = Reader::raw(sections(bytes)?.runs);
     fn texts(r: &mut Reader<'_>) -> Option<Vec<String>> {
-        (0..r.var()?).map(|_| text(r)).collect()
+        (0..r.var()?).map(|_| r.text()).collect()
     }
     fn hashed(r: &mut Reader<'_>) -> Option<Vec<(String, u64)>> {
-        (0..r.var()?).map(|_| Some((text(r)?, r.u64()?))).collect()
+        (0..r.var()?).map(|_| Some((r.text()?, r.u64()?))).collect()
     }
     if r.var()? != RUNS_FORMAT { return None }
     (0..r.var()?).map(|_| Some(super::commands::KeptRun {
-        name: text(&mut r)?,
+        name: r.text()?,
         argv: texts(&mut r)?,
         args: texts(&mut r)?,
-        payload: text(&mut r)?.into(),
+        payload: r.text()?.into(),
         inputs: hashed(&mut r)?,
         env: hashed(&mut r)?,
         dxlint: Some(r.u64()?).filter(|&build| build != super::reads::MISSING),
@@ -2800,7 +2785,7 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
     Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers, answer_bytes, answer_index, programs, module_summaries })
 }
 
-struct Reader<'a> {
+pub(super) struct Reader<'a> {
     bytes: &'a [u8],
     at: usize,
     root: &'a Path,
@@ -2811,6 +2796,16 @@ struct Reader<'a> {
 }
 
 impl<'a> Reader<'a> {
+    /// A reader of a section without a string table or paths.
+    pub(super) fn raw(bytes: &'a [u8]) -> Self {
+        Reader { bytes, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() }
+    }
+
+    /// Whether every byte was read.
+    pub(super) fn done(&self) -> bool {
+        self.at == self.bytes.len()
+    }
+
     fn take(&mut self, n: usize) -> Option<&'a [u8]> {
         let out = self.bytes.get(self.at..self.at.checked_add(n)?)?;
         self.at += n;
@@ -2821,11 +2816,17 @@ impl<'a> Reader<'a> {
         Some(self.take(1)?[0])
     }
 
-    fn u64(&mut self) -> Option<u64> {
+    pub(super) fn u64(&mut self) -> Option<u64> {
         Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
     }
 
-    fn var(&mut self) -> Option<u64> {
+    /// What [`write_text`] wrote.
+    pub(super) fn text(&mut self) -> Option<String> {
+        let len = usize::try_from(self.var()?).ok()?;
+        String::from_utf8(self.take(len)?.to_vec()).ok()
+    }
+
+    pub(super) fn var(&mut self) -> Option<u64> {
         let mut v = 0u64;
         for shift in (0..64).step_by(7) {
             let byte = self.u8()?;
@@ -2871,8 +2872,14 @@ impl<'a> Reader<'a> {
             1 => Head::Global(self.str()?.into()),
             2 => {
                 let settings = u32::try_from(self.var()?).ok()?;
+                let anchor = self.dep_path()?;
                 let found = (0..self.count()?).map(|_| Some((self.dep_path()?, self.u64()?))).collect::<Option<_>>()?;
-                return Some(SavedScan { files, test: ScanTest::Pulls { settings, found } });
+                let required = (0..self.count()?).map(|_| {
+                    let path = self.dep_path()?;
+                    let specs: Box<[Box<str>]> = (0..self.count()?).map(|_| self.str().map(Box::from)).collect::<Option<_>>()?;
+                    Some((path, specs))
+                }).collect::<Option<_>>()?;
+                return Some(SavedScan { files, test: ScanTest::Pulls { settings, anchor, found, required } });
             }
             _ => return None,
         };
@@ -2912,7 +2919,7 @@ impl<'a> Reader<'a> {
         Some(interned)
     }
 
-    fn count(&mut self) -> Option<usize> {
+    pub(super) fn count(&mut self) -> Option<usize> {
         let count = usize::try_from(self.var()?).ok()?;
         (count <= self.bytes.len().saturating_sub(self.at)).then_some(count)
     }

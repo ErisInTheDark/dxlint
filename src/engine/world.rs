@@ -1048,7 +1048,7 @@ impl<'a> Files<'a> {
         }
         let mut resolved: crate::fx_hash::FxHashMap<PathBuf, FolderResolutions> = crate::fx_hash::FxHashMap::default();
         let mut program_resolved = FolderResolutions::default();
-        let mut parent_of: Vec<Option<usize>> = vec![None; walk.len()];
+        let mut parent_of: Vec<Option<(usize, String)>> = vec![None; walk.len()];
         let mut pulled_meta: Vec<(super::reads::DepPath, Vec<String>, Option<bool>)> = Vec::with_capacity(walk.len());
         let mut at = 0;
         while let Some(path) = walk.get(at).cloned() {
@@ -1102,15 +1102,21 @@ impl<'a> Files<'a> {
                             if let Some(snapshot) = self.0.snapshot { snapshot.warm(&target) }
                         }
                         walk.push(target);
-                        parent_of.push(Some(cur));
+                        parent_of.push(Some((cur, specifier.clone())));
                     }
                 }
             }
             pulled_meta.push((file, pulled, pulled_in.then_some(joins)));
         }
+        // Order pulled-in global files canonically so BFS discovery order
+        // never changes `paths` when an edit adds an import to an already
+        // walked file.
+        paths[roots..].sort();
         // Only files on a chain leading to a non-root that actually joined the
-        // program can remove a program input if their imports change or they vanish.
+        // program can remove a program input if their contributing specifiers
+        // disappear or they vanish.
         let mut contributes = vec![false; walk.len()];
+        let mut required_edges: Vec<Vec<String>> = vec![Vec::new(); walk.len()];
         let mut meta_idx = 0usize;
         for (walk_idx, path) in walk.iter().enumerate() {
             if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
@@ -1118,23 +1124,31 @@ impl<'a> Files<'a> {
                 let mut cur = walk_idx;
                 while !contributes[cur] {
                     contributes[cur] = true;
-                    let Some(parent) = parent_of[cur] else { break };
+                    let Some((parent, ref spec)) = parent_of[cur] else { break };
+                    required_edges[parent].push(spec.clone());
                     cur = parent;
                 }
             }
             meta_idx += 1;
         }
+        let mut required: Vec<(super::reads::DepPath, Box<[Box<str>]>)> = Vec::new();
         let mut meta_iter = pulled_meta.into_iter();
         for (walk_idx, path) in walk.iter().enumerate() {
             if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
             if let Some((file, pulled, joins)) = meta_iter.next() {
+                let req = std::mem::take(&mut required_edges[walk_idx]);
+                if !req.is_empty() {
+                    required.push((file.clone(), req.into_iter().map(String::into_boxed_str).collect()));
+                }
                 found.push((file, super::pulls_hash(&pulled, joins, contributes[walk_idx])));
             }
         }
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        required.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        let anchor = super::reads::dep_path(self.0.path.parent().unwrap_or(self.0.path));
         super::reads::note_scan(&Arc::new(super::reads::Scan {
             files: Arc::new(super::reads::Reads { deps, ..Default::default() }),
-            test: super::reads::ScanTest::Pulls { settings: index, found: found.into() },
+            test: super::reads::ScanTest::Pulls { settings: index, anchor, found: found.into(), required: required.into() },
         }));
         paths
     }

@@ -6,26 +6,30 @@
 //! every cache save writes it ([`Keeping`]). Lints never do: a filing may read
 //! other files, which a file's own listing can't vouch for, so a lint run's
 //! index takes saved lint results that still hold
-//! ([`super::cache::Cache::kept_filings`]).
+//! ([`super::cache::Cache::kept_filing_diags`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use serde::{Deserialize, Serialize};
-
+use super::cache::{write_text, write_var, Reader};
 use super::reads::{self, ListedKind};
 use super::search::Filed;
-use super::{Diagnostic, Linter};
+use super::{Diagnostic, LintRun, Linter};
 
-#[derive(Serialize, Deserialize, Default, Debug, PartialEq)]
+const MAGIC: &[u8; 4] = b"DXI2";
+
+#[derive(Default, Debug, PartialEq)]
 pub struct KeptIndex {
     /// The config and `index` rules that filed these ([`key`]).
     key: u64,
+    /// Interned `index`, `label` and `key` strings referenced by [`KeptFiled`].
+    strings: Vec<String>,
     /// By relative `/` path.
     files: Vec<KeptFile>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 struct KeptFile {
     rel: String,
     /// The hash of the text its filings came from.
@@ -33,26 +37,36 @@ struct KeptFile {
     len: u64,
     /// In 100 ns ticks since the Unix epoch, as [`reads::dir_listings`] gives.
     modified: u64,
+    /// Flat key string ids referenced by [`KeptFiled::keys_start`]/`keys_len`.
+    keys: Vec<u32>,
     filed: Vec<KeptFiled>,
 }
 
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 struct KeptFiled {
-    index: String,
-    keys: Vec<String>,
-    /// The label as JSON text.
-    label: String,
+    index: u32,
+    label: u32,
+    keys_start: u32,
+    keys_len: u32,
     start: usize,
     end: usize,
 }
 
 impl KeptFiled {
-    fn of(filed: &Filed) -> KeptFiled {
-        KeptFiled { index: filed.index.clone(), keys: filed.keys.clone(), label: filed.label.to_string(), start: filed.start, end: filed.end }
+    /// Its keys' string ids, out of its file's `keys`.
+    fn keys(self, file_keys: &[u32]) -> &[u32] {
+        &file_keys[self.keys_start as usize..(self.keys_start + self.keys_len) as usize]
     }
 
-    fn filed(&self) -> Filed {
-        Filed { index: self.index.clone(), keys: self.keys.clone(), label: serde_json::from_str(&self.label).unwrap_or_default(), start: self.start, end: self.end }
+    fn filed(self, strings: &[String], file_keys: &[u32]) -> Filed {
+        let keys = self.keys(file_keys).iter().map(|&id| strings[id as usize].clone()).collect();
+        Filed {
+            index: strings[self.index as usize].clone(),
+            keys,
+            label: serde_json::from_str(&strings[self.label as usize]).unwrap_or_default(),
+            start: self.start,
+            end: self.end,
+        }
     }
 }
 
@@ -82,16 +96,65 @@ impl KeptIndex {
     /// The index kept beside the config at `linter`'s root, when it was
     /// filed by this config and these `index` rules.
     pub fn read(linter: &Linter) -> Option<KeptIndex> {
-        let index = KeptIndex::decode(&super::cache::index_section(&linter.root)?)?;
-        (index.key == key(linter)).then_some(index)
+        let bytes = super::cache::index_section(&linter.root)?;
+        if KeptIndex::header_key(&bytes) != Some(key(linter)) { return None }
+        KeptIndex::decode(&bytes)
+    }
+
+    fn header_key(bytes: &[u8]) -> Option<u64> {
+        if bytes.len() < 12 || &bytes[..4] != MAGIC { return None }
+        Some(u64::from_le_bytes(bytes[4..12].try_into().ok()?))
     }
 
     fn decode(bytes: &[u8]) -> Option<KeptIndex> {
-        bincode::deserialize(bytes).ok()
+        let key = KeptIndex::header_key(bytes)?;
+        let mut r = Reader::raw(&bytes[12..]);
+        let strings = (0..r.count()?).map(|_| r.text()).collect::<Option<Vec<_>>>()?;
+        let string = |r: &mut Reader<'_>| r.var().and_then(|id| u32::try_from(id).ok()).filter(|&id| (id as usize) < strings.len());
+        let files = (0..r.count()?).map(|_| {
+            let (rel, content, len, modified) = (r.text()?, r.u64()?, r.var()?, r.var()?);
+            let mut keys = Vec::new();
+            let filed = (0..r.count()?).map(|_| {
+                let (index, label) = (string(&mut r)?, string(&mut r)?);
+                let keys_len = u32::try_from(r.count()?).ok()?;
+                let keys_start = u32::try_from(keys.len()).ok()?;
+                for _ in 0..keys_len { keys.push(string(&mut r)?) }
+                let start = usize::try_from(r.var()?).ok()?;
+                let end = start.checked_add(usize::try_from(r.var()?).ok()?)?;
+                Some(KeptFiled { index, label, keys_start, keys_len, start, end })
+            }).collect::<Option<Vec<_>>>()?;
+            Some(KeptFile { rel, content, len, modified, keys, filed })
+        }).collect::<Option<Vec<_>>>()?;
+        r.done().then_some(KeptIndex { key, strings, files })
     }
 
     fn encode(&self) -> Vec<u8> {
-        bincode::serialize(self).unwrap_or_default()
+        let mut out = Vec::with_capacity(12 + self.strings.len() * 16 + self.files.len() * 32);
+        out.extend_from_slice(MAGIC);
+        out.extend_from_slice(&self.key.to_le_bytes());
+        write_var(&mut out, self.strings.len() as u64);
+        for s in &self.strings {
+            write_text(&mut out, s);
+        }
+        write_var(&mut out, self.files.len() as u64);
+        for file in &self.files {
+            write_text(&mut out, &file.rel);
+            out.extend_from_slice(&file.content.to_le_bytes());
+            write_var(&mut out, file.len);
+            write_var(&mut out, file.modified);
+            write_var(&mut out, file.filed.len() as u64);
+            for f in &file.filed {
+                write_var(&mut out, u64::from(f.index));
+                write_var(&mut out, u64::from(f.label));
+                write_var(&mut out, u64::from(f.keys_len));
+                for &k in f.keys(&file.keys) {
+                    write_var(&mut out, u64::from(k));
+                }
+                write_var(&mut out, f.start as u64);
+                write_var(&mut out, f.end.saturating_sub(f.start) as u64);
+            }
+        }
+        out
     }
 
     fn get(&self, rel: &str) -> Option<&KeptFile> {
@@ -108,7 +171,9 @@ impl KeptIndex {
             match kept {
                 Some(kept) => {
                     current.kept += 1;
-                    if !kept.filed.is_empty() { current.filed.push((path.clone(), kept.filed.iter().map(KeptFiled::filed).collect())) }
+                    if !kept.filed.is_empty() {
+                        current.filed.push((path.clone(), kept.filed.iter().map(|f| f.filed(&self.strings, &kept.keys)).collect()));
+                    }
                 }
                 None => current.stale.push(path.clone()),
             }
@@ -152,18 +217,106 @@ impl Linter {
         Indexed { filed, kept, read, texts, refiled }
     }
 
-    /// Runs only the `index` rules of each of `files`, one at a time, and
-    /// hands `each` its path, relative path, text hash, text and filings.
-    pub fn file_each(&self, files: Vec<PathBuf>, mut each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
-        if files.is_empty() { return }
+    /// Runs only the `index` rules of each of `files`, one at a time (for
+    /// background work and fixtures), and hands `each` its path, relative
+    /// path, text hash, text and filings.
+    pub fn file_each(&self, files: Vec<PathBuf>, each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
+        self.file_each_in(&self.run().retiring().serial(), 1, files, each);
+    }
+
+    /// Runs only the `index` rules of each of `files` inside `run` across up
+    /// to `jobs` threads, delivering results to `each` in `files` order.
+    pub fn file_each_in(&self, run: &LintRun<'_>, jobs: usize, files: Vec<PathBuf>, mut each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
         let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
-        let run = self.run().retiring().serial();
-        for path in files {
-            let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
-            let found = self.split(run.lint_only(&path, &text, &only)).filed;
-            let rel = self.relative(&path).to_string_lossy().replace('\\', "/");
+        if !only.iter().any(|&on| on) { return }
+        let files: Vec<PathBuf> = files.into_iter().filter(|path| self.any_rule_applies(&self.relative(path), &only)).collect();
+        if files.is_empty() { return }
+        let threads = jobs.max(1).min(files.len());
+        if threads <= 1 {
+            for path in files {
+                let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
+                let found = self.split(run.lint_only(&path, &text, &only)).filed;
+                let rel = self.relative(&path).to_string_lossy().replace('\\', "/");
+                each(path, rel, content, text, found);
+            }
+            return;
+        }
+        let next = AtomicUsize::new(0);
+        let mut results: Vec<(usize, PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = (0..threads).map(|_| {
+                let (files, only, next) = (&files, &only, &next);
+                std::thread::Builder::new().stack_size(super::WORKER_STACK).spawn_scoped(s, move || {
+                    let _pool = crate::alloc::own_pool();
+                    let mut out = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = files.get(idx) else { break };
+                        let (Some(text), content) = reads::read_unrecorded(path) else { continue };
+                        let found = self.split(run.lint_only(path, &text, only)).filed;
+                        let rel = self.relative(path).to_string_lossy().replace('\\', "/");
+                        out.push((idx, path.clone(), rel, content, text, found));
+                    }
+                    out
+                }).expect("index worker thread")
+            }).collect();
+            handles.into_iter().flat_map(|h| h.join().expect("index worker")).collect()
+        });
+        results.sort_unstable_by_key(|(idx, ..)| *idx);
+        for (_, path, rel, content, text, found) in results {
             each(path, rel, content, text, found);
         }
+    }
+}
+
+/// Interner for compact [`KeptIndex`] string tables.
+#[derive(Default)]
+struct Interner {
+    strings: Vec<String>,
+    ids: crate::fx_hash::FxHashMap<String, u32>,
+}
+
+impl Interner {
+    fn intern(&mut self, s: &str) -> u32 {
+        if let Some(&id) = self.ids.get(s) { return id }
+        let id = self.strings.len() as u32;
+        self.strings.push(s.to_owned());
+        self.ids.insert(s.to_owned(), id);
+        id
+    }
+
+    fn remap(&mut self, old: u32, old_strings: &[String], map: &mut [u32]) -> u32 {
+        let slot = &mut map[old as usize];
+        if *slot != u32::MAX { return *slot }
+        let id = self.intern(&old_strings[old as usize]);
+        *slot = id;
+        id
+    }
+
+    fn pack_filed(&mut self, filed: impl Iterator<Item = Filed>) -> (Vec<u32>, Vec<KeptFiled>) {
+        let mut keys = Vec::new();
+        let mut out = Vec::new();
+        for f in filed {
+            let index = self.intern(&f.index);
+            let label_str = f.label.to_string();
+            let label = self.intern(&label_str);
+            let keys_start = keys.len() as u32;
+            let keys_len = f.keys.len() as u32;
+            for k in &f.keys {
+                keys.push(self.intern(k));
+            }
+            out.push(KeptFiled { index, label, keys_start, keys_len, start: f.start, end: f.end });
+        }
+        (keys, out)
+    }
+
+    fn carry(&mut self, kept: &KeptFile, old_strings: &[String], map: &mut [u32]) -> KeptFile {
+        let keys = kept.keys.iter().map(|&id| self.remap(id, old_strings, map)).collect();
+        let filed = kept.filed.iter().map(|f| KeptFiled {
+            index: self.remap(f.index, old_strings, map),
+            label: self.remap(f.label, old_strings, map),
+            ..*f
+        }).collect();
+        KeptFile { rel: kept.rel.clone(), content: kept.content, len: kept.len, modified: kept.modified, keys, filed }
     }
 }
 
@@ -174,7 +327,9 @@ pub struct Keeping {
     /// When the run began, in listing ticks: a file listed as modified
     /// before then still has the text the run read.
     began: u64,
-    before: Option<KeptIndex>,
+    /// Raw `index` section bytes from the cache file when opened, decoded
+    /// lazily only if [`Self::section`] writes a new save.
+    before: Option<Vec<u8>>,
 }
 
 impl Keeping {
@@ -185,7 +340,7 @@ impl Keeping {
         if filing.is_empty() { return None }
         let began = ticks(std::time::SystemTime::now());
         let key = key(linter);
-        let before = before.and_then(KeptIndex::decode).filter(|index| index.key == key);
+        let before = before.filter(|bytes| KeptIndex::header_key(bytes) == Some(key)).map(ToOwned::to_owned);
         Some(Keeping { key, filing, began, before })
     }
 
@@ -199,36 +354,49 @@ impl Keeping {
     /// file held in a buffer, or whose listing can't be read, gets none: it
     /// is read again.
     pub fn section<'a>(&self, root: &Path, entries: impl Iterator<Item = (&'a str, u64, &'a [Diagnostic], bool)>, only: &HashMap<String, (u64, Vec<Filed>)>) -> Vec<u8> {
+        let before = self.before.as_deref().and_then(KeptIndex::decode).filter(|index| index.key == self.key);
+        let mut remap = before.as_ref().map_or_else(Vec::new, |b| vec![u32::MAX; b.strings.len()]);
+        let mut interner = Interner::default();
         let entries: Vec<_> = entries.collect();
         let read = entries.iter().filter(|e| e.3).map(|(rel, ..)| *rel).chain(only.keys().map(String::as_str));
         let listed = listings(read.filter_map(|rel| root.join(rel).parent().map(Path::to_path_buf)).collect::<Vec<_>>().iter().map(PathBuf::as_path));
-        let fresh = |rel: &str, content: u64, filed: Vec<KeptFiled>| -> Option<KeptFile> {
+        let fresh = |rel: &str, content: u64, keys: Vec<u32>, filed: Vec<KeptFiled>| -> Option<KeptFile> {
             let path = root.join(rel);
             if reads::overlaid(&path).is_some() { return None }
             let (len, modified) = listed.stamp(&path)?;
             if modified >= self.began && reads::read_unrecorded(&path).1 != content { return None }
-            Some(KeptFile { rel: rel.to_owned(), content, len, modified, filed })
+            Some(KeptFile { rel: rel.to_owned(), content, len, modified, keys, filed })
         };
         let mut files = Vec::new();
         let mut named: HashSet<&str> = HashSet::new();
         for (rel, content, diags, read) in entries {
             named.insert(rel);
             let file = if read {
-                fresh(rel, content, diags.iter().filter(|d| self.filing.contains(&d.rule)).map(|d| KeptFiled::of(&Filed::of(d.clone()))).collect())
+                let (keys, filed) = interner.pack_filed(
+                    diags.iter().filter(|d| self.filing.contains(&d.rule)).map(Filed::of),
+                );
+                fresh(rel, content, keys, filed)
             } else {
-                self.before.as_ref().and_then(|before| before.get(rel)).filter(|kept| kept.content == content).cloned()
+                before.as_ref().and_then(|b| b.get(rel).filter(|kept| kept.content == content).map(|kept| interner.carry(kept, &b.strings, &mut remap)))
             };
             files.extend(file);
         }
         let only: Vec<_> = only.iter().filter(|(rel, _)| !named.contains(rel.as_str())).collect();
         for (rel, (content, filed)) in only {
             named.insert(rel);
-            files.extend(fresh(rel, *content, filed.iter().map(KeptFiled::of).collect()));
+            let (keys, packed) = interner.pack_filed(filed.iter().cloned());
+            files.extend(fresh(rel, *content, keys, packed));
         }
-        files.extend(self.before.iter().flat_map(|before| &before.files).filter(|kept| !named.contains(kept.rel.as_str())).cloned());
+        if let Some(before) = &before {
+            for kept in &before.files {
+                if !named.contains(kept.rel.as_str()) {
+                    files.push(interner.carry(kept, &before.strings, &mut remap));
+                }
+            }
+        }
         files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
         files.dedup_by(|a, b| a.rel == b.rel);
-        KeptIndex { key: self.key, files }.encode()
+        KeptIndex { key: self.key, strings: interner.strings, files }.encode()
     }
 }
 
@@ -298,13 +466,13 @@ mod tests {
         std::fs::write(&b, "Bow 2\nCrossbow 3").expect("b");
         assert_eq!(index.current(&root, &files, listed_stamps(&files)).stale, [b.clone(), root.join("new.t")]);
         // A save naming no file (one relint elsewhere) keeps every record.
-        let carried = Keeping { before: Some(index), ..keeping };
+        let carried = Keeping { before: Some(section), ..keeping };
         let rels = |section: &[u8]| KeptIndex::decode(section).expect("round trip").files.into_iter().map(|file| file.rel).collect::<Vec<_>>();
         assert_eq!(rels(&carried.section(&root, std::iter::empty(), &none)), ["a.t", "sub/b.t"]);
         // An entry this run never read keeps its stamp only for the same text.
         assert_eq!(rels(&carried.section(&root, [("a.t", reads::hash_bytes(b"Axe 1"), &[][..], false), ("sub/b.t", 0, &[][..], false)].into_iter(), &none)), ["a.t"]);
         // An index-only run's filings count like a lint's.
-        let only = HashMap::from([("sub/b.t".to_owned(), (reads::hash_bytes(b"Bow 2\nCrossbow 3"), vec![Filed::of(filed("Crossbow"))]))]);
+        let only = HashMap::from([("sub/b.t".to_owned(), (reads::hash_bytes(b"Bow 2\nCrossbow 3"), vec![Filed::of(&filed("Crossbow"))]))]);
         let index = KeptIndex::decode(&carried.section(&root, std::iter::empty(), &only)).expect("round trip");
         let current = index.current(&root, &files, listed_stamps(&files));
         assert_eq!(current.filed.iter().map(|(_, filed)| filed[0].keys[0].as_str()).collect::<Vec<_>>(), ["Axe", "Crossbow"]);

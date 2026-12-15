@@ -101,6 +101,8 @@ pub struct Rule {
     /// On for some file (outside or inside a `files` block): lowered and
     /// dispatched.
     pub(crate) live: bool,
+    /// Whether it, or a helper or `let` it reaches, reads `indexed()`.
+    pub(crate) reads_index: bool,
     /// A `files` block copy whose options are read at runtime instead of
     /// folded in ([`scopes`]).
     pub(crate) unfolded: bool,
@@ -621,7 +623,9 @@ impl LintRun<'_> {
     /// [`Self::lint`] with only the rules `only` marks.
     pub(crate) fn lint_only(&self, path: &Path, text: &str, only: &[bool]) -> Vec<Diagnostic> {
         let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
-        crate::parts::linting(path, || self.linter.lint_rules(&self.programs, jobs, path, text, Some(only), None))
+        let found = crate::parts::linting(path, || self.linter.lint_rules(&self.programs, jobs, path, text, Some(only), None));
+        self.programs.lint_ended(&self.linter.units);
+        found
     }
 
     /// [`Self::lint_only`], marking in `met` each rule that met a node of
@@ -1021,16 +1025,17 @@ impl Linter {
     pub fn passes(&self, path: &Path, text: Option<&str>, test: &reads::ScanTest) -> bool {
         let holding = |needles: &[Box<str>]| text.is_some_and(|text| needles.iter().any(|needle| text.contains(&**needle)));
         match (test, text) {
-            (reads::ScanTest::Pulls { settings, found }, text) => self.names.settings_at(*settings).is_some_and(|settings| {
+            (reads::ScanTest::Pulls { settings, anchor, found, required }, text) => self.names.settings_at(*settings).is_some_and(|settings| {
                 let Some(was) = found.binary_search_by(|(at, _)| Path::cmp(at, path)).ok().map(|at| found[at].1) else {
                     return false;
                 };
                 let contributes = (was & 1) != 0;
                 let pulled_in = (was & 2) != 0;
+                let was_joins = (was & 4) != 0;
                 let Some(text) = text else {
                     // A deleted/renamed file that neither joined as a non-root
-                    // nor uniquely pushed any new file into the walk cannot
-                    // drop any program input.
+                    // nor sat on a BFS chain to a joined non-root cannot drop
+                    // any program input.
                     return !contributes;
                 };
                 let pulled = settings.globals.pulled(text);
@@ -1038,18 +1043,27 @@ impl Linter {
                 if was == pulls_hash(&pulled, joins, contributes) {
                     return true;
                 }
-                if contributes || joins == Some(true) {
+                if pulled_in && joins != Some(was_joins) {
                     return false;
+                }
+                // Every specifier that pulled a contributing child must still
+                // be present so every previously joined non-root stays reachable.
+                if let Ok(at) = required.binary_search_by(|(at, _)| Path::cmp(at, path)) {
+                    if !required[at].1.iter().all(|req| pulled.iter().any(|s| s.as_str() == req.as_ref())) {
+                        return false;
+                    }
                 }
                 // Adding or removing imports of files already walked in `found`
                 // (or library / unresolved / non-readable imports) changes no pulled input.
                 let Some(dir) = path.parent() else { return pulled.is_empty() };
-                let host = PullsCheckHost::new(path);
+                let host = PullsCheckHost::new(anchor);
                 let resolver = crate::names::modules::resolution::Resolver { host: &host, settings };
-                let question = crate::names::question::QueryContext::default();
                 let mut checked = crate::fx_hash::FxHashSet::default();
                 pulled.iter().all(|specifier| {
                     if !checked.insert(specifier.as_str()) { return true }
+                    // Each specifier gets a graph-sized allowance like `pulled_inputs`
+                    // so hub files with many imports never exhaust a shared question budget.
+                    let question = crate::names::question::QueryContext::once();
                     match resolver.file_of(dir, specifier, &question) {
                         Err(()) => false,
                         Ok(None) => true,
@@ -1278,7 +1292,7 @@ impl Linter {
 
     /// Whether any rule marked in `only` can apply to `rel` (ignoring text-only
     /// `requires` gates, so callable without reading `rel` from disk).
-    pub(super) fn any_rule_applies(&self, rel: &Path, only: &[bool]) -> bool {
+    pub fn any_rule_applies(&self, rel: &Path, only: &[bool]) -> bool {
         if self.ignores.matches(rel) { return false }
         let Some(lang) = self.grammar.lang_for(rel) else { return false };
         let settings = self.scopes.for_file(rel, &self.rules);
@@ -2225,15 +2239,15 @@ impl Drop for Noting<'_> {
 /// Minimal cached resolution host for verifying whether a changed file's
 /// `pulled` specifiers all land inside the already-walked program set.
 struct PullsCheckHost<'a> {
-    path: &'a Path,
+    anchor: &'a Path,
     listings: RefCell<crate::fx_hash::FxHashMap<std::ffi::OsString, Option<std::sync::Arc<reads::Listing>>>>,
     configs: RefCell<crate::fx_hash::FxHashMap<PathBuf, std::sync::Arc<crate::names::modules::resolution::Configuration>>>,
     links: RefCell<crate::fx_hash::FxHashMap<PathBuf, Option<PathBuf>>>,
 }
 
 impl<'a> PullsCheckHost<'a> {
-    fn new(path: &'a Path) -> Self {
-        Self { path, listings: Default::default(), configs: Default::default(), links: Default::default() }
+    fn new(anchor: &'a Path) -> Self {
+        Self { anchor, listings: Default::default(), configs: Default::default(), links: Default::default() }
     }
 
     fn listing(&self, dir: &Path) -> Option<std::sync::Arc<reads::Listing>> {
@@ -2247,7 +2261,7 @@ impl<'a> PullsCheckHost<'a> {
 
 impl crate::names::modules::resolution::Host for PullsCheckHost<'_> {
     fn program(&self) -> crate::names::question::Known<u32> { crate::names::question::Known::Yes(0) }
-    fn path(&self, _: u32) -> crate::names::question::Known<PathBuf> { crate::names::question::Known::Yes(self.path.to_path_buf()) }
+    fn path(&self, _: u32) -> crate::names::question::Known<PathBuf> { crate::names::question::Known::Yes(self.anchor.join("_")) }
     fn text(&self, path: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<Option<String>> {
         crate::names::question::Known::Yes(reads::read_unrecorded(path).0.map(|t| (*t).to_owned()))
     }
@@ -2289,11 +2303,11 @@ impl crate::names::modules::resolution::Host for PullsCheckHost<'_> {
 
 /// What a [`reads::ScanTest::Pulls`] keeps per file: its pulled specifiers
 /// and whether it would join a program (`None`: a root, in regardless),
-/// hashed, with bit 0 encoding `contributes` (`(pulled_in && joins) || pulled_any_new`)
-/// and bit 1 encoding `pulled_in`.
+/// hashed, with bit 0 encoding `contributes`, bit 1 encoding `pulled_in`,
+/// and bit 2 encoding `joins == Some(true)`.
 pub(crate) fn pulls_hash(specifiers: &[String], joins: Option<bool>, contributes: bool) -> u64 {
     let raw = reads::hash_bytes(format!("{joins:?}\n{}", specifiers.join("\n")).as_bytes());
-    (raw & !3) | (u64::from(joins.is_some()) << 1) | u64::from(contributes)
+    (raw & !7) | (u64::from(joins == Some(true)) << 2) | (u64::from(joins.is_some()) << 1) | u64::from(contributes)
 }
 
 /// One file's problems as `defer to` weighs them ([`Linter::defer`]).

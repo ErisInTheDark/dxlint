@@ -883,6 +883,32 @@ fn kept_program_inputs_and_catalogs_see_new_pulls_and_ambient_modules() {
 }
 
 #[test]
+fn import_edits_keep_program_lists_until_a_joined_file_loses_its_import() {
+    let rules = "import .ts\nin ts_expression_statement rule typed info \"value {ts_value_print_handle(expression.node) ?? 'null'}\"\n";
+    // a's program pulls b, d and, through b, c, whose global joins it.
+    let dir = project("cli-kept-pulls", &[(".dx", rules), ("tsconfig.json", "{ \"compilerOptions\": { \"noLib\": true, \"lib\": [], \"types\": [] }, \"files\": [\"a.ts\"] }"),
+        ("a.ts", "import \"./b\";\nimport \"./d\";\nG;\n"), ("b.ts", "import \"./c\";\nexport {};\n"),
+        ("c.ts", "interface Clock { readonly tick: number }\ndeclare var G: Clock;\n"), ("d.ts", "export {};\n")]);
+    let run = || {
+        let out = dxlint(&dir, &["--format", "jsonl", "--no-workbench-view", "--stats"]);
+        assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
+        (stdout(&out), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let (cold, _) = run();
+    assert!(cold.contains("value Clock"), "{cold}");
+    // b, on the chain to c, now also imports d, which the list already has:
+    // only b lints again.
+    std::fs::write(dir.join("b.ts"), "import \"./c\";\nimport \"./d\";\nexport {};\n").expect("write");
+    let (kept, stats) = run();
+    assert!(kept == cold && stats.contains("5 files (4 from cache)"), "{kept} {stats}");
+    // Without the import that pulled c, G is gone from a's program.
+    std::fs::write(dir.join("b.ts"), "import \"./d\";\nexport {};\n").expect("write");
+    let (dropped, _) = run();
+    assert!(dropped.contains("value any"), "{dropped}");
+    std::fs::remove_dir_all(dir).expect("project cleanup");
+}
+
+#[test]
 fn a_kept_build_serves_runs_until_a_config_source_changes() {
     let rules = "lang t \"*.t\"\nin .t match word /[a-z]+/\nin word rule w warn \"w {text}\"\n";
     let dir = project("cli-kept-build", &[(".dx", rules), ("a.t", "abc")]);

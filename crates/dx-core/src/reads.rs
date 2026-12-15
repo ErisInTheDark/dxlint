@@ -565,7 +565,12 @@ pub enum ScanTest {
     /// It pulls in the same files as before: the specifiers profile
     /// `settings`' patterns find in it hash as `found` says per file (the
     /// engine answers that, see `Linter::passes`).
-    Pulls { settings: u32, found: Box<[(DepPath, u64)]> },
+    Pulls {
+        settings: u32,
+        anchor: DepPath,
+        found: Box<[(DepPath, u64)]>,
+        required: Box<[(DepPath, Box<[Box<str>]>)]>,
+    },
 }
 
 impl Scan {

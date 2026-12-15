@@ -37,13 +37,20 @@ impl Filed {
     }
 
     /// The filing a finding of its `index` rule stands for.
-    pub(super) fn of(found: Diagnostic) -> Filed {
+    pub(super) fn of(found: &Diagnostic) -> Filed {
+        let filed = |keys, label| Filed { index: found.rule.clone(), keys, label, start: found.start, end: found.end };
+        // What [`Self::diagnostic`] makes of one plain key and no label, the
+        // common filing, read without a JSON parse.
+        let plain = found.message.strip_prefix("[[\"").and_then(|rest| rest.strip_suffix("\"],null]"));
+        if let Some(key) = plain.filter(|key| !key.contains(['"', '\\'])) {
+            return filed(vec![key.to_owned()], Value::Null);
+        }
         let message: Value = serde_json::from_str(&found.message).unwrap_or_default();
         let keys = match &message[0] {
             Value::Array(keys) => keys.iter().filter_map(key_text).collect(),
             one => key_text(one).into_iter().collect(),
         };
-        Filed { index: found.rule, keys, label: message[1].clone(), start: found.start, end: found.end }
+        filed(keys, message[1].clone())
     }
 }
 
@@ -101,7 +108,7 @@ impl Linter {
         let filing: Vec<&str> = self.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();
         if filing.is_empty() { return Linted { diags: found, filed: Vec::new() } }
         let (filed, diags): (Vec<Diagnostic>, Vec<Diagnostic>) = found.into_iter().partition(|d| filing.contains(&d.rule.as_str()));
-        Linted { diags, filed: filed.into_iter().map(Filed::of).collect() }
+        Linted { diags, filed: filed.iter().map(Filed::of).collect() }
     }
 
     /// Whether any `index` rule is on: else nothing is filed.

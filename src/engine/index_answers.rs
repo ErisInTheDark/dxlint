@@ -5,7 +5,6 @@
 //! read notes its answer's hash ([`Dep::Indexed`]): a reader lints again
 //! when what it read changes, as module answers do.
 
-use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, RwLock};
@@ -14,15 +13,16 @@ use serde_json::Value;
 
 use super::reads::{self, Dep, IndexRead};
 use super::search::Filed;
-use super::Linter;
+use super::{Diagnostic, Linter};
 use crate::expr::protocol;
+use crate::fx_hash::FxHashMap;
 
-/// Every filing, by (index, key): entries in path and offset order.
+/// Every filing, by index then key: entries in path and offset order.
 #[derive(Default)]
 pub struct IndexAnswers {
     /// Interned file paths (`file` field of each entry), shared by index.
     files: Box<[Arc<str>]>,
-    by: HashMap<(String, String), Answer>,
+    by: FxHashMap<Box<str>, FxHashMap<Box<str>, Answer>>,
 }
 
 struct Entry {
@@ -44,23 +44,39 @@ pub struct Builder<'a> {
     root: &'a Path,
     files: Vec<Arc<str>>,
     rels: Vec<String>,
-    grouped: HashMap<(String, String), Vec<Entry>>,
+    grouped: FxHashMap<String, FxHashMap<String, Vec<Entry>>>,
 }
 
 impl<'a> Builder<'a> {
     pub fn new(root: &'a Path) -> Self {
-        Self { root, files: Vec::new(), rels: Vec::new(), grouped: HashMap::new() }
+        Self { root, files: Vec::new(), rels: Vec::new(), grouped: FxHashMap::default() }
+    }
+
+    fn add_file(&mut self, path: &Path) -> u32 {
+        let file = self.files.len() as u32;
+        self.files.push(Arc::from(path.to_string_lossy().as_ref()));
+        self.rels.push(path.strip_prefix(self.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+        file
+    }
+
+    fn push_entry(&mut self, index: &str, key: &str, entry: Entry) {
+        let keys = match self.grouped.get_mut(index) {
+            Some(keys) => keys,
+            None => self.grouped.entry(index.to_owned()).or_default(),
+        };
+        match keys.get_mut(key) {
+            Some(list) => list.push(entry),
+            None => { keys.insert(key.to_owned(), vec![entry]); }
+        }
     }
 
     pub fn add(&mut self, path: &Path, filed: &[Filed]) {
         if filed.is_empty() { return }
-        let file = self.files.len() as u32;
-        self.files.push(Arc::from(path.to_string_lossy().as_ref()));
-        self.rels.push(path.strip_prefix(self.root).unwrap_or(path).to_string_lossy().replace('\\', "/"));
+        let file = self.add_file(path);
         for f in filed {
             let label = (!f.label.is_null()).then(|| f.label.clone());
             for key in &f.keys {
-                self.grouped.entry((f.index.clone(), key.clone())).or_default().push(Entry {
+                self.push_entry(&f.index, key, Entry {
                     file,
                     offset: f.start,
                     end: f.end,
@@ -70,20 +86,54 @@ impl<'a> Builder<'a> {
         }
     }
 
+    /// Adds the filings of the `filing` rules among a saved lint's findings.
+    pub fn add_diagnostics(&mut self, path: &Path, diags: &[Diagnostic], filing: &[&str]) {
+        let filed: Vec<Filed> = diags.iter().filter(|diag| filing.contains(&diag.rule.as_str())).map(Filed::of).collect();
+        self.add(path, &filed);
+    }
+
+    /// Merges another builder's files and entries into this one.
+    pub fn merge(&mut self, other: Builder<'a>) {
+        if other.files.is_empty() { return }
+        let base = self.files.len() as u32;
+        self.files.extend(other.files);
+        self.rels.extend(other.rels);
+        for (index, other_keys) in other.grouped {
+            let keys = self.grouped.entry(index).or_default();
+            for (key, mut entries) in other_keys {
+                for entry in &mut entries {
+                    entry.file += base;
+                }
+                match keys.get_mut(&key) {
+                    Some(list) => list.extend(entries),
+                    None => { keys.insert(key, entries); }
+                }
+            }
+        }
+    }
+
     pub fn finish(self) -> IndexAnswers {
         let rels = self.rels;
         let mut hashed = String::new();
-        let by = self.grouped.into_iter().map(|(at, mut found)| {
-            found.sort_by(|a, b| (&rels[a.file as usize], a.offset, a.end).cmp(&(&rels[b.file as usize], b.offset, b.end)));
-            hashed.clear();
-            for e in &found {
-                let rel = &rels[e.file as usize];
-                match &e.label {
-                    Some(label) => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0{label}", e.offset, e.end); }
-                    None => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0null", e.offset, e.end); }
+        let by = self.grouped.into_iter().map(|(index, keys)| {
+            let inner = keys.into_iter().map(|(key, mut found)| {
+                // Labels break ties: a saved lint and a fresh one may file one
+                // node's entries in another order.
+                if found.len() > 1 {
+                    let label = |e: &Entry| e.label.as_ref().map(Value::to_string);
+                    found.sort_by(|a, b| (&rels[a.file as usize], a.offset, a.end).cmp(&(&rels[b.file as usize], b.offset, b.end)).then_with(|| label(a).cmp(&label(b))));
                 }
-            }
-            (at, Answer { entries: found.into_boxed_slice(), hash: reads::hash_bytes(hashed.as_bytes()) })
+                hashed.clear();
+                for e in &found {
+                    let rel = &rels[e.file as usize];
+                    match &e.label {
+                        Some(label) => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0{label}", e.offset, e.end); }
+                        None => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0null", e.offset, e.end); }
+                    }
+                }
+                (key.into_boxed_str(), Answer { entries: found.into_boxed_slice(), hash: reads::hash_bytes(hashed.as_bytes()) })
+            }).collect();
+            (index.into_boxed_str(), inner)
         }).collect();
         IndexAnswers { files: self.files.into_boxed_slice(), by }
     }
@@ -102,7 +152,7 @@ impl IndexAnswers {
 
     /// What `index` filed under `key`, and its hash.
     fn answer(&self, index: &str, key: &str) -> (&[Entry], u64) {
-        match self.by.get(&(index.to_owned(), key.to_owned())) {
+        match self.by.get(index).and_then(|keys| keys.get(key)) {
             Some(answer) => (&answer.entries, answer.hash),
             None => (&[], reads::hash_bytes(b"")),
         }
