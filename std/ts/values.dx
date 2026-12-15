@@ -12,6 +12,10 @@ define {
 exclusive null, undefined, string, number, boolean, bigint, symbol, object
 exclusive falsy, truthy
 exclusive thenable, nonthenable
+# A type predicate return (`x is T`) takes only another: a function returning
+# plain `boolean` is no type guard, so `filter` picks its `T[]` overload for it
+# (TypeScript).
+exclusive guard, unguarded
 # TypeScript's `object` keyword takes every non-primitive: a shape is one,
 # even `{}` (`{} extends object` holds; as a target `{}` still takes `"abc"`).
 trait shaped implies object
@@ -1101,7 +1105,7 @@ in ts_type_predicate {
     target_union: type is ts_union,
     target_source: if type != null then value_sources(type.node) else null,
   }
-  when modifier == null { fits boolean }
+  when modifier == null { fits boolean, guard }
   when modifier != null {
     fits void, undefined, nullable, falsy, nonthenable
     identity { type: "undefined" }
@@ -1351,6 +1355,7 @@ in ts_type_keyword {
   fits string when text == "string"
   fits number when text == "number"
   fits boolean when text == "boolean"
+  fits unguarded when text == "boolean"
   fits bigint when text == "bigint"
   fits symbol when text == "symbol"
   fits truthy when text == "symbol"

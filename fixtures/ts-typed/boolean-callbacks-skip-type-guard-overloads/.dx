@@ -1,0 +1,10 @@
+import .ts
+ignore "tsconfig.json"
+
+# A callback returning plain `boolean` is no type guard: `filter` takes its
+# second overload, never the `S[]` one (TypeScript).
+in ts_call rule ts-oracle {
+  when parent is ts_declarator
+  warn "value " (ts_value_print_handle(node) ?? "null")
+}
+rule ts-oracle
