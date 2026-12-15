@@ -63,8 +63,7 @@ impl Build {
             let exe = std::env::current_exe().ok();
             // A dxlint that cannot read itself never reuses anything, and
             // never outranks another build.
-            let hash = exe.as_ref().and_then(|exe| std::fs::read(exe).ok())
-                .map_or_else(|| std::process::id().into(), |bytes| hash_bytes(&bytes));
+            let hash = super::reads::build_hash();
             let made = exe.and_then(|exe| std::fs::metadata(exe).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok())
                 .map_or(0, |since| since.as_secs());
             Build { hash, made }
@@ -2680,6 +2679,7 @@ fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
         for item in list { text(out, item) }
     }
     let mut out = Vec::new();
+    write_var(&mut out, RUNS_FORMAT);
     write_var(&mut out, runs.len() as u64);
     for run in runs {
         text(&mut out, &run.name);
@@ -2693,9 +2693,14 @@ fn encode_runs(runs: &[super::commands::KeptRun]) -> Vec<u8> {
                 out.extend_from_slice(&hash.to_le_bytes());
             }
         }
+        out.extend_from_slice(&run.dxlint.unwrap_or(super::reads::MISSING).to_le_bytes());
     }
     out
 }
+
+/// Leads the runs section: runs saved in another shape (before a nested
+/// dxlint's build was kept with them) are dropped, not misread.
+const RUNS_FORMAT: u64 = 0x5255_4e53_0002;
 
 fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
     let mut r = Reader { bytes: sections(bytes)?.runs, at: 0, root: Path::new(""), strings: Vec::new(), interned: Default::default() };
@@ -2709,6 +2714,7 @@ fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
     fn hashed(r: &mut Reader<'_>) -> Option<Vec<(String, u64)>> {
         (0..r.var()?).map(|_| Some((text(r)?, r.u64()?))).collect()
     }
+    if r.var()? != RUNS_FORMAT { return None }
     (0..r.var()?).map(|_| Some(super::commands::KeptRun {
         name: text(&mut r)?,
         argv: texts(&mut r)?,
@@ -2716,6 +2722,7 @@ fn decode_runs(bytes: &[u8]) -> Option<Vec<super::commands::KeptRun>> {
         payload: text(&mut r)?.into(),
         inputs: hashed(&mut r)?,
         env: hashed(&mut r)?,
+        dxlint: Some(r.u64()?).filter(|&build| build != super::reads::MISSING),
     })).collect()
 }
 

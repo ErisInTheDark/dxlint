@@ -777,6 +777,9 @@ lints record them as reads, so caches and the language server follow them.
 A `dxlint-env <name>` line among them names an environment variable the
 output depends on (a per-user or per-agent setting): the run is kept with its
 value too and runs again when it differs.
+A dxlint the program runs (`dxlint map`, a lint) reports itself without any
+of these lines: every file it read joins the run's inputs, and a later dxlint
+of another build runs the command again.
 `command name batch "..."` runs once, without arguments, for every argument
 list: after its `dxlint-input` lines it prints a section per list, starting
 with a `dxlint-payload <args joined by spaces>` line, or `dxlint-error <args>`

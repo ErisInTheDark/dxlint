@@ -78,7 +78,9 @@ fn cached(relative: String) -> Option<&'static str> {
     if let Some(&text) = texts.get(&relative) {
         return Some(text);
     }
-    let text: &'static str = std::fs::read_to_string(root.join(&relative)).ok()?.leak();
+    let path = root.join(&relative);
+    let text: &'static str = std::fs::read_to_string(&path).ok()?.leak();
+    dx_core::reads::report_input(&path);
     texts.insert(relative, text);
     Some(text)
 }

@@ -9,6 +9,9 @@
 //! variables whose values it depends on; the rest of stdout is the payload. A
 //! non-zero exit, output that is not UTF-8, or going [`QUIET_LIMIT`] without
 //! printing one of those lines is an error.
+//! A dxlint the program runs reports to [`reads::COMMAND_REPORT`] by itself:
+//! the files it read join the run's inputs, and its build keeps the run from
+//! outliving it.
 //! A program that could not start or went quiet is this machine's failure,
 //! not the program's answer: the next process runs it again.
 //! A `batch` command runs once, without arguments, for every argument list:
@@ -61,6 +64,8 @@ struct Run {
     result: Result<Arc<str>, Arc<str>>,
     inputs: Vec<(PathBuf, u64)>,
     env: Vec<(String, u64)>,
+    /// The build of the dxlint that ran inside it ([`reads::Report`]).
+    dxlint: Option<u64>,
 }
 
 impl Run {
@@ -83,6 +88,7 @@ pub struct KeptRun {
     pub payload: Arc<str>,
     pub inputs: Vec<(String, u64)>,
     pub env: Vec<(String, u64)>,
+    pub dxlint: Option<u64>,
 }
 
 /// Called with a finished background run's marker path.
@@ -269,28 +275,33 @@ impl Commands {
     }
 
     /// The finished runs worth keeping past this process: their outputs
-    /// depend on their command and inputs, not on this dxlint or its rules.
+    /// depend on their command and inputs (and the build of a dxlint that ran
+    /// inside them), not on this dxlint or its rules.
     pub fn kept_runs(&self) -> Vec<KeptRun> {
         let runs = self.runs.lock().expect("command runs");
         runs.iter().filter_map(|((name, args), slot)| {
             let Slot::Done(run) = slot else { return None };
+            // dxlints of different builds ran inside it: no later one is both.
+            if run.dxlint == Some(reads::MISSING) { return None }
             let payload = run.result.as_ref().ok()?.clone();
             let argv = self.declared.get(name)?.argv.clone();
             let inputs = run.inputs.iter().map(|(path, hash)| {
                 (path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/"), *hash)
             }).collect();
-            Some(KeptRun { name: name.clone(), argv, args: args.clone(), payload, inputs, env: run.env.clone() })
+            Some(KeptRun { name: name.clone(), argv, args: args.clone(), payload, inputs, env: run.env.clone(), dxlint: run.dxlint })
         }).collect()
     }
 
     /// Takes back runs a previous process kept, for commands still declared
-    /// alike. Each holds only while its inputs do, as any finished run.
+    /// alike, but none a dxlint of another build ran inside. Each holds only
+    /// while its inputs do, as any finished run.
     pub fn restore(&self, kept: Vec<KeptRun>) {
         let mut runs = self.runs.lock().expect("command runs");
         for run in kept {
             if self.declared.get(&run.name).is_none_or(|declared| declared.argv != run.argv) { continue }
+            if run.dxlint.is_some_and(|build| build != reads::build_hash()) { continue }
             let inputs = run.inputs.into_iter().map(|(path, hash)| (crate::config::source::normalize_path(&self.root.join(path)), hash)).collect();
-            runs.entry((run.name, run.args)).or_insert_with(|| Slot::Done(Arc::new(Run { result: Ok(run.payload), inputs, env: run.env })));
+            runs.entry((run.name, run.args)).or_insert_with(|| Slot::Done(Arc::new(Run { result: Ok(run.payload), inputs, env: run.env, dxlint: run.dxlint })));
         }
     }
 
@@ -470,7 +481,9 @@ impl Commands {
 
     fn run(&self, name: &str, declared: &Declared, args: &[String], news: Option<News>) -> Run {
         let started = Instant::now();
-        let output = execute(&self.root, &declared.argv, args, !declared.reads.is_empty(), news);
+        let report_path = report_path();
+        let output = execute(&self.root, &declared.argv, args, !declared.reads.is_empty(), news, &report_path);
+        let report = reads::take_report(&report_path);
         self.times.lock().expect("command times").push((name.to_owned(), started.elapsed()));
         match output {
             Ok(stdout) => {
@@ -479,15 +492,22 @@ impl Commands {
                 } else {
                     Reported { inputs: declared.reads.iter().map(String::as_str).collect(), env: Vec::new(), payload: stdout.as_str() }
                 };
+                let mut inputs: Vec<PathBuf> = inputs.into_iter().map(|path| crate::config::source::normalize_path(&self.root.join(path)))
+                    .chain(report.inputs.iter().map(|path| crate::config::source::normalize_path(path)))
+                    .collect();
+                inputs.sort();
+                inputs.dedup();
+                // What this run read, this process read through it: a command
+                // running this dxlint learns of it too.
+                for path in &inputs { reads::report_input(path) }
                 let inputs = inputs.into_iter().map(|path| {
-                    let path = crate::config::source::normalize_path(&self.root.join(path));
                     let hash = reads::disk_hash(&path);
                     (path, hash)
                 }).collect();
                 let env = env.into_iter().map(|name| (name.to_owned(), reads::env_hash(name))).collect();
-                Run { result: Ok(payload.into()), inputs, env }
+                Run { result: Ok(payload.into()), inputs, env, dxlint: report.build }
             }
-            Err(why) => Run { result: Err(why.into()), inputs: Vec::new(), env: Vec::new() },
+            Err(why) => Run { result: Err(why.into()), inputs: Vec::new(), env: Vec::new(), dxlint: report.build },
         }
     }
 }
@@ -560,15 +580,23 @@ fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Where one run's [`reads::COMMAND_REPORT`] goes: the system's temporary
+/// folder, never the project, read and removed when the run ends.
+fn report_path() -> PathBuf {
+    static RUNS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let run = RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("dxlint-report-{}-{run}", std::process::id()))
+}
+
 /// Runs `argv` plus `args` in `root` with no stdin, killed after
 /// [`QUIET_LIMIT`] without progress (any output line, stderr's too, when
-/// `any_output`, each stderr one also told to `news`); stdout, or why it
-/// failed.
-fn execute(root: &Path, argv: &[String], args: &[String], any_output: bool, news: Option<News>) -> Result<String, String> {
+/// `any_output`, each stderr one also told to `news`); a dxlint inside it
+/// reports to `report`. Stdout, or why it failed.
+fn execute(root: &Path, argv: &[String], args: &[String], any_output: bool, news: Option<News>, report: &Path) -> Result<String, String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     let (program, fixed) = argv.split_first().ok_or_else(|| "empty command".to_owned())?;
     let mut command = std::process::Command::new(program);
-    command.args(fixed).args(args).current_dir(root)
+    command.args(fixed).args(args).current_dir(root).env(reads::COMMAND_REPORT, report)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
     // An editor runs dxlint without a console: a console program it starts
     // would open a window of its own.
@@ -758,6 +786,36 @@ mod tests {
         next.prefetch(|_| true).wait();
         assert_eq!(runs(), 2, "a run whose inputs hold isn't started again");
         assert_eq!(next.run_times().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A dxlint inside a run (standing in: a script writing its report)
+    /// makes what it read the run's inputs, and its build part of the answer.
+    #[test]
+    fn a_dxlint_inside_a_run_reports_its_reads_and_build() {
+        let dir = crate::config::source::normalize_path(&std::env::temp_dir().join("dxlint-commands-nested-test"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("nested.txt"), "a").expect("input");
+        let nested = |name: &str, build: u64| (name.to_owned(), Declared { argv: vec!["node".to_owned(), "-e".to_owned(), format!(
+            "const fs = require('fs'); fs.appendFileSync('runs-{name}', 'x'); \
+             fs.appendFileSync(process.env.{COMMAND_REPORT}, 'dxlint {build:x}\\n' + require('path').resolve('nested.txt') + '\\n'); \
+             process.stdout.write(fs.readFileSync('nested.txt', 'utf8'))", COMMAND_REPORT = reads::COMMAND_REPORT)], batch: false, reads: Vec::new() });
+        let process = || Arc::new(Commands::new(dir.clone(), [nested("same", reads::build_hash()), nested("other", reads::build_hash() ^ 1)]));
+        let runs = |name: &str| std::fs::read_to_string(dir.join(format!("runs-{name}"))).map_or(0, |runs| runs.len());
+        let first = process();
+        assert_eq!(first.answer("same", &[]), Answer::Ready("a".into()));
+        assert_eq!(first.answer("same", &[]), Answer::Ready("a".into()));
+        assert_eq!(runs("same"), 1);
+        std::fs::write(dir.join("nested.txt"), "b").expect("input");
+        assert_eq!(first.answer("same", &[]), Answer::Ready("b".into()), "a file the nested dxlint read changed");
+        assert_eq!(runs("same"), 2);
+        assert_eq!(first.answer("other", &[]), Answer::Ready("b".into()));
+        let next = process();
+        next.restore(first.kept_runs());
+        next.answer("same", &[]);
+        next.answer("other", &[]);
+        assert_eq!((runs("same"), runs("other")), (2, 2), "only the run another dxlint build answered runs again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

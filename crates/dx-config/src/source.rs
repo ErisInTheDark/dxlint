@@ -79,7 +79,11 @@ impl SourceProvider for Disk {
         match dx_core::reads::overlaid(&normalize_path(path)) {
             Some(Some(text)) => Ok(text.to_string()),
             Some(None) => Err(io::Error::new(io::ErrorKind::NotFound, "not in this view")),
-            None => std::fs::read_to_string(path),
+            None => {
+                let text = std::fs::read_to_string(path)?;
+                dx_core::reads::report_input(path);
+                Ok(text)
+            }
         }
     }
 }

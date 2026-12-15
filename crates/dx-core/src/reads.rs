@@ -418,6 +418,84 @@ pub fn disk_hash(path: &Path) -> u64 {
     bytes.map_or(MISSING, |bytes| hash_bytes(&bytes))
 }
 
+// ---- command reports ---------------------------------------------------------------
+
+/// Names the file a dxlint running inside a command (one a config declares)
+/// reports to: which dxlint it is, then each file it read. The command's
+/// answer came partly from that dxlint, so it holds only while those do.
+pub const COMMAND_REPORT: &str = "DXLINT_COMMAND_REPORT";
+const REPORTED_BUILD: &str = "dxlint ";
+
+/// This executable's bytes hashed: equal for every copy of one build. A
+/// dxlint that cannot read itself gets one no other process has.
+pub fn build_hash() -> u64 {
+    static HASH: OnceLock<u64> = OnceLock::new();
+    *HASH.get_or_init(|| std::env::current_exe().ok().and_then(|exe| std::fs::read(exe).ok())
+        .map_or_else(|| std::process::id().into(), |bytes| hash_bytes(&bytes)))
+}
+
+/// Writes a [`COMMAND_REPORT`] file: the build first, then each path once.
+struct Reporter {
+    file: std::fs::File,
+    sent: HashSet<PathBuf>,
+}
+
+impl Reporter {
+    fn open(path: &Path) -> Option<Reporter> {
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+        file.write_all(format!("{REPORTED_BUILD}{:x}\n", build_hash()).as_bytes()).ok()?;
+        Some(Reporter { file, sent: HashSet::new() })
+    }
+
+    fn send(&mut self, path: &Path) {
+        use std::io::Write;
+        if self.sent.contains(path) { return }
+        let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+        // One write per line: nested dxlints may append to one file at once.
+        if self.file.write_all(format!("{}\n", absolute.display()).as_bytes()).is_ok() {
+            self.sent.insert(path.to_owned());
+        }
+    }
+}
+
+/// Tells the command this process runs inside, if any, that its answer
+/// depends on the file at `path`.
+pub fn report_input(path: &Path) {
+    static REPORTER: OnceLock<Option<std::sync::Mutex<Reporter>>> = OnceLock::new();
+    let reporter = REPORTER.get_or_init(|| Reporter::open(Path::new(&std::env::var_os(COMMAND_REPORT)?)).map(std::sync::Mutex::new));
+    if let Some(reporter) = reporter {
+        reporter.lock().unwrap_or_else(std::sync::PoisonError::into_inner).send(path);
+    }
+}
+
+/// What the dxlints inside a command reported ([`report_input`]).
+#[derive(Debug, Default, PartialEq)]
+pub struct Report {
+    /// Their build ([`build_hash`]); [`MISSING`] when they differ.
+    pub build: Option<u64>,
+    pub inputs: Vec<PathBuf>,
+}
+
+/// Reads the report at `path` and removes it.
+pub fn take_report(path: &Path) -> Report {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let _ = std::fs::remove_file(path);
+    let mut report = Report::default();
+    for line in text.lines().filter(|line| !line.is_empty()) {
+        match line.strip_prefix(REPORTED_BUILD) {
+            Some(hex) => {
+                let build = u64::from_str_radix(hex, 16).unwrap_or(MISSING);
+                report.build = Some(if report.build.is_none_or(|seen| seen == build) { build } else { MISSING });
+            }
+            None => report.inputs.push(PathBuf::from(line)),
+        }
+    }
+    report.inputs.sort();
+    report.inputs.dedup();
+    report
+}
+
 pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     bytes.hash(&mut h);
@@ -1238,6 +1316,7 @@ fn text(path: &Path) -> Option<Arc<str>> {
         Overlay::Disk => {
             let text = std::fs::read_to_string(path).ok();
             touch_read(path, text.is_some());
+            if text.is_some() { report_input(path) }
             text.map(Into::into)
         }
     }
@@ -1254,6 +1333,7 @@ fn content(path: &Path) -> (Option<Arc<str>>, u64) {
         Overlay::Disk => {
             let text: Option<Arc<str>> = std::fs::read_to_string(path).ok().map(Into::into);
             touch_read(path, text.is_some());
+            if text.is_some() { report_input(path) }
             let hash = text.as_deref().map_or(MISSING, |t| hash_bytes(t.as_bytes()));
             (text, hash)
         }
@@ -1868,6 +1948,22 @@ pub fn discovery_changed(d: &Discovery, changed: &[PathBuf]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_names_the_build_once_and_each_read_once() {
+        let path = std::env::temp_dir().join(format!("dxlint-report-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut reporter = Reporter::open(&path).expect("report file");
+        for read in ["a.txt", "b.txt", "a.txt"] { reporter.send(Path::new(read)) }
+        drop(reporter);
+        // A second dxlint, of another build, reports to the same file.
+        std::fs::write(&path, format!("{}dxlint {:x}\n", std::fs::read_to_string(&path).expect("report"), build_hash() ^ 1)).expect("append");
+        let absolute = |name: &str| std::path::absolute(name).expect("absolute");
+        assert_eq!(take_report(&path), Report { build: Some(MISSING), inputs: vec![absolute("a.txt"), absolute("b.txt")] });
+        assert!(!path.exists(), "a taken report is removed");
+        std::fs::write(&path, format!("dxlint {:x}\n", build_hash())).expect("report");
+        assert_eq!(take_report(&path).build, Some(build_hash()));
+    }
 
     #[test]
     fn disk_kind_tells_files_directories_and_missing_paths_apart() {
