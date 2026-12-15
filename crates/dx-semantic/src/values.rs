@@ -140,6 +140,59 @@ fn share_values() -> bool {
     !*LOCAL.get_or_init(|| std::env::var_os("DXLINT_LOCAL_VALUES").is_some())
 }
 
+/// `DXLINT_TRACE_UNKNOWN=1` (work builds): every memoised fact and value
+/// that ends unknown prints to stderr, innermost first, with how many
+/// facts were open around it: where an unknown answer came from.
+#[cfg(feature = "work")]
+pub(crate) fn trace_unknown() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DXLINT_TRACE_UNKNOWN").is_some())
+}
+
+/// `DXLINT_TRACE_MATCH=<text>` (work builds): every value settled for a
+/// site whose text holds `<text>` prints with a hash of its shape, known
+/// ones too, so two runs' outputs diff at the first answer that parts ways.
+#[cfg(feature = "work")]
+pub(crate) fn trace_match() -> Option<&'static str> {
+    static MATCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MATCH.get_or_init(|| std::env::var("DXLINT_TRACE_MATCH").ok()).as_deref()
+}
+
+/// `DXLINT_TRACE_CYCLE=<text>` (work builds): every read of a memo entry or
+/// value still being computed whose label holds `<text>` prints the memo
+/// entries and values in progress, outermost first: the path a cycle took.
+#[cfg(feature = "work")]
+fn trace_cycle() -> Option<&'static str> {
+    static MATCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    MATCH.get_or_init(|| std::env::var("DXLINT_TRACE_CYCLE").ok()).as_deref()
+}
+
+#[cfg(feature = "work")]
+thread_local! {
+    /// Labels of the memo entries being computed, while `DXLINT_TRACE_CYCLE` is set.
+    static CYCLE_MEMOS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A memo entry in progress, for [`trace_cycle`].
+#[cfg(feature = "work")]
+struct CycleFrame(bool);
+
+#[cfg(feature = "work")]
+impl CycleFrame {
+    fn enter(label: impl FnOnce() -> String) -> Self {
+        if trace_cycle().is_none() { return CycleFrame(false) }
+        CYCLE_MEMOS.with(|memos| memos.borrow_mut().push(label()));
+        CycleFrame(true)
+    }
+}
+
+#[cfg(feature = "work")]
+impl Drop for CycleFrame {
+    fn drop(&mut self) {
+        if self.0 { CYCLE_MEMOS.with(|memos| { memos.borrow_mut().pop(); }) }
+    }
+}
+
 impl Values<'_> {
     pub fn values(&self, leaf: Leaf) -> NodeValue {
         #[cfg(feature = "work")]
@@ -213,6 +266,19 @@ impl Values<'_> {
     pub fn note_cycle_read(&self) {
         let state = &self.semantic.values;
         state.cycle_reads.set(state.cycle_reads.get() + 1);
+    }
+
+    /// [`trace_cycle`]: a read of `label`, still being computed.
+    #[cfg(feature = "work")]
+    pub(crate) fn trace_cycle_read(&self, kind: &str, label: impl FnOnce() -> String) {
+        let Some(needle) = trace_cycle() else { return };
+        let label = label().replace(['\n', '\r', '\t'], " ");
+        if !label.contains(needle) { return }
+        let short = |text: String| text.chars().take(120).collect::<String>();
+        eprintln!("CYCLE {kind} {}", short(label));
+        CYCLE_MEMOS.with(|memos| for memo in memos.borrow().iter() { eprintln!("  memo  {}", short(memo.replace(['\n', '\r', '\t'], " "))) });
+        let leaves: Vec<Leaf> = self.semantic.values.evaluating.borrow().iter().map(|&(leaf, ..)| leaf).collect();
+        for leaf in leaves { eprintln!("  value {}", short(self.census_leaf(leaf).2.replace(['\n', '\r', '\t'], " "))) }
     }
 
     /// A count of what makes an unknown depend on who asked: reads of
@@ -317,6 +383,8 @@ impl Values<'_> {
         if kept.is_some() && state.pending.borrow().contains(&tag) {
             state.cycle_reads.set(state.cycle_reads.get() + 1);
             state.cycle_heads.borrow_mut().insert(tag);
+            #[cfg(feature = "work")]
+            self.trace_cycle_read(std::any::type_name::<K>(), || self.census_any(&key).2);
             return Known::Unknown;
         }
         // Asking costs the same whether the answer is kept or not.
@@ -339,6 +407,8 @@ impl Values<'_> {
         let outer = dx_tree::footprint::begin();
         memo.insert(key.clone(), Known::Unknown);
         state.pending.borrow_mut().push(tag);
+        #[cfg(feature = "work")]
+        let _cycle_frame = CycleFrame::enter(|| format!("{} {}", std::any::type_name::<K>(), self.census_any(&key).2));
         let mark = self.cycle_mark();
         let epoch = self.question.budget.fact_epoch();
         let unpaid = std::cell::Cell::new(false);
@@ -359,6 +429,16 @@ impl Values<'_> {
         }
         state.cycle_heads.borrow_mut().remove(&tag);
         state.pending.borrow_mut().pop();
+        #[cfg(feature = "work")]
+        {
+            let unknown = matches!(answer, Known::Unknown);
+            let matched = trace_match().is_some_and(|needle| self.census_any(&key).2.contains(needle));
+            if unknown && trace_unknown() || matched {
+                let kind = std::any::type_name::<(K, T)>();
+                let label = if unknown { "UNKNOWN fact" } else { "KNOWN fact" };
+                eprintln!("{label} {} {kind} {}", state.pending.borrow().len(), self.census_any(&key).2.replace(['\n', '\r', '\t'], ""));
+            }
+        }
         if matches!(answer, Known::Unknown) && unpaid.get() {
             memo.remove(&key);
         } else if matches!(answer, Known::Unknown) && self.cycled_since(mark) {

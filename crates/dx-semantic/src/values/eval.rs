@@ -64,6 +64,8 @@ fn kept(values: &Values<'_>, leaf: Leaf) -> Option<NodeValue> {
         values.read_kept(tag);
     } else if state.evaluating.borrow().iter().any(|&(active, ..)| active == leaf) {
         state.cycle_reads.set(state.cycle_reads.get() + 1);
+        #[cfg(feature = "work")]
+        values.trace_cycle_read("value", || values.census_leaf(leaf).2);
     } else {
         match values.read_provisional(tag) {
             Some(true) => {}
@@ -331,6 +333,18 @@ impl<'a, 'world> Run<'a, 'world> {
             }
         };
         let tag = super::fact_tag(&state.values, &leaf);
+        #[cfg(feature = "work")]
+        if value == NodeValue::Unknown && super::trace_unknown() {
+            eprintln!("UNKNOWN value {} {}", state.evaluating.borrow().len(), self.values.census_leaf(leaf).2);
+        }
+        #[cfg(feature = "work")]
+        if let Some(needle) = super::trace_match() {
+            let label = self.values.census_leaf(leaf).2;
+            if label.contains(needle) {
+                let shape = if value == NodeValue::Unknown { 0 } else { self.values.census_value(&value, false, 0) };
+                eprintln!("VALUE {} {shape:016x} {}", state.evaluating.borrow().len(), label.replace(['\n', '\r', '\t'], ""));
+            }
+        }
         // A leaf that ran out cuts its asker, as it does every later reader
         // of its kept value.
         if let Some((_, asker, _)) = opened {

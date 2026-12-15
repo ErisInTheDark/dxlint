@@ -361,6 +361,21 @@ fn release_version() -> &'static str {
     })
 }
 
+/// `DXLINT_OVERLAY=<file>=<text file>`, pairs split like `PATH`: each
+/// `<file>` reads as holding `<text file>`'s text, never written, so an edit
+/// can be timed on a live project, by every command (lint, rules, tree,
+/// map, search). A cache saves as if the file held it.
+fn overlay_from_env(cwd: &Path) {
+    let Some(spec) = std::env::var_os("DXLINT_OVERLAY") else { return };
+    for pair in std::env::split_paths(&spec) {
+        let pair = pair.to_string_lossy().into_owned();
+        let Some((file, text_file)) = pair.split_once('=') else { continue };
+        if let (Some(text), _) = reads::read_unrecorded(&normalize_path(&cwd.join(text_file))) {
+            reads::set_buffer(&normalize_path(&cwd.join(file)), &text);
+        }
+    }
+}
+
 /// Runs one invocation without changing the process directory or exiting.
 /// Writers receive terminal style sequences; the host chooses colour policy.
 pub fn run<I, T, R, W, E>(args: I, cwd: &Path, input: R, mut stdout: W, mut stderr: E) -> u8
@@ -414,6 +429,7 @@ where
         }
         return host::run(cwd, server, input, stdout, &mut stderr);
     }
+    overlay_from_env(cwd);
     if let Some(Command::Map(args)) = &cli.command {
         if cli.lint.sources.is_some() || !cli.lint.paths.is_empty() || cli.lint.fix || cli.lint.fix_preview
             || cli.lint.jobs.is_some() || cli.lint.semantic_budget.is_some()

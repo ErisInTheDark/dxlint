@@ -37,7 +37,7 @@ impl Filed {
     }
 
     /// The filing a finding of its `index` rule stands for.
-    pub(super) fn of(found: &Diagnostic) -> Filed {
+    pub fn of(found: &Diagnostic) -> Filed {
         let filed = |keys, label| Filed { index: found.rule.clone(), keys, label, start: found.start, end: found.end };
         // What [`Self::diagnostic`] makes of one plain key and no label, the
         // common filing, read without a JSON parse.

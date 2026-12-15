@@ -550,27 +550,12 @@ fn configs(output: &mut Output<'_>, paths: &[PathBuf], arg: &ConfigArg) -> Resul
     Ok(by_config.into_iter().map(|(config, (roots, between))| Configured { config, roots: Some(roots), between }).collect())
 }
 
-/// `DXLINT_OVERLAY=<file>=<text file>`, pairs split like `PATH`: each
-/// `<file>` is linted as holding `<text file>`'s text, never written, so an
-/// edit can be timed on a live project. Its cache saves as if it held it.
-fn overlay_from_env(cwd: &Path) {
-    let Some(spec) = std::env::var_os("DXLINT_OVERLAY") else { return };
-    for pair in std::env::split_paths(&spec) {
-        let pair = pair.to_string_lossy().into_owned();
-        let Some((file, text_file)) = pair.split_once('=') else { continue };
-        if let (Some(text), _) = reads::read_unrecorded(&normalize_path(&cwd.join(text_file))) {
-            reads::set_buffer(&normalize_path(&cwd.join(file)), &text);
-        }
-    }
-}
-
 fn lint(output: &mut Output<'_>, args: LintArgs, config: &ConfigArg, sources: Option<&Sources>) -> u8 {
     let started = Instant::now();
     let started_wall = std::time::SystemTime::now();
     if std::env::var_os("DXLINT_SYNTAX_PHASES").is_some() {
         crate::grammar::syntax::set_phase_profiling(true);
     }
-    overlay_from_env(output.cwd);
     if sources.is_some() {
         super::building_one_config();
         let mut project = match load_for_lint(output, config) {
@@ -948,6 +933,10 @@ fn index_project(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, jobs
                 builder.merge(local);
                 stale.extend(chunk_stale);
             }
+            if index_check() {
+                let kept: Vec<PathBuf> = files.into_iter().filter(|path| !stale.contains(path)).collect();
+                check_kept_filings(linter, run, cache, jobs, kept, &filing_names);
+            }
             stale
         }
     };
@@ -959,6 +948,43 @@ fn index_project(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, jobs
     });
     linter.set_index(builder.finish());
     (filed, afresh)
+}
+
+/// `DXLINT_INDEX_CHECK=1`: the index pass also files afresh every file whose
+/// saved lint answered it, and reports each whose filings differ (a filing
+/// that depends on how the run was shaped relints its readers once).
+fn index_check() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DXLINT_INDEX_CHECK").is_some_and(|value| !value.is_empty()))
+}
+
+fn check_kept_filings(linter: &Linter, run: &LintRun<'_>, cache: &Cache, jobs: usize, kept: Vec<PathBuf>, filing_names: &[&str]) {
+    use crate::engine::search::Filed;
+    let rows = |filed: &[Filed]| -> Vec<String> {
+        let mut rows: Vec<String> = filed.iter().map(|f| {
+            let mut keys = f.keys.clone();
+            keys.sort();
+            format!("{} {}..{} {keys:?} {}", f.index, f.start, f.end, f.label)
+        }).collect();
+        rows.sort();
+        rows
+    };
+    let saved: crate::fx_hash::FxHashMap<String, Vec<String>> = kept.iter().filter_map(|path| {
+        let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+        let diags = cache.kept_filing_diags(linter, &rel, path, filing_names)?;
+        let filed: Vec<Filed> = diags.iter().filter(|diag| filing_names.contains(&diag.rule.as_str())).map(Filed::of).collect();
+        Some((rel, rows(&filed)))
+    }).collect();
+    let mut differing = 0usize;
+    linter.file_each_in(run, jobs, kept, |_, rel, _, _, filed| {
+        let rel = rel.replace('\\', "/");
+        let (Some(saved), fresh) = (saved.get(&rel), rows(&filed)) else { return };
+        if *saved == fresh { return }
+        differing += 1;
+        let only = |a: &[String], b: &[String]| a.iter().filter(|row| !b.contains(row)).cloned().collect::<Vec<_>>().join("; ");
+        eprintln!("index check {rel}: saved only [{}] fresh only [{}]", only(saved, &fresh), only(&fresh, saved));
+    });
+    eprintln!("index check: {differing} of {} saved filings differ from fresh ones", saved.len());
 }
 
 /// One built project over its own root (conformance's packed sources).

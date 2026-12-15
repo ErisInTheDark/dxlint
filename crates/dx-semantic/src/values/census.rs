@@ -71,6 +71,7 @@ impl Values<'_> {
                 scope.scope.hash(&mut hash);
             }
             Target::Traits(bits) => { 3u8.hash(&mut hash); bits.hash(&mut hash) }
+            Target::Globals(globals) => { 7u8.hash(&mut hash); globals.hash(&mut hash) }
             Target::Key(id) => { 4u8.hash(&mut hash); self.census_key(self.question.key(id).as_ref()).hash(&mut hash) }
             Target::Product(id) => {
                 5u8.hash(&mut hash);
@@ -98,7 +99,7 @@ impl Values<'_> {
         hash.finish()
     }
 
-    fn census_value(&self, value: &NodeValue, loose: bool, depth: u32) -> u64 {
+    pub(super) fn census_value(&self, value: &NodeValue, loose: bool, depth: u32) -> u64 {
         let mut hash = FxHasher::default();
         match value {
             NodeValue::Alternatives(rows) => for row in rows.iter() {
