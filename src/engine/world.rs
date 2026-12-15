@@ -460,22 +460,33 @@ impl<'a> LintWorld<'a> {
     }
 
     /// Runs `f` with `semantic` as the question in progress, so queries
-    /// asked from the conditions `f` runs nest in it.
+    /// asked from the conditions `f` runs nest in it. The semantic layer
+    /// asking gets an unknown back as its answer and carries it in what it
+    /// builds, so the evaluation around that semantic work is not told too:
+    /// a memoised semantic answer that is reused would not tell it again,
+    /// and the reader would know more on a second ask than on the first.
     fn asking<R>(&self, semantic: &Semantic<'_>, at: Leaf, f: impl FnOnce() -> Known<R>) -> Known<R> {
         let Some(_nested) = semantic.question.budget.nest() else { return Known::Unknown };
-        self.evaluating(Some(ActiveQuestion { semantic, at }), Uncertainty::Strict, f)
+        self.evaluate(Some(ActiveQuestion { semantic, at }), Uncertainty::Strict, f)
     }
 
+    /// [`Self::evaluate`], telling the evaluation around it when the answer
+    /// is unknown: for readers that take the answer as a plain value.
     fn evaluating<R>(&self, question: Option<ActiveQuestion<'_, '_>>, uncertainty: Uncertainty, f: impl FnOnce() -> Known<R>) -> Known<R> {
+        let answer = self.evaluate(question, uncertainty, f);
+        if matches!(answer, Known::Unknown) { self.mark_unknown() }
+        answer
+    }
+
+    /// Runs `f` as an evaluation of its own: unknown when it answers so, or
+    /// (strict) when anything it read was unknown.
+    fn evaluate<R>(&self, question: Option<ActiveQuestion<'_, '_>>, uncertainty: Uncertainty, f: impl FnOnce() -> Known<R>) -> Known<R> {
         let evaluation = ActiveEvaluation { question, unknown: Cell::new(false) };
         let before = self.evaluation.replace((&evaluation as *const ActiveEvaluation<'_, '_>).cast());
         let restore = Restore { slot: &self.evaluation, before };
         let result = f();
         drop(restore);
-        if (uncertainty == Uncertainty::Strict && evaluation.unknown.get()) || matches!(result, Known::Unknown) {
-            self.mark_unknown();
-            Known::Unknown
-        } else { result }
+        if uncertainty == Uncertainty::Strict && evaluation.unknown.get() { Known::Unknown } else { result }
     }
 
     pub(crate) fn complete_attribute<R>(&self, f: impl FnOnce() -> R) -> Known<R> {
@@ -3354,6 +3365,26 @@ mod tests {
             assert_eq!(reenter(files.0, &semantic, at, 2), Known::Yes(true));
             assert_eq!(reenter(files.0, &semantic, at, crate::names::question::Budget::DEPTH + 1), Known::Unknown);
             assert!(files.0.question().is_none());
+        });
+    }
+
+    #[test]
+    fn unknowns_the_semantic_layer_is_answered_leave_the_strict_evaluation_around_it_known() {
+        let linter = linter("");
+        with_world(&linter, |files| {
+            let question = QueryContext::default();
+            let semantic = Semantic::new(&files, &linter.names, &question);
+            let at = Leaf { target: Target::Node(NodeRef::here(0)), frame: FrameId::ROOT };
+            // A strict query runs its semantic work inside the reader's
+            // evaluation; that work hears the unknown condition as its answer.
+            let reader = files.0.asking(&semantic, at, || {
+                assert_eq!(files.0.asking(&semantic, at, || Known::<bool>::Unknown), Known::Unknown);
+                Known::Yes(true)
+            });
+            assert_eq!(reader, Known::Yes(true));
+            // A plain read of something unknown still makes it unknown.
+            let reader = files.0.asking(&semantic, at, || { files.0.mark_unknown(); Known::Yes(true) });
+            assert_eq!(reader, Known::Unknown);
         });
     }
 
