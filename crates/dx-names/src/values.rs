@@ -142,6 +142,8 @@ pub struct CarrierRecipe {
     pub value: Option<Value>,
     /// The operand giving the fixed texts around the arguments.
     pub spelled: Option<u32>,
+    /// The operand naming the carrier's family.
+    pub family: Option<u32>,
     pub when: Option<u32>,
 }
 
@@ -173,4 +175,14 @@ pub struct Carrier {
     /// instance of each argument between each pair (one text more than
     /// arguments).
     pub spelling: Option<Vec<Box<str>>>,
+    /// Carriers of one family are one declaration to inference.
+    pub family: Option<dx_ir::value::Value<'static>>,
+}
+
+impl Carrier {
+    /// Whether `other` instantiates the same declaration, or one of the
+    /// same family.
+    pub fn same_declaration(&self, other: &Carrier) -> bool {
+        self.declaration == other.declaration || self.family.is_some() && self.family == other.family
+    }
 }

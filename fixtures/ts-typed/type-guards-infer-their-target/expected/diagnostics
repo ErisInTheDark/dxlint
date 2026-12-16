@@ -1,0 +1,4 @@
+input.ts:14:15-14:35 ts-oracle#0 value string[]
+input.ts:15:16-15:71 ts-oracle#0 value string[]
+input.ts:16:15-16:55 ts-oracle#0 value Plain<string | number>
+input.ts:17:16-17:28 ts-oracle#0 value string

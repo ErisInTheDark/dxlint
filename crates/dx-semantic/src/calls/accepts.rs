@@ -515,11 +515,26 @@ impl<'a, 'world> Run<'a, 'world> {
         let values = self.values;
         if matches!(expected.target, Target::Modified(_)) || matches!(actual.target, Target::Modified(_)) { return false }
         let (Known::Yes(Some(left)), Known::Yes(Some(right))) = (values.carrier(expected), values.carrier(actual)) else { return false };
-        if left.declaration != right.declaration || left.arguments.is_empty() || left.arguments.len() != right.arguments.len() { return false }
+        if !left.same_declaration(&right) || left.arguments.is_empty() || left.arguments.len() != right.arguments.len() { return false }
         let saved = self.candidates.clone();
-        let related = left.arguments.iter().zip(&right.arguments).all(|(left, right)| self.relate(left, right) == Known::Yes(true));
+        let related = left.arguments.iter().zip(&right.arguments).all(|(left, right)| self.relate_arguments(left, right));
         if !related { self.candidates = saved }
         related
+    }
+
+    /// Two carriers' arguments related pair by pair. A carrier's argument is
+    /// its value outside this run, where a formal stands with its constraint
+    /// (`S & T`): that value is the formal itself here.
+    fn relate_arguments(&mut self, expected: &NodeValue, actual: &NodeValue) -> bool {
+        let (expected, actual) = (self.formal(expected), self.formal(actual));
+        self.relate(&expected, &actual) == Known::Yes(true)
+    }
+
+    fn formal(&self, value: &NodeValue) -> NodeValue {
+        let NodeValue::Alternatives(rows) = value else { return value.clone() };
+        let Some(&slot) = rows.first().and_then(|row| row.iter().find(|&&leaf| self.slot(leaf).is_some())) else { return value.clone() };
+        if rows.len() == 1 && rows[0].len() == 1 { return value.clone() }
+        if self.values.values(slot) == *value { NodeValue::leaf(slot) } else { value.clone() }
     }
 
     /// [`Self::related_arguments`] for one generic merged from several
@@ -539,12 +554,12 @@ impl<'a, 'world> Run<'a, 'world> {
         let (Some(left), Some(right)) = (carriers(expected), carriers(actual)) else { return false };
         let saved = self.candidates.clone();
         for expected in &left {
-            let Some(actual) = right.iter().find(|actual| actual.declaration == expected.declaration) else {
+            let Some(actual) = right.iter().find(|actual| actual.same_declaration(expected)) else {
                 self.candidates = saved;
                 return false;
             };
             if expected.arguments.len() != actual.arguments.len()
-                || !expected.arguments.iter().zip(&actual.arguments).all(|(left, right)| self.relate(left, right) == Known::Yes(true)) {
+                || !expected.arguments.iter().zip(&actual.arguments).all(|(left, right)| self.relate_arguments(left, right)) {
                 self.candidates = saved;
                 return false;
             }
@@ -560,7 +575,7 @@ impl<'a, 'world> Run<'a, 'world> {
         // A modified value (`Readonly<T>`) reports its source's carrier.
         if matches!(expected.target, Target::Modified(_)) || matches!(actual.target, Target::Modified(_)) { return false }
         let (Known::Yes(Some(left)), Known::Yes(Some(right))) = (values.carrier(expected), values.carrier(actual)) else { return false };
-        if left.declaration != right.declaration || left.arguments.len() != right.arguments.len() { return false }
+        if !left.same_declaration(&right) || left.arguments.len() != right.arguments.len() { return false }
         left.arguments.iter().zip(&right.arguments).all(|(left, right)| left == right
             || self.relate(left, right) == Known::Yes(true) && self.relate(right, left) == Known::Yes(true))
     }

@@ -1,0 +1,11 @@
+import .ts
+ignore "tsconfig.json"
+
+# A constrained type parameter infers from another generic's type argument
+# like an unconstrained one (`Tag<S>` from `Tag<string>`: `string`), even
+# where the generic has no members to compare.
+in ts_call rule ts-oracle {
+  when parent is ts_declarator
+  warn "value " (ts_value_print_handle(node) ?? "null")
+}
+rule ts-oracle

@@ -76,7 +76,14 @@ impl Values<'_> {
                 }
                 None => None,
             };
-            let current = Carrier { declaration: node, description, arguments, spelling };
+            let family = match recipe.family {
+                Some(family) => {
+                    let Known::Yes(family) = self.world.operand(at, family, self.semantic) else { return Known::Unknown };
+                    Some(family)
+                }
+                None => None,
+            };
+            let current = Carrier { declaration: node, description, arguments, spelling, family };
             if answer.as_ref().is_some_and(|previous| previous != &current) { return Known::Unknown }
             answer = Some(current);
         }

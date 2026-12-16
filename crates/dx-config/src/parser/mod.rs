@@ -1051,12 +1051,16 @@ impl<'a> Parser<'a> {
                     let Some(texts) = self.expr() else { return };
                     Some(texts)
                 } else { None };
+                let family = if arguments.is_some() && self.word("family") {
+                    let Some(family) = self.expr() else { return };
+                    Some(family)
+                } else { None };
                 if arguments.is_some() && !self.word("as") {
-                    self.error_here("expected `carries [<argument path> [using <value>] [spelled <texts>]] as <description>`");
+                    self.error_here("expected `carries [<argument path> [using <value>] [spelled <texts>] [family <value>]] as <description>`");
                     return;
                 }
                 let Some(description) = self.expr() else { return };
-                NameItem::Carries { description, arguments, value, spelled }
+                NameItem::Carries { description, arguments, value, spelled, family }
             }
             "arguments" => {
                 let Some(arguments) = self.name_path("an ordered argument field") else { return };

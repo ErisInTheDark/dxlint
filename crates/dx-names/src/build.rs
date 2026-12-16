@@ -411,7 +411,7 @@ impl Names {
                         }));
                     }
                 }
-                NameItem::Carries { arguments, value, spelled, .. } => {
+                NameItem::Carries { arguments, value, spelled, family, .. } => {
                     let arguments = match arguments {
                         Some(arguments) => {
                             let Some(arguments) = path(errors, arguments) else { continue };
@@ -429,8 +429,9 @@ impl Names {
                     for (&m, &when) in targets.iter().zip(&when) {
                         let description = names.operand(item, m, NameItem::CARRIER_DESCRIPTION);
                         let spelled = spelled.as_ref().map(|_| names.operand(item, m, NameItem::CARRIER_SPELLING));
+                        let family = family.as_ref().map(|_| names.operand(item, m, NameItem::CARRIER_FAMILY));
                         names.add(g, m, |kind| kind.carriers.push(values::CarrierRecipe {
-                            description, arguments: arguments.clone(), value: value.clone(), spelled, when,
+                            description, arguments: arguments.clone(), value: value.clone(), spelled, family, when,
                         }));
                     }
                 }

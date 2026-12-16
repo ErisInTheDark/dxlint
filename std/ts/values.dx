@@ -1096,15 +1096,21 @@ in ts_type_query {
   when name not ts_qualified_name && count(type_argument.nodes) > 0 { unwraps instantiate name.definition with type_argument }
 }
 in ts_type_predicate {
-  carries as {
+  let ts_value_predicate_index = find(map(parent.calls_parameters, (parameter, index) =>
+    {index: index, name: parameter.name.text}), item => item.name == name.text).index
+  let ts_value_predicate_carried = {
     kind: "predicate",
-    parameter_index: find(map(parent.calls_parameters, (parameter, index) =>
-      {index: index, name: parameter.name.text}), item => item.name == name.text).index,
+    parameter_index: ts_value_predicate_index,
     asserts: modifier != null,
     has_target: type != null,
     target_union: type is ts_union,
     target_source: if type != null then value_sources(type.node) else null,
   }
+  # One guard's target infers another's when both guard the same parameter
+  # the same way (TypeScript: `value is S` from `x is string`).
+  let ts_value_predicate_family = { asserts: modifier != null, this: name is ts_this, index: ts_value_predicate_index }
+  when type == null { carries as ts_value_predicate_carried }
+  when type != null { carries type family ts_value_predicate_family as ts_value_predicate_carried }
   when modifier == null { fits boolean, guard }
   when modifier != null {
     fits void, undefined, nullable, falsy, nonthenable

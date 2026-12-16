@@ -174,7 +174,7 @@ impl Values<'_> {
         } else {
             product.elements.into_iter().map(|element| element.value).collect()
         };
-        Known::Yes(Some(Carrier { declaration, description: shape.description.clone(), arguments, spelling: None }))
+        Known::Yes(Some(Carrier { declaration, description: shape.description.clone(), arguments, spelling: None, family: None }))
     }
 
     fn product_element(&self, product: &Product, element: &ProductElement) -> NodeValue {

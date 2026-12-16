@@ -431,10 +431,12 @@ pub enum NameItem {
     Execution(effects::Item),
     /// `fits trait, ...`: the node directly has these traits.
     Fits { traits: Vec<Name>, views: Vec<Name>, open: bool },
-    /// `carries [<arguments> [using <value>] [spelled <texts>]] as <description>`:
+    /// `carries [<arguments> [using <value>] [spelled <texts>] [family <value>]] as <description>`:
     /// `spelled` gives the fixed texts around the arguments, one more than
-    /// there are arguments (a template literal type).
-    Carries { description: Expr, arguments: Option<Vec<Name>>, value: Option<Unwrap>, spelled: Option<Expr> },
+    /// there are arguments (a template literal type). Carriers of one
+    /// `family` infer their arguments from each other whatever declares them
+    /// (type predicates guarding the same parameter).
+    Carries { description: Expr, arguments: Option<Vec<Name>>, value: Option<Unwrap>, spelled: Option<Expr>, family: Option<Expr> },
     /// `members <scope class>, ... [inherits <value>]`: where `from x at key`
     /// looks on this kind's nodes by default, then in the members of what
     /// `inherits` unwraps to.
@@ -457,6 +459,7 @@ impl NameItem {
     pub const OUTSIDE_OPERAND: u8 = 2;
     pub const CARRIER_DESCRIPTION: u8 = 0;
     pub const CARRIER_SPELLING: u8 = 1;
+    pub const CARRIER_FAMILY: u8 = 2;
 
     /// Expression `part` the item evaluates on its nodes
     /// (`names::Operand`).
@@ -468,6 +471,7 @@ impl NameItem {
             NameItem::Calls(item) => item.operand(part),
             NameItem::Carries { description, .. } if part == Self::CARRIER_DESCRIPTION => Some(description),
             NameItem::Carries { spelled, .. } if part == Self::CARRIER_SPELLING => spelled.as_ref(),
+            NameItem::Carries { family, .. } if part == Self::CARRIER_FAMILY => family.as_ref(),
             NameItem::Module(item) => item.operand(part),
             _ => None,
         }
