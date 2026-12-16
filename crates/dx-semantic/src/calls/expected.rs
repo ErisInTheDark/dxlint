@@ -71,7 +71,12 @@ fn argument_expected(parent: Leaf, kind: &crate::KindNames, at: Leaf, values: &V
     if values.calls().selecting(parent) {
         let callable = values.tables.vocabulary.traits.iter().position(|name| name == "callable")
             .map_or(Known::Yes(false), |id| values.declared_fits(at, id as u16));
-        if callable == Known::Yes(false) { return Known::Yes(None) }
+        if callable == Known::Yes(false) {
+            // Read while the call is still undecided: an unknown built on
+            // this answer is no answer to keep, or the first asker decides.
+            values.note_cycle_read();
+            return Known::Yes(None);
+        }
     }
     // The first pass's: an argument it couldn't relate (a callback) is
     // typed by it, then related again ([`super::select::refined`]).

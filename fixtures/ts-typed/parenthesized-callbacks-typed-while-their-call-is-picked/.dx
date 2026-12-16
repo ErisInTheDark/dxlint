@@ -1,0 +1,14 @@
+import .ts
+ignore "tsconfig.json"
+
+# A callback in parentheses is typed by its call even when the call's own
+# value is asked first (its overload pick then reads the callback's body).
+in ts_expression_statement rule ts-oracle-call {
+  warn "call {if value_constituents(expression.node) == null then 'unknown' else 'known'}"
+}
+in ts_identifier rule ts-oracle-word {
+  when text == "word"
+  warn "word {if value_constituents(node) == null then 'unknown' else 'known'}"
+}
+rule ts-oracle-call
+rule ts-oracle-word

@@ -1,0 +1,3 @@
+input.ts:4:1-4:35 ts-oracle-call#0 call known
+input.ts:4:13-4:17 ts-oracle-word#0 word known
+input.ts:4:27-4:31 ts-oracle-word#0 word known

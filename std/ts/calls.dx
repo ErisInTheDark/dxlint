@@ -113,6 +113,11 @@ define {
   }
 
   in ts_function, ts_arrow { fits callable }
+  # Parentheses around a function are that function: an argument its call types.
+  in ts_parenthesized {
+    let calls_wraps_function = expression is (ts_function, ts_arrow) || expression.calls_wraps_function == true
+    fits callable when calls_wraps_function
+  }
   in ts_function_type, ts_call_signature {
     fits callable when kind != "new"
     fits constructible when kind == "new"
