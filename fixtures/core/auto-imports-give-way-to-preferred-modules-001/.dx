@@ -1,0 +1,22 @@
+# Auto-imports from a module a pair's `over` matches go when a module its
+# `prefer` matches offers the same label; everything else stays.
+import .core
+lang t "*.t"
+
+@macro offered [
+  { label: "Quality", data: { autoImport: { moduleSpecifier: "@w/game/game/item/Quality" } } },
+  { label: "Quality", data: { autoImport: { moduleSpecifier: "@w/game/data/item/Quality" } } },
+  { label: "Quality", kind: 6 },
+  { label: "Normal", data: { autoImport: { moduleSpecifier: "@w/game/game/item/Normal" } } },
+  { label: "Tag", data: { autoImport: { moduleSpecifier: "@w/game/other/Tag" } } },
+  { label: "Tag", data: { autoImport: { moduleSpecifier: "@w/game/data/Tag" } } }
+]
+@macro pairs [{ prefer: /^@w\/game\/data\//, over: /^@w\/game\/game\// }]
+
+fn shown(items) = { value items; map (i) "{i.label}<{i.data.autoImport.moduleSpecifier ?? 'local'}"; join " " }
+
+in .t match word /\S+/ {
+  rule list info "{shown(editor_prefer_imports(@offered, @pairs))}" { when text == "list" }
+  rule record info "{editor_prefer_imports({ isIncomplete: true, items: @offered }, @pairs).isIncomplete} {shown(editor_prefer_imports({ isIncomplete: true, items: @offered }, @pairs).items)}" { when text == "record" }
+  rule none info "{editor_prefer_imports(null, @pairs) == null}" { when text == "none" }
+}

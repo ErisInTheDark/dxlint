@@ -28,3 +28,5 @@ match number /\b\d[\d_]*(?:\.\d+)?/
 import .core/lines
 import .core/lists
 import .core/frozen
+# Helpers for protocols in front of editor servers.
+import .core/editor

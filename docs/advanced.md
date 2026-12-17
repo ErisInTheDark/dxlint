@@ -895,6 +895,7 @@ spans are comments, strings, template text or regexes on a line.
 | `.json` | pattern-owned JSON/JSONC objects/arrays, strings/escapes and comments; not full JSON validation |
 | `.core/lines` | shared line structure/hygiene with syntax-owner comment/raw adapters |
 | `.core/lists` | shared value-only list spacing/wrapping policy over syntax-owner records |
+| `.core/editor` | helpers for protocols in front of editor servers (`editor_*`) |
 | `.rs` | also the `rs-*` layout rules |
 | `.md` | code fences, inline code, HTML comments |
 
@@ -1599,6 +1600,27 @@ part, parts, elapsed, said }` (`step`: `command`, `listing`, `asking` or
 `document`; a document is `index` of its set's `total`, `part` of `parts`
 in; a command has run `elapsed` seconds and last printed `said`), and the
 method answers `{ message, percentage }`. Without one the host words it.
+
+Every language brings helpers for such methods (`.core/editor`):
+`editor_sources(answer)` moves definition places inside the server's
+documents to the files they came from, `editor_relabel_hover(hover,
+language, rewrites)` shows a hover's code in another language,
+`editor_unique_hints(hints)` drops repeated inlay hints,
+`editor_progress(step)` words the status bar as the host does, and
+`editor_prefer_imports(answer, pairs)` drops auto-import completions a
+better module also offers: each pair `{ prefer, over }` holds patterns over
+the module specifier the import would write, and an auto-import from a
+module `over` matches goes when one from a module `prefer` matches has the
+same label. For example, files under `src/data` importing the data module's
+`Quality` rather than the core one it extends:
+
+```dx
+protocol project_editor {
+  method "textDocument/completion" (params) = if re_test(params.textDocument.uri, /\/src\/data\//)
+    then editor_prefer_imports(forward(params), [{ prefer: /^@game\/data\//, over: /^@game\/core\// }])
+    else forward(params)
+}
+```
 
 ### Integrations
 
