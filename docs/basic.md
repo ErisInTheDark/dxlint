@@ -176,7 +176,7 @@ Such a config is a `files` block that lives in its folder: when it holds only wh
 
 ## Agents in Workbench
 
-In a Workbench agent's shell, `dxlint` lints the agent's view of the repository (`wb git arc held`): files other live threads claim read as the view has them, the rest from disk. `--no-workbench-view` lints the disk as it is.
+In a Workbench agent's shell, `dxlint` lints the agent's view of the repository (`wb git arc held`): files other live threads claim read as the view has them, the rest from disk. A long-lived `dxlint map` (an esbuild watch, a TypeScript session) follows the view as threads claim and release files after it started. `--no-workbench-view` lints the disk as it is.
 
 `--fix` (and `dxlint suggest --apply`) writes once every file is fixed, after claiming every path it writes for the agent's arc in one `wb git arc claims` call, including where moved files go. It is all or nothing: if Workbench refuses any path (another thread holds it, it has changes nobody owns, the agent is in a mode that may not edit), nothing is written and dxlint prints why. To fix only part of the project:
 

@@ -19,22 +19,86 @@ pub fn active() -> bool {
     !cfg!(test) && std::env::var_os("WORKBENCH_THREAD_ID").is_some_and(|id| !id.is_empty())
 }
 
-/// Held files as they read in the view: their text, or absent there.
+/// Held files as they read in the view: their text, or absent there. With
+/// them, the daemon's write stamps: files it rewrites whenever it grants a
+/// write lease, and a claim comes before the writes it allows, so while no
+/// stamp moved no file can have joined the view.
 #[derive(Debug, Default, PartialEq)]
 pub struct View {
     pub texts: Vec<(PathBuf, String)>,
     pub absent: Vec<PathBuf>,
+    pub stamps: Vec<PathBuf>,
 }
 
-fn held() -> &'static RwLock<HashSet<PathBuf>> {
-    static HELD: OnceLock<RwLock<HashSet<PathBuf>>> = OnceLock::new();
-    HELD.get_or_init(Default::default)
+/// Stamp tokens are 32 hex characters; reading more notices a longer write.
+const TOKEN_BYTES: usize = 64;
+
+/// Each stamp with its token now (`None`: unreadable).
+type Tokens = Vec<(PathBuf, Option<Vec<u8>>)>;
+
+fn tokens(stamps: &[PathBuf]) -> Tokens {
+    stamps.iter().map(|path| (path.clone(), reads::peek_unrecorded(path, TOKEN_BYTES))).collect()
+}
+
+/// What this process reads as the view: the files it holds, and the stamps'
+/// tokens as they were before it was read.
+#[derive(Default)]
+struct Applied {
+    held: HashSet<PathBuf>,
+    seen: Tokens,
+}
+
+impl Applied {
+    /// Holds `view`'s files too.
+    fn add(&mut self, view: &View, seen: Tokens) {
+        for (path, text) in &view.texts {
+            reads::set_buffer(path, text);
+        }
+        for path in &view.absent {
+            // A buffer reads before a hidden file: it held text before.
+            reads::drop_buffer(path);
+            reads::hide_file(path);
+        }
+        self.held.extend(view.texts.iter().map(|(path, _)| path.clone()).chain(view.absent.iter().cloned()));
+        self.seen = seen;
+    }
+
+    /// Reads as `view` alone: files it no longer holds read from disk again.
+    fn replace(&mut self, view: &View, seen: Tokens) {
+        let now: HashSet<&PathBuf> = view.texts.iter().map(|(path, _)| path).chain(&view.absent).collect();
+        for path in self.held.iter().filter(|path| !now.contains(path)) {
+            reads::drop_buffer(path);
+        }
+        self.held.clear();
+        self.add(view, seen);
+    }
+
+    /// Reads the view again through `read` when a stamp moved since it was
+    /// read; whether it did. Stamps are read before the view, so a lease
+    /// granted while reading it moves them again; a failed read keeps the old
+    /// tokens, so the next call retries.
+    fn refresh(&mut self, read: impl FnOnce() -> Result<View, String>) -> Result<bool, String> {
+        let stamps: Vec<PathBuf> = self.seen.iter().map(|(path, _)| path.clone()).collect();
+        let before = tokens(&stamps);
+        if before == self.seen { return Ok(false) }
+        let view = read()?;
+        let fresh: Vec<PathBuf> = view.stamps.iter().filter(|path| !stamps.contains(path)).cloned().collect();
+        let seen = view.stamps.iter().filter_map(|path| before.iter().find(|(seen, _)| seen == path).cloned())
+            .chain(tokens(&fresh)).collect();
+        self.replace(&view, seen);
+        Ok(true)
+    }
+}
+
+fn applied() -> &'static RwLock<Applied> {
+    static APPLIED: OnceLock<RwLock<Applied>> = OnceLock::new();
+    APPLIED.get_or_init(Default::default)
 }
 
 /// Whether `path` is a file another thread holds: `--fix` leaves it alone.
 pub fn holds(path: &Path) -> bool {
-    let held = held().read().expect("held files");
-    !held.is_empty() && held.contains(&normalize_path(path))
+    let applied = applied().read().expect("held files");
+    !applied.held.is_empty() && applied.held.contains(&normalize_path(path))
 }
 
 /// Reads the view for the repository holding `dir` on another thread.
@@ -48,15 +112,17 @@ pub fn apply_now(dir: &Path) -> Result<(), String> {
     read(dir).map(|view| apply(&view))
 }
 
-/// From now on, held files read as the view has them.
+/// From now on, held files read as the view has them. Its stamps are read
+/// just after `wb` listed it, so a lease granted in between goes unnoticed
+/// until the next one.
 pub fn apply(view: &View) {
-    for (path, text) in &view.texts {
-        reads::set_buffer(path, text);
-    }
-    for path in &view.absent {
-        reads::hide_file(path);
-    }
-    held().write().expect("held files").extend(view.texts.iter().map(|(path, _)| path.clone()).chain(view.absent.iter().cloned()));
+    applied().write().expect("held files").add(view, tokens(&view.stamps));
+}
+
+/// For a long-lived process: when another thread may have claimed or
+/// released files since the view was read, reads it again; whether it did.
+pub fn refresh(dir: &Path) -> Result<bool, String> {
+    applied().write().expect("held files").refresh(|| read(dir))
 }
 
 fn read(dir: &Path) -> Result<View, String> {
@@ -77,7 +143,10 @@ fn view(json: &str, dir: &Path) -> Result<View, String> {
     let repos = value["repositories"].as_array().into_iter().flatten();
     let Some((root, repo)) = repos.filter_map(|repo| Some((normalize_path(Path::new(repo["repoRoot"].as_str()?)), repo)))
         .filter(|(root, _)| dir.starts_with(root)).max_by_key(|(root, _)| root.components().count()) else { return Ok(View::default()) };
-    let mut view = View::default();
+    let mut view = View {
+        stamps: value["writeStamps"].as_array().into_iter().flatten().filter_map(|stamp| stamp.as_str()).map(|stamp| normalize_path(Path::new(stamp))).collect(),
+        ..View::default()
+    };
     for (path, bytes) in repo["contents"].as_object().into_iter().flatten() {
         let path = normalize_path(&root.join(path));
         match bytes.as_str() {
@@ -268,13 +337,53 @@ mod tests {
         let json = r#"{"repositories":[
             {"repoRoot":"/w","contents":{"outer.ts":"eA=="}},
             {"repoRoot":"/w/inner","contents":{"src/a.ts":"Y29uc3QgYSA9IDE7Cg==","gone.ts":null}}
-        ]}"#;
+        ],"writeStamps":["/stamps/w.stamp"]}"#;
         let inner = |path: &str| normalize_path(&Path::new("/w/inner").join(path));
         let view = view(json, Path::new("/w/inner/src")).unwrap();
-        assert_eq!(view, View { texts: vec![(inner("src/a.ts"), "const a = 1;\n".into())], absent: vec![inner("gone.ts")] });
+        assert_eq!(view, View {
+            texts: vec![(inner("src/a.ts"), "const a = 1;\n".into())],
+            absent: vec![inner("gone.ts")],
+            stamps: vec![normalize_path(Path::new("/stamps/w.stamp"))],
+        });
         assert_eq!(super::view(json, Path::new("/elsewhere")).unwrap(), View::default());
         assert!(super::view("not json", Path::new("/w")).is_err());
         assert!(super::view(r#"{"repositories":[{"repoRoot":"/w","contents":{"a":"not base64!"}}]}"#, Path::new("/w")).is_err());
+    }
+
+    /// A long-lived reader asks `wb` again only once a stamp moved, and then
+    /// reads as the new view alone.
+    #[test]
+    fn a_moved_stamp_reads_the_view_again_and_released_files_read_from_disk() {
+        let dir = std::env::temp_dir().join(format!("dxlint-view-refresh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str| normalize_path(&dir.join(name));
+        let (stamp, released, absent, held) = (file("w.stamp"), file("released.t"), file("absent.t"), file("held.t"));
+        for (path, text) in [(&stamp, "a"), (&released, "disk"), (&absent, "disk")] {
+            std::fs::write(path, text).unwrap();
+        }
+        let text = |path: &Path| reads::read_unrecorded(path).0.as_deref().map(str::to_owned);
+
+        let mut applied = Applied::default();
+        let first = View { texts: vec![(released.clone(), "view".into())], absent: Vec::new(), stamps: vec![stamp.clone()] };
+        applied.add(&first, tokens(&first.stamps));
+        assert_eq!(text(&released).as_deref(), Some("view"));
+        assert_eq!(applied.refresh(|| panic!("no stamp moved: wb must not run")), Ok(false));
+
+        std::fs::write(&stamp, "b").unwrap();
+        let second = View { texts: vec![(held.clone(), "new".into())], absent: vec![absent.clone()], stamps: vec![stamp.clone()] };
+        assert_eq!(applied.refresh(|| Ok(second)), Ok(true));
+        assert_eq!(text(&released).as_deref(), Some("disk"), "a released file reads from disk again");
+        assert_eq!(text(&absent), None, "a file the view lacks reads as absent");
+        assert_eq!(text(&held).as_deref(), Some("new"));
+        assert_eq!(applied.refresh(|| panic!("seen after reading")), Ok(false));
+
+        std::fs::write(&stamp, "c").unwrap();
+        assert!(applied.refresh(|| Err("wb is down".into())).is_err());
+        let third = View { texts: Vec::new(), absent: Vec::new(), stamps: vec![stamp.clone()] };
+        assert_eq!(applied.refresh(|| Ok(third)), Ok(true), "a failed read retries");
+        assert_eq!(text(&absent).as_deref(), Some("disk"), "released while absent: shown again");
+        for path in [&released, &absent, &held] { reads::drop_buffer(path) }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

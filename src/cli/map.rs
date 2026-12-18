@@ -56,11 +56,15 @@ struct Server {
     configs: HashMap<PathBuf, Config>,
     stats: Option<Stats>,
     profile: bool,
+    /// Reads as the Workbench view, kept current as other threads claim.
+    view: bool,
 }
 
 #[derive(Default)]
 struct Stats {
     view: Duration,
+    /// Times the view was read again after another thread's lease.
+    refreshes: usize,
     reads: (usize, Duration),
     builds: (usize, Duration),
     files: usize,
@@ -131,7 +135,7 @@ impl Server {
     fn new(cwd: PathBuf, config: Option<PathBuf>, options: &Options) -> Server {
         Server {
             cwd, config, cache: options.cache && !options.profile, configs: HashMap::new(),
-            stats: options.stats.then(Stats::default), profile: options.profile,
+            stats: options.stats.then(Stats::default), profile: options.profile, view: false,
         }
     }
 
@@ -146,8 +150,14 @@ impl Server {
     }
 
     /// The config `path` falls under, by its key in [`Self::configs`]; read
-    /// again when one of its files changed.
+    /// again when one of its files changed, in the view too: a file another
+    /// thread claimed since reads as the view has it.
     fn config(&mut self, path: &Path) -> Result<PathBuf, String> {
+        if self.view {
+            let started = Instant::now();
+            let refreshed = super::workbench::refresh(&self.cwd).map_err(|error| format!("workbench view not refreshed ({error})"))?;
+            if let Some(stats) = &mut self.stats { stats.view += started.elapsed(); stats.refreshes += usize::from(refreshed) }
+        }
         let config = self.config_of(path).ok_or_else(|| format!("no `.dx` config for {}", path.display()))?;
         if self.configs.get(&config).is_some_and(|read| !read.current()) {
             self.configs.remove(&config);
@@ -210,14 +220,15 @@ impl Server {
     }
 
     /// Reads the view while reading the config the server will most likely
-    /// need first, then reads again what another thread holds.
+    /// need first; a config file another thread holds then reads as the
+    /// view has it ([`Config::current`] sees its stamp change).
     fn apply_view(&mut self, view: std::thread::JoinHandle<Result<super::workbench::View, String>>) -> Result<(), String> {
         if let Some(config) = self.config_of(&self.cwd.clone()) { let _ = self.config(&config); }
         let started = Instant::now();
         let view = view.join().unwrap_or_else(|_| Err("reading it panicked".into()))?;
         super::workbench::apply(&view);
-        if let Some(stats) = &mut self.stats { stats.view = started.elapsed() }
-        self.configs.retain(|_, config| !config.sources.iter().any(|(path, _)| super::workbench::holds(path)));
+        self.view = true;
+        if let Some(stats) = &mut self.stats { stats.view += started.elapsed() }
         Ok(())
     }
 }
@@ -247,8 +258,8 @@ impl Drop for Server {
         if let Some(stats) = &self.stats {
             let ms = |time: Duration| time.as_secs_f64() * 1000.0;
             eprintln!(
-                "dxlint map: view {:.0} ms, {} config reads {:.0} ms, {} builds {:.0} ms, {} files {:.0} ms ({} from cache, {} skipped by requires)",
-                ms(stats.view), stats.reads.0, ms(stats.reads.1), stats.builds.0, ms(stats.builds.1), stats.files, ms(stats.mapping), stats.hits, stats.gated,
+                "dxlint map: view {:.0} ms ({} refreshes), {} config reads {:.0} ms, {} builds {:.0} ms, {} files {:.0} ms ({} from cache, {} skipped by requires)",
+                ms(stats.view), stats.refreshes, stats.reads.0, ms(stats.reads.1), stats.builds.0, ms(stats.builds.1), stats.files, ms(stats.mapping), stats.hits, stats.gated,
             );
         }
     }

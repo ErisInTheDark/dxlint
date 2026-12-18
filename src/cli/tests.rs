@@ -1382,7 +1382,7 @@ fn a_named_config_beside_the_project_config_keeps_its_own_build() {
 fn a_workbench_view_lints_held_files_as_it_has_them() {
     let dir = crate::config::source::normalize_path(&project("cli-workbench-view", &[(".dx", RULES), ("held.t", "quiet\n"), ("gone.t", "LOUD\n"), ("own.t", "LOUD\n")]));
     // Another thread holds `held.t` (LOUD at HEAD, edited on disk) and `gone.t` (new, not at HEAD).
-    super::workbench::apply(&super::workbench::View { texts: vec![(dir.join("held.t"), "LOUD\n".into())], absent: vec![dir.join("gone.t")] });
+    super::workbench::apply(&super::workbench::View { texts: vec![(dir.join("held.t"), "LOUD\n".into())], absent: vec![dir.join("gone.t")], ..Default::default() });
     let out = dxlint(&dir, &["--format", "jsonl", "--no-cache"]);
     let lines = stdout(&out);
     assert!(lines.contains("\"file\":\"held.t\""), "{lines}");
@@ -1416,7 +1416,7 @@ fn map_reads_configs_and_files_as_the_workbench_view_has_them() {
     let dir = crate::config::source::normalize_path(&project("cli-workbench-map", &[(".dx", "import .ts\n"), ("a.ts", "class A { x = 1; }\n")]));
     // Another thread holds the config: its transform exists only in the view.
     let held = "import .ts\nin ts_class_property transform t { rewrite as \"y = 2;\" }\n";
-    super::workbench::apply(&super::workbench::View { texts: vec![(dir.join(".dx"), held.into())], absent: Vec::new() });
+    super::workbench::apply(&super::workbench::View { texts: vec![(dir.join(".dx"), held.into())], ..Default::default() });
     let out = dxlint(&dir, &["map", "a.ts"]);
     assert_eq!(out.code, 0, "{}", String::from_utf8_lossy(&out.stderr));
     assert!(stdout(&out).contains("y = 2;"), "{}", stdout(&out));

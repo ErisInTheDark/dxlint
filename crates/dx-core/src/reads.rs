@@ -1070,10 +1070,13 @@ pub fn set_buffer(path: &Path, text: &str) {
     });
 }
 
-/// `path` reads from disk again.
+/// `path` reads from disk again, also when it was hidden.
 pub fn drop_buffer(path: &Path) {
-    change_buffers(|buffers| if buffers.texts.remove(path).is_some() {
-        buffers.index(path, false);
+    change_buffers(|buffers| {
+        if buffers.texts.remove(path).is_some() {
+            buffers.index(path, false);
+        }
+        buffers.hidden.remove(path);
     });
 }
 
@@ -1476,6 +1479,16 @@ pub fn read(path: &Path) -> Option<Arc<str>> {
 /// finer (a summary records its fingerprint).
 pub fn read_unrecorded(path: &Path) -> (Option<Arc<str>>, u64) {
     content(path)
+}
+
+/// Up to `limit` bytes from the start of `path` on disk, unrecorded and past
+/// any overlay: a small file a long-lived process polls that no lint result
+/// depends on (a host's change token). `None` when it can't be read.
+pub fn peek_unrecorded(path: &Path, limit: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(limit);
+    std::fs::File::open(path).ok()?.take(limit as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
 }
 
 /// What a file looks like without reading it, unrecorded: an open or held
