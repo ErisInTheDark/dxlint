@@ -1,0 +1,13 @@
+import .ts
+
+define {
+  in ts_program rule importers-probe {
+    let core = module_importers(node, "./core", [], [])
+    let own = module_importers(node, null, [], [])
+    let missing = module_importers(node, "./missing", [], [])
+    report at { start: 0, end: 1 }
+    warn "core: {join(core.importers, ', ')}; own: {join(own.importers, ', ')}; missing: {if missing == null then 'null' else 'found'}"
+  }
+}
+
+files "reader.ts" { rule importers-probe }

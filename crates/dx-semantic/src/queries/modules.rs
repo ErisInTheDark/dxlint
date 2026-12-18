@@ -1,5 +1,5 @@
 use dx_ir::value::Value;
-use crate::names::question::{Known, Leaf, Target};
+use crate::names::question::{Known, Leaf, ScopeRef, Target};
 use crate::semantic::Semantic;
 use crate::modules::queries::ClassAnswers;
 
@@ -10,12 +10,23 @@ pub(super) static FUNCTIONS: &[QueryFunction] = &[
     QueryFunction { name: "module_exports", arity: 2, call: exports },
     QueryFunction { name: "program_option", arity: 2, call: program_option },
     QueryFunction { name: "program_directory", arity: 1, call: program_directory },
-    QueryFunction { name: "module_importers", arity: 3, call: module_importers },
-    QueryFunction { name: "module_export_users", arity: 3, call: module_export_users },
+    QueryFunction { name: "module_importers", arity: 4, call: module_importers },
+    QueryFunction { name: "module_export_users", arity: 4, call: module_export_users },
 ];
 
-/// The two glob lists of a question to the import graph.
-fn stop_and_ignore(args: &[Value<'static>]) -> Option<(Box<[Box<str>]>, Box<[Box<str>]>)> {
+/// A question to the import graph: the file module it asks about and its
+/// two glob lists.
+struct GraphQuestion {
+    module: ScopeRef,
+    stop: Box<[Box<str>]>,
+    ignore: Box<[Box<str>]>,
+}
+
+/// Reads `[source, stop, ignore]`: a `null` source asks about `at`'s own
+/// file, a specifier about the module it resolves to from there, like
+/// `module_exports`. `Yes(None)` when it names no file module (unresolved,
+/// or an ambient `declare module`).
+fn graph_question(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<Option<GraphQuestion>> {
     let globs = |value: &Value<'static>| match value {
         Value::List(items) => items.iter().map(|item| match item {
             Value::Str(glob) => Some(Box::<str>::from(&**glob)),
@@ -23,18 +34,38 @@ fn stop_and_ignore(args: &[Value<'static>]) -> Option<(Box<[Box<str>]>, Box<[Box
         }).collect::<Option<Box<[Box<str>]>>>(),
         _ => None,
     };
-    let [stop, ignore] = args else { return None };
-    Some((globs(stop)?, globs(ignore)?))
+    let [source, stop, ignore] = args else { return Known::Unknown };
+    let (Some(stop), Some(ignore)) = (globs(stop), globs(ignore)) else { return Known::Unknown };
+    let module = match source {
+        Value::Null => match at.target {
+            Target::Node(node) => ScopeRef { file: node.file, scope: 0 },
+            Target::Scope(scope) => ScopeRef { file: scope.file, scope: 0 },
+            _ => return Known::Unknown,
+        },
+        Value::Str(source) => match semantic.world.module(at, source, semantic) {
+            Known::Yes(Some(scope)) if scope.scope == 0 => scope,
+            Known::Yes(_) => return Known::Yes(None),
+            Known::Unknown => return Known::Unknown,
+        },
+        _ => return Known::Unknown,
+    };
+    Known::Yes(Some(GraphQuestion { module, stop, ignore }))
 }
 
 fn module_importers(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
-    let Some((stop, ignore)) = stop_and_ignore(args) else { return Known::Unknown };
-    semantic.world.module_importers(at, stop, ignore, semantic)
+    match graph_question(semantic, at, args) {
+        Known::Yes(Some(question)) => semantic.world.module_importers(at, question.module, question.stop, question.ignore, semantic),
+        Known::Yes(None) => Known::Yes(Value::Null),
+        Known::Unknown => Known::Unknown,
+    }
 }
 
 fn module_export_users(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
-    let Some((stop, ignore)) = stop_and_ignore(args) else { return Known::Unknown };
-    semantic.world.module_export_users(at, stop, ignore, semantic)
+    match graph_question(semantic, at, args) {
+        Known::Yes(Some(question)) => semantic.world.module_export_users(at, question.module, question.stop, question.ignore, semantic),
+        Known::Yes(None) => Known::Yes(Value::Null),
+        Known::Unknown => Known::Unknown,
+    }
 }
 
 fn program_option(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {

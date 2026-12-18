@@ -14,7 +14,7 @@ in ts_program rule es-module-only-used-from {
   default option from string[] = [] "the files that alone may use a module this way: globs, relative to the config"
   option ignore string[] = [] "files whose imports don't count: globs, relative to the config"
   when len(from) > 0
-  let use = module_importers(node, from, ignore)
+  let use = module_importers(node, null, from, ignore)
   when use.reaches_stop && !use.reaches_entry && !use.is_stop
   report at { start: 0, end: 1 }
   warn "Only {join(from, ', ')} use this module: move it there."
@@ -66,7 +66,7 @@ fn export_usage_reports(sites, names, tags) = {
 # Per program, not per export: the graph answers with the whole file's table.
 in ts_program rule es-no-unused-exports {
   @export_usage_options
-  let use = module_export_users(node, [], ignore)
+  let use = module_export_users(node, null, [], ignore)
   when use != null && !use.is_entry && !use.is_ignored
   let unused = { value use.exports; filter (row) count(row.importers) == 0; map (row) row.name }
   each found in export_usage_reports(export_usage_sites, unused, keepTags) {
@@ -78,7 +78,7 @@ in ts_program rule es-export-only-used-from {
   default option from string[] = [] "the files that alone may use an export this way: globs, relative to the config"
   @export_usage_options
   when len(from) > 0
-  let use = module_export_users(node, from, ignore)
+  let use = module_export_users(node, null, from, ignore)
   when use != null && !use.is_stop && !use.is_ignored
   let only = { value use.exports; filter (row) row.reaches_stop && !row.reaches_entry; map (row) row.name }
   each found in export_usage_reports(export_usage_sites, only, keepTags) {

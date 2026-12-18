@@ -73,15 +73,16 @@ pub trait World {
     fn program_directory(&self, _at: Leaf, _semantic: &crate::semantic::Semantic<'_>) -> Known<dx_ir::value::Value<'static>> {
         Known::Unknown
     }
-    /// What imports `at`'s file, as a `{ importers, is_stop, reaches_stop,
-    /// reaches_entry }` record: null when it is not in the project's program.
-    fn module_importers(&self, _at: Leaf, _stop: Box<[Box<str>]>, _ignore: Box<[Box<str>]>, _semantic: &crate::semantic::Semantic<'_>) -> Known<dx_ir::value::Value<'static>> {
+    /// What imports file module `module` (asked from `at`'s program), as a
+    /// `{ importers, is_stop, reaches_stop, reaches_entry }` record: null
+    /// when it is not in the project's program.
+    fn module_importers(&self, _at: Leaf, _module: ScopeRef, _stop: Box<[Box<str>]>, _ignore: Box<[Box<str>]>, _semantic: &crate::semantic::Semantic<'_>) -> Known<dx_ir::value::Value<'static>> {
         Known::Unknown
     }
-    /// Who reads each name `at`'s file publishes, as a `{ is_stop, is_entry, is_ignored,
+    /// Who reads each name file module `module` publishes, as a `{ is_stop, is_entry, is_ignored,
     /// exports: [{ name, importers, reaches_stop, reaches_entry }] }` record:
     /// null when it is not in the project's program.
-    fn module_export_users(&self, _at: Leaf, _stop: Box<[Box<str>]>, _ignore: Box<[Box<str>]>, _semantic: &crate::semantic::Semantic<'_>) -> Known<dx_ir::value::Value<'static>> {
+    fn module_export_users(&self, _at: Leaf, _module: ScopeRef, _stop: Box<[Box<str>]>, _ignore: Box<[Box<str>]>, _semantic: &crate::semantic::Semantic<'_>) -> Known<dx_ir::value::Value<'static>> {
         Known::Unknown
     }
     /// Every scope merged into module scope `scope`, canonical first:

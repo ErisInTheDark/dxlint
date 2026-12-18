@@ -2570,8 +2570,8 @@ impl World for Files<'_> {
         }
     }
 
-    fn module_importers(&self, at: Leaf, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, _: &Semantic<'_>) -> Known<Value<'static>> {
-        let Some(answer) = self.module_answer(at, stop, ignore, false) else { return Known::Unknown };
+    fn module_importers(&self, at: Leaf, module: ScopeRef, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, _: &Semantic<'_>) -> Known<Value<'static>> {
+        let Some(answer) = self.module_answer(at, module, stop, ignore, false) else { return Known::Unknown };
         Known::Yes(answer.map_or(Value::Null, |answer| Value::record(vec![
             ("importers".into(), text_list(&answer.importers)),
             ("is_stop".into(), Value::Bool(answer.is_stop)),
@@ -2580,8 +2580,8 @@ impl World for Files<'_> {
         ])))
     }
 
-    fn module_export_users(&self, at: Leaf, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, _: &Semantic<'_>) -> Known<Value<'static>> {
-        let Some(answer) = self.module_answer(at, stop, ignore, true) else { return Known::Unknown };
+    fn module_export_users(&self, at: Leaf, module: ScopeRef, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, _: &Semantic<'_>) -> Known<Value<'static>> {
+        let Some(answer) = self.module_answer(at, module, stop, ignore, true) else { return Known::Unknown };
         Known::Yes(answer.map_or(Value::Null, |answer| {
             let exports = answer.exports.iter().map(|export| Value::record(vec![
                 ("name".into(), Value::text_copy(&export.name)),
@@ -2978,17 +2978,17 @@ fn text_list(texts: &[Box<str>]) -> Value<'static> {
 }
 
 impl Files<'_> {
-    /// What the project's import graph answers for `at`'s file, the read
-    /// recorded; `None` when the program is unknown, `Some(None)` when it
-    /// does not hold the file.
-    fn module_answer(&self, at: Leaf, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, exports: bool) -> Option<Option<Arc<super::module_graph::ModuleAnswer>>> {
-        let ctx = self.0.here(at)?;
+    /// What the import graph of `at`'s project answers for file module
+    /// `module`, the read recorded; `None` when the program is unknown,
+    /// `Some(None)` when it does not hold the file.
+    fn module_answer(&self, at: Leaf, module: ScopeRef, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, exports: bool) -> Option<Option<Arc<super::module_graph::ModuleAnswer>>> {
+        self.0.here(at)?;
         let Known::Yes(Some(selected)) = self.program_selected() else { return None };
-        let path = World::path(self, ctx.file_id)?;
+        let path = World::path(self, module.file)?;
         let linter = self.0.linter;
         let settings = linter.names.settings_index(selected)?;
-        let module = linter.relative(path).to_string_lossy().replace('\\', "/").into();
-        let ask = super::reads::ModuleAsk { root: super::reads::dep_path(&linter.root), settings, module, stop, ignore, exports };
+        let relative = linter.relative(path).to_string_lossy().replace('\\', "/").into();
+        let ask = super::reads::ModuleAsk { root: super::reads::dep_path(&linter.root), settings, module: relative, stop, ignore, exports };
         let answer = linter.module_answer(&ask);
         super::reads::note(super::reads::Dep::Module(Arc::new(ask), super::module_graph::ModuleAnswer::hash(answer.as_deref())));
         Some(answer)
