@@ -281,6 +281,16 @@ impl<'a> Queries<'a> {
                                 if published.contains(&target) {
                                     targets.extend(self.global(name.file, &key, bit).known().ok_or(())?);
                                     handled = true;
+                                    continue;
+                                }
+                                // A module's own reference to a name it exports reads
+                                // every declaration merged into that export, as its
+                                // importers do: augmentations from other files
+                                // (`declare module "m" { interface X {} }`).
+                                let Known::Yes(Some(exported)) = self.publication(current, &key, bit) else { continue };
+                                if exported.contains(&target) && exported.iter().any(|other| other.file() != Some(name.file)) {
+                                    targets.extend(exported);
+                                    handled = true;
                                 }
                             }
                             break;

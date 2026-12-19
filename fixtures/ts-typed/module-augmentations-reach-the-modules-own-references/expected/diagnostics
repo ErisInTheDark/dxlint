@@ -1,0 +1,5 @@
+input.ts:19:27-19:35 member-typed#0 make().b: known
+input.ts:20:26-20:34 member-typed#0 make().z: known
+input.ts:21:26-21:37 member-typed#0 component.b: known
+input.ts:22:23-22:34 member-typed#0 component.d: known
+input.ts:23:25-23:37 member-typed#0 extensions.b: known
