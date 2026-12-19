@@ -1,0 +1,11 @@
+import .ts
+ignore "**/tsconfig.json"
+fn probe_site(x) = "{x.kind}:{x.name}"
+fn probe_sources(n) = {
+  value found: value_sources(n)
+  value if found == null then "null" else join(map(found.sites, x => probe_site(x)), ",")
+}
+in ts_identifier rule type-name-sources {
+  when parent is ts_type_reference && parent.name.node == node || parent is ts_qualified_name && parent.left.node == node
+  info "{node}: {probe_sources(node)}"
+}

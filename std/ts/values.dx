@@ -440,11 +440,18 @@ in ts_identifier {
   let ts_value_name_route = when {
     text == "undefined" && scope_declaration == null && contains(name_role_classes(node, "reference"), "value") then "undefined"
     text == "globalThis" && ts_value_missing_name(node, "value") then "global object"
-    ts_value_missing_name(node, "value") then "unresolved"
+    ts_value_name_missing then "unresolved"
     ts_value_import_assigned then "import member"
     ts_value_pattern_name != null then "pattern"
     text == "arguments" && ts_value_implicit_arguments then "arguments"
     else then "definition"
+  }
+  # A type's name reads its type meaning (`import type X` binds no value),
+  # a qualified name's left side either meaning.
+  let ts_value_name_missing = when {
+    is ts_type_reference.name then ts_value_missing_name(node, "type")
+    is ts_qualified_name.left then ts_value_missing_name(node, "value") && ts_value_missing_name(node, "type")
+    else then ts_value_missing_name(node, "value")
   }
   # A name a destructuring pattern binds takes the value that pattern gives
   # it, not the declarator's whole value.
