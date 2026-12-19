@@ -147,6 +147,16 @@ impl Values<'_> {
         (self.census_leaf_at(leaf, false, 0), self.census_leaf_at(leaf, true, 0), text)
     }
 
+    /// A value's label for traces: each leaf's text (or target) and place.
+    #[cfg(feature = "work")]
+    pub(crate) fn census_label(&self, value: &NodeValue) -> String {
+        let NodeValue::Alternatives(rows) = value else { return "unknown".into() };
+        rows.iter().map(|row| row.iter().map(|&leaf| {
+            let text: String = self.census_text(leaf).chars().take(40).map(|c| if c == '\n' { ' ' } else { c }).collect();
+            format!("`{text}` {}", self.census_where(leaf))
+        }).collect::<Vec<_>>().join(" & ")).collect::<Vec<_>>().join(" | ")
+    }
+
     /// A pair of values' keys and label.
     pub(crate) fn census_values(&self, expected: &NodeValue, actual: &NodeValue) -> (u64, u64, String) {
         let both = |loose| {

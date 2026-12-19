@@ -7,9 +7,59 @@ use crate::values::{Key, Values};
 /// instantiations) may nest inside itself.
 const DEEPLY_NESTED: usize = 5;
 
+/// `DXLINT_TRACE_RELATE=<steps>` (work builds): every relation of two values
+/// (acceptance or call inference) that spent at least `<steps>` budget steps
+/// prints its mode, steps, answer and both values, innermost first: which
+/// comparisons a costly selection paid for.
+#[cfg(feature = "work")]
+fn trace_relate() -> Option<u64> {
+    static MIN: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| std::env::var("DXLINT_TRACE_RELATE").ok().and_then(|steps| steps.parse().ok()))
+}
+
+/// `relate` under [`trace_relate`].
+fn traced(mode: &str, expected: &NodeValue, actual: &NodeValue, values: &Values<'_>, relate: impl FnOnce() -> Known<bool>) -> Known<bool> {
+    #[cfg(feature = "work")]
+    if let Some(min) = trace_relate() {
+        let before = values.question.budget.steps_taken();
+        let answer = relate();
+        let spent = values.question.budget.steps_taken().saturating_sub(before);
+        if spent >= min {
+            eprintln!("RELATE {mode} {spent} steps -> {answer:?}\n  expected {}\n  actual   {}", values.census_label(expected), values.census_label(actual));
+        }
+        return answer;
+    }
+    let _ = (mode, expected, actual, values);
+    relate()
+}
+
+/// Where slot `node` can be named, as (file, start, end): the nearest
+/// declaration above it that declares generics (a function, a method, an
+/// alias), else its top-level statement.
+fn slot_scope(node: super::NodeRef, values: &Values<'_>) -> Option<(u32, u32, u32)> {
+    let tree = values.semantic.tree(node.file)?;
+    let declares_generics = |at: u32| {
+        let Some(kind) = tree.nodes.get(at as usize).and_then(|data| values.semantic.tables.kinds.get(data.matcher as usize)) else { return false };
+        kind.generics.iter().any(|(path, _)| match path.as_slice() {
+            [label] => tree.children(at).iter().any(|edge| edge.label == *label),
+            _ => false,
+        })
+    };
+    let mut at = node.node;
+    while let Some(parent) = tree.parent(at) {
+        if declares_generics(parent) || tree.parent(parent).is_none() {
+            if declares_generics(parent) { at = parent }
+            break;
+        }
+        at = parent;
+    }
+    let data = tree.nodes.get(at as usize)?;
+    Some((node.file, data.start, data.end))
+}
+
 pub(super) fn accepts(expected: &NodeValue, actual: &NodeValue, values: &Values<'_>) -> Known<bool> {
     let Known::Yes(mut run) = Run::new(values, &[], &[]) else { return Known::Unknown };
-    run.compare(expected, actual)
+    traced("accept", expected, actual, values, || run.compare(expected, actual))
 }
 
 #[derive(Clone, Default)]
@@ -31,6 +81,9 @@ pub(super) struct Run<'a, 'world> {
     validating: bool,
     /// Relating a callback argument in call inference ([`Self::deferring`]).
     callback: bool,
+    /// Where each slot can be named ([`slot_scope`], [`Self::reaches_slots`]).
+    scopes: Vec<(u32, u32, u32)>,
+    reach: FxHashMap<Leaf, bool>,
 }
 
 impl<'a, 'world> Run<'a, 'world> {
@@ -44,7 +97,72 @@ impl<'a, 'world> Run<'a, 'world> {
         let candidates = slots.iter().enumerate().map(|(position, _)| Candidate {
             locked: supplied.get(position).cloned().flatten(), ..Candidate::default()
         }).collect();
-        Known::Yes(Self { values, positions, candidates, pending: Vec::new(), expanding: Vec::new(), validating: false, callback: false })
+        let scopes = positions.keys().map(|&node| slot_scope(node, values).unwrap_or((node.file, 0, u32::MAX))).collect();
+        Known::Yes(Self {
+            values, positions, candidates, pending: Vec::new(), expanding: Vec::new(), validating: false, callback: false,
+            scopes, reach: FxHashMap::default(),
+        })
+    }
+
+    /// Whether `value` may hold one of the slots: a slot itself, a node
+    /// where they can be named, or a value read through a frame binding
+    /// either. Unclassified values may. A pair that can't infers nothing,
+    /// so it relates as plain acceptance (TypeScript's
+    /// `couldContainTypeVariables`) instead of being expanded for captures.
+    fn reaches_slots(&mut self, value: &NodeValue) -> bool {
+        let NodeValue::Alternatives(rows) = value else { return true };
+        rows.iter().flatten().any(|&leaf| self.leaf_reaches(leaf))
+    }
+
+    fn leaf_reaches(&mut self, leaf: Leaf) -> bool {
+        if let Some(&known) = self.reach.get(&leaf) { return known }
+        // In progress (a frame binding a value read through itself): may.
+        self.reach.insert(leaf, true);
+        let values = self.values;
+        let answer = match leaf.target {
+            Target::Node(node) => self.positions.contains_key(&node) || self.names_slots(node) || self.frame_reaches(leaf.frame),
+            // A scope (a type literal's members) can name the slots as its node can.
+            Target::Scope(scope) => match values.semantic.world.names(scope.file).and_then(|names| names.scopes.get(scope.scope as usize)) {
+                Some(info) => self.names_slots(super::NodeRef { file: scope.file, node: info.node }) || self.frame_reaches(leaf.frame),
+                None => true,
+            },
+            Target::Traits(_) | Target::Key(_) | Target::Globals(_) => self.frame_reaches(leaf.frame),
+            Target::Product(_) | Target::Modified(_) => true,
+        };
+        self.reach.insert(leaf, answer);
+        answer
+    }
+
+    fn names_slots(&self, node: super::NodeRef) -> bool {
+        let Some(tree) = self.values.semantic.tree(node.file) else { return true };
+        let Some(data) = tree.nodes.get(node.node as usize) else { return true };
+        self.scopes.iter().any(|&(file, start, end)| file == node.file && start <= data.start && data.end <= end)
+    }
+
+    fn frame_reaches(&mut self, start: crate::question::FrameId) -> bool {
+        const MAX_FRAMES: usize = 32;
+        let mut pending = vec![start];
+        let mut seen = Vec::new();
+        while let Some(id) = pending.pop() {
+            if id == crate::question::FrameId::ROOT || seen.contains(&id) { continue }
+            if seen.len() >= MAX_FRAMES { return true }
+            seen.push(id);
+            let Some(frame) = self.values.question.get(id) else { return true };
+            if let Some(args) = frame.args {
+                let Some((_, args)) = self.values.question.arguments(args) else { return true };
+                for value in args.iter().flatten() {
+                    if self.reaches_slots(value) { return true }
+                }
+            }
+            if let Some(through) = frame.through {
+                match through.target {
+                    Target::Node(node) if !self.positions.contains_key(&node) && !self.names_slots(node) => pending.push(through.frame),
+                    _ => return true,
+                }
+            }
+            pending.push(frame.parent);
+        }
+        false
     }
 
     /// Whether the call inference argument being related is a callback the
@@ -177,6 +295,7 @@ impl<'a, 'world> Run<'a, 'world> {
 
     pub(super) fn relate(&mut self, expected: &NodeValue, actual: &NodeValue) -> Known<bool> {
         if self.positions.is_empty() { return self.values.calls().accepts(expected, actual) }
+        if !self.reaches_slots(expected) && !self.reaches_slots(actual) { return self.values.calls().accepts(expected, actual) }
         let Some(_nest) = self.values.question.budget.nest() else { return Known::Unknown };
         let pair = (expected.clone(), actual.clone());
         if self.pending.contains(&pair) { return Known::Unknown }
@@ -194,7 +313,8 @@ impl<'a, 'world> Run<'a, 'world> {
             return Known::Unknown;
         }
         self.pending.push(pair);
-        let result = self.compare(expected, actual);
+        let values = self.values;
+        let result = traced(if self.validating { "validate" } else { "infer" }, expected, actual, values, || self.compare(expected, actual));
         self.pending.pop();
         result
     }
@@ -356,6 +476,50 @@ impl<'a, 'world> Run<'a, 'world> {
             }
         }
         if self.positions.is_empty() && expected == actual { return Known::Yes(true) }
+        // Every part the target requires, given as is (`A & B` from
+        // `A & B & S`): nothing to compare or infer.
+        if !expected.is_empty() && expected.iter().all(|leaf| self.slot(*leaf).is_none() && actual.contains(leaf)) { return Known::Yes(true) }
+        // A slot intersected with more (`S & Component`, an open slot with
+        // its bound): the actual infers the slot, as TypeScript infers to
+        // each part of an intersection target; only a validated match must
+        // also fit the rest (a bound the inferred value misses is the
+        // instantiation's problem, not this inference's).
+        if expected.len() > 1 {
+            let (slots, rest): (Vec<Leaf>, Vec<Leaf>) = expected.iter().partition(|leaf| self.slot(**leaf).is_some());
+            if !slots.is_empty() && !rest.is_empty() {
+                let whole = NodeValue::rows(vec![actual.to_vec()]);
+                let mut answer = if self.validating { self.relate(&NodeValue::rows(vec![rest]), &whole) } else { Known::Yes(true) };
+                // A primitive arm (traits, keys) would capture widened, losing
+                // the literal its bound must check (`1` against `enum { A }`):
+                // the slot keeps its bound instead.
+                let primitive = actual.iter().all(|leaf| matches!(leaf.target, Target::Traits(_) | Target::Key(_)));
+                for leaf in slots.into_iter().filter(|_| !primitive) {
+                    let Some(slot) = self.slot(leaf) else { continue };
+                    match self.capture(slot, &whole, true) {
+                        Known::Yes(false) => answer = Known::Yes(false),
+                        Known::Unknown if answer == Known::Yes(true) => answer = Known::Unknown,
+                        _ => {}
+                    }
+                }
+                return answer;
+            }
+        }
+        // Given a slot intersected with more (a parameter list `PARAMS &
+        // readonly unknown[]` meeting a callback's): the slot infers from the
+        // target, and stands for it once instantiated.
+        if actual.len() > 1 && actual.iter().any(|leaf| self.slot(*leaf).is_some()) && expected.iter().all(|leaf| self.slot(*leaf).is_none()) {
+            let whole = NodeValue::rows(vec![expected.to_vec()]);
+            let mut answer = Known::Yes(true);
+            for &leaf in actual {
+                let Some(slot) = self.slot(leaf) else { continue };
+                match self.capture(slot, &whole, false) {
+                    Known::Yes(false) => answer = Known::Yes(false),
+                    Known::Unknown if answer == Known::Yes(true) => answer = Known::Unknown,
+                    _ => {}
+                }
+            }
+            return answer;
+        }
         if let ([expected], [actual]) = (expected, actual) {
             match self.products(*expected, *actual) {
                 Known::Yes(Some(answer)) => return Known::Yes(answer),
@@ -477,7 +641,9 @@ impl<'a, 'world> Run<'a, 'world> {
                     let NodeValue::Alternatives(rows) = base else { continue };
                     let [base] = rows.as_slice() else { continue };
                     if seen.contains(base) { continue }
-                    if expected.iter().any(|row| row == base || self.covariant_row(row, base)) { return true }
+                    // Several bases make one row (`extends Component, Ext`): any
+                    // row they hold whole is a base.
+                    if expected.iter().any(|row| row == base || !row.is_empty() && row.iter().all(|leaf| base.contains(leaf)) || self.covariant_row(row, base)) { return true }
                     if seen.len() >= MAX_BASES { return false }
                     seen.push(base.clone());
                     pending.push(base.clone());

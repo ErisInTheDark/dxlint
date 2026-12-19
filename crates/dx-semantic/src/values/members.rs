@@ -698,7 +698,7 @@ impl Values<'_> {
         // a spread) gives way to a base that has its key.
         let has_bases = !kind.member_bases.is_empty();
         let yields = |member: &Member| has_bases && !member.sources.is_empty() && member.sources.iter().all(|source|
-            matches!(self.flags(source.site), Known::Yes(flags) if flags.iter().any(|flag| &**flag == "yields")));
+            self.has_flag(source.site, "yields") == Known::Yes(true));
         if wanted.is_some_and(|wanted| members.iter().any(|member| &member.key == wanted && !yields(member))) {
             return Known::Yes(members);
         }

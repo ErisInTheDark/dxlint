@@ -47,6 +47,26 @@ impl Values<'_> {
         Known::Yes(flags)
     }
 
+    /// Whether flag `name`'s condition holds on the declaration at `at`:
+    /// [`Values::flags`] for one name, testing no other flag's condition.
+    pub fn has_flag(&self, at: Leaf, name: &str) -> Known<bool> {
+        let Known::Yes(at) = self.semantic.leaf(at) else { return Known::Unknown };
+        let Target::Node(node) = at.target else { return Known::Yes(false) };
+        let Some(tree) = self.world.tree(node.file) else { return Known::Unknown };
+        let Some(node) = tree.nodes.get(node.node as usize) else { return Known::Unknown };
+        let Some(kind) = self.tables.kinds.get(node.matcher as usize) else { return Known::Unknown };
+        let mut unknown = false;
+        for flag in kind.calls.flags.iter().filter(|flag| &*flag.item == name) {
+            if !self.question.budget.step() { return Known::Unknown }
+            match flag.when.map_or(Known::Yes(true), |condition| self.world.condition(at, condition, self.semantic)) {
+                Known::Yes(true) => return Known::Yes(true),
+                Known::Yes(false) => {}
+                Known::Unknown => unknown = true,
+            }
+        }
+        if unknown { Known::Unknown } else { Known::Yes(false) }
+    }
+
     pub fn identity(&self, at: Leaf) -> Known<Option<Identity>> {
         let at = self.modified_source(at).unwrap_or(at);
         let Known::Yes(at) = self.semantic.leaf(at) else { return Known::Unknown };

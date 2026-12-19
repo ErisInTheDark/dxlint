@@ -1,0 +1,10 @@
+import .ts
+ignore "**/tsconfig.json"
+ignore "node_modules/typescript/lib/lib.fixture.d.ts"
+in ts_call rule call-selected {
+  info "{node}: {count(call_selection(node)?.selected ?? [])} selected"
+}
+in ts_member rule member-typed {
+  when parent is ts_declarator
+  info "{text}: {if value_constituents(node) == null then 'unknown' else 'known'}"
+}

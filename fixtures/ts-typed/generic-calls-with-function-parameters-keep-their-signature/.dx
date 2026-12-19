@@ -1,0 +1,7 @@
+import .ts
+ignore "**/tsconfig.json"
+ignore "node_modules/typescript/lib/lib.fixture.d.ts"
+in ts_call rule call-selected {
+  when callee is ts_member
+  info "{callee.node.object}: {count(call_selection(node)?.selected ?? [])} selected"
+}
