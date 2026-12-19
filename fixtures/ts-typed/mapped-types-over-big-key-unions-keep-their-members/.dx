@@ -1,0 +1,10 @@
+import .ts
+ignore "**/tsconfig.json"
+fn probe_known(n) = if value_constituents(n) == null then "unknown" else "known"
+in ts_identifier rule big-keys {
+  when "{node}" in ["keys", "back", "event"] && (parent is ts_declarator && parent.name.node == node || parent is ts_parameter)
+  info "{node}: {probe_known(node)}"
+}
+in ts_call rule big-keys-call {
+  info "selected {count((call_selection(node) ?? {selected: []}).selected)}"
+}

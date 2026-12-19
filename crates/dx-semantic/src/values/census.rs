@@ -61,6 +61,17 @@ impl Values<'_> {
         span.unwrap_or("").to_owned()
     }
 
+    /// `path:line` of a node leaf, for trace labels.
+    fn census_where(&self, leaf: Leaf) -> String {
+        let Target::Node(node) = leaf.target else { return format!("{:?}", leaf.target) };
+        let path = self.world.path(node.file).map(|path| path.display().to_string()).unwrap_or_default();
+        let line = self.world.tree(node.file).and_then(|tree| tree.nodes.get(node.node as usize))
+            .zip(self.world.text(node.file))
+            .and_then(|(data, text)| text.get(..data.start as usize))
+            .map_or(0, |before| before.matches('\n').count() + 1);
+        format!("{path}:{line}")
+    }
+
     fn census_leaf_at(&self, leaf: Leaf, loose: bool, depth: u32) -> u64 {
         let mut hash = FxHasher::default();
         match leaf.target {
@@ -153,7 +164,11 @@ impl Values<'_> {
         static UNIQUE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1 << 40);
         let with = |(strict, loose, label): (u64, u64, String), extra: u64| (strict ^ extra.wrapping_mul(0x9E37_79B9), loose ^ extra.wrapping_mul(0x9E37_79B9), label);
         if let Some(leaf) = key.downcast_ref::<Leaf>() { return self.census_leaf(*leaf) }
-        if let Some((leaf, id)) = key.downcast_ref::<(Leaf, u16)>() { return with(self.census_leaf(*leaf), u64::from(*id) + 1) }
+        if let Some((leaf, id)) = key.downcast_ref::<(Leaf, u16)>() {
+            let (strict, loose, label) = with(self.census_leaf(*leaf), u64::from(*id) + 1);
+            let name = self.semantic.tables.vocabulary.traits.get(usize::from(*id)).map_or("?", |name| &**name);
+            return (strict, loose, format!("trait {name} of {label} at {}", self.census_where(*leaf)));
+        }
         if let Some((leaf, member)) = key.downcast_ref::<(Leaf, Key)>() {
             let (strict, loose, label) = with(self.census_leaf(*leaf), self.census_key(Some(member)));
             return (strict, loose, format!(".{member:?} of {label}"));

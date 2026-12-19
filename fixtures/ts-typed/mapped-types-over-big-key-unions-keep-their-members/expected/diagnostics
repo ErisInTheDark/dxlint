@@ -1,0 +1,5 @@
+input.ts:3:56-3:61 big-keys#0 event: unknown
+input.ts:8:15-8:19 big-keys#0 keys: known
+input.ts:9:14-9:43 big-keys-call#0 selected 1
+input.ts:9:26-9:31 big-keys#0 event: known
+input.ts:9:7-9:11 big-keys#0 back: known

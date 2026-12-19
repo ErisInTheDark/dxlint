@@ -904,22 +904,33 @@ pub(super) fn combine(values: &Values<'_>, inputs: impl IntoIterator<Item = Node
         };
         if intersection && alternatives.is_empty() { return NodeValue::never() }
         if intersection {
-            let mut product = Vec::new();
-            for left in &result {
-                for right in &alternatives {
-                    if !values.question.budget.step() {
-                        return NodeValue::Unknown;
-                    }
-                    let mut conjunction = left.clone();
-                    for &leaf in right {
-                        if !values.question.budget.hop() {
-                            return NodeValue::Unknown;
+            let multiply = || {
+                let mut product = Vec::new();
+                for left in &result {
+                    for right in &alternatives {
+                        if !values.question.budget.step() { return None }
+                        let mut conjunction = left.clone();
+                        for &leaf in right {
+                            if !values.question.budget.hop() { return None }
+                            if !conjunction.contains(&leaf) { conjunction.push(leaf) }
                         }
-                        if !conjunction.contains(&leaf) { conjunction.push(leaf) }
+                        product.push(conjunction);
                     }
-                    product.push(conjunction);
                 }
-            }
+                Some(product)
+            };
+            // Many rows met with one (`keyof` a big map `& string`) make no
+            // more rows than they are: built on an allowance for their size,
+            // like the normalizing after it. A real cross product stays on
+            // the fact's own allowance.
+            let rows = result.len().saturating_mul(alternatives.len());
+            let product = if rows > SPREAD_DETACHED && (result.len() == 1 || alternatives.len() == 1) {
+                let allowance = u32::try_from(rows).unwrap_or(u32::MAX).saturating_mul(SPREAD_STEPS_PER_PART);
+                values.question.budget.sized(allowance, multiply).ok().flatten()
+            } else {
+                multiply()
+            };
+            let Some(product) = product else { return NodeValue::Unknown };
             result = product;
         } else {
             for alternative in alternatives {
