@@ -1,0 +1,8 @@
+import .ts
+ignore "**/tsconfig.json"
+in ts_identifier rule node-site {
+  when parent is ts_declarator && parent.name.node == node
+  let own = node_site(node)
+  let named = first(site_field(node, node_site(parent.node), "name"))
+  info "{own.kind}/{own.name}/{own == named}"
+}

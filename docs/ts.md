@@ -275,7 +275,7 @@ is wrong, messages) is written in the rule. A fact taking arguments is called (`
 | `value_has_expected(node)` | true when contextual type exists, false when known absent, null when unknown; does not expand the value |
 | `value_widened(node)` | the widened value (`widens` recipe), in the `value_constituents` shape |
 | `value_accepts(node, other, allowing, given)` | whether every value `other` may be is one `node` allows (assignability), each side read as its `"value"`, `"expected"` or `"widened"` value; null when either side is unknown or absent |
-| `node_site(node)` | the node as a `{file, node}` site record (canonical semantic node), comparable with the sites other queries return (`call_binding` arguments, sources); null for a non-node |
+| `node_site(node)` | the node (canonical semantic node) as a `{file, node, kind, name}` site, equal to the site `site_field`, `site_parent` and `site_sources` give for it; `call_binding` arguments and other `{file, node}` sites match it by `file` and `node`; null for a non-node |
 | `value_expected_handle(node)` | the value the node's context expects (as `value_expected`), as a handle; null when nothing is expected or unknown |
 | `value_union(node, [handle, ...])` | one handle for the union of the node's value and each listed handle (unions compose: never is the identity); null when any input is unknown. Takes a handle too |
 | `value_same(node, handle)` | true when the node's value (or a handle) is provably the same value as the handle's: equal, or instances of one declaration with the same arguments (`Map<string, string>` reached from two sites); a modified value (`Readonly<T>`) is never the same as its source. Null otherwise (never false). Takes a handle too |

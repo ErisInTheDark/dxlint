@@ -20,10 +20,10 @@ pub(super) static FUNCTIONS: &[QueryFunction] = &[
     QueryFunction { name: "value_may_have_carrier", arity: 1, call: |semantic, at, _| may_have_carrier(semantic, semantic.values().values(at)) },
     QueryFunction { name: "value_alternatives", arity: 1, call: |semantic, at, args| alternatives(semantic, semantic.values().values(at), args) },
     QueryFunction { name: "node_site", arity: 1, call: |semantic, at, _| match semantic.leaf(at) {
-        Known::Yes(crate::names::question::Leaf { target: crate::names::question::Target::Node(node), .. }) => Known::Yes(Value::record(vec![
-            ("file".into(), Value::Num(f64::from(node.file))),
-            ("node".into(), Value::Num(f64::from(node.node))),
-        ])),
+        Known::Yes(crate::names::question::Leaf { target: crate::names::question::Target::Node(node), .. }) => match site_record(semantic, node) {
+            Some(site) => Known::Yes(site),
+            None => Known::Unknown,
+        },
         Known::Yes(_) => Known::Yes(Value::Null),
         Known::Unknown => Known::Unknown,
     } },
