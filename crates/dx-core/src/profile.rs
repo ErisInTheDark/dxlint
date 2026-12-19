@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 
 use crate::fx_hash::FxHashMap;
 
+/// Why another file's value wasn't shared, by [`Profile::shared_value_skips`] index.
+pub const SHARED_VALUE_SKIPS: [&str; 6] = ["frame from linted file", "no key", "unknown", "this world's own", "budget cut", "not run-wide"];
+
 thread_local! {
     /// This thread's outermost native fact time so far, and how deeply fact
     /// computations are nested right now (a fact may read another fact).
@@ -241,9 +244,7 @@ pub struct Profile {
     /// Other files' values taken from another world, and values offered.
     pub shared_value_hits: AtomicU64,
     pub shared_value_publishes: AtomicU64,
-    /// Steps of other files' values not shared, by why: frame built from
-    /// the linted file, no run-wide key otherwise, unknown, read the linted
-    /// file, budget cut, value not expressible run-wide.
+    /// Steps of other files' values not shared, by why ([`SHARED_VALUE_SKIPS`]).
     pub shared_value_skips: [AtomicU64; 6],
     pub shared_answer_deps: [AtomicU64; 6],
     pub shared_answer_groups: [AtomicU64; 6],

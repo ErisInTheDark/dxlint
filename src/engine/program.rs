@@ -609,6 +609,7 @@ pub(super) enum StableLeaf {
     Node(Layout, u32, StableFrame),
     Scope(Layout, u32, StableFrame),
     Traits(u64, StableFrame),
+    Key(StableKey, StableFrame),
 }
 
 /// A frame every world builds alike: none, or one built only from other

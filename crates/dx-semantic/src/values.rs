@@ -153,7 +153,7 @@ pub(crate) fn trace_unknown() -> bool {
 /// site whose text holds `<text>` prints with a hash of its shape, known
 /// ones too, so two runs' outputs diff at the first answer that parts ways.
 #[cfg(feature = "work")]
-pub(crate) fn trace_match() -> Option<&'static str> {
+pub fn trace_match() -> Option<&'static str> {
     static MATCH: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     MATCH.get_or_init(|| std::env::var("DXLINT_TRACE_MATCH").ok()).as_deref()
 }

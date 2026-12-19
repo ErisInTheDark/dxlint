@@ -1791,6 +1791,7 @@ impl<'a> Files<'a> {
             Target::Node(node) => Some(StableLeaf::Node(self.shared_layout(node.file)?, node.node, frame)),
             Target::Scope(scope) => Some(StableLeaf::Scope(self.shared_layout(scope.file)?, scope.scope, frame)),
             Target::Traits(bits) => Some(StableLeaf::Traits(bits, frame)),
+            Target::Key(id) => Some(StableLeaf::Key(self.stable_key(&semantic.question.key(id)?)?, frame)),
             _ => None,
         }
     }
@@ -1869,6 +1870,7 @@ impl<'a> Files<'a> {
             StableLeaf::Node(layout, node, frame) => (Target::Node(NodeRef { file: self.laid_out(layout)?, node: *node }), frame),
             StableLeaf::Scope(layout, scope, frame) => (Target::Scope(ScopeRef { file: self.laid_out(layout)?, scope: *scope }), frame),
             StableLeaf::Traits(bits, frame) => (Target::Traits(*bits), frame),
+            StableLeaf::Key(key, frame) => (Target::Key(semantic.question.intern_key(self.local_key(key)?)), frame),
         };
         Some(Leaf { target, frame: self.local_frame(*frame, semantic)? })
     }
@@ -1946,9 +1948,9 @@ impl<'a> Files<'a> {
 
     /// `compute`s the value kept at `key`, in a session where shared
     /// answers are made, and publishes it when every world would have it;
-    /// with that answer, when it is one.
+    /// with that answer, or why it isn't one (a `shared_value_skips` index).
     fn make_shared_value(self, answers: &super::program::ProgramAnswers, key: super::program::ValueKey, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> NodeValue)
-        -> (NodeValue, Option<super::reads::Cached<Option<super::program::StableValue>>>) {
+        -> (NodeValue, Result<super::reads::Cached<Option<super::program::StableValue>>, usize>) {
         let profile = self.0.ctx.profile;
         let started = profile.map(|_| super::Profile::thread_steps());
         let values = semantic.values();
@@ -1968,37 +1970,95 @@ impl<'a> Files<'a> {
                 if let Some(profile) = profile { super::Profile::add(&profile.shared_value_publishes, 1) }
                 let kept = super::reads::Cached { value: stable, reads: super::reads::shared(answer.reads.clone()) };
                 answers.keep_value(key, kept.clone(), spent >= super::program::KEEP_FIRST_STEPS);
-                Some(kept)
+                Ok(kept)
             }
             Err(reason) => {
                 if let (Some(profile), Some(started)) = (profile, started) {
                     super::Profile::add(&profile.shared_value_skips[reason], super::Profile::thread_steps() - started);
                 }
-                None
+                #[cfg(feature = "work")]
+                if reason == 5 && crate::semantic::values::trace_match().is_some() {
+                    self.trace_share("value part", &self.unstable_part(&answer.value, semantic), Some(answers), || {
+                        let super::program::StableLeaf::Node(layout, node, _) = &key.1 else { return String::new() };
+                        self.laid_out(layout).map(|file| semantic.values().census_leaf(Leaf { target: Target::Node(NodeRef { file, node: *node }), frame: FrameId::ROOT }).2).unwrap_or_default()
+                    });
+                }
+                Err(reason)
             }
         };
         (answer.value, kept)
     }
 
+    /// The first leaf of `value` no run-wide key names, and why.
+    #[cfg(feature = "work")]
+    fn unstable_part(self, value: &NodeValue, semantic: &Semantic<'_>) -> String {
+        let NodeValue::Alternatives(rows) = value else { return "not alternatives".into() };
+        for leaf in rows.iter().flat_map(|row| row.iter()) {
+            if self.stable_leaf(*leaf, semantic).is_some() { continue }
+            let kind = match leaf.target {
+                Target::Node(node) if node.file == 0 => "linted-file node",
+                Target::Scope(scope) if scope.file == 0 => "linted-file scope",
+                Target::Node(_) | Target::Scope(_) | Target::Traits(_) => "unstable frame",
+                Target::Product(_) => "product",
+                Target::Modified(_) => "modified",
+                Target::Key(_) => "key",
+                Target::Globals(_) => "globals",
+            };
+            return format!("not run-wide: {kind} {}", semantic.values().census_leaf(*leaf).2);
+        }
+        "not run-wide: no unstable leaf".into()
+    }
+
     /// `compute`s fact `key` in a session where shared answers are made,
-    /// and publishes it when every world would derive it.
+    /// and publishes it when every world would derive it; with that
+    /// answer, or why it isn't one.
     fn make_shared_fact(self, answers: &super::program::ProgramAnswers, key: super::program::RunFactKey, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> Option<Fact>)
-        -> (Option<Fact>, Option<super::reads::Cached<super::program::StableFact>>) {
+        -> (Option<Fact>, Result<super::reads::Cached<super::program::StableFact>, &'static str>) {
         let values = semantic.values();
         let mark = values.cycle_mark();
         let steps_before = semantic.question.budget.steps_taken();
         let answer = super::reads::Cached::compute(|| compute());
         let spent = semantic.question.budget.steps_taken().saturating_sub(steps_before);
         super::reads::note_group(&answer.reads);
-        let mut kept = None;
-        if !semantic.question.budget.limited() && !values.cycled_since(mark) {
-            if let Some(fact) = answer.value.as_ref().and_then(|fact| self.stable_fact(fact, semantic)) {
-                let fact = super::reads::Cached { value: fact, reads: super::reads::shared(answer.reads.clone()) };
-                answers.keep_fact(key, fact.clone(), spent >= super::program::KEEP_FIRST_STEPS);
-                kept = Some(fact);
-            }
-        }
+        let kept = if semantic.question.budget.limited() { Err("budget cut") }
+            else if values.cycled_since(mark) { Err("cycled") }
+            else {
+                match answer.value.as_ref().map(|fact| self.stable_fact(fact, semantic)) {
+                    None => Err("unknown"),
+                    Some(None) => Err("not run-wide"),
+                    Some(Some(fact)) => {
+                        let fact = super::reads::Cached { value: fact, reads: super::reads::shared(answer.reads.clone()) };
+                        answers.keep_fact(key, fact.clone(), spent >= super::program::KEEP_FIRST_STEPS);
+                        Ok(fact)
+                    }
+                }
+            };
         (answer.value, kept)
+    }
+
+    /// `DXLINT_TRACE_MATCH=<text>` (work builds): how the run's shared
+    /// store met a value or fact whose label holds `<text>`, and in which
+    /// program's store.
+    #[cfg(feature = "work")]
+    fn trace_share(self, kind: &str, outcome: &str, answers: Option<&super::program::ProgramAnswers>, label: impl FnOnce() -> String) {
+        let Some(needle) = crate::semantic::values::trace_match() else { return };
+        let label = label();
+        if !label.contains(needle) { return }
+        let store = answers.map_or(0, |answers| answers as *const super::program::ProgramAnswers as usize);
+        eprintln!("SHARE {kind} {outcome} store {store:x} {}", label.replace(['\n', '\r', '\t'], ""));
+    }
+
+    /// Why `leaf` has no run-wide key.
+    #[cfg(feature = "work")]
+    fn unshared_because(self, leaf: Leaf, semantic: &Semantic<'_>) -> &'static str {
+        let file = match leaf.target {
+            Target::Node(node) => Some(node.file),
+            Target::Scope(scope) => Some(scope.file),
+            _ => None,
+        };
+        if file == Some(0) { "no key: in the linted file" }
+        else if self.stable_frame(leaf.frame, semantic).is_none() { "no key: frame from the linted file" }
+        else { "no key: no shared store" }
     }
 
     fn local_fact_key(self, key: &super::program::StableFactKey, semantic: &Semantic<'_>) -> Option<FactKey> {
@@ -2669,33 +2729,56 @@ impl World for Files<'_> {
         let skip = |reason: usize| if let (Some(profile), Some(started)) = (profile, started) {
             super::Profile::add(&profile.shared_value_skips[reason], super::Profile::thread_steps() - started);
         };
+        #[cfg(feature = "work")]
+        let trace = |outcome: &str, answers: Option<&super::program::ProgramAnswers>| self.trace_share("value", outcome, answers, || semantic.values().census_leaf(leaf).2);
         let Some((answers, key)) = self.value_key(leaf, semantic) else {
+            #[cfg(feature = "work")]
+            trace(self.unshared_because(leaf, semantic), None);
             let value = compute();
             skip(if self.stable_frame(leaf.frame, semantic).is_none() { 0 } else { 1 });
             return value;
         };
-        if let Some(value) = self.taken_value(&answers, &key, semantic) { return value }
-        if self.0.neutral.get() { return self.make_shared_value(&answers, key, semantic, compute).0 }
+        if let Some(value) = self.taken_value(&answers, &key, semantic) {
+            #[cfg(feature = "work")]
+            trace("taken", Some(&answers));
+            return value;
+        }
+        if self.0.neutral.get() {
+            let (value, _kept) = self.make_shared_value(&answers, key, semantic, compute);
+            #[cfg(feature = "work")]
+            trace(_kept.as_ref().map_or_else(|&reason| super::profile::SHARED_VALUE_SKIPS[reason], |_| "made, kept"), Some(&answers));
+            return value;
+        }
         // Made where every world would make it, under this very key; one
         // the run can't keep is this world's own.
-        let mut made = None;
+        let mut made = Err(1);
         self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, |neutral| {
             let Some(leaf) = self.local_leaf(&key.1, neutral) else { return };
             made = self.make_shared_value(&answers, key.clone(), neutral, &mut || neutral.values().evaluate_unshared(leaf)).1;
         });
-        if let Some(value) = self.taken_value(&answers, &key, semantic) { return value }
+        if let Some(value) = self.taken_value(&answers, &key, semantic) {
+            #[cfg(feature = "work")]
+            trace("made, then taken", Some(&answers));
+            return value;
+        }
         // The run keeps an answer from its second asking on: the first
         // asker takes it as made.
-        if let Some(made) = made {
+        #[cfg(feature = "work")]
+        if let Err(reason) = &made { trace(super::profile::SHARED_VALUE_SKIPS[*reason], Some(&answers)) }
+        if let Ok(made) = made {
             let value = match &made.value {
                 Some(value) => self.local_value(value, semantic),
                 None => Some(NodeValue::Unknown),
             };
             if let Some(value) = value {
+                #[cfg(feature = "work")]
+                trace("made, first asker", Some(&answers));
                 super::reads::note_group(&made.reads);
                 return value;
             }
         }
+        #[cfg(feature = "work")]
+        trace("own", Some(&answers));
         let value = compute();
         skip(3);
         value
@@ -2742,31 +2825,58 @@ impl World for Files<'_> {
     }
 
     fn shared_fact(&self, key: &FactKey, semantic: &Semantic<'_>, compute: &mut dyn FnMut() -> Option<Fact>) -> Option<Fact> {
-        let Some((answers, stable)) = self.run_fact_key(key, semantic) else { return compute() };
+        #[cfg(feature = "work")]
+        let trace = |outcome: &str, answers: Option<&super::program::ProgramAnswers>| self.trace_share("fact", outcome, answers, || fact_label(key, semantic));
+        let Some((answers, stable)) = self.run_fact_key(key, semantic) else {
+            #[cfg(feature = "work")]
+            trace(self.unshared_because(fact_leaf(key).unwrap_or(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }), semantic), None);
+            return compute();
+        };
         let found = || {
             let found = answers.fact_answer(&stable)?;
             let fact = self.local_fact(&found.value, semantic)?;
             super::reads::note_group(&found.reads);
             Some(fact)
         };
-        if let Some(fact) = found() { return Some(fact) }
-        if self.0.neutral.get() { return self.make_shared_fact(&answers, stable, semantic, compute).0 }
+        if let Some(fact) = found() {
+            #[cfg(feature = "work")]
+            trace("taken", Some(&answers));
+            return Some(fact);
+        }
+        if self.0.neutral.get() {
+            let (fact, _kept) = self.make_shared_fact(&answers, stable, semantic, compute);
+            #[cfg(feature = "work")]
+            trace(_kept.as_ref().map_or_else(|&reason| reason, |_| "made, kept"), Some(&answers));
+            return fact;
+        }
         // Made where every world would make it, under this very key; one
         // the run can't keep is this world's own.
         if answers.fact_answer(&stable).is_none() {
-            let mut made = None;
+            let mut made = Err("no local key");
             self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, |neutral| {
                 let Some(key) = self.local_fact_key(&stable.1, neutral) else { return };
                 made = self.make_shared_fact(&answers, stable.clone(), neutral, &mut || neutral.values().derive_fact(&key)).1;
             });
-            if let Some(fact) = found() { return Some(fact) }
+            if let Some(fact) = found() {
+                #[cfg(feature = "work")]
+                trace("made, then taken", Some(&answers));
+                return Some(fact);
+            }
+            #[cfg(feature = "work")]
+            if let Err(reason) = &made { trace(reason, Some(&answers)) }
             // Kept from its second asking on: the first asker takes it as made.
-            if let Some(fact) = made.and_then(|made| {
+            if let Some(fact) = made.ok().and_then(|made| {
                 let fact = self.local_fact(&made.value, semantic)?;
                 super::reads::note_group(&made.reads);
                 Some(fact)
-            }) { return Some(fact) }
+            }) {
+                #[cfg(feature = "work")]
+                trace("made, first asker", Some(&answers));
+                return Some(fact);
+            }
         }
+        #[cfg(feature = "work")]
+        trace("own", Some(&answers));
         compute()
     }
 
@@ -3150,6 +3260,29 @@ fn run(ctx: &Ctx<'_>, e: &VExpr) -> Known<Value<'static>> {
     let session = Session::new(ctx, ctx.node, &[]);
     let value = session.value(e, None).map(Value::into_static);
     value.map_or(Known::Unknown, Known::Yes)
+}
+
+/// The leaf fact `key` is about, for traces.
+#[cfg(feature = "work")]
+fn fact_leaf(key: &FactKey) -> Option<Leaf> {
+    match key {
+        FactKey::Trait(leaf, _) | FactKey::Optional(leaf) | FactKey::Closed(leaf) | FactKey::MemberKey(leaf, _) | FactKey::Members(leaf) => Some(*leaf),
+        FactKey::Accepts(..) => None,
+    }
+}
+
+/// Fact `key` in words, for `DXLINT_TRACE_MATCH`.
+#[cfg(feature = "work")]
+fn fact_label(key: &FactKey, semantic: &Semantic<'_>) -> String {
+    let at = |leaf: Leaf| semantic.values().census_leaf(leaf).2;
+    match key {
+        FactKey::Trait(leaf, id) => format!("trait {id} of {}", at(*leaf)),
+        FactKey::Optional(leaf) => format!("optional {}", at(*leaf)),
+        FactKey::Closed(leaf) => format!("closed {}", at(*leaf)),
+        FactKey::MemberKey(leaf, member) => format!("{member:?} of {}", at(*leaf)),
+        FactKey::Members(leaf) => format!("members of {}", at(*leaf)),
+        FactKey::Accepts(..) => "accepts".to_string(),
+    }
 }
 
 #[cfg(test)]
