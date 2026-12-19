@@ -1,0 +1,3 @@
+lang t "*.t"
+in .t match x /X+/
+in x index sized by text as num(text)

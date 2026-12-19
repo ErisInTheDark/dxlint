@@ -567,7 +567,15 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         if unplaced.is_empty() { fingerprint } else { hash.finish() }
     };
     shared_items.extend(unplaced.into_iter().map(|item| crate::config::ast::SharedItem::plain(item.at, item.hash, Default::default())));
-    let index_readers = super::prune::rules_mentioning(&config, "indexed");
+    let mut index_readers = crate::fx_hash::FxHashSet::default();
+    for rule in super::prune::rules_mentioning(&config, "indexed") {
+        match rule.kind {
+            RuleKind::Check | RuleKind::Highlight(_) => { index_readers.insert(rule.name.text.as_str()); }
+            RuleKind::Index => errors.push(ConfigError::new(rule.name.span, format!("index `{}` reads `indexed(...)`, which never answers in an `index` rule", rule.name.text))
+                .note("an index files what each file holds by itself; read other files' filings in the rules that use them")),
+            _ => {}
+        }
+    }
     for rule in &mut rules {
         rule.reads_index = index_readers.contains(rule.name.as_str());
     }

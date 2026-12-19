@@ -1866,7 +1866,9 @@ lint and their filings are kept in `.dxcache` beside its problems (never
 shown as problems, never suppressed), so give them a `requires` when few
 files hold what they file. `indexed(name, key)` gives what every file of the
 project filed there, as `[{ file, offset, end, label }]`, in lenses, inlays
-and hovers, and in rules (never in `index` rules themselves). When a rule
+and hovers, and in rules (never in `index` rules themselves: there it fails,
+and an `index` rule that fails reports a `dxlint` error instead of its
+filing). When a rule
 reads it, `dxlint` (and `dxlint fixtures`, per scenario) first indexes the
 whole project: a file whose saved lint still holds, everything it read
 included, files what it filed then; the rest run only their `index` rules. So

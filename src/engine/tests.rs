@@ -179,6 +179,17 @@ fn searches_name_index_rules_that_are_on_once_each() {
 }
 
 #[test]
+fn index_rules_reading_the_index_fail_to_build() {
+    let base = "in .t match word /\\b[a-z]+\\b/\nin word index words by text\n";
+    let direct = errors(&format!("{base}in word index counted by text as count(indexed(\"words\", text))\n"));
+    assert!(direct.iter().any(|e| e.contains("index `counted` reads `indexed(...)`")), "{direct:?}");
+    let helped = errors(&format!("{base}fn uses(n) = count(indexed(\"words\", n.text))\nin word index counted by text as uses(node)\n"));
+    assert!(helped.iter().any(|e| e.contains("index `counted` reads `indexed(...)`")), "{helped:?}");
+    let reader = errors(&format!("{base}in word rule lone info \"lone\" {{ when count(indexed(\"words\", text)) == 1 }}\n"));
+    assert!(reader.is_empty(), "{reader:?}");
+}
+
+#[test]
 fn filings_outlive_suppressions_and_the_cache() {
     let root = std::env::temp_dir().join("dxlint-engine-tests").join("filings");
     let _ = std::fs::remove_dir_all(&root);

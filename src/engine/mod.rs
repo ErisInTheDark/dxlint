@@ -181,6 +181,14 @@ impl Rule {
         matches!(self.kind, crate::config::ast::RuleKind::Index)
     }
 
+    /// The error this rule failing at `start..end` reports. An `index`
+    /// rule's own findings are filings, never shown: its failure is the
+    /// engine's problem, or it would vanish with the filing it cost.
+    fn failure(&self, error: String, start: usize, end: usize) -> Diagnostic {
+        let (rule, what) = if self.files() { (ENGINE_RULE.to_owned(), "index") } else { (self.name.clone(), "rule") };
+        Diagnostic::new(rule, Severity::Error, format!("{what} `{}` failed here: {error}", self.name), None, start, end)
+    }
+
     /// The final configuration used to specialise this rule's expressions.
     pub fn options(&self) -> &[OptionSlot] {
         &self.options
@@ -2049,8 +2057,7 @@ fn only_reads_ancestor(e: &crate::vm::VExpr, root_matcher: u32) -> bool {
         let session = crate::vm::Session::new(ctx, ctx.node, &f.locals_vm);
         let failed = |e: String| {
             let node = ctx.tree.node(ctx.node);
-            let message = format!("rule `{}` failed here: {e}", f.name);
-            vec![Diagnostic::new(f.name.clone(), Severity::Error, message, None, node.start as usize, node.end as usize)]
+            vec![f.failure(e, node.start as usize, node.end as usize)]
         };
         if !f.node_when.is_empty() {
             // Guard lambdas are compiled after the rule's item slot even
@@ -2089,7 +2096,7 @@ fn only_reads_ancestor(e: &crate::vm::VExpr, root_matcher: u32) -> bool {
     fn apply_item(&self, f: &Rule, ctx: &Ctx, session: &crate::vm::Session<'_, Ctx>, item: Option<crate::vm::V>, first_failed: &mut bool) -> Option<Diagnostic> {
         let node = ctx.tree.node(ctx.node);
         let (start, end) = (node.start as usize, node.end as usize);
-        let failed = |e: String| Diagnostic::new(f.name.clone(), Severity::Error, format!("rule `{}` failed here: {e}", f.name), None, start, end);
+        let failed = |e: String| f.failure(e, start, end);
         for i in 0..f.when.len() {
             match self.condition_holds(session, item, &f.when_vm, i) {
                 Ok(true) => {}

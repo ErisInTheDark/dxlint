@@ -505,10 +505,9 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
     Some(Decision { gone, unneeded_attrs, functions })
 }
 
-/// Which turned-on `rule` or `highlight` names reach a call of, or any mention
-/// of, `name` through the helpers and `let`s they read.
-pub(super) fn rules_mentioning<'a>(config: &'a Config, name: &str) -> FxHashSet<&'a str> {
-    use crate::config::ast::RuleKind;
+/// Which turned-on rules, of any kind, reach a call of, or any mention of,
+/// `name` through the helpers and `let`s they read.
+pub(super) fn rules_mentioning<'a>(config: &'a Config, name: &str) -> Vec<&'a crate::config::ast::RuleDef> {
     let deps = dependencies(config, true);
     let mut reverse: FxHashMap<&str, Vec<&str>> = FxHashMap::default();
     for (&from, tos) in &deps {
@@ -526,15 +525,11 @@ pub(super) fn rules_mentioning<'a>(config: &'a Config, name: &str) -> FxHashSet<
             }
         }
     }
-    let mut found = FxHashSet::default();
-    for r in config.rules.iter().filter(|r| r.live() && matches!(r.kind, RuleKind::Check | RuleKind::Highlight(_))) {
+    config.rules.iter().filter(|r| r.live() && {
         let mut names = Names::default();
         rule_names(r, &mut names);
-        if names.iter().any(|n| reaches.contains(n)) {
-            found.insert(r.name.text.as_str());
-        }
-    }
-    found
+        names.iter().any(|n| reaches.contains(n))
+    }).map(|r| &**r).collect()
 }
 
 /// Adds to `needed` everything its names depend on.
