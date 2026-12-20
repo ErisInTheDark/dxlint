@@ -425,7 +425,33 @@ pub struct QueryContext {
     /// ([`WORLD_UNSET`]: uncached, [`WORLD_NONE`]: not shareable), indexed densely by `FrameId`.
     world_frames: std::cell::RefCell<Vec<u64>>,
     frames_by_world: std::cell::RefCell<dx_core::fx_hash::FxHashMap<u64, FrameId>>,
+    /// Products and modified values by the id the world shares them under.
+    world_products: std::cell::RefCell<WorldIds>,
+    world_modified: std::cell::RefCell<WorldIds>,
     pub budget: Budget,
+}
+
+/// A context's ids paired with the world's shared ids, both ways; `None`
+/// once a pairing was tried and failed (or while it is being made, so a
+/// value reaching itself fails rather than recursing).
+#[derive(Default)]
+struct WorldIds {
+    to_world: dx_core::fx_hash::FxHashMap<u32, Option<u32>>,
+    from_world: dx_core::fx_hash::FxHashMap<u32, Option<u32>>,
+}
+
+impl WorldIds {
+    fn side(&mut self, to_world: bool) -> &mut dx_core::fx_hash::FxHashMap<u32, Option<u32>> {
+        if to_world { &mut self.to_world } else { &mut self.from_world }
+    }
+}
+
+fn paired(table: &std::cell::RefCell<WorldIds>, id: u32, to_world: bool, make: impl FnOnce() -> Option<u32>) -> Option<u32> {
+    if let Some(&cached) = table.borrow_mut().side(to_world).get(&id) { return cached }
+    table.borrow_mut().side(to_world).insert(id, None);
+    let made = make();
+    table.borrow_mut().side(to_world).insert(id, made);
+    made
 }
 
 /// A value handed to rules: valid only in the [`QueryContext`] that made
@@ -480,6 +506,8 @@ pub struct Interned {
     owner: u32,
     world_frames: Vec<u64>,
     frames_by_world: dx_core::fx_hash::FxHashMap<u64, FrameId>,
+    world_products: WorldIds,
+    world_modified: WorldIds,
 }
 
 impl QueryContext {
@@ -496,6 +524,8 @@ impl QueryContext {
             owner: self.owner.replace(0),
             world_frames: self.world_frames.take(),
             frames_by_world: self.frames_by_world.take(),
+            world_products: self.world_products.take(),
+            world_modified: self.world_modified.take(),
         }
     }
 
@@ -510,6 +540,8 @@ impl QueryContext {
         self.owner.set(interned.owner);
         self.world_frames.replace(interned.world_frames);
         self.frames_by_world.replace(interned.frames_by_world);
+        self.world_products.replace(interned.world_products);
+        self.world_modified.replace(interned.world_modified);
     }
 
     /// A context for once-per-run work (program selection, inputs, roots):
@@ -645,6 +677,26 @@ impl QueryContext {
             table[idx] = id;
         }
         Some(frame)
+    }
+
+    /// `product`'s world-wide id, made once per context.
+    pub fn world_product(&self, product: ProductId, make: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        paired(&self.world_products, product.0, true, make)
+    }
+
+    /// The product world-wide `id` stands for here, made once per context.
+    pub fn product_for_world(&self, id: u32, make: impl FnOnce() -> Option<ProductId>) -> Option<ProductId> {
+        paired(&self.world_products, id, false, || make().map(|product| product.0)).map(ProductId)
+    }
+
+    /// `modified`'s world-wide id, made once per context.
+    pub fn world_modified(&self, modified: ModifiedId, make: impl FnOnce() -> Option<u32>) -> Option<u32> {
+        paired(&self.world_modified, modified.0, true, make)
+    }
+
+    /// The modified value world-wide `id` stands for here, made once per context.
+    pub fn modified_for_world(&self, id: u32, make: impl FnOnce() -> Option<ModifiedId>) -> Option<ModifiedId> {
+        paired(&self.world_modified, id, false, || make().map(|modified| modified.0)).map(ModifiedId)
     }
 
     /// Evaluated arguments `id`: whether they overlay a parent's (unbound

@@ -1279,7 +1279,7 @@ impl Values<'_> {
                 if self.through_not_invoke(through)
                     && self.owner_formal_count(owner) == Some(sites.len())
                 {
-                    if let Some(args) = self.pure_trait_arguments(&sites) {
+                    if let Some(args) = self.canonical_arguments(&sites) {
                         return self.question.bind_definition(super::question::FrameId::ROOT, owner, None, Some(args), classes);
                     }
                 }
@@ -1314,36 +1314,86 @@ impl Values<'_> {
         tree.semantic_follow_with(owner.node, path, &mut || true).map(|nodes| nodes.len())
     }
 
-    /// Converts explicit type argument `sites` to canonical trait-only
-    /// `NodeValue`s when every site's recipe is purely `Value::Traits` or a
-    /// union thereof (determined by syntax alone, never reading session state).
-    fn pure_trait_arguments(&self, sites: &[Leaf]) -> Option<Vec<NodeValue>> {
+    /// Converts explicit type argument `sites` to canonical run-wide
+    /// `NodeValue`s when every site resolves without evaluating any value body:
+    /// pure-syntax `Value::Traits`, unions/parentheses thereof, or references
+    /// whose foreign declarations' values are already kept run-wide
+    /// (`world.shared_value_kept`).
+    fn canonical_arguments(&self, sites: &[Leaf]) -> Option<Vec<NodeValue>> {
         let mut args = Vec::with_capacity(sites.len());
         for &site in sites {
-            let Target::Node(node) = site.target else { return None };
-            let names = self.world.names(node.file)?;
-            if names.declared.contains_key(&node.node)
-                || names.declaration.contains_key(&node.node)
-                || names.merged.contains_key(&node.node)
-            {
-                return None;
-            }
-            let Known::Yes(Some(recipe)) = self.unwrap_recipe(site) else { return None };
-            let val = match recipe {
-                Value::Traits(bits) => NodeValue::leaf(Leaf { target: Target::Traits(*bits), frame: super::question::FrameId::ROOT }),
-                Value::Union(parts) if !parts.is_empty() && parts.iter().all(|p| matches!(p, Value::Traits(_))) => {
-                    let rows: Vec<Vec<Leaf>> = parts.iter().map(|p| match p {
-                        Value::Traits(bits) => vec![Leaf { target: Target::Traits(*bits), frame: super::question::FrameId::ROOT }],
-                        _ => unreachable!(),
-                    }).collect();
-                    self.normalize(NodeValue::rows(rows))
-                }
-                _ => return None,
-            };
+            let val = self.canonical_argument(site, 0)?;
             if val == NodeValue::Unknown { return None }
             args.push(val);
         }
         Some(args)
+    }
+
+    fn canonical_argument(&self, site: Leaf, depth: u8) -> Option<NodeValue> {
+        if depth > 4 { return None }
+        let Target::Node(node) = site.target else { return None };
+        let names = self.world.names(node.file)?;
+        if names.declared.contains_key(&node.node)
+            || names.declaration.contains_key(&node.node)
+            || names.merged.contains_key(&node.node)
+        {
+            return None;
+        }
+        let Known::Yes(Some(recipe)) = self.unwrap_recipe(site) else { return None };
+        let plain_steps = |path: &[u16]| path.iter().all(|&l| l < super::ATTR_STEP && l != super::PARENT && l != super::IT);
+        match recipe {
+            Value::Traits(bits) => Some(NodeValue::leaf(Leaf { target: Target::Traits(*bits), frame: super::question::FrameId::ROOT })),
+            Value::Union(parts) if !parts.is_empty() && parts.iter().all(|p| matches!(p, Value::Traits(_))) => {
+                let rows: Vec<Vec<Leaf>> = parts.iter().map(|p| match p {
+                    Value::Traits(bits) => vec![Leaf { target: Target::Traits(*bits), frame: super::question::FrameId::ROOT }],
+                    _ => unreachable!(),
+                }).collect();
+                Some(self.normalize(NodeValue::rows(rows)))
+            }
+            Value::Path(path) if !path.is_empty() && plain_steps(path) => {
+                let tree = self.semantic.tree(node.file)?;
+                let children = tree.semantic_follow_with(node.node, path, &mut || true)?;
+                if children.len() != 1 { return None }
+                let child = Leaf { target: Target::Node(NodeRef { file: node.file, node: children[0] }), frame: site.frame };
+                self.canonical_argument(child, depth + 1)
+            }
+            Value::Spread { intersection: false, path, value: None } if !path.is_empty() && plain_steps(path) => {
+                let tree = self.semantic.tree(node.file)?;
+                let children = tree.semantic_follow_with(node.node, path, &mut || true)?;
+                if children.is_empty() { return None }
+                let mut vals = Vec::with_capacity(children.len());
+                for child in children {
+                    let v = self.canonical_argument(Leaf { target: Target::Node(NodeRef { file: node.file, node: child }), frame: site.frame }, depth + 1)?;
+                    if v == NodeValue::Unknown { return None }
+                    vals.push(v);
+                }
+                Some(eval::combine(self, vals, false))
+            }
+            Value::Spread { intersection: true, path, value: None } => {
+                let (&super::DECLARATION, prefix) = path.split_last()? else { return None };
+                if prefix.is_empty() || !plain_steps(prefix) { return None }
+                let tree = self.semantic.tree(node.file)?;
+                let owners = tree.semantic_follow_with(node.node, prefix, &mut || true)?;
+                if owners.len() != 1 { return None }
+                let target = Leaf { target: Target::Node(NodeRef { file: node.file, node: owners[0] }), frame: site.frame };
+                let Known::Yes(leaves) = self.definitions(target, site) else { return None };
+                if leaves.is_empty() { return None }
+                let mut vals = Vec::with_capacity(leaves.len());
+                for leaf in leaves {
+                    let foreign = match leaf.target {
+                        Target::Node(n) => n.file != 0,
+                        Target::Scope(s) => s.file != 0,
+                        _ => false,
+                    };
+                    if !foreign { return None }
+                    let val = self.world.shared_value_kept(leaf, self.semantic)?;
+                    if val == NodeValue::Unknown { return None }
+                    vals.push(val);
+                }
+                Some(eval::combine(self, vals, true))
+            }
+            _ => None,
+        }
     }
 
     /// Whether `owner`'s kind declares `arguments` of its own (an alias

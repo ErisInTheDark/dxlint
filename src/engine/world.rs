@@ -1792,8 +1792,94 @@ impl<'a> Files<'a> {
             Target::Scope(scope) => Some(StableLeaf::Scope(self.shared_layout(scope.file)?, scope.scope, frame)),
             Target::Traits(bits) => Some(StableLeaf::Traits(bits, frame)),
             Target::Key(id) => Some(StableLeaf::Key(self.stable_key(&semantic.question.key(id)?)?, frame)),
-            _ => None,
+            Target::Product(id) => Some(StableLeaf::Product(self.stable_product_id(id, semantic)?, frame)),
+            Target::Modified(id) => Some(StableLeaf::Modified(self.stable_modified_id(id, semantic)?, frame)),
+            Target::Globals(g) => Some(StableLeaf::Globals(self.shared_layout(g.file)?, g.classes, frame)),
         }
+    }
+
+    fn stable_modified_id(self, id: crate::names::question::ModifiedId, semantic: &Semantic<'_>) -> Option<u32> {
+        let snapshot = self.0.snapshot?;
+        semantic.question.world_modified(id, || {
+            let modified = semantic.question.modified(id)?;
+            let stable = super::program::StableModified {
+                source: self.stable_leaf(modified.source, semantic)?,
+                required: modified.required,
+                flags: modified.flags,
+            };
+            Some(snapshot.stable_modified(stable))
+        })
+    }
+
+    fn local_modified_id(self, id: u32, semantic: &Semantic<'_>) -> Option<crate::names::question::ModifiedId> {
+        let snapshot = self.0.snapshot?;
+        semantic.question.modified_for_world(id, || {
+            let modified = snapshot.stable_modified_def(id)?;
+            let local = crate::names::question::Modified {
+                source: self.local_leaf(&modified.source, semantic)?,
+                required: modified.required,
+                flags: modified.flags.clone(),
+            };
+            Some(semantic.question.intern_modified(local))
+        })
+    }
+
+    fn stable_product_id(self, id: crate::names::question::ProductId, semantic: &Semantic<'_>) -> Option<u32> {
+        let snapshot = self.0.snapshot?;
+        semantic.question.world_product(id, || {
+            let product = semantic.question.product(id)?;
+            let source = self.stable_leaf(product.source, semantic)?;
+            let elements = product.elements.iter().map(|el| {
+                let value = match &el.value {
+                    NodeValue::Unknown => None,
+                    other => Some(self.stable_value(other, semantic)?),
+                };
+                Some(super::program::StableProductElement {
+                    site: self.stable_leaf(el.site, semantic)?,
+                    value,
+                    optional: el.optional,
+                    repeated: el.repeated,
+                    values: el.values,
+                })
+            }).collect::<Option<Box<[_]>>>()?;
+            let stable = super::program::StableProduct {
+                shape: product.shape,
+                source,
+                array: product.array,
+                elements,
+                readonly: product.readonly,
+            };
+            Some(snapshot.stable_product(stable))
+        })
+    }
+
+    fn local_product_id(self, id: u32, semantic: &Semantic<'_>) -> Option<crate::names::question::ProductId> {
+        let snapshot = self.0.snapshot?;
+        semantic.question.product_for_world(id, || {
+            let product = snapshot.stable_product_def(id)?;
+            let source = self.local_leaf(&product.source, semantic)?;
+            let elements = product.elements.iter().map(|el| {
+                let value = match &el.value {
+                    None => NodeValue::Unknown,
+                    Some(v) => self.local_value(v, semantic)?,
+                };
+                Some(crate::names::question::ProductElement {
+                    site: self.local_leaf(&el.site, semantic)?,
+                    value,
+                    optional: el.optional,
+                    repeated: el.repeated,
+                    values: el.values,
+                })
+            }).collect::<Option<Vec<_>>>()?;
+            let local = crate::names::question::Product {
+                shape: product.shape,
+                source,
+                array: product.array,
+                elements,
+                readonly: product.readonly,
+            };
+            Some(semantic.question.intern_product(local))
+        })
     }
 
     fn stable_frame(self, frame: FrameId, semantic: &Semantic<'_>) -> Option<super::program::StableFrame> {
@@ -1871,6 +1957,9 @@ impl<'a> Files<'a> {
             StableLeaf::Scope(layout, scope, frame) => (Target::Scope(ScopeRef { file: self.laid_out(layout)?, scope: *scope }), frame),
             StableLeaf::Traits(bits, frame) => (Target::Traits(*bits), frame),
             StableLeaf::Key(key, frame) => (Target::Key(semantic.question.intern_key(self.local_key(key)?)), frame),
+            StableLeaf::Product(id, frame) => (Target::Product(self.local_product_id(*id, semantic)?), frame),
+            StableLeaf::Modified(id, frame) => (Target::Modified(self.local_modified_id(*id, semantic)?), frame),
+            StableLeaf::Globals(layout, classes, frame) => (Target::Globals(crate::names::question::GlobalsRef { file: self.laid_out(layout)?, classes: *classes }), frame),
         };
         Some(Leaf { target, frame: self.local_frame(*frame, semantic)? })
     }
@@ -1888,13 +1977,20 @@ impl<'a> Files<'a> {
     fn run_fact_key(self, key: &FactKey, semantic: &Semantic<'_>) -> Option<(Arc<super::program::ProgramAnswers>, super::program::RunFactKey)> {
         use super::program::StableFactKey as Stable;
         let snapshot = self.0.snapshot.filter(|&snapshot| snapshot.editor.is_none() && self.shares(snapshot))?;
+        let share_leaf = |leaf: Leaf| !matches!(leaf.target, Target::Product(_) | Target::Modified(_) | Target::Globals(_));
+        let share_value = |value: &NodeValue| match value {
+            NodeValue::Alternatives(rows) => rows.iter().flat_map(|r| r.iter()).all(|&l| share_leaf(l)),
+            NodeValue::Unknown => false,
+        };
         let stable = match key {
-            FactKey::Trait(leaf, id) => Stable::Trait(self.stable_leaf(*leaf, semantic)?, *id),
-            FactKey::Optional(leaf) => Stable::Optional(self.stable_leaf(*leaf, semantic)?),
-            FactKey::Closed(leaf) => Stable::Closed(self.stable_leaf(*leaf, semantic)?),
-            FactKey::MemberKey(leaf, member) => Stable::MemberKey(self.stable_leaf(*leaf, semantic)?, self.stable_key(member)?),
-            FactKey::Members(leaf) => Stable::Members(self.stable_leaf(*leaf, semantic)?),
-            FactKey::Accepts(expected, actual) => Stable::Accepts(self.stable_value(expected, semantic)?, self.stable_value(actual, semantic)?),
+            FactKey::Trait(leaf, id) if share_leaf(*leaf) => Stable::Trait(self.stable_leaf(*leaf, semantic)?, *id),
+            FactKey::Optional(leaf) if share_leaf(*leaf) => Stable::Optional(self.stable_leaf(*leaf, semantic)?),
+            FactKey::Closed(leaf) if share_leaf(*leaf) => Stable::Closed(self.stable_leaf(*leaf, semantic)?),
+            FactKey::MemberKey(leaf, member) if share_leaf(*leaf) => Stable::MemberKey(self.stable_leaf(*leaf, semantic)?, self.stable_key(member)?),
+            FactKey::Members(leaf) if share_leaf(*leaf) => Stable::Members(self.stable_leaf(*leaf, semantic)?),
+            FactKey::Accepts(expected, actual) if share_value(expected) && share_value(actual) =>
+                Stable::Accepts(self.stable_value(expected, semantic)?, self.stable_value(actual, semantic)?),
+            _ => return None,
         };
         Some((self.program_answers(snapshot)?, (self.0.revision(), stable)))
     }
@@ -1923,16 +2019,24 @@ impl<'a> Files<'a> {
 
     fn stable_member(self, member: &crate::names::values::Member, semantic: &Semantic<'_>) -> Option<super::program::StableMember> {
         let sources = member.sources.iter().map(|source| {
-            if source.edits.is_some() { return None }
-            Some(super::program::StableSource { site: self.stable_leaf(source.site, semantic)?, value: source.value.clone(), origin: source.origin })
+            let edits = match source.edits {
+                Some(id) => Some(self.stable_modified_id(id, semantic)?),
+                None => None,
+            };
+            Some(super::program::StableSource { site: self.stable_leaf(source.site, semantic)?, value: source.value.clone(), origin: source.origin, edits })
         }).collect::<Option<Box<[_]>>>()?;
         Some(super::program::StableMember { key: self.stable_key(&member.key)?, sources, required: member.required })
     }
 
     fn local_member(self, member: &super::program::StableMember, semantic: &Semantic<'_>) -> Option<crate::names::values::Member> {
         use crate::names::values::{Member, MemberSource};
-        let sources = member.sources.iter().map(|source| Some(MemberSource { site: self.local_leaf(&source.site, semantic)?, value: source.value.clone(), origin: source.origin, edits: None }))
-            .collect::<Option<Vec<_>>>()?;
+        let sources = member.sources.iter().map(|source| {
+            let edits = match source.edits {
+                Some(id) => Some(self.local_modified_id(id, semantic)?),
+                None => None,
+            };
+            Some(MemberSource { site: self.local_leaf(&source.site, semantic)?, value: source.value.clone(), origin: source.origin, edits })
+        }).collect::<Option<Vec<_>>>()?;
         Some(Member { key: self.local_key(&member.key)?, sources, required: member.required })
     }
 
@@ -3759,12 +3863,17 @@ mod tests {
     #[test]
     fn stale_scans_judge_only_the_changed_files() {
         let linter = linter("in paren fits marked");
-        let (declares, other) = (Path::new("/root/scan-declares.t"), Path::new("/root/scan-other.t"));
+        let (declares, other, pattern) = (
+            Path::new("/root/scan-declares.unknown"),
+            Path::new("/root/scan-other.t"),
+            Path::new("/root/scan-pattern.t"),
+        );
         reads::set_buffer(declares, "()");
         reads::set_buffer(other, "()");
+        reads::set_buffer(pattern, "()");
         let text = |path: &Path| reads::Dep::Text(reads::dep_path(path), reads::read_unrecorded(path).1);
         let scan = reads::Scan {
-            files: std::sync::Arc::new(reads::Reads { deps: vec![text(declares), text(other)], ..Default::default() }),
+            files: std::sync::Arc::new(reads::Reads { deps: vec![text(declares), text(other), text(pattern)], ..Default::default() }),
             test: reads::ScanTest::Global { name: "G".into(), hints: Box::new([]) },
         };
         let deps = reads::Reads { scans: vec![std::sync::Arc::new(scan)], ..Default::default() };
@@ -3772,9 +3881,12 @@ mod tests {
         // but only `other` is reported changed.
         reads::set_buffer(declares, "(G)");
         reads::set_buffer(other, "( )");
+        reads::set_buffer(pattern, "(G)");
         assert!(!linter.is_stale(&linter.invalidate(&[other.to_owned()]), &deps));
+        // A pattern-layer file whose language declares no globals cannot publish G.
+        assert!(!linter.is_stale(&linter.invalidate(&[pattern.to_owned()]), &deps));
         assert!(linter.is_stale(&linter.invalidate(&[declares.to_owned()]), &deps));
-        for path in [declares, other] { reads::drop_buffer(path) }
+        for path in [declares, other, pattern] { reads::drop_buffer(path) }
     }
 
     #[test]

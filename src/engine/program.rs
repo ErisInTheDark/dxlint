@@ -566,6 +566,8 @@ pub(super) struct Snapshot {
     tested: RwLock<FxHashMap<TestedKey, Cached<Arc<[TestedRoot]>>>>,
     /// Frames those values are read in, interned run-wide.
     frames: RwLock<(FxHashMap<Arc<StableBinding>, u32>, Vec<Arc<StableBinding>>)>,
+    products: RwLock<(FxHashMap<Arc<StableProduct>, u32>, Vec<Arc<StableProduct>>)>,
+    modified: RwLock<(FxHashMap<Arc<StableModified>, u32>, Vec<Arc<StableModified>>)>,
     /// An editor's run: each file's last lint, for its next one.
     pub(super) editor: Option<super::editing::Memories>,
     /// Lints finished so far.
@@ -605,11 +607,39 @@ pub(super) struct Layout {
 
 /// A leaf by file path: the same node in another world's file ids.
 #[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct StableModified {
+    pub source: StableLeaf,
+    pub required: Option<bool>,
+    pub flags: Box<[(Box<str>, bool)]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct StableProductElement {
+    pub site: StableLeaf,
+    pub value: Option<StableValue>,
+    pub optional: bool,
+    pub repeated: bool,
+    pub values: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(super) struct StableProduct {
+    pub shape: crate::names::question::ProductShapeId,
+    pub source: StableLeaf,
+    pub array: bool,
+    pub elements: Box<[StableProductElement]>,
+    pub readonly: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) enum StableLeaf {
     Node(Layout, u32, StableFrame),
     Scope(Layout, u32, StableFrame),
     Traits(u64, StableFrame),
     Key(StableKey, StableFrame),
+    Product(u32, StableFrame),
+    Modified(u32, StableFrame),
+    Globals(Layout, u32, StableFrame),
 }
 
 /// A frame every world builds alike: none, or one built only from other
@@ -741,6 +771,7 @@ pub(super) struct StableSource {
     pub site: StableLeaf,
     pub value: Option<crate::names::Value>,
     pub origin: crate::names::values::MemberOrigin,
+    pub edits: Option<u32>,
 }
 
 #[derive(Clone)]
@@ -1088,7 +1119,7 @@ impl Snapshot {
     /// the edited files.
     pub(super) fn carry(self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
             let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, anchors, listings, links, texts, warmer, warmed: _, pulled: _,
-            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, editor, lints: _, uses: _, retired: _, kept: _ } = self;
+            candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, products, modified, editor, lints: _, uses: _, retired: _, kept: _ } = self;
         // A survey holds while its listing does; inputs whose text changed
         // are read again, and what was built from them patched to match.
         let mut patched: FxHashMap<(usize, u64), Vec<usize>> = FxHashMap::default();
@@ -1137,6 +1168,8 @@ impl Snapshot {
             }).collect()),
             tested: Default::default(),
             frames,
+            products,
+            modified,
             editor,
             lints: Default::default(),
             uses: Default::default(),
@@ -1399,6 +1432,32 @@ impl Snapshot {
 
     pub(super) fn stable_binding(&self, id: u32) -> Option<Arc<StableBinding>> {
         self.frames.read().expect("run frames").1.get(id as usize).cloned()
+    }
+
+    pub(super) fn stable_product(&self, product: StableProduct) -> u32 {
+        if let Some(&id) = self.products.read().expect("run products").0.get(&product) { return id }
+        let mut products = self.products.write().expect("run products");
+        let (ids, list) = &mut *products;
+        let product = Arc::new(product);
+        let next = u32::try_from(list.len()).expect("run products fit u32");
+        *ids.entry(product.clone()).or_insert_with(|| { list.push(product); next })
+    }
+
+    pub(super) fn stable_product_def(&self, id: u32) -> Option<Arc<StableProduct>> {
+        self.products.read().expect("run products").1.get(id as usize).cloned()
+    }
+
+    pub(super) fn stable_modified(&self, modified: StableModified) -> u32 {
+        if let Some(&id) = self.modified.read().expect("run modified").0.get(&modified) { return id }
+        let mut items = self.modified.write().expect("run modified");
+        let (ids, list) = &mut *items;
+        let modified = Arc::new(modified);
+        let next = u32::try_from(list.len()).expect("run modified fit u32");
+        *ids.entry(modified.clone()).or_insert_with(|| { list.push(modified); next })
+    }
+
+    pub(super) fn stable_modified_def(&self, id: u32) -> Option<Arc<StableModified>> {
+        self.modified.read().expect("run modified").1.get(id as usize).cloned()
     }
 
     /// `key`'s package probe, run once per run (failures are not kept); the
