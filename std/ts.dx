@@ -90,3 +90,4 @@ import .ts/selectors
 import .ts/restrictions
 import .ts/jsx
 import .ts/highlights
+import .ts/navigation

@@ -62,13 +62,31 @@ function configured(sent, item) {
   return undefined;
 }
 
+// Tries `ask()` (dxlint navigation) first; returns its result without calling
+// `next()` (the hosted server, e.g. TypeScript) whenever dxlint answers. Falls
+// back to `next()` on null/undefined or error.
+async function preferNavigation(ask, next) {
+  if (ask) {
+    try {
+      const ours = await ask();
+      if (ours !== undefined && ours !== null) {
+        return ours;
+      }
+    } catch {
+      // Fall through to the hosted server.
+    }
+  }
+  return next();
+}
+
 // The hosted clients. `isColoured(document)`: whether dxlint colours it.
 class HostedServers {
-  constructor({ vscode, LanguageClient, isColoured, output }) {
+  constructor({ vscode, LanguageClient, isColoured, output, navigation }) {
     this.vscode = vscode;
     this.LanguageClient = LanguageClient;
     this.isColoured = isColoured;
     this.output = output;
+    this.navigation = navigation;
     // Identity -> { spec, client, disposables }.
     this.running = new Map();
     // Updates run one after another, each seeing what the last one left.
@@ -111,6 +129,10 @@ class HostedServers {
         provideDocumentSemanticTokens: (document, token, next) => (coloured(document) ? null : next(document, token)),
         provideDocumentSemanticTokensEdits: (document, previous, token, next) => (coloured(document) ? null : next(document, previous, token)),
         provideDocumentRangeSemanticTokens: (document, range, token, next) => (coloured(document) ? null : next(document, range, token)),
+        provideDefinition: (document, position, token, next) =>
+          preferNavigation(this.navigation?.definition && (() => this.navigation.definition(document, position, token)), () => next(document, position, token)),
+        provideReferences: (document, position, context, token, next) =>
+          preferNavigation(this.navigation?.references && (() => this.navigation.references(document, position, context, token)), () => next(document, position, context, token)),
         workspace: {
           configuration: async (params, token, next) => {
             const answers = await next(params, token);
@@ -162,6 +184,10 @@ class HostedServers {
 
   clientFor(document) {
     return [...this.running.values()].map((hosted) => hosted.client).find((client) => client.isRunning() && this.serves(client, document));
+  }
+
+  servesDocument(document) {
+    return Boolean(this.clientFor(document));
   }
 
   // The hosted server's semantic tokens for `document` as `{ data, legend }`,
@@ -262,4 +288,4 @@ function showLocations(vscode, uri, position, locations) {
   return vscode.commands.executeCommand("editor.action.showReferences", vscode.Uri.parse(uri), at, found);
 }
 
-module.exports = { changes, settings, configured, HostedServers, runCommand, showLocations };
+module.exports = { changes, settings, configured, preferNavigation, HostedServers, runCommand, showLocations };

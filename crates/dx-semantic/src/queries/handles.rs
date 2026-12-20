@@ -55,6 +55,7 @@ pub(super) static FUNCTIONS: &[QueryFunction] = &[
     QueryFunction { name: "site_mentions", arity: 3, call: site_mentions },
     QueryFunction { name: "site_field", arity: 3, call: site_field },
     QueryFunction { name: "site_parent", arity: 2, call: site_parent },
+    QueryFunction { name: "site_span", arity: 2, call: site_span },
     QueryFunction { name: "declaration_origin", arity: 2, call: declaration_origin },
     QueryFunction { name: "declaration_value", arity: 2, call: declaration_value },
     QueryFunction { name: "value_sources", arity: 1, call: |semantic, at, _| sources(semantic, at) },
@@ -578,6 +579,19 @@ fn site_field(semantic: &Semantic<'_>, _: crate::names::question::Leaf, args: &[
         sites.push(site);
     }
     Known::Yes(Value::list(sites))
+}
+
+/// `{file, offset, end}` for a `{file, node}` site in any program file: `file`
+/// is the path string, `offset`/`end` are byte offsets. Null when unavailable.
+fn site_span(semantic: &Semantic<'_>, _: crate::names::question::Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
+    let Some((file, node)) = args.first().and_then(site_of) else { return Known::Yes(Value::Null) };
+    let (Some(path), Some(tree)) = (semantic.world.path(file), semantic.world.tree(file)) else { return Known::Unknown };
+    let Some(data) = tree.nodes.get(node as usize) else { return Known::Yes(Value::Null) };
+    Known::Yes(Value::record(vec![
+        ("file".into(), Value::from(path.to_string_lossy().replace('\\', "/"))),
+        ("offset".into(), Value::Num(f64::from(data.start))),
+        ("end".into(), Value::Num(f64::from(data.end))),
+    ]))
 }
 
 /// The parent of a `{file, node}` site, in any program file, as a site;

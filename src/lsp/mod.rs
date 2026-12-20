@@ -8,10 +8,12 @@ mod config_docs;
 mod config_highlights;
 mod convert;
 mod live_cache;
+mod nav;
 mod projects;
 mod scan;
 mod shown;
 pub(crate) mod transport;
+mod texts;
 pub(crate) mod uri;
 
 use std::collections::{HashMap, HashSet};
@@ -22,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use projects::{Linters, Projects};
+use projects::Projects;
 use scan::Shared;
 use transport::Outbox;
 use crate::config::source::{normalize_path, SourceProvider};
@@ -71,6 +73,9 @@ type Inbox = mpsc::Sender<io::Result<Option<Value>>>;
 
 /// A finished background command run, posted to the request loop.
 const COMMAND_DONE: &str = "dxlint/commandDone";
+/// Open documents whose dependencies changed on disk, posted back by
+/// [`scan::MaintenanceWorker`].
+const DEPS_DIRTY: &str = "dxlint/depsDirty";
 
 /// How long the request loop defers its background work.
 #[derive(Clone, Copy)]
@@ -98,6 +103,8 @@ struct Server {
     out: Outbox,
     inject: Inbox,
     shared: Arc<Shared>,
+    interactive: scan::InteractivePool,
+    maintenance: scan::MaintenanceWorker,
     /// Workspace folders.
     roots: Vec<PathBuf>,
     projects: Projects,
@@ -189,10 +196,13 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
     reads::host_keeps_reads();
     let (out, writer) = Outbox::spawn(output);
     let (tx, rx) = mpsc::channel();
+    let shared = Arc::new(Shared::default());
     let mut server = Server {
         inject: tx.clone(),
         out: out.clone(),
-        shared: Arc::new(Shared::default()),
+        interactive: scan::InteractivePool::new(out.clone()),
+        maintenance: scan::MaintenanceWorker::new(shared.clone(), out.clone(), tx.clone()),
+        shared,
         roots: Vec::new(),
         projects: Projects::default(),
         docs: HashMap::new(),
@@ -264,10 +274,16 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
         server.flush();
         server.tick();
     };
-    // Stop background work and let the writer drain.
+    // Stop background work, drop the rest of `server` (including `server.out`)
+    // before joining `writer`, and drain request/maintenance workers.
     server.shared.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     server.shared.closing.store(true, std::sync::atomic::Ordering::SeqCst);
-    drop(server);
+    let (interactive, maintenance) = {
+        let Server { interactive, maintenance, .. } = { server };
+        (interactive, maintenance)
+    };
+    interactive.finish();
+    maintenance.finish();
     drop(out);
     let _ = writer.join();
     code
@@ -282,32 +298,71 @@ impl Server {
             // Responses to our own requests (progress tokens) need nothing.
             Some(_) if method.is_empty() => {}
             Some(id) => {
-                // Requests see the latest config; lints are only queued.
-                self.flush();
                 match method {
-                    "initialize" => {
-                        let result = self.initialize(params);
-                        self.out.respond(id, result);
+                    // On-save and quick-fix requests must never block behind
+                    // config scans or dependency sweeps: they read only the
+                    // open buffer and already-shown problems.
+                    "textDocument/codeAction" => {
+                        self.ensure_config_for(params);
+                        self.out.respond(id, self.code_actions(params));
                     }
-                    "shutdown" => {
-                        *shutdown = true;
-                        if let Some(summary) = crate::alloc::heap::summary() { eprintln!("dxlint lsp: {summary}\n{}", crate::engine::reads::kept_census()) }
-                        self.out.respond(id, Value::Null);
+                    "codeAction/resolve" => {
+                        self.out.respond(id, self.resolve_action(params));
                     }
-                    "textDocument/codeAction" => self.out.respond(id, self.code_actions(params)),
-                    "codeAction/resolve" => self.out.respond(id, self.resolve_action(params)),
-                    "textDocument/formatting" => self.out.respond(id, self.format(params)),
-                    "textDocument/hover" => self.out.respond(id, self.hover(params)),
-                    "textDocument/codeLens" => self.out.respond(id, self.code_lenses(params)),
-                    "textDocument/inlayHint" => self.out.respond(id, self.inlay_hints(params)),
-                    "dxlint/semanticTokens" => self.out.respond(id, self.semantic_tokens(params)),
-                    "dxlint/servers" => self.out.respond(id, self.servers()),
-                    "dxlint/search" => self.out.respond(id, self.search(params)),
-                    "textDocument/definition" => self.out.respond(id, self.in_config(params, |c| c.definition(params))),
-                    "textDocument/references" => self.out.respond(id, self.in_config(params, |c| c.references(params))),
-                    "textDocument/documentSymbol" => self.out.respond(id, self.in_config(params, |c| c.outline())),
-                    "textDocument/completion" => self.out.respond(id, self.in_config(params, |c| c.complete(params))),
-                    _ => self.out.respond_error(id, -32601, &format!("method not supported: {method}")),
+                    "textDocument/formatting" => {
+                        self.ensure_config_for(params);
+                        self.out.respond(id, self.format(params));
+                    }
+                    // Heavy interactive requests see fresh configs (if dirty)
+                    // and run on the interactive worker pool so they never
+                    // block typing or saves.
+                    "dxlint/semanticTokens" => {
+                        self.reload_if_dirty();
+                        self.handle_semantic_tokens(id, params);
+                    }
+                    "textDocument/codeLens" => {
+                        self.reload_if_dirty();
+                        self.handle_shown(id, params, true);
+                    }
+                    "textDocument/inlayHint" => {
+                        self.reload_if_dirty();
+                        self.handle_shown(id, params, false);
+                    }
+                    "textDocument/hover" => {
+                        self.reload_if_dirty();
+                        self.handle_hover(id, params);
+                    }
+                    "dxlint/search" => {
+                        self.reload_if_dirty();
+                        self.handle_search(id, params);
+                    }
+                    "textDocument/definition" | "dxlint/definition" => {
+                        self.reload_if_dirty();
+                        self.handle_definition(id, params);
+                    }
+                    "textDocument/references" | "dxlint/references" => {
+                        self.reload_if_dirty();
+                        self.handle_references(id, params);
+                    }
+                    _ => {
+                        // Requests see the latest config; lints are only queued.
+                        self.flush();
+                        match method {
+                            "initialize" => {
+                                let result = self.initialize(params);
+                                self.out.respond(id, result);
+                            }
+                            "shutdown" => {
+                                *shutdown = true;
+                                if let Some(summary) = crate::alloc::heap::summary() { eprintln!("dxlint lsp: {summary}\n{}", crate::engine::reads::kept_census()) }
+                                self.out.respond(id, Value::Null);
+                            }
+                            "dxlint/servers" => self.out.respond(id, self.servers()),
+                            "textDocument/documentSymbol" => self.out.respond(id, self.in_config(params, |c| c.outline())),
+                            "textDocument/completion" => self.out.respond(id, self.in_config(params, |c| c.complete(params))),
+                            _ => self.out.respond_error(id, -32601, &format!("method not supported: {method}")),
+                        }
+                    }
                 }
             }
             None => match method {
@@ -318,13 +373,42 @@ impl Server {
                 "textDocument/didSave" => self.did_save(params),
                 "textDocument/didClose" => self.did_close(params),
                 "workspace/didChangeWatchedFiles" => self.watched_files(params),
+                "$/cancelRequest" => self.interactive.cancel(&params["id"]),
                 // Its marker's buffer changed: the lints that waited relint.
                 COMMAND_DONE => self.changed.extend(params["path"].as_str().map(PathBuf::from)),
+                DEPS_DIRTY => {
+                    for path in params["docs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from) {
+                        if self.docs.contains_key(&path) { self.dirty.insert(path); }
+                    }
+                    for path in params["tabs"].as_array().into_iter().flatten().filter_map(Value::as_str).map(PathBuf::from) {
+                        if self.ignored_tabs.contains(&path) { self.dirty_tabs.insert(path); }
+                    }
+                }
                 "dxlint/focus" => self.focus(params),
                 _ => {}
             },
         }
         false
+    }
+
+    /// Reloads pending configs if any are stale, keeping `self.rescan` set so
+    /// the next [`Server::flush`] still starts a scan when needed.
+    fn reload_if_dirty(&mut self) {
+        if self.rediscover || !self.stale.is_empty() {
+            if self.reload_configs() {
+                self.rescan = true;
+            }
+        }
+    }
+
+    /// Loads pending configs only when `params`'s file does not have a linter yet
+    /// (e.g. an action requested right after startup).
+    fn ensure_config_for(&mut self, params: &Value) {
+        if (self.rediscover || !self.stale.is_empty())
+            && Self::doc_path(params).is_some_and(|(path, _)| self.projects.linter_for(&path).is_none())
+        {
+            self.reload_if_dirty();
+        }
     }
 
     /// Does the deferred work of a burst of messages: at most one reload per
@@ -333,7 +417,7 @@ impl Server {
     /// sees.
     fn flush(&mut self) {
         let rescan = self.reload_configs();
-        self.relint_dependents(false);
+        self.relint_typed_dependents();
         self.relint_index_readers();
         if !self.changed.is_empty() {
             self.arm_settle();
@@ -361,99 +445,47 @@ impl Server {
         }
     }
 
-    /// Makes every linter forget what the changed files said, and relints
-    /// the files whose last lint read something that changed: open ones
-    /// with the next flush, the rest in the background, which unsaved edits
-    /// do not reach. Changes on disk only with `disk` ([`Server::tick`],
-    /// once they settle): agents and builds change files many times a
-    /// minute, and each round of invalidations makes a running scan redo
-    /// shared answers.
-    fn relint_dependents(&mut self, disk: bool) {
-        let take = |set: &mut HashSet<PathBuf>| if disk { std::mem::take(set) } else { HashSet::new() };
-        let (changed, appeared, typed) = (take(&mut self.changed), take(&mut self.appeared), std::mem::take(&mut self.typed));
-        if changed.is_empty() && typed.is_empty() {
+    /// Makes every linter forget what unsaved buffer edits said, and marks
+    /// open editor files whose last lint read them dirty. Disk changes run
+    /// asynchronously on [`scan::MaintenanceWorker`] from [`Server::tick`].
+    fn relint_typed_dependents(&mut self) {
+        let typed = std::mem::take(&mut self.typed);
+        if typed.is_empty() {
             return;
         }
         let linters = self.projects.linters();
-        // A file a search data command read: that data is worked out again.
-        for linter in linters.all().filter(|l| changed.iter().any(|path| l.search_data_reads(path))) {
-            let linter = linter.clone();
-            std::thread::spawn(move || linter.work_out_search_data());
-        }
-        let changed = self.relevant(changed, &appeared, &linters);
-        if changed.is_empty() && typed.is_empty() {
-            return;
-        }
-        if !changed.is_empty() {
-            self.retry_failed_commands();
-        }
-        // Per linter: what changed for everyone, and what only open files see.
-        let (all, buffers): (Vec<PathBuf>, Vec<PathBuf>) = (changed.iter().cloned().collect(), typed.iter().cloned().collect());
-        let stale: Vec<(&Arc<Linter>, Stale, Stale)> = linters.all().map(|l| (l, l.invalidate(&all), l.invalidate(&buffers))).collect();
+        let buffers: Vec<PathBuf> = typed.iter().cloned().collect();
+        let stale: Vec<(&Arc<Linter>, Stale)> = linters.all().map(|l| (l, l.invalidate(&buffers))).collect();
         let reads: Vec<(PathBuf, Arc<Reads>)> = {
             let reads = self.shared.reads.lock().expect("lock");
-            // Typing alone concerns only the files the editor owns.
-            if changed.is_empty() {
-                self.docs.keys().chain(&self.ignored_tabs).filter_map(|p| Some((p.clone(), reads.get(p)?.clone()))).collect()
-            } else {
-                reads.iter().map(|(p, r)| (p.clone(), r.clone())).collect()
-            }
+            self.docs.keys().chain(&self.ignored_tabs).filter_map(|p| Some((p.clone(), reads.get(p)?.clone()))).collect()
         };
-        let mut background = Vec::new();
-        let mut held = Vec::new();
         for (path, reads) in reads {
             let Some(linter) = linters.for_path(&path) else { continue };
-            let Some((_, saved, unsaved)) = stale.iter().find(|(l, ..)| Arc::ptr_eq(l, linter)) else { continue };
-            if changed.contains(&path) || typed.contains(&path) {
-                continue;
-            }
-            let editor = self.docs.contains_key(&path) || self.ignored_tabs.contains(&path);
-            if !linter.is_stale(saved, &reads) && !(editor && linter.is_stale(unsaved, &reads)) {
-                if scan::relint_check() && !editor && saved.may_touch(&reads) { held.push(path) }
+            let Some((_, unsaved)) = stale.iter().find(|(l, ..)| Arc::ptr_eq(l, linter)) else { continue };
+            if typed.contains(&path) || !linter.is_stale(unsaved, &reads) {
                 continue;
             }
             if self.docs.contains_key(&path) {
                 self.dirty.insert(path);
             } else if self.ignored_tabs.contains(&path) {
                 self.dirty_tabs.insert(path);
-            } else {
-                background.push(path);
             }
         }
-        scan::check_held(linters.clone(), held, self.shared.clone());
-        self.settle(background);
     }
 
-    /// Hands linters whose rules read `indexed` the project's filings as they
-    /// stand, then relints the files whose last lint read an answer that
-    /// changed: open ones with the next flush, the rest in the background.
-    /// Filings change as lints and the startup index pass go (lenses
-    /// refreshing then brings the next flush).
+    /// Schedules [`scan::MaintenanceWorker`] to hand linters whose rules read
+    /// `indexed` the project's latest filings and relint any affected files.
     fn relint_index_readers(&mut self) {
         let linters = self.projects.linters();
         let unset = linters.all().any(|linter| linter.reads_index && !linter.has_index());
         if !self.shared.take_index_changed() && !unset { return }
-        let readers: Vec<&Arc<Linter>> = linters.all().filter(|linter| linter.reads_index).collect();
-        if readers.is_empty() { return }
-        for linter in &readers {
-            linter.set_index(self.shared.index_answers(linter, &linters));
-        }
-        let reads: Vec<(PathBuf, Arc<Reads>)> = self.shared.reads.lock().expect("lock").iter().map(|(p, r)| (p.clone(), r.clone())).collect();
-        let mut background = Vec::new();
-        for (path, reads) in reads {
-            let Some(linter) = linters.for_path(&path).filter(|linter| linter.reads_index) else { continue };
-            if linter.index_holds(&reads) { continue }
-            if self.docs.contains_key(&path) {
-                self.dirty.insert(path);
-            } else if self.ignored_tabs.contains(&path) {
-                self.dirty_tabs.insert(path);
-            } else {
-                background.push(path);
-            }
-        }
-        if !background.is_empty() {
-            scan::relint(linters.clone(), background, self.shared.clone(), self.out.clone());
-        }
+        if !linters.all().any(|linter| linter.reads_index) { return }
+        self.maintenance.enqueue_index_readers(scan::IndexReadersBatch {
+            linters,
+            docs: self.docs.keys().cloned().collect(),
+            ignored_tabs: self.ignored_tabs.clone(),
+        });
     }
 
     /// Whether a scan's walk enters `path`'s folder (gitignored folders it
@@ -465,38 +497,6 @@ impl Server {
         let reached = scan::walk_reaches(&self.roots, dir);
         self.reached.insert(dir.to_path_buf(), reached);
         reached
-    }
-
-    /// The changed files that matter: ones the editor has open or a scan
-    /// lints, and the rest only when a kept read could see them (a program's
-    /// `.d.ts` in a gitignored folder can; build output and scratch files
-    /// nothing read can't, and churn there must not make every answer go).
-    fn relevant(&mut self, changed: HashSet<PathBuf>, appeared: &HashSet<PathBuf>, linters: &Linters) -> HashSet<PathBuf> {
-        let (mut relevant, mut edited, mut came_or_went) = (Vec::new(), Vec::new(), Vec::new());
-        for path in changed {
-            let linted = self.docs.contains_key(&path) || self.ignored_tabs.contains(&path)
-                || linters.for_path(&path).is_some_and(|l| l.wants(&path)) && self.folder_reached(&path);
-            if linted { relevant.push(path) } else if appeared.contains(&path) { came_or_went.push(path) } else { edited.push(path) }
-        }
-        let linted = relevant.len();
-        let kept = self.shared.reads.lock().expect("lock");
-        // Edited text matters only to reads of it; files that came or went
-        // also to the listings that would find them.
-        for (paths, stayed) in [(edited, true), (came_or_went, false)] {
-            if paths.is_empty() { continue }
-            // Each linter judges the reads of the files it linted.
-            let seen = linters.all().find_map(|linter| {
-                let own = kept.iter().filter(|(file, _)| linters.for_path(file).is_some_and(|l| Arc::ptr_eq(l, linter))).map(|(_, reads)| &**reads);
-                linter.could_see(&paths, &vec![stayed; paths.len()], own)
-            });
-            if let Some(seen) = seen {
-                why(|| format!("{} {} files nothing lints matter ({} ...): a read could see them ({seen})", paths.len(), if stayed { "edited" } else { "new or deleted" }, paths[0].display()));
-                relevant.extend(paths);
-            }
-        }
-        drop(kept);
-        why(|| format!("{linted} changed files are linted, {} matter in all", relevant.len()));
-        relevant.into_iter().collect()
     }
 
     /// Queues background relints of files on disk until changes settle
@@ -517,18 +517,30 @@ impl Server {
         self.timers.settled = Some((began, (now + self.pace.settle).min(began + self.pace.settle_at_most)));
     }
 
-    /// Does the deferred work that is due: settled changes on disk and the
-    /// relints they cause, and forgetting an idle editor's kept answers
-    /// (retried while an editor lint runs).
+    /// Does the deferred work that is due: hands settled changes on disk to
+    /// [`scan::MaintenanceWorker`] without blocking the request loop, and
+    /// forgets an idle editor's kept answers (retried while an editor lint runs).
     fn tick(&mut self) {
         let now = Instant::now();
         if self.timers.settled.is_some_and(|(_, at)| at <= now) {
-            self.relint_dependents(true);
+            self.timers.settled = None;
+            let changed = std::mem::take(&mut self.changed);
+            let appeared = std::mem::take(&mut self.appeared);
+            let settling = std::mem::take(&mut self.settling);
+            if !changed.is_empty() || !settling.is_empty() {
+                self.maintenance.enqueue_deps(scan::DepsBatch {
+                    linters: self.projects.linters(),
+                    roots: self.roots.clone(),
+                    scan_workspace: self.scan_workspace,
+                    changed,
+                    appeared,
+                    settling,
+                    docs: self.docs.keys().cloned().collect(),
+                    ignored_tabs: self.ignored_tabs.clone(),
+                });
+            }
             self.relint_index_readers();
             self.publish_dirty();
-            self.timers.settled = None;
-            let files = std::mem::take(&mut self.settling);
-            scan::relint(self.projects.linters(), files, self.shared.clone(), self.out.clone());
         }
         if self.timers.editor_idle.is_some_and(|at| at <= now) {
             self.timers.editor_idle = (!self.shared.forget_editor_runs()).then(|| now + Duration::from_secs(1));
@@ -809,15 +821,15 @@ impl Server {
     }
 
     /// A file the user does not have open changed on disk, or was just
-    /// closed: relint it like a scan would, in the background. Scans never
-    /// lint gitignored files.
+    /// closed: relint it like a scan would, in the background. File-level
+    /// `.gitignore` filtering runs on [`scan::MaintenanceWorker`] so bursts
+    /// of watcher events never spawn per-file disk walks on the request loop.
     fn publish_disk(&mut self, path: &Path, u: &str) {
         if self.ignored_tabs.contains(path) {
             self.publish_ignored_tab(path);
         } else if self.scan_workspace
             && self.projects.linter_for(path).is_some_and(|l| l.wants(path))
             && self.folder_reached(path)
-            && scan::walk_reaches(&self.roots, path)
         {
             self.settle(vec![path.to_path_buf()]);
         } else {
@@ -838,6 +850,7 @@ impl Server {
         let text = td["text"].as_str().unwrap_or_default().to_string();
         let version = td["version"].as_i64().unwrap_or(0);
         let doc = Doc { uri: u, text, version, opened_version: version, lint: config.is_some() };
+        self.shared.texts.open(&path, &doc.text);
         self.docs.insert(path.clone(), doc);
         self.shared.editor.lock().expect("lock").insert(path.clone());
         if self.projects.is_config(&path) {
@@ -870,6 +883,7 @@ impl Server {
                 None => doc.text = text.to_string(),
             }
         }
+        self.shared.texts.open(&path, &doc.text);
         if self.projects.is_config(&path) {
             self.config_touched(&path);
         } else {
@@ -890,6 +904,7 @@ impl Server {
     fn did_close(&mut self, params: &Value) {
         let Some((path, u)) = Self::doc_path(params) else { return };
         self.docs.remove(&path);
+        self.shared.texts.close(&path);
         self.shared.highlights.lock().expect("lock").remove(&path);
         self.shared.shown.lock().expect("lock").remove(&path);
         // A gitignored tab stays the request loop's to lint.
@@ -950,7 +965,10 @@ impl Server {
                 self.config_touched(&path);
             } else if name.is_some_and(|n| n == config::CONFIG_NAME) {
                 // A config nothing loads (scratch, build output): no project.
-            } else if !self.docs.contains_key(&path) {
+            } else {
+                self.shared.texts.changed(&path, kind != Some(3));
+                // An open file's buffer is what the editor sees.
+                if self.docs.contains_key(&path) { continue }
                 self.source_changed(&path);
                 if matches!(kind, Some(1 | 3)) {
                     self.appeared.insert(path.clone());
@@ -986,14 +1004,6 @@ impl Server {
         if self.renames { Moves::Follow } else { Moves::Never }
     }
 
-    /// `path`'s text as the editor has it: its open buffer, else the disk.
-    fn text_of(&self, path: &Path) -> Option<std::borrow::Cow<'_, str>> {
-        match self.docs.get(path) {
-            Some(doc) => Some(std::borrow::Cow::Borrowed(doc.text.as_str())),
-            None => std::fs::read_to_string(path).ok().map(std::borrow::Cow::Owned),
-        }
-    }
-
     fn code_actions(&self, params: &Value) -> Value {
         let Some((path, u)) = Self::doc_path(params) else { return json!([]) };
         let only: Vec<&str> = params["context"]["only"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -1005,7 +1015,7 @@ impl Server {
             && only.iter().any(|o| FIX_ALL_KINDS.iter().any(|k| *k == *o || k.starts_with(&format!("{o}."))));
         // A diagnostic linted from an older text still carries that text's
         // edits: applied now they would land on the wrong characters.
-        let current = self.text_of(&path).map(|text| convert::text_stamp(&text));
+        let current = self.shared.texts.text_of(&path).map(|text| convert::text_stamp(&text));
         let mut actions = Vec::new();
         let mut fixable = 0;
         for d in params["context"]["diagnostics"].as_array().into_iter().flatten() {
@@ -1045,13 +1055,22 @@ impl Server {
                 }
             }
         }
-        // Editors ask for actions whenever the cursor rests on a problem:
-        // fixing the whole file waits until this one is chosen.
-        if (fixable > 0 && wants("quickfix")) || asks_fix_all {
-            let kind = if asks_fix_all { requested.unwrap_or(FIX_ALL_KINDS[0]) } else { "quickfix" };
+        // On-save `source.fixAll.*` answers immediately in one round-trip (or
+        // returns `[]` when nothing fixable matches the current buffer text,
+        // avoiding a redundant `codeAction/resolve` round-trip). Cursor quick
+        // fixes stay lazy until chosen.
+        if asks_fix_all {
+            if let Some((edit, moved)) = self.fix_all(&path, self.moves()) {
+                actions.push(json!({
+                    "title": "Fix all dxlint problems in this file",
+                    "kind": requested.unwrap_or(FIX_ALL_KINDS[0]),
+                    "edit": convert::workspace_edit(&u, &json!([edit]), moved.as_deref().map(uri::from_path).as_deref()),
+                }));
+            }
+        } else if fixable > 0 && wants("quickfix") {
             actions.push(json!({
                 "title": "Fix all dxlint problems in this file",
-                "kind": kind,
+                "kind": "quickfix",
                 "data": { "fixAll": u },
             }));
         }
@@ -1081,27 +1100,109 @@ impl Server {
 
     /// `dxlint/semanticTokens`: what the file's `highlight`s colour (a `.dx`
     /// file: its own words), as `{ data }` in LSP's semantic token encoding
-    /// over the advertised legend.
-    fn semantic_tokens(&self, params: &Value) -> Value {
+    /// over the advertised legend. Cache hits and `.dx` files answer at once;
+    /// cache misses run on [`scan::InteractivePool`] so typing and saves never
+    /// wait on a cold highlight pass.
+    fn handle_semantic_tokens(&mut self, id: Value, params: &Value) {
         let none = || json!({ "data": [] });
-        let Some((path, _)) = Self::doc_path(params) else { return none() };
+        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, none()); return };
         if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(config::CONFIG_NAME)) {
-            let text = self.text_of(&path).unwrap_or_default();
+            let text = self.shared.texts.text_of(&path).unwrap_or_else(|| Arc::from(""));
             let built = self.projects.config_file(&path);
             let built = built.as_ref().map(|(symbols, file)| config_highlights::Built { symbols, file: *file });
-            return convert::semantic_tokens(&text, &config_highlights::colour(&text, built));
+            self.out.respond(id, convert::semantic_tokens(&text, &config_highlights::colour(&text, built)));
+            return;
         }
-        let Some(linter) = self.projects.linter_for(&path).filter(|linter| linter.highlights_anything()) else { return none() };
-        let text = self.text_of(&path).unwrap_or_default();
-        // Kept per text: by the editor's lint of it, or by an earlier ask.
+        let Some(linter) = self.projects.linter_for(&path).filter(|linter| linter.highlights_anything()).cloned() else {
+            self.out.respond(id, none());
+            return;
+        };
+        let text = self.shared.texts.text_of(&path).unwrap_or_else(|| Arc::from(""));
         let stamp = convert::text_stamp(&text);
         let kept = self.shared.highlights.lock().expect("lock").get(&path).filter(|(of, _)| *of == stamp).map(|(_, kept)| kept.clone());
-        let found = kept.unwrap_or_else(|| {
-            let found = linter.highlights(&path, &text);
-            self.shared.highlights.lock().expect("lock").insert(path.clone(), (stamp, found.clone()));
-            found
+        if let Some(found) = kept {
+            self.out.respond(id, convert::semantic_tokens(&text, &found));
+            return;
+        }
+        let shared = self.shared.clone();
+        self.interactive.submit(id, Some(scan::JobKey::SemanticTokens(path.clone())), move || {
+            let kept = shared.highlights.lock().expect("lock").get(&path).filter(|(of, _)| *of == stamp).map(|(_, kept)| kept.clone());
+            let found = kept.unwrap_or_else(|| {
+                let found = linter.highlights(&path, &text);
+                shared.highlights.lock().expect("lock").insert(path.clone(), (stamp, found.clone()));
+                found
+            });
+            convert::semantic_tokens(&text, &found)
         });
-        convert::semantic_tokens(&text, &found)
+    }
+
+    fn handle_shown(&mut self, id: Value, params: &Value, lens: bool) {
+        let Some((path, u)) = Self::doc_path(params) else { self.out.respond(id, json!([])); return };
+        let Some(linter) = self.projects.linter_for(&path).cloned() else { self.out.respond(id, json!([])); return };
+        if !linter.has_shown(lens) {
+            self.out.respond(id, json!([]));
+            return;
+        }
+        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, json!([])); return };
+        let linters = self.projects.linters();
+        let shared = self.shared.clone();
+        let key = if lens { scan::JobKey::CodeLens(path.clone()) } else { scan::JobKey::InlayHint(path.clone()) };
+        if lens {
+            let client = self.client.clone();
+            self.interactive.submit(id, Some(key), move || shown::compute_code_lenses(&shared, &linters, &linter, &path, &u, &text, &client));
+        } else {
+            self.interactive.submit(id, Some(key), move || shown::compute_inlay_hints(&shared, &linters, &linter, &path, &u, &text));
+        }
+    }
+
+    fn handle_search(&mut self, id: Value, params: &Value) {
+        let query = params["query"].as_str().unwrap_or_default().to_owned();
+        let limit = params["limit"].as_u64().map_or(200, |n| n as usize);
+        let linters = self.projects.linters();
+        let shared = self.shared.clone();
+        self.interactive.submit(id, Some(scan::JobKey::Search), move || shown::compute_search(&shared, &linters, &query, limit));
+    }
+
+    fn handle_definition(&mut self, id: Value, params: &Value) {
+        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
+        if let Some((symbols, file)) = self.projects.config_file(&path) {
+            self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.definition(params));
+            return;
+        }
+        let Some(linter) = self.projects.linter_for(&path).filter(|l| l.has_definition()).cloned() else {
+            self.out.respond(id, Value::Null);
+            return;
+        };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, Value::Null); return };
+        let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
+        let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
+        let linters = self.projects.linters();
+        let shared = self.shared.clone();
+        self.interactive.submit(id, Some(scan::JobKey::Definition), move || {
+            nav::compute_definition(&shared, &linters, &linter, &path, &text, line, character)
+        });
+    }
+
+    fn handle_references(&mut self, id: Value, params: &Value) {
+        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
+        if let Some((symbols, file)) = self.projects.config_file(&path) {
+            self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.references(params));
+            return;
+        }
+        let Some(linter) = self.projects.linter_for(&path).filter(|l| l.has_references()).cloned() else {
+            self.out.respond(id, Value::Null);
+            return;
+        };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, Value::Null); return };
+        let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
+        let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
+        let include_declaration = params["context"]["includeDeclaration"].as_bool().unwrap_or(true);
+        let linters = self.projects.linters();
+        let shared = self.shared.clone();
+        let roots = if self.roots.is_empty() { self.projects.dirs() } else { self.roots.clone() };
+        self.interactive.submit_cancellable(id, Some(scan::JobKey::References), move |cancel| {
+            nav::compute_references(&shared, &linters, &linter, &roots, &path, &text, line, character, include_declaration, cancel)
+        });
     }
 
     /// `dxlint/servers`: the language servers loaded root configs declare
@@ -1149,24 +1250,29 @@ impl Server {
 
 
     /// In `.dx` files: what the name is. In source files, when enabled:
-    /// the layers and facts at the cursor.
-    fn hover(&self, params: &Value) -> Value {
-        let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
+    /// the layers and facts at the cursor (run on [`scan::InteractivePool`]).
+    fn handle_hover(&mut self, id: Value, params: &Value) {
+        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
         if let Some((symbols, file)) = self.projects.config_file(&path) {
-            return config_docs::ConfigFile { symbols: &symbols, file }.hover(params);
+            self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.hover(params));
+            return;
         }
         if !self.inspect_hover {
-            return Value::Null;
+            self.out.respond(id, Value::Null);
+            return;
         }
-        let Some(linter) = self.projects.linter_for(&path) else { return Value::Null };
-        let Some(text) = self.text_of(&path) else { return Value::Null };
-        let pos = &params["position"];
-        let lines = LineIndex::new(&text);
-        let offset = lines.from_utf16(&text, pos["line"].as_u64().unwrap_or(0) as u32, pos["character"].as_u64().unwrap_or(0) as u32);
-        match linter.inspect(&path, &text, offset) {
-            Some(md) => json!({ "contents": { "kind": "markdown", "value": format!("**dxlint**\n\n{md}") } }),
-            None => Value::Null,
-        }
+        let Some(linter) = self.projects.linter_for(&path).cloned() else { self.out.respond(id, Value::Null); return };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, Value::Null); return };
+        let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
+        let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
+        self.interactive.submit(id, None, move || {
+            let lines = LineIndex::new(&text);
+            let offset = lines.from_utf16(&text, line, character);
+            match linter.inspect(&path, &text, offset) {
+                Some(md) => json!({ "contents": { "kind": "markdown", "value": format!("**dxlint**\n\n{md}") } }),
+                None => Value::Null,
+            }
+        });
     }
 
     fn format(&self, params: &Value) -> Value {

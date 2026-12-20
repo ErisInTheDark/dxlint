@@ -216,6 +216,15 @@ function createClient({ command, library, shell }) {
       // Disk changes refresh background results and reload the config.
       fileEvents: vscode.workspace.createFileSystemWatcher("**/*"),
     },
+    middleware: {
+      // For files owned by a hosted server (e.g. TypeScript), HostedServers'
+      // middleware calls dxlint first and falls back to the hosted server:
+      // suppress dxlint's direct provider there to avoid duplicate calls.
+      provideDefinition: (document, position, token, next) =>
+        hosted.servesDocument(document) ? null : next(document, position, token),
+      provideReferences: (document, position, context, token, next) =>
+        hosted.servesDocument(document) ? null : next(document, position, context, token),
+    },
   };
   return new LanguageClient("dxlint", "dxlint", serverOptions, clientOptions);
 }
@@ -338,6 +347,36 @@ async function otherTokens(document, entry) {
 // through. By file: its colours, and its provider while it is highlighted.
 const coloured = new Map();
 
+// Asks dxlint for Go to Definition / Find All References first on files owned
+// by a hosted server; returns undefined when disabled, unavailable, or unknown
+// so HostedServers seamlessly falls back to the hosted server (e.g. TS).
+async function dxlintDefinition(document, position, token) {
+  if (!vscode.workspace.getConfiguration("dxlint").get("navigation", true) || !client?.isRunning()) {
+    return undefined;
+  }
+  const params = client.code2ProtocolConverter.asTextDocumentPositionParams(document, position);
+  const found = await client.sendRequest("dxlint/definition", params, token);
+  if (!Array.isArray(found) || !found.length) {
+    return undefined;
+  }
+  return found.map((loc) => client.protocol2CodeConverter.asLocation(loc));
+}
+
+async function dxlintReferences(document, position, context, token) {
+  if (!vscode.workspace.getConfiguration("dxlint").get("navigation", true) || !client?.isRunning()) {
+    return undefined;
+  }
+  const params = {
+    ...client.code2ProtocolConverter.asTextDocumentPositionParams(document, position),
+    context: { includeDeclaration: Boolean(context?.includeDeclaration) },
+  };
+  const found = await client.sendRequest("dxlint/references", params, token);
+  if (!Array.isArray(found)) {
+    return undefined;
+  }
+  return found.map((loc) => client.protocol2CodeConverter.asLocation(loc));
+}
+
 // Language servers the project's `.dx` declares, run here (see servers.js).
 const outputs = new Map();
 const hosted = new servers.HostedServers({
@@ -345,6 +384,7 @@ const hosted = new servers.HostedServers({
   LanguageClient,
   isColoured: (document) => coloured.get(document.uri.toString())?.legendKey !== undefined,
   output: (name) => outputs.get(name) ?? outputs.set(name, vscode.window.createOutputChannel(`dxlint: ${name}`)).get(name),
+  navigation: { definition: dxlintDefinition, references: dxlintReferences },
 });
 
 async function hostServers(running) {

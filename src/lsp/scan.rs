@@ -16,7 +16,8 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use serde_json::json;
@@ -28,6 +29,9 @@ use super::live_cache::LiveCaches;
 use crate::engine::cache::Cache;
 use crate::engine::{Carried, Filed, LintRun, Linted, Linter};
 use crate::engine::reads::Reads;
+
+/// `indexed` answers: every filed entry by (index, key).
+pub type IndexMap = HashMap<(String, String), Vec<serde_json::Value>>;
 
 /// State shared between the request loop and scans.
 #[derive(Default)]
@@ -62,12 +66,20 @@ pub struct Shared {
     /// What each file's `index` rules filed in its latest lint (editor text
     /// for editor files): what `indexed` and searches read.
     pub filed: Mutex<HashMap<PathBuf, Arc<[Filed]>>>,
+    /// Files' texts as the editor has them, for requests answered off the
+    /// request loop.
+    pub texts: super::texts::Texts,
+    /// Cached `index_of` map per `(linter ptr, filed_version)`, so `codeLens`
+    /// and `inlayHint` never clone all ~5k files' filings on every request.
+    index_cache: Mutex<Vec<(std::sync::Weak<Linter>, u64, Arc<IndexMap>)>>,
     /// The editor asks again for every file's lenses and inlay hints when
     /// told to (`workspace/*/refresh`).
     pub refresh_shown: AtomicBool,
     filed_changed: AtomicBool,
     /// Filings changed since the server last handed linters their index.
     index_changed: AtomicBool,
+    /// Monotonic counter bumped whenever `filed` changes.
+    filed_version: AtomicU64,
 }
 
 /// `DXLINT_RELINT_CHECK=1`: files on disk an edit's dependency check let
@@ -235,8 +247,39 @@ impl Shared {
     }
 
     fn filings_changed(&self) {
+        self.filed_version.fetch_add(1, Ordering::Relaxed);
         self.filed_changed.store(true, Ordering::Relaxed);
         self.index_changed.store(true, Ordering::Relaxed);
+    }
+
+    /// Every entry `linter`'s `index` rules filed in the files of its project,
+    /// cached per `filed_version` so interactive requests share one `Arc`.
+    pub fn index_of(&self, linter: &Arc<Linter>, linters: &Linters) -> Arc<IndexMap> {
+        let version = self.filed_version.load(Ordering::Relaxed);
+        let cached = self.index_cache.lock().expect("lock").iter()
+            .find(|(of, at, _)| *at == version && of.upgrade().is_some_and(|of| Arc::ptr_eq(&of, linter)))
+            .map(|(_, _, map)| map.clone());
+        if let Some(map) = cached {
+            return map;
+        }
+        let mut out: IndexMap = HashMap::new();
+        {
+            let filed = self.filed.lock().expect("lock");
+            for (path, entries) in filed.iter() {
+                if !linters.for_path(path).is_some_and(|l| Arc::ptr_eq(l, linter)) { continue }
+                for f in entries.iter() {
+                    for k in &f.keys {
+                        out.entry((f.index.clone(), k.clone())).or_default()
+                            .push(json!({ "file": path.to_string_lossy(), "offset": f.start, "end": f.end, "label": f.label }));
+                    }
+                }
+            }
+        }
+        let built = Arc::new(out);
+        let mut cache = self.index_cache.lock().expect("lock");
+        cache.retain(|(of, at, _)| *at == version && of.strong_count() > 0);
+        cache.push((Arc::downgrade(linter), version, built.clone()));
+        built
     }
 
     /// Whether filings changed since last asked.
@@ -468,6 +511,7 @@ fn publish_disk(linter: &Linter, run: &LintRun<'_>, cache: &Cache, shared: &Shar
         return None;
     }
     let text = std::fs::read_to_string(path).ok()?;
+    shared.texts.scanned(path, &text);
     let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
     let linted = match cache.result(run, linter, &rel, path, &text) {
         Some(linted) => {
@@ -551,6 +595,32 @@ fn scan_roots(roots: &[PathBuf], linters: &Linters) -> Vec<PathBuf> {
     out
 }
 
+/// Every file some config wants under `roots`, in path order (a program's
+/// files lie together); stops early once `going` says no.
+pub(super) fn project_files(roots: &[PathBuf], linters: &Linters, going: &(dyn Fn() -> bool + Sync)) -> Vec<PathBuf> {
+    let kept = linters.clone();
+    let Some(walk) = walker(&scan_roots(roots, linters), move |dir| worth_walking(&kept, dir)) else {
+        return Vec::new();
+    };
+    let found = Mutex::new(Vec::new());
+    walk.build_parallel().run(|| {
+        Box::new(|entry| {
+            if !going() {
+                return WalkState::Quit;
+            }
+            let Ok(entry) = entry else { return WalkState::Continue };
+            let path = entry.path();
+            if entry.file_type().is_some_and(|t| t.is_file()) && linters.for_path(path).is_some_and(|l| l.wants(path)) {
+                found.lock().expect("lock").push(path.to_path_buf());
+            }
+            WalkState::Continue
+        })
+    });
+    let mut found = found.into_inner().expect("lock");
+    found.sort_unstable();
+    found
+}
+
 /// Directories the nearest config ignores hold nothing to lint, unless a
 /// nested config lives below them.
 fn worth_walking(linters: &Linters, dir: &Path) -> bool {
@@ -591,13 +661,16 @@ fn lint_thread(background: bool, work: impl FnOnce() + Send + 'static) {
 fn lower_priority() {
     #[cfg(windows)]
     {
-        const THREAD_PRIORITY_LOWEST: i32 = -2;
+        // Below normal yields to foreground/editor threads without suffering
+        // the severe starvation and priority-inversion stalls of LOWEST (-2)
+        // when holding shared locks (module graph / program caches).
+        const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
         extern "system" {
             fn GetCurrentThread() -> *mut std::ffi::c_void;
             fn SetThreadPriority(thread: *mut std::ffi::c_void, priority: i32) -> i32;
         }
         // SAFETY: changes only the calling thread's own scheduling.
-        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST) };
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
     }
     // Linux nice values are per thread: `who` 0 is the calling thread.
     #[cfg(target_os = "linux")]
@@ -770,27 +843,9 @@ impl Scan {
     /// Every file some config wants, in path order: a program's files lie
     /// together, so its answers can go once they are done.
     fn collect(&self, roots: &[PathBuf]) -> Vec<PathBuf> {
-        let linters = self.linters.clone();
-        let Some(walk) = walker(&scan_roots(roots, &self.linters), move |dir| worth_walking(&linters, dir)) else {
-            return Vec::new();
-        };
-        let found = Mutex::new(Vec::new());
-        walk.build_parallel().run(|| {
-            Box::new(|entry| {
-                if !self.current() {
-                    return WalkState::Quit;
-                }
-                let Ok(entry) = entry else { return WalkState::Continue };
-                let path = entry.path();
-                if entry.file_type().is_some_and(|t| t.is_file()) && self.linters.for_path(path).is_some_and(|l| l.wants(path)) {
-                    found.lock().expect("lock").push(path.to_path_buf());
-                }
-                WalkState::Continue
-            })
-        });
-        let mut found = found.into_inner().expect("lock");
-        found.sort_unstable();
-        found
+        let files = project_files(roots, &self.linters, &|| self.current());
+        if self.current() { self.shared.texts.listed(&files) }
+        files
     }
 
     /// Fills the table of filings from each config's kept index for the
@@ -872,5 +927,387 @@ impl Scan {
         let before = filed.len();
         filed.retain(|path, _| editor.contains(path) || touched.contains(&uri::from_path(path)));
         if filed.len() != before { self.shared.filings_changed() }
+    }
+}
+
+/// Standard LSP `RequestCancelled` error code for superseded or cancelled
+/// interactive requests.
+const REQUEST_CANCELLED: i64 = -32800;
+
+/// Coalescing key for interactive requests: a newer request for the same
+/// document/feature supersedes any older queued one.
+#[derive(PartialEq, Eq)]
+pub enum JobKey {
+    SemanticTokens(PathBuf),
+    CodeLens(PathBuf),
+    InlayHint(PathBuf),
+    Search,
+    Definition,
+    References,
+}
+
+struct InteractiveJob {
+    id: serde_json::Value,
+    key: Option<JobKey>,
+    cancel: Arc<AtomicBool>,
+    run: Box<dyn FnOnce(&AtomicBool) -> serde_json::Value + Send>,
+}
+
+#[derive(Default)]
+struct InteractiveQueue {
+    queue: VecDeque<InteractiveJob>,
+    /// Cancellation flags of currently running jobs, keyed by JSON-RPC id.
+    running: Vec<(serde_json::Value, Arc<AtomicBool>)>,
+    closed: bool,
+}
+
+/// Bounded normal-priority worker pool for interactive LSP requests
+/// (`semanticTokens` cache misses, `codeLens`, `inlayHint`, `hover`, `search`),
+/// keeping the main request loop free for instant on-save `codeAction` /
+/// `formatting` and buffer updates.
+pub struct InteractivePool {
+    out: Outbox,
+    state: Arc<(Mutex<InteractiveQueue>, Condvar)>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl InteractivePool {
+    pub fn new(out: Outbox) -> Self {
+        InteractivePool { out, state: Arc::default(), threads: Vec::new() }
+    }
+
+    fn ensure_started(&mut self) {
+        if !self.threads.is_empty() { return }
+        for _ in 0..2 {
+            let state = self.state.clone();
+            let out = self.out.clone();
+            let handle = std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn(move || {
+                let _pool = crate::alloc::own_pool_in(crate::alloc::Family::Editor);
+                loop {
+                    let job = {
+                        let (lock, cv) = &*state;
+                        let mut q = lock.lock().expect("lock");
+                        loop {
+                            if let Some(job) = q.queue.pop_front() {
+                                q.running.push((job.id.clone(), job.cancel.clone()));
+                                break Some(job);
+                            }
+                            if q.closed { break None }
+                            q = cv.wait(q).expect("wait");
+                        }
+                    };
+                    let Some(job) = job else { return };
+                    let result = (job.run)(&job.cancel);
+                    let cancelled = job.cancel.load(Ordering::Relaxed);
+                    {
+                        let (lock, _) = &*state;
+                        let mut q = lock.lock().expect("lock");
+                        q.running.retain(|(id, _)| *id != job.id);
+                    }
+                    if cancelled {
+                        out.respond_error(job.id, REQUEST_CANCELLED, "request cancelled");
+                    } else {
+                        out.respond(job.id, result);
+                    }
+                    crate::alloc::trim();
+                }
+            }).expect("interactive worker");
+            self.threads.push(handle);
+        }
+    }
+
+    pub fn submit(&mut self, id: serde_json::Value, key: Option<JobKey>, run: impl FnOnce() -> serde_json::Value + Send + 'static) {
+        self.submit_cancellable(id, key, move |_| run());
+    }
+
+    pub fn submit_cancellable(&mut self, id: serde_json::Value, key: Option<JobKey>, run: impl FnOnce(&AtomicBool) -> serde_json::Value + Send + 'static) {
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().expect("lock");
+        if let Some(ref k) = key {
+            let mut i = 0;
+            while i < q.queue.len() {
+                if q.queue[i].key.as_ref() == Some(k) {
+                    if let Some(old) = q.queue.remove(i) {
+                        self.out.respond_error(old.id, REQUEST_CANCELLED, "request superseded");
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+        }
+        q.queue.push_back(InteractiveJob { id, key, cancel: Arc::new(AtomicBool::new(false)), run: Box::new(run) });
+        cv.notify_one();
+    }
+
+    pub fn cancel(&self, id: &serde_json::Value) {
+        let (lock, _) = &*self.state;
+        let mut q = lock.lock().expect("lock");
+        if let Some(pos) = q.queue.iter().position(|job| &job.id == id) {
+            if let Some(old) = q.queue.remove(pos) {
+                self.out.respond_error(old.id, REQUEST_CANCELLED, "request cancelled");
+            }
+            return;
+        }
+        for (running_id, flag) in &q.running {
+            if running_id == id {
+                flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub fn finish(self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut q = lock.lock().expect("lock");
+            q.closed = true;
+            cv.notify_all();
+        }
+        for handle in self.threads {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Settled disk-change batch processed off the main request loop.
+pub struct DepsBatch {
+    pub linters: Linters,
+    pub roots: Vec<PathBuf>,
+    pub scan_workspace: bool,
+    pub changed: HashSet<PathBuf>,
+    pub appeared: HashSet<PathBuf>,
+    pub settling: Vec<PathBuf>,
+    pub docs: HashSet<PathBuf>,
+    pub ignored_tabs: HashSet<PathBuf>,
+}
+
+/// Index-reader refresh batch processed off the main request loop.
+pub struct IndexReadersBatch {
+    pub linters: Linters,
+    pub docs: HashSet<PathBuf>,
+    pub ignored_tabs: HashSet<PathBuf>,
+}
+
+#[derive(Default)]
+struct MaintenanceQueue {
+    deps: Option<DepsBatch>,
+    index_readers: Option<IndexReadersBatch>,
+    closed: bool,
+}
+
+/// Single serialized worker for heavy dependency checks (`relint_dependents` on
+/// settled disk changes and `relint_index_readers`), coalescing bursts so the
+/// main LSP thread never stalls on `is_stale`, `module_answer`, or `IndexAnswers`.
+pub struct MaintenanceWorker {
+    shared: Arc<Shared>,
+    out: Outbox,
+    inject: super::Inbox,
+    state: Arc<(Mutex<MaintenanceQueue>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl MaintenanceWorker {
+    pub fn new(shared: Arc<Shared>, out: Outbox, inject: super::Inbox) -> Self {
+        MaintenanceWorker { shared, out, inject, state: Arc::default(), thread: None }
+    }
+
+    fn ensure_started(&mut self) {
+        if self.thread.is_some() { return }
+        let state = self.state.clone();
+        let shared = self.shared.clone();
+        let out = self.out.clone();
+        let inject = self.inject.clone();
+        let handle = std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn(move || {
+            let _pool = crate::alloc::own_pool_in(crate::alloc::Family::Work);
+            loop {
+                let (deps, index_readers) = {
+                    let (lock, cv) = &*state;
+                    let mut q = lock.lock().expect("lock");
+                    loop {
+                        if q.deps.is_some() || q.index_readers.is_some() {
+                            break (q.deps.take(), q.index_readers.take());
+                        }
+                        if q.closed { return }
+                        q = cv.wait(q).expect("wait");
+                    }
+                };
+                if shared.closing.load(Ordering::SeqCst) { return }
+                if let Some(batch) = deps {
+                    run_deps_batch(batch, &shared, &out, &inject);
+                }
+                if shared.closing.load(Ordering::SeqCst) { return }
+                if let Some(batch) = index_readers {
+                    run_index_readers_batch(batch, &shared, &out, &inject);
+                }
+                crate::alloc::trim();
+            }
+        }).expect("maintenance worker");
+        self.thread = Some(handle);
+    }
+
+    pub fn enqueue_deps(&mut self, batch: DepsBatch) {
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().expect("lock");
+        match &mut q.deps {
+            Some(existing) => {
+                existing.linters = batch.linters;
+                existing.roots = batch.roots;
+                existing.scan_workspace = batch.scan_workspace;
+                existing.changed.extend(batch.changed);
+                existing.appeared.extend(batch.appeared);
+                for file in batch.settling {
+                    if !existing.settling.contains(&file) { existing.settling.push(file) }
+                }
+                existing.docs = batch.docs;
+                existing.ignored_tabs = batch.ignored_tabs;
+            }
+            None => q.deps = Some(batch),
+        }
+        cv.notify_one();
+    }
+
+    pub fn enqueue_index_readers(&mut self, batch: IndexReadersBatch) {
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().expect("lock");
+        q.index_readers = Some(batch);
+        cv.notify_one();
+    }
+
+    pub fn finish(self) {
+        {
+            let (lock, cv) = &*self.state;
+            let mut q = lock.lock().expect("lock");
+            q.closed = true;
+            cv.notify_all();
+        }
+        if let Some(handle) = self.thread {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn notify_dirty(inject: &super::Inbox, docs: Vec<PathBuf>, tabs: Vec<PathBuf>) {
+    if docs.is_empty() && tabs.is_empty() { return }
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "method": super::DEPS_DIRTY,
+        "params": { "docs": docs, "tabs": tabs },
+    });
+    let _ = inject.send(Ok(Some(msg)));
+}
+
+fn run_deps_batch(batch: DepsBatch, shared: &Arc<Shared>, out: &Outbox, inject: &super::Inbox) {
+    let DepsBatch { linters, roots, scan_workspace, changed, appeared, settling, docs, ignored_tabs } = batch;
+    let mut reached_dirs: HashMap<PathBuf, bool> = HashMap::new();
+    let mut folder_reached = |path: &Path| -> bool {
+        let Some(dir) = path.parent() else { return true };
+        if let Some(&r) = reached_dirs.get(dir) { return r }
+        let r = walk_reaches(&roots, dir);
+        reached_dirs.insert(dir.to_path_buf(), r);
+        r
+    };
+    let mut background: Vec<PathBuf> = Vec::new();
+    for path in settling {
+        if scan_workspace && linters.for_path(&path).is_some_and(|l| l.wants(&path)) && folder_reached(&path) && walk_reaches(&roots, &path) {
+            if !background.contains(&path) { background.push(path) }
+        } else if !docs.contains(&path) && !ignored_tabs.contains(&path) {
+            shared.forget_filed(&path);
+            shared.publish(out, &uri::from_path(&path), None, json!([]));
+        }
+    }
+    if !changed.is_empty() {
+        for linter in linters.all().filter(|l| changed.iter().any(|path| l.search_data_reads(path))) {
+            let linter = linter.clone();
+            std::thread::spawn(move || linter.work_out_search_data());
+        }
+        let (mut relevant, mut edited, mut came_or_went) = (Vec::new(), Vec::new(), Vec::new());
+        for path in changed {
+            let linted = docs.contains(&path) || ignored_tabs.contains(&path)
+                || linters.for_path(&path).is_some_and(|l| l.wants(&path)) && folder_reached(&path);
+            if linted { relevant.push(path) } else if appeared.contains(&path) { came_or_went.push(path) } else { edited.push(path) }
+        }
+        let linted_count = relevant.len();
+        {
+            let kept = shared.reads.lock().expect("lock");
+            for (paths, stayed) in [(edited, true), (came_or_went, false)] {
+                if paths.is_empty() { continue }
+                let seen = linters.all().find_map(|linter| {
+                    let own = kept.iter().filter(|(file, _)| linters.for_path(file).is_some_and(|l| Arc::ptr_eq(l, linter))).map(|(_, reads)| &**reads);
+                    linter.could_see(&paths, &vec![stayed; paths.len()], own)
+                });
+                if let Some(seen) = seen {
+                    super::why(|| format!("{} {} files nothing lints matter ({} ...): a read could see them ({seen})", paths.len(), if stayed { "edited" } else { "new or deleted" }, paths[0].display()));
+                    relevant.extend(paths);
+                }
+            }
+        }
+        super::why(|| format!("{linted_count} changed files are linted, {} matter in all", relevant.len()));
+        let relevant_set: HashSet<PathBuf> = relevant.into_iter().collect();
+        if !relevant_set.is_empty() {
+            for linter in linters.all() {
+                linter.commands.forget_failures();
+            }
+            let all: Vec<PathBuf> = relevant_set.iter().cloned().collect();
+            let stale: Vec<(&Arc<Linter>, crate::engine::Stale)> = linters.all().map(|l| (l, l.invalidate(&all))).collect();
+            let reads: Vec<(PathBuf, Arc<Reads>)> = shared.reads.lock().expect("lock").iter().map(|(p, r)| (p.clone(), r.clone())).collect();
+            let mut dirty_docs = Vec::new();
+            let mut dirty_tabs = Vec::new();
+            let mut held = Vec::new();
+            for (path, reads) in reads {
+                if shared.closing.load(Ordering::SeqCst) { return }
+                let Some(linter) = linters.for_path(&path) else { continue };
+                let Some((_, saved)) = stale.iter().find(|(l, ..)| Arc::ptr_eq(l, linter)) else { continue };
+                if relevant_set.contains(&path) { continue }
+                let editor = docs.contains(&path) || ignored_tabs.contains(&path);
+                if !linter.is_stale(saved, &reads) {
+                    if relint_check() && !editor && saved.may_touch(&reads) { held.push(path) }
+                    continue;
+                }
+                if docs.contains(&path) {
+                    dirty_docs.push(path);
+                } else if ignored_tabs.contains(&path) {
+                    dirty_tabs.push(path);
+                } else if !background.contains(&path) {
+                    background.push(path);
+                }
+            }
+            check_held(linters.clone(), held, shared.clone());
+            notify_dirty(inject, dirty_docs, dirty_tabs);
+        }
+    }
+    if !background.is_empty() {
+        relint(linters, background, shared.clone(), out.clone());
+    }
+}
+
+fn run_index_readers_batch(batch: IndexReadersBatch, shared: &Arc<Shared>, out: &Outbox, inject: &super::Inbox) {
+    let IndexReadersBatch { linters, docs, ignored_tabs } = batch;
+    let readers: Vec<&Arc<Linter>> = linters.all().filter(|linter| linter.reads_index).collect();
+    if readers.is_empty() { return }
+    for linter in &readers {
+        if shared.closing.load(Ordering::SeqCst) { return }
+        linter.set_index(shared.index_answers(linter, &linters));
+    }
+    let reads: Vec<(PathBuf, Arc<Reads>)> = shared.reads.lock().expect("lock").iter().map(|(p, r)| (p.clone(), r.clone())).collect();
+    let mut background = Vec::new();
+    let mut dirty_docs = Vec::new();
+    let mut dirty_tabs = Vec::new();
+    for (path, reads) in reads {
+        if shared.closing.load(Ordering::SeqCst) { return }
+        let Some(linter) = linters.for_path(&path).filter(|linter| linter.reads_index) else { continue };
+        if linter.index_holds(&reads) { continue }
+        if docs.contains(&path) {
+            dirty_docs.push(path);
+        } else if ignored_tabs.contains(&path) {
+            dirty_tabs.push(path);
+        } else {
+            background.push(path);
+        }
+    }
+    notify_dirty(inject, dirty_docs, dirty_tabs);
+    if !background.is_empty() {
+        relint(linters, background, shared.clone(), out.clone());
     }
 }

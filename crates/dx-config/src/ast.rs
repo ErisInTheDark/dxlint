@@ -653,6 +653,12 @@ pub enum RuleKind {
     /// `in <layer> index name by <keys> [as <label>]`: its nodes, filed under
     /// each key, for `indexed(name, key)` to find in any project file.
     Index,
+    /// `in <layer> definition name as <places>`: where editors jump when going
+    /// to the definition of its nodes.
+    Definition,
+    /// `in <layer> references name as <places>`: references (or cross-file
+    /// reference search descriptor) for its nodes.
+    References,
 }
 
 impl RuleKind {
@@ -666,6 +672,8 @@ impl RuleKind {
             RuleKind::Lens(_) => "lens",
             RuleKind::Inlay(_) => "inlay",
             RuleKind::Index => "index",
+            RuleKind::Definition => "definition",
+            RuleKind::References => "references",
         }
     }
 }

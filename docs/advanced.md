@@ -912,6 +912,7 @@ Rulesets are `rule` lines in `rules/<name>.dx`; no rule is in two of them, and l
 | `rules:formatting` | layout and spacing, as eslint's and @stylistic's defaults lay code out, and the `rs-*` rules |
 | `rules:es-no-semi` | semicolon-free JavaScript/TypeScript on top of `rules:formatting`: guard `;` at the start of lines beginning with `(`, `[` or a template |
 | `rules:recommended` | `import rules:bugs`, `rules:suspicious` and `rules:type-safety` |
+| `rules:navigation` | editor Go to Definition and Find All References (`ts-nav-*`) |
 | `rules:dx-off` | nothing: turns the `dx-*` rules off (below) |
 
 A `.dx` file is a config file: `import ../.dx` builds on the config
@@ -1020,6 +1021,7 @@ in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as sna
 | `in A highlight name <token type>` | how editors colour `A`'s nodes, see [Highlighting](#highlighting) |
 | `in A hover name as <markdown>` | what editors show for `A`'s nodes, see [Hovers](#hovers) |
 | `in A lens name before\|after as <parts>`, `in A inlay name start\|end as <parts>`, `in A index name by <keys> [as <label>]` | code lenses, inlay hints and what `indexed` finds across files, see [Lenses, inlay hints and indexes](#lenses-inlay-hints-and-indexes) |
+| `in A definition name as <places>`, `in A references name as <places>` | editor Go to Definition and Find All References. A definition answers `{ file, offset, end }` places, or `{ places, alias?, exported_as?, member?, spells? }`: the same thing's name in this file, its name in importing files, whether the node declares a member, the name a quoted key spells. References answer places, or a search `{ targets, names, files?, local?, member? }`: every node in `files` (default: every file holding a name) spelling one of `names` whose definition is a target. A search is all or nothing: a spelling node with no definition, or one declaring another member while `member` searches, makes it unknown. `null` or unknown: the editor asks a hosted server |
 | `server name { ... }` | a language server the VS Code extension runs, see [Editor servers](#editor-servers) |
 | `protocol name { method m (params) = expr }` | an adapter `dxlint map --protocol` serves, see [Adapters](#adapters-speaking-a-tools-own-protocol) |
 | `override <definition>`, `drop ...` | replace or remove what an import defined, see [Changing imported definitions](#changing-imported-definitions-override-drop) |

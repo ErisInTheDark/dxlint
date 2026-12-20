@@ -58,6 +58,7 @@ A ruleset turns on one kind of rule. No rule is in two rulesets, and rulesets sk
 | `rules:style` | one consistent, modern way to write things (`es-prefer-const`, `es-eqeqeq`, `es-prefer-optional-chain`, ...) | warn |
 | `rules:formatting` | layout and spacing, as ESLint Stylistic's defaults lay code out, and the `rs-*` Rust rules | warn |
 | `rules:es-no-semi` | after `rules:formatting`: no statement semicolons, with a guard `;` starting lines that begin with `(`, `[` or a template (`;[1, 2].forEach(f)`) | |
+| `rules:navigation` | editor Go to Definition and Find All References (`ts-nav-*`) across every file dxlint lints, mapped ones included; VS Code asks dxlint first and the hosted language server when dxlint can't be sure | |
 
 Each rule's page and [the rule list](rules/README.md) say which ruleset turns it on. Anything a ruleset turned on can be turned off again with `rule <name> off`, and `severity warn` sets every rule on above it to `warn` (or `hint`, `info`, `error`):
 

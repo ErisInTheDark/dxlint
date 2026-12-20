@@ -34,7 +34,7 @@ const RESERVED: &[&str] = &[
 ];
 
 /// Words defining something written like a rule on a context's layers.
-const RULE_WORDS: [&str; 7] = ["rule", "transform", "highlight", "hover", "lens", "inlay", "index"];
+const RULE_WORDS: [&str; 9] = ["rule", "transform", "highlight", "hover", "lens", "inlay", "index", "definition", "references"];
 
 /// Items about names and effects; words only
 /// in item position on a layer.
@@ -581,7 +581,7 @@ impl<'a> Parser<'a> {
             loop {
                 let Some(token) = self.ts.peek_raw(ahead) else { return false };
                 if token.is_ident("match") { break }
-                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && ["let", "rule", "transform", "highlight", "hover", "lens", "inlay", "index", "indent", "forward", "when"].contains(&&*token.text) { return false }
+                if token.kind == Tk::Newline || token.kind == Tk::LBrace || token.kind == Tk::Ident && (RULE_WORDS.contains(&&*token.text) || ["let", "indent", "forward", "when"].contains(&&*token.text)) { return false }
                 ahead += 1;
             }
         }
@@ -615,7 +615,7 @@ impl<'a> Parser<'a> {
             let Some(token) = self.ts.peek_raw(ahead) else { return false };
             if token.is_ident("forward") { return true }
             if token.kind == Tk::LBrace { break }
-            if token.kind == Tk::Newline || token.kind == Tk::Ident && ["match", "let", "indent", "when", "rule", "transform", "highlight", "hover", "lens", "inlay", "index"].contains(&&*token.text) { return false }
+            if token.kind == Tk::Newline || token.kind == Tk::Ident && (RULE_WORDS.contains(&&*token.text) || ["match", "let", "indent", "when"].contains(&&*token.text)) { return false }
             ahead += 1;
         }
         // Every line of the block a `let`, continuation lines included.
@@ -804,7 +804,7 @@ impl<'a> Parser<'a> {
             (Tk::Ident, "in") => self.context_item(),
             (Tk::Ident, "match") => self.matcher(ctx),
             (Tk::Ident, "rule") => self.rule(ctx),
-            (Tk::Ident, "transform" | "highlight" | "hover" | "lens" | "inlay" | "index") if ctx.is_some() => self.rule(ctx),
+            (Tk::Ident, word) if ctx.is_some() && RULE_WORDS.contains(&word) => self.rule(ctx),
             (Tk::Ident, "indent") => self.indent(ctx),
             (Tk::Ident, "let") => self.attr(ctx),
             (Tk::Ident, "forward") => self.forward(ctx),
@@ -2573,6 +2573,20 @@ impl<'a> Parser<'a> {
             let span = keys.span;
             def.message = Some(Expr { kind: ExprKind::Call(Name { text: "json_text".into(), span }, vec![Expr { kind: ExprKind::List(vec![keys, label]), span }]), span });
             def.kind = RuleKind::Index;
+        } else if kw.is_ident("definition") || kw.is_ident("references") {
+            let is_def = kw.is_ident("definition");
+            let shape = if is_def { "`in <layer> definition name as <places>`" } else { "`in <layer> references name as <places>`" };
+            self.skip(false, true);
+            let Some(word) = self.ident("`as`, then the places it navigates to") else { return };
+            if &*word.text != "as" {
+                self.errors.push(ConfigError::new(word.span, format!("a {} is {shape}", kw.text)));
+                return;
+            }
+            self.skip(false, true);
+            let Some(places) = self.expr() else { return };
+            let span = places.span;
+            def.message = Some(Expr { kind: ExprKind::Call(Name { text: "json_text".into(), span }, vec![places]), span });
+            def.kind = if is_def { RuleKind::Definition } else { RuleKind::References };
         }
         def.defined_only = self.defining > 0;
         self.rule_tail(&mut def, None);
@@ -2580,7 +2594,7 @@ impl<'a> Parser<'a> {
             self.errors.push(ConfigError::new(token_type.span, "a highlight only colours its nodes: no severity or message")
                 .note("`in <layer> highlight name <token type>`; `rule name off` turns it off"));
         }
-        if let (RuleKind::Hover | RuleKind::Lens(_) | RuleKind::Inlay(_) | RuleKind::Index, Some(_)) = (&def.kind, def.severity) {
+        if let (RuleKind::Hover | RuleKind::Lens(_) | RuleKind::Inlay(_) | RuleKind::Index | RuleKind::Definition | RuleKind::References, Some(_)) = (&def.kind, def.severity) {
             self.errors.push(ConfigError::new(def.name.span, format!("a {} only describes its nodes: no severity", def.kind.keyword()))
                 .note(format!("`in <layer> {} name ...`; `rule name off` turns it off", def.kind.keyword())));
         }
@@ -2773,7 +2787,7 @@ impl<'a> Parser<'a> {
                 .note("`rewrite { at <span> as \"text\" }`; `fix` belongs to rules, which repair code")),
             (RuleKind::Check, "rewrite") => self.errors.push(ConfigError::new(word.span, "`rewrite` belongs to transforms; a rule repairs code with `fix`")),
             (RuleKind::Highlight(_), _) => self.errors.push(ConfigError::new(word.span, format!("a highlight only colours its nodes: no `{}`", word.text))),
-            (RuleKind::Hover | RuleKind::Lens(_) | RuleKind::Inlay(_) | RuleKind::Index, _) => self.errors.push(ConfigError::new(word.span, format!("a {} only describes its nodes: no `{}`", def.kind.keyword(), word.text))),
+            (RuleKind::Hover | RuleKind::Lens(_) | RuleKind::Inlay(_) | RuleKind::Index | RuleKind::Definition | RuleKind::References, _) => self.errors.push(ConfigError::new(word.span, format!("a {} only describes its nodes: no `{}`", def.kind.keyword(), word.text))),
             _ => return true,
         }
         false

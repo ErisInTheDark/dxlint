@@ -20,7 +20,7 @@ type Specifiers = Arc<[Box<str>]>;
 /// The graphs of a linter's programs, and what each file's text says.
 #[derive(Default)]
 pub(super) struct ModuleGraphs {
-    graphs: RwLock<FxHashMap<(DepPath, u32), Arc<RwLock<Graph>>>>,
+    graphs: RwLock<FxHashMap<(DepPath, u32), Arc<RwLock<Option<Graph>>>>>,
     /// What each program's graph depends on, as of its last build or
     /// update: asked without waiting for a graph being built.
     reach: RwLock<FxHashMap<(DepPath, u32), Reach>>,
@@ -490,101 +490,50 @@ impl Linter {
         let settings = self.names.settings_at(ask.settings)?;
         let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
         let key = (ask.root.clone(), ask.settings);
-        let slot = self.module_graphs.graphs.read().expect("module graphs").get(&key).cloned();
-        if let Some(slot) = &slot {
-            let graph = slot.read().expect("module graph");
-            if graph.revision == revision && (!ask.exports || graph.name_uses.is_some()) {
-                if let Some(answer) = graph.answer_read(ask) {
-                    return answer;
+        let slot = {
+            let existing = self.module_graphs.graphs.read().expect("module graphs").get(&key).cloned();
+            match existing {
+                Some(slot) => slot,
+                None => self.module_graphs.graphs.write().expect("module graphs")
+                    .entry(key.clone()).or_insert_with(|| Arc::new(RwLock::new(None))).clone(),
+            }
+        };
+        {
+            let guard = slot.read().expect("module graph");
+            if let Some(graph) = guard.as_ref() {
+                if graph.revision == revision && (!ask.exports || graph.name_uses.is_some()) {
+                    if let Some(answer) = graph.answer_read(ask) {
+                        return answer;
+                    }
                 }
             }
         }
         let publish = |reach: Reach| { self.module_graphs.reach.write().expect("program reach").insert(key.clone(), reach); };
-        let slot = match slot {
-            Some(slot) => {
-                let mut graph = slot.write().expect("module graph");
-                if graph.revision != revision {
-                    let placeholder = Graph {
-                        revision: 0, listing: Arc::default(), resolving: Arc::default(), paths: Vec::new(), modules: Vec::new(),
-                        by_path: Arc::default(), by_module: FxHashMap::default(), specifiers: Vec::new(), links: None, name_uses: None,
-                        answers: FxHashMap::default(), targets: FxHashMap::default(), imports: Vec::new(), importers: Vec::new(), reaches: FxHashMap::default(),
-                    };
-                    let old = std::mem::replace(&mut *graph, placeholder);
-                    match self.fresh_graph(Some(old), settings, &ask.root, revision, ask.exports) {
-                        Ok(next) => {
-                            *graph = next;
-                            if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
-                            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
-                        }
-                        Err(listing) => {
-                            drop(graph);
-                            self.module_graphs.graphs.write().expect("module graphs").remove(&key);
-                            publish(Reach::Unlisted(Arc::new(listing)));
-                            return None;
-                        }
-                    }
-                } else {
-                    let resolved = Arc::as_ptr(&graph.resolving);
-                    if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
-                    if Arc::as_ptr(&graph.resolving) != resolved {
-                        publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
-                    }
+        let mut guard = slot.write().expect("module graph");
+        if let Some(graph) = guard.as_mut() {
+            if graph.revision == revision {
+                let resolved = Arc::as_ptr(&graph.resolving);
+                if ask.exports { self.know_names(graph, settings, &ask.root) }
+                if Arc::as_ptr(&graph.resolving) != resolved {
+                    publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
                 }
                 return graph.answer(ask);
             }
-            None => {
-                let mut graphs = self.module_graphs.graphs.write().expect("module graphs");
-                if let Some(existing) = graphs.get(&key).cloned() {
-                    drop(graphs);
-                    let mut graph = existing.write().expect("module graph");
-                    if graph.revision == revision {
-                        let resolved = Arc::as_ptr(&graph.resolving);
-                        if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
-                        if Arc::as_ptr(&graph.resolving) != resolved {
-                            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
-                        }
-                        return graph.answer(ask);
-                    }
-                    drop(graph);
-                    existing
-                } else {
-                    match self.fresh_graph(None, settings, &ask.root, revision, ask.exports) {
-                        Ok(mut graph) => {
-                            if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
-                            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
-                            let answer = graph.answer(ask);
-                            graphs.insert(key, Arc::new(RwLock::new(graph)));
-                            return answer;
-                        }
-                        Err(listing) => {
-                            publish(Reach::Unlisted(Arc::new(listing)));
-                            return None;
-                        }
-                    }
-                }
-            }
-        };
-        let mut graph = slot.write().expect("module graph");
-        if graph.revision != revision {
-            let placeholder = Graph {
-                revision: 0, listing: Arc::default(), resolving: Arc::default(), paths: Vec::new(), modules: Vec::new(),
-                by_path: Arc::default(), by_module: FxHashMap::default(), specifiers: Vec::new(), links: None, name_uses: None,
-                answers: FxHashMap::default(), targets: FxHashMap::default(), imports: Vec::new(), importers: Vec::new(), reaches: FxHashMap::default(),
-            };
-            let old = std::mem::replace(&mut *graph, placeholder);
-            match self.fresh_graph(Some(old), settings, &ask.root, revision, ask.exports) {
-                Ok(next) => *graph = next,
-                Err(listing) => {
-                    drop(graph);
-                    self.module_graphs.graphs.write().expect("module graphs").remove(&key);
-                    publish(Reach::Unlisted(Arc::new(listing)));
-                    return None;
-                }
-            }
-            if ask.exports { self.know_names(&mut graph, settings, &ask.root) }
-            publish(Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() });
         }
-        graph.answer(ask)
+        let old = guard.take();
+        match self.fresh_graph(old, settings, &ask.root, revision, ask.exports) {
+            Ok(mut next) => {
+                if ask.exports { self.know_names(&mut next, settings, &ask.root) }
+                publish(Reach::Graph { files: next.by_path.clone(), listing: next.listing.clone(), resolving: next.resolving.clone() });
+                let answer = next.answer(ask);
+                *guard = Some(next);
+                answer
+            }
+            Err(listing) => {
+                publish(Reach::Unlisted(Arc::new(listing)));
+                None
+            }
+        }
     }
 
     /// Brings `graph` to where it answers who reads which name.

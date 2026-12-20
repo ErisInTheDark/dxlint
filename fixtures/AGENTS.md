@@ -16,6 +16,7 @@ Rule behaviour tests. Run `dxlint fixtures [paths...]` (default `fixtures/`; `ca
 - Optional `expected/fix-preview/<relpath>`: one fix pass over original diagnostics (shows conflicts the fixpoint hides).
 - `edits/<name>/<relpath>`: edited texts of inputs (not lint inputs). `expected/dirtied/<name>`: the other inputs, sorted, whose reads that unsaved edit breaks (what an editor re-lints); required per edit.
 - `expected/suggestions`: required once any suggestion is offered. Per suggestion: report identity `> title`, then the changed lines as they read after it, placeholders in `«»`.
+- Optional `expected/navigation`: every `definition`/`references` answer, `def a.ts:1:1-1:4 -> b.ts:2:3-2:6` / `refs ...`, `?` = unknown (editor asks another server), `(none)` = no places. Create it empty, then bless.
 - A `.dxcache` marker also checks cold and warm runs agree; the runner restores its bytes.
 
 ## runs

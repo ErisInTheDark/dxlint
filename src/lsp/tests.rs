@@ -792,3 +792,110 @@ fn config_errors_show_up_in_the_config_and_recover() {
     while c.diagnostics_for(&file).first().is_none_or(|report| report["message"] != "BAD is not allowed") {}
     c.shutdown();
 }
+
+#[test]
+fn on_save_fix_all_inlines_edit_and_returns_empty_when_nothing_is_fixable() {
+    let dir = project("lsp-on-save-fix-all");
+    let open = dir.join("open.t");
+    std::fs::write(&open, "ok BAD\n").expect("write");
+    let mut c = Client::start(&dir);
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&open), "languageId": "t", "version": 1, "text": "ok BAD\n" } }));
+    assert_eq!(c.diagnostics_for(&open).len(), 1);
+
+    let ask_fix_all = |c: &mut Client| c.request(
+        "textDocument/codeAction",
+        json!({
+            "textDocument": { "uri": uri(&open) },
+            "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } },
+            "context": { "only": ["source.fixAll.dx"], "diagnostics": [] }
+        }),
+    );
+
+    // When shown problems match the current text, `source.fixAll.dx` returns
+    // the ready-to-apply edit directly (no second `codeAction/resolve` hop).
+    let actions = ask_fix_all(&mut c);
+    let list = actions.as_array().expect("actions");
+    assert_eq!(list.len(), 1, "{list:#?}");
+    assert_eq!(list[0]["kind"], "source.fixAll.dx");
+    assert_eq!(list[0]["edit"]["changes"].as_object().unwrap().values().next().unwrap()[0]["newText"], "ok good\n");
+
+    // Save, immediately edit, and immediately ask on-save fixAll again:
+    // nothing matches the new text yet, so it answers `[]` right away.
+    c.save(&open, "ok BAD\n");
+    c.notify("textDocument/didChange", json!({
+        "textDocument": { "uri": uri(&open), "version": 2 },
+        "contentChanges": [{ "text": "clean\n" }]
+    }));
+    assert_eq!(ask_fix_all(&mut c), json!([]));
+    assert!(c.diagnostics_for(&open).is_empty());
+    assert_eq!(ask_fix_all(&mut c), json!([]));
+    c.shutdown();
+}
+
+#[test]
+fn off_thread_code_lens_and_semantic_tokens_cache_miss_answer_cleanly() {
+    let dir = project("lsp-off-thread");
+    std::fs::write(
+        dir.join(".dx"),
+        format!("{CONFIG}\nin bad highlight bads keyword\nin bad lens show-bad before as {{ text: \"bad here\" }}\n"),
+    ).expect("config");
+    let open = dir.join("open.t");
+    let mut c = Client::start(&dir);
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&open), "languageId": "t", "version": 1, "text": "ok BAD\n" } }));
+    // Request semantic tokens (cache miss -> interactive pool) and codeLens
+    // (interactive pool) before waiting for diagnostics, plus an on-save
+    // codeAction right behind them.
+    let tokens = semantic_tokens(&mut c, &open);
+    assert_eq!(tokens, [(0, 3, 3, "keyword".to_string())]);
+    let lenses = c.request("textDocument/codeLens", json!({ "textDocument": { "uri": uri(&open) } }));
+    let lenses = lenses.as_array().expect("lenses");
+    assert_eq!(lenses.len(), 1, "{lenses:#?}");
+    assert_eq!(lenses[0]["command"]["title"], "bad here");
+    c.shutdown();
+}
+
+#[test]
+fn ts_navigation_answers_definition_and_references_across_files() {
+    let dir = std::env::temp_dir().join("dxlint-lsp-tests").join("lsp-ts-nav");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("tmp dir");
+    std::fs::write(dir.join(".dx"), "import .ts\nimport rules:navigation\n").expect("config");
+    std::fs::write(dir.join("tsconfig.json"), "{\"compilerOptions\":{\"lib\":[]}}\n").expect("tsconfig");
+    let defs = dir.join("defs.ts");
+    let user = dir.join("user.ts");
+    let alias_user = dir.join("alias.ts");
+    let defs_text = "export class Greeter {\n  greet(name: string) {\n    const msg = name;\n    return msg;\n  }\n}\nexport function helper(g: Greeter) {\n  return g.greet(\"hi\");\n}\n";
+    let user_text = "import { Greeter, helper } from \"./defs\";\nconst g = new Greeter();\nhelper(g);\ng.greet(\"world\");\n";
+    let alias_text = "import { helper as runHelper } from \"./defs\";\nrunHelper({} as any);\n";
+    std::fs::write(&defs, defs_text).expect("write");
+    std::fs::write(&user, user_text).expect("write");
+    std::fs::write(&alias_user, alias_text).expect("write");
+
+    let mut c = Client::start(&dir);
+    // Open `user.ts` and `defs.ts`
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&defs), "languageId": "typescript", "version": 1, "text": defs_text } }));
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&user), "languageId": "typescript", "version": 1, "text": user_text } }));
+
+    // 1. Go to definition on module specifier `"./defs"` (line 0, char 34) -> defs.ts:0:0
+    let mod_def = c.request("dxlint/definition", json!({ "textDocument": { "uri": uri(&user) }, "position": { "line": 0, "character": 34 } }));
+    assert!(same_uri(mod_def[0]["uri"].as_str().unwrap_or(""), &uri(&defs)), "{mod_def:#?}");
+    assert_eq!(mod_def[0]["range"]["start"]["line"], 0);
+
+    // 2. Go to definition on `helper` call in `user.ts` (line 2, char 2) -> defs.ts line 6
+    let fn_def = c.request("dxlint/definition", json!({ "textDocument": { "uri": uri(&user) }, "position": { "line": 2, "character": 2 } }));
+    assert!(same_uri(fn_def[0]["uri"].as_str().unwrap_or(""), &uri(&defs)), "{fn_def:#?}");
+    assert_eq!(fn_def[0]["range"]["start"]["line"], 6, "{fn_def:#?}");
+
+    // 3. Find all references on exported `helper` (line 6, char 17 in defs.ts) -> includes user.ts AND aliased `runHelper` in alias.ts!
+    let exp_refs = c.request("dxlint/references", json!({
+        "textDocument": { "uri": uri(&defs) },
+        "position": { "line": 6, "character": 17 },
+        "context": { "includeDeclaration": true }
+    }));
+    let exp_list = exp_refs.as_array().expect("export refs");
+    assert!(exp_list.iter().any(|l| same_uri(l["uri"].as_str().unwrap_or(""), &uri(&defs)) && l["range"]["start"]["line"] == 6), "{exp_list:#?}");
+    assert!(exp_list.iter().any(|l| same_uri(l["uri"].as_str().unwrap_or(""), &uri(&user)) && l["range"]["start"]["line"] == 2), "{exp_list:#?}");
+    assert!(exp_list.iter().any(|l| same_uri(l["uri"].as_str().unwrap_or(""), &uri(&alias_user)) && l["range"]["start"]["line"] == 1), "aliased import use: {exp_list:#?}");
+
+    c.shutdown();
+}

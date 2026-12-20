@@ -4,8 +4,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
 use super::{load_from_with, Output};
+use crate::config::source::normalize_path;
 use crate::engine::cache::{Cache, FILE_NAME};
+use crate::engine::navigation::{Place, Texts};
 use crate::engine::{Linter, Moves};
 use crate::line_index::LineIndex;
 
@@ -138,6 +142,58 @@ fn dirtied(linter: &Linter, root: &Path, files: &[PathBuf]) -> Result<BTreeMap<P
     Ok(out)
 }
 
+/// The inputs' texts, for navigation searches.
+struct Inputs(BTreeMap<PathBuf, Arc<str>>);
+
+impl Texts for Inputs {
+    fn text(&self, path: &Path) -> Option<Arc<str>> {
+        self.0.get(path).cloned()
+    }
+
+    fn holding(&self, linter: &Linter, names: &[String]) -> Option<Vec<PathBuf>> {
+        Some(self.0.iter().filter(|(path, text)| linter.wants(path) && names.iter().any(|name| text.contains(name.as_str())))
+            .map(|(path, _)| path.clone()).collect())
+    }
+}
+
+/// Every `definition` and `references` answer in the inputs, one line each:
+/// `def a.ts:1:1-1:4 -> b.ts:2:3-2:6`, `refs a.ts:1:1-1:4 -> ...`; `?` where
+/// unknown (an editor asks another server).
+fn navigation(linter: &Linter, files: &[PathBuf]) -> Result<String, String> {
+    let inputs = Inputs(files.iter().filter(|file| linter.wants(file))
+        .map(|file| Ok((normalize_path(file), Arc::from(fs::read_to_string(file).map_err(|e| format!("{}: {e}", file.display()))?))))
+        .collect::<Result<_, String>>()?);
+    let lines: BTreeMap<&Path, LineIndex> = inputs.0.iter().map(|(path, text)| (path.as_path(), LineIndex::new(text))).collect();
+    let shown = |file: &Path, start: usize, end: usize| -> String {
+        let name = file.strip_prefix(&linter.root).unwrap_or(file).to_string_lossy().replace('\\', "/");
+        match (inputs.0.get(file), lines.get(file)) {
+            (Some(text), Some(lines)) => {
+                let ((line, col), (end_line, end_col)) = (lines.line_col(text, start), lines.line_col(text, end));
+                format!("{name}:{}:{}-{}:{}", line + 1, col + 1, end_line + 1, end_col + 1)
+            }
+            _ => format!("{name}@{start}-{end}"),
+        }
+    };
+    let listed = |places: Option<Vec<Place>>| match places {
+        Some(places) if !places.is_empty() => places.iter().map(|place| shown(&place.file, place.start, place.end)).collect::<Vec<_>>().join(" "),
+        Some(_) => "(none)".into(),
+        None => "?".into(),
+    };
+    let run = linter.run();
+    let mut out = Vec::new();
+    for (file, text) in &inputs.0 {
+        for definition in linter.definitions(&run, file, text, None) {
+            let places = (!definition.places.is_empty()).then_some(definition.places);
+            out.push(format!("def {} -> {}", shown(file, definition.start, definition.end), listed(places)));
+        }
+        for (start, end, answer) in linter.reference_answers(&run, file, text) {
+            let found = linter.resolve_references(&run, file, &answer, true, &inputs, &|| false);
+            out.push(format!("refs {} -> {}", shown(file, start, end), listed(found)));
+        }
+    }
+    Ok(diagnostic_text(&out))
+}
+
 fn collect(linter: &Linter, files: &[PathBuf], cache: Option<&Cache>, warm: bool) -> Result<Actual, String> {
     let local: BTreeSet<_> = linter.rules.iter().filter(|rule|
         linter.sources.get(rule.message_file).path.as_deref() == Some(linter.root.join(".dx").as_path()))
@@ -205,9 +261,14 @@ fn write_outputs(root: &Path, files: &BTreeMap<PathBuf, String>) -> Result<(), S
     Ok(())
 }
 
-fn write_actual(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String>, bless: bool) -> Result<(), String> {
+fn write_actual(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String>, navigation: Option<&str>, bless: bool) -> Result<(), String> {
     let actual_dir = root.join("actual");
     clear_owned(&actual_dir)?;
+    if let Some(navigation) = navigation {
+        fs::create_dir_all(&actual_dir).map_err(|e| e.to_string())?;
+        fs::write(actual_dir.join("navigation"), navigation).map_err(|e| e.to_string())?;
+        if bless { fs::write(root.join("expected").join("navigation"), navigation).map_err(|e| e.to_string())?; }
+    }
     write_outputs(&actual_dir.join("fixed"), &actual.fixed)?;
     write_outputs(&actual_dir.join("fix-preview"), &actual.fix_preview)?;
     write_outputs(&actual_dir.join("dirtied"), dirtied)?;
@@ -324,15 +385,20 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
             Ok(()) => dirtied(&project.linter, root, &files)?,
             Err(_) => BTreeMap::new(),
         };
+        let navigation = match root.join("expected").join("navigation").is_file() {
+            true => Some(navigation(&project.linter, &files)?),
+            false => None,
+        };
+        let navigation = navigation.as_deref();
         if bless {
-            write_actual(root, &actual, &dirtied, replay.is_ok())?;
+            write_actual(root, &actual, &dirtied, navigation, replay.is_ok())?;
         }
-        let differences = replay.clone().and_then(|()| differences(root, &actual, &dirtied));
+        let differences = replay.clone().and_then(|()| differences(root, &actual, &dirtied, navigation));
         // Only a failing scenario keeps `actual/`: most pass, and creating
         // files is a large share of a run.
         match &differences {
             Ok(found) if found.is_empty() && !bless => clear_owned(&root.join("actual"))?,
-            _ if !bless => write_actual(root, &actual, &dirtied, false)?,
+            _ if !bless => write_actual(root, &actual, &dirtied, navigation, false)?,
             _ => {}
         }
         differences
@@ -344,10 +410,14 @@ fn scenario(output: &mut Output<'_>, root: &Path, bless: bool) -> Result<Vec<Str
 }
 
 /// What a scenario's outputs get wrong against its `expected/`.
-fn differences(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String>) -> Result<Vec<String>, String> {
+fn differences(root: &Path, actual: &Actual, dirtied: &BTreeMap<PathBuf, String>, navigation: Option<&str>) -> Result<Vec<String>, String> {
     let expected = root.join("expected");
     let diagnostics = fs::read_to_string(expected.join("diagnostics")).map_err(|e| format!("expected/diagnostics: {e}"))?;
     let mut differences = Vec::new();
+    if let Some(navigation) = navigation {
+        let wanted = fs::read_to_string(expected.join("navigation")).map_err(|e| e.to_string())?;
+        if !same_lines(&wanted, navigation) { differences.push(format!("navigation:\n{}", difference(&wanted, navigation))); }
+    }
     let text = diagnostic_text(&actual.diagnostics);
     if !same_lines(&diagnostics, &text) { differences.push(format!("diagnostics:\n{}", difference(&diagnostics, &text))); }
     if expected.join("fixed-diagnostics").is_file() {
@@ -543,7 +613,7 @@ mod tests {
             fix_preview: BTreeMap::from([(PathBuf::from("input.t"), "b".into()), (PathBuf::from("same.t"), "z".into())]),
             ..Actual::default()
         };
-        write_actual(&project.0, &actual, &BTreeMap::new(), true).unwrap();
+        write_actual(&project.0, &actual, &BTreeMap::new(), None, true).unwrap();
         assert_eq!(fs::read_to_string(project.0.join("expected/fix-preview/input.t")).unwrap(), "b");
         assert!(!project.0.join("expected/fix-preview/same.t").exists(), "bless added an unrelated redundant preview");
     }

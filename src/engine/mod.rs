@@ -20,6 +20,7 @@ pub mod transform;
 pub mod highlight;
 mod hover;
 pub use hover::Shown;
+pub mod navigation;
 pub mod search;
 pub mod index_answers;
 pub use search::{Filed, Linted};
@@ -644,7 +645,17 @@ impl LintRun<'_> {
     /// [`Self::lint`] with only the rules `only` marks.
     pub(crate) fn lint_only(&self, path: &Path, text: &str, only: &[bool]) -> Vec<Diagnostic> {
         let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
-        let found = crate::parts::linting(path, || self.linter.lint_rules(&self.programs, jobs, path, text, Some(only), None));
+        let found = crate::parts::linting(path, || self.linter.lint_rules_at(&self.programs, jobs, path, text, Some(only), None, None));
+        self.programs.lint_ended(&self.linter.units);
+        found
+    }
+
+    /// [`Self::lint_only`], evaluating only nodes whose span covers at least
+    /// one byte offset in sorted `offsets` (used by cursor navigation).
+    pub(crate) fn lint_only_at(&self, path: &Path, text: &str, only: &[bool], offsets: &[usize]) -> Vec<Diagnostic> {
+        if offsets.is_empty() { return Vec::new() }
+        let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
+        let found = crate::parts::linting(path, || self.linter.lint_rules_at(&self.programs, jobs, path, text, Some(only), None, Some(offsets)));
         self.programs.lint_ended(&self.linter.units);
         found
     }
@@ -672,9 +683,10 @@ impl LintRun<'_> {
 /// from ([`Linter::run_after`]).
 pub struct Carried(program::Snapshot);
 
-/// Invalidations kept for [`Linter::run_after`]: an editor's lints are a
-/// few edits apart.
-const INVALIDATIONS_KEPT: usize = 64;
+/// Invalidations kept for [`Linter::run_after`] and incremental module graph
+/// updates: large enough that heavy edit/agent bursts don't drop out of the
+/// window and trigger full rebuilds.
+const INVALIDATIONS_KEPT: usize = 1024;
 
 impl Linter {
     pub fn run(&self) -> LintRun<'_> {
@@ -1151,7 +1163,7 @@ impl Linter {
 
     /// `ask` on a world over `unit` alone.
     fn alone_on<T>(&self, unit: &units::Unit, ask: impl for<'w> FnOnce(&'w world::LintWorld<'w>, &'w units::Unit) -> T) -> T {
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None };
         let native = unit.parsed.front.map(|front| self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone()));
         let memo = AttrMemo::default();
         let reindented = RefCell::default();
@@ -1172,7 +1184,7 @@ impl Linter {
         let names = &self.names;
         let tree = &unit.parsed.tree;
         if !tree.nodes.iter().any(|node| names.kinds.get(node.matcher as usize).is_some_and(|kind| !kind.opaque.is_empty())) { return Vec::new() }
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None };
         let native = unit.parsed.front.map(|front| self.native_facts(front, tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone()));
         let memo = AttrMemo::default();
         let reindented = RefCell::default();
@@ -1217,7 +1229,7 @@ impl Linter {
     fn mentions_global(&self, path: &Path, name: &str) -> bool {
         use crate::names::modules::index::PublicationKind;
         let Some(unit) = self.unit_quiet(path, None).1 else { return true };
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None };
         let native = unit.parsed.front.map(|front| {
             self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone())
         });
@@ -1263,7 +1275,15 @@ impl Linter {
     /// Whether the `stale` files broke something `reads` read; only those
     /// files are looked at.
     pub fn is_stale(&self, stale: &Stale, reads: &Reads) -> bool {
-        !stale.changed.is_empty() && !stale.holds(reads, &|dep| self.holds_judging(dep, stale.strict), &|path, test| self.passes(path, reads::read_unrecorded(path).0.as_deref(), test))
+        if stale.changed.is_empty() { return false }
+        let passes = |path: &Path, test: &reads::ScanTest| self.passes(path, reads::read_unrecorded(path).0.as_deref(), test);
+        let holds = |dep: &Dep| match dep {
+            Dep::Module(ask, _) if !self.module_sees(ask, &stale.changed, |graph_reads| {
+                !stale.holds(graph_reads, &|d| self.holds_judging(d, stale.strict), &passes)
+            }) => true,
+            dep => self.holds_judging(dep, stale.strict),
+        };
+        !stale.holds(reads, &holds, &passes)
     }
 
     /// What one of `kept` recorded that changes to `paths` could change
@@ -1417,6 +1437,12 @@ impl Linter {
 
     /// A lint with the rules `only` marks (`None`: all).
     fn lint_rules(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&Meeting>) -> Vec<Diagnostic> {
+        self.lint_rules_at(programs, rule_jobs, path, text, only, met, None)
+    }
+
+    /// [`Self::lint_rules`], optionally restricting evaluation to nodes covering
+    /// at least one sorted byte offset in `offsets`.
+    fn lint_rules_at(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&Meeting>, offsets: Option<&[usize]>) -> Vec<Diagnostic> {
         let rel = self.relative(path);
         if self.ignores.matches(&rel) {
             return Vec::new();
@@ -1532,7 +1558,7 @@ impl Linter {
         }
         let lines = LineIndex::new(text);
         let file = rel.to_string_lossy().replace('\\', "/");
-        let run = Run { path, lang, text, lines: &lines, file: &file, active: &active, settings: settings.as_deref(), met };
+        let run = Run { path, lang, text, lines: &lines, file: &file, active: &active, settings: settings.as_deref(), met, offsets };
         let mut out = Vec::new();
 
         let overlays: Vec<bool> = self.reach.iter().map(|r| r.iter().zip(&targets).any(|(r, t)| *r && *t)).collect();
@@ -1951,6 +1977,13 @@ impl Linter {
         let mut file_skip = if unique_root_matcher { vec![false; self.rules.len()] } else { Vec::new() };
         for &id in &tree.order {
             let node = tree.node(id);
+            if let Some(offsets) = run.offsets {
+                let (start, end) = (node.start as usize, node.end as usize);
+                let i = offsets.partition_point(|&at| at < start);
+                if offsets.get(i).is_none_or(|&at| at > end) {
+                    continue;
+                }
+            }
             let linked_here = linked.get(&id).cloned().unwrap_or_default();
             // A node whose diagnostics read nothing the edit changed keeps
             // them (none of its rules reads indentation fixes above it).
@@ -2300,6 +2333,9 @@ struct Run<'a> {
     settings: Option<&'a scopes::FileSettings>,
     /// What a mapping notes per rule (only kept when asked for).
     met: Option<&'a Meeting>,
+    /// When set, evaluate rules only on nodes covering at least one sorted
+    /// byte offset in this slice.
+    offsets: Option<&'a [usize]>,
 }
 
 impl Run<'_> {

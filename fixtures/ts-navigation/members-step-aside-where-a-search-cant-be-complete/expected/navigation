@@ -1,0 +1,42 @@
+def shapes.ts:1:18-1:23 -> shapes.ts:1:18-1:23
+def shapes.ts:1:26-1:30 -> shapes.ts:1:26-1:30
+def shapes.ts:2:14-2:20 -> shapes.ts:2:14-2:20
+def shapes.ts:2:32-2:37 -> shapes.ts:1:18-1:23
+def shapes.ts:2:40-2:44 -> shapes.ts:2:40-2:44
+def shapes.ts:3:14-3:19 -> shapes.ts:3:14-3:19
+def shapes.ts:3:29-3:34 -> shapes.ts:3:29-3:34
+refs shapes.ts:1:18-1:23 -> shapes.ts:1:18-1:23 shapes.ts:2:32-2:37 use.ts:1:30-1:35 use.ts:2:14-2:19
+refs shapes.ts:1:26-1:30 -> ?
+refs shapes.ts:2:14-2:20 -> shapes.ts:2:14-2:20 use.ts:1:10-1:16 use.ts:2:26-2:32 use.ts:5:22-5:28 use.ts:6:5-6:11
+refs shapes.ts:2:32-2:37 -> shapes.ts:1:18-1:23 shapes.ts:2:32-2:37 use.ts:1:30-1:35 use.ts:2:14-2:19
+refs shapes.ts:2:40-2:44 -> ?
+refs shapes.ts:3:14-3:19 -> shapes.ts:3:14-3:19 use.ts:1:18-1:23 use.ts:4:1-4:6
+refs shapes.ts:3:29-3:34 -> shapes.ts:3:29-3:34 use.ts:4:7-4:12
+def use.ts:1:10-1:16 -> shapes.ts:2:14-2:20
+def use.ts:1:18-1:23 -> shapes.ts:3:14-3:19
+def use.ts:1:30-1:35 -> shapes.ts:1:18-1:23
+def use.ts:1:43-1:53 -> shapes.ts:1:1-1:1
+def use.ts:2:7-2:12 -> use.ts:2:7-2:12
+def use.ts:2:14-2:19 -> shapes.ts:1:18-1:23
+def use.ts:2:26-2:32 -> shapes.ts:2:14-2:20
+def use.ts:3:1-3:6 -> use.ts:2:7-2:12
+def use.ts:3:7-3:11 -> shapes.ts:1:26-1:30
+def use.ts:4:1-4:6 -> shapes.ts:3:14-3:19
+def use.ts:4:7-4:12 -> shapes.ts:3:29-3:34
+def use.ts:5:9-5:13 -> ?
+def use.ts:5:22-5:28 -> shapes.ts:2:14-2:20
+def use.ts:6:5-6:11 -> shapes.ts:2:14-2:20
+def use.ts:6:14-6:20 -> ?
+refs use.ts:1:10-1:16 -> shapes.ts:2:14-2:20 use.ts:1:10-1:16 use.ts:2:26-2:32 use.ts:5:22-5:28 use.ts:6:5-6:11
+refs use.ts:1:18-1:23 -> shapes.ts:3:14-3:19 use.ts:1:18-1:23 use.ts:4:1-4:6
+refs use.ts:1:30-1:35 -> shapes.ts:1:18-1:23 shapes.ts:2:32-2:37 use.ts:1:30-1:35 use.ts:2:14-2:19
+refs use.ts:2:7-2:12 -> use.ts:2:7-2:12 use.ts:3:1-3:6
+refs use.ts:2:14-2:19 -> shapes.ts:1:18-1:23 shapes.ts:2:32-2:37 use.ts:1:30-1:35 use.ts:2:14-2:19
+refs use.ts:2:26-2:32 -> shapes.ts:2:14-2:20 use.ts:1:10-1:16 use.ts:2:26-2:32 use.ts:5:22-5:28 use.ts:6:5-6:11
+refs use.ts:3:1-3:6 -> use.ts:2:7-2:12 use.ts:3:1-3:6
+refs use.ts:3:7-3:11 -> ?
+refs use.ts:4:1-4:6 -> shapes.ts:3:14-3:19 use.ts:1:18-1:23 use.ts:4:1-4:6
+refs use.ts:4:7-4:12 -> shapes.ts:3:29-3:34 use.ts:4:7-4:12
+refs use.ts:5:9-5:13 -> ?
+refs use.ts:5:22-5:28 -> shapes.ts:2:14-2:20 use.ts:1:10-1:16 use.ts:2:26-2:32 use.ts:5:22-5:28 use.ts:6:5-6:11
+refs use.ts:6:5-6:11 -> shapes.ts:2:14-2:20 use.ts:1:10-1:16 use.ts:2:26-2:32 use.ts:5:22-5:28 use.ts:6:5-6:11

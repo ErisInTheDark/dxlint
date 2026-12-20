@@ -37,6 +37,15 @@ impl Linter {
             .map(|found| found.message)
     }
 
+    /// Whether this config declares any `lens` (or `inlay`) rule at all.
+    pub fn has_shown(&self, lens: bool) -> bool {
+        self.rules.iter().any(|rule| match &rule.kind {
+            RuleKind::Lens(_) => lens,
+            RuleKind::Inlay(_) => !lens,
+            _ => false,
+        })
+    }
+
     /// Every `lens` (or, with `lens` false, `inlay`) report of `text`, in
     /// text order.
     pub fn shown(&self, path: &Path, text: &str, lens: bool) -> Vec<Shown> {

@@ -12,6 +12,7 @@ pub(super) static FUNCTIONS: &[QueryFunction] = &[
     QueryFunction { name: "program_directory", arity: 1, call: program_directory },
     QueryFunction { name: "module_importers", arity: 4, call: module_importers },
     QueryFunction { name: "module_export_users", arity: 4, call: module_export_users },
+    QueryFunction { name: "module_file", arity: 2, call: module_file },
 ];
 
 /// A question to the import graph: the file module it asks about and its
@@ -64,6 +65,24 @@ fn module_export_users(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>
     match graph_question(semantic, at, args) {
         Known::Yes(Some(question)) => semantic.world.module_export_users(at, question.module, question.stop, question.ignore, semantic),
         Known::Yes(None) => Known::Yes(Value::Null),
+        Known::Unknown => Known::Unknown,
+    }
+}
+
+/// `{file, offset: 0, end: 0}` for the file a module `specifier` resolves to
+/// from `at`, or null when unresolved or ambient.
+fn module_file(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
+    let [Value::Str(source)] = args else { return Known::Yes(Value::Null) };
+    match semantic.world.module(at, source, semantic) {
+        Known::Yes(Some(scope)) if scope.scope == 0 => match semantic.world.path(scope.file) {
+            Some(path) => Known::Yes(Value::record(vec![
+                ("file".into(), Value::from(path.to_string_lossy().replace('\\', "/"))),
+                ("offset".into(), Value::Num(0.0)),
+                ("end".into(), Value::Num(0.0)),
+            ])),
+            None => Known::Unknown,
+        },
+        Known::Yes(_) => Known::Yes(Value::Null),
         Known::Unknown => Known::Unknown,
     }
 }

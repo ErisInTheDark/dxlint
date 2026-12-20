@@ -1,6 +1,6 @@
 const assert = require("node:assert/strict");
 const test = require("node:test");
-const { changes, settings, configured } = require("./servers");
+const { changes, settings, configured, preferNavigation } = require("./servers");
 
 const spec = (name, argv = ["ls"]) => ({ cwd: "/p", name, argv, files: ["*"], options: null, settings: [], mergedSettings: false, commands: [] });
 
@@ -30,4 +30,19 @@ test("a pulled setting is read from the sent sections, by section and path", () 
   assert.deepEqual(configured(sent, "js/ts"), sent["js/ts"]);
   assert.equal(configured(sent, "js/ts.format.semicolons"), "ignore");
   assert.equal(configured(sent, "editor.tabSize"), undefined);
+});
+
+test("preferNavigation returns dxlint results without invoking hosted server, and falls back on null/error", async () => {
+  let fallbackCalled = 0;
+  const hit = await preferNavigation(async () => ["dx-loc"], async () => { fallbackCalled++; return ["ts-loc"]; });
+  assert.deepEqual(hit, ["dx-loc"]);
+  assert.equal(fallbackCalled, 0);
+
+  const missed = await preferNavigation(async () => undefined, async () => { fallbackCalled++; return ["ts-loc"]; });
+  assert.deepEqual(missed, ["ts-loc"]);
+  assert.equal(fallbackCalled, 1);
+
+  const errored = await preferNavigation(async () => { throw new Error("cancelled"); }, async () => { fallbackCalled++; return ["ts-loc"]; });
+  assert.deepEqual(errored, ["ts-loc"]);
+  assert.equal(fallbackCalled, 2);
 });
