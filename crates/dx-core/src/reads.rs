@@ -999,6 +999,9 @@ struct Buffers {
     /// Child reference counts include descendants: inserting `a/b.ts`
     /// supplies `a` in its parent without scanning all open files.
     directories: HashMap<PathBuf, HashMap<OsString, usize>>,
+    /// Every path this process ever read through an overlay: results saved
+    /// from them may say what no disk listing shows ([`ever_overlaid`]).
+    ever: std::collections::HashSet<PathBuf>,
 }
 
 impl Buffers {
@@ -1065,10 +1068,31 @@ pub fn overlays_changed() -> u64 {
 
 /// From now on, `path` reads as `text` (an unsaved editor buffer).
 pub fn set_buffer(path: &Path, text: &str) {
-    change_buffers(|buffers| if buffers.texts.insert(path.to_path_buf(), text.into()).is_none() {
-        buffers.index(path, true);
+    change_buffers(|buffers| {
+        buffers.ever.insert(path.to_path_buf());
+        if buffers.texts.insert(path.to_path_buf(), text.into()).is_none() {
+            buffers.index(path, true);
+        }
     });
 }
+
+/// Every path a buffer or [`hide_file`] ever overlaid in this process.
+pub fn ever_overlaid() -> Vec<PathBuf> {
+    buffers().read().map(|buffers| buffers.ever.iter().cloned().collect()).unwrap_or_default()
+}
+
+/// When this process started looking at files: [`mark_started`] at its
+/// start, else the first ask.
+pub fn started() -> std::time::SystemTime {
+    *STARTED.get_or_init(std::time::SystemTime::now)
+}
+
+/// Records now as [`started`], before anything is read.
+pub fn mark_started() {
+    started();
+}
+
+static STARTED: OnceLock<std::time::SystemTime> = OnceLock::new();
 
 /// `path` reads from disk again, also when it was hidden.
 pub fn drop_buffer(path: &Path) {
@@ -1086,7 +1110,10 @@ pub fn buffer(path: &Path) -> Option<Arc<str>> {
 
 /// From now on, `path` reads as absent, whatever is on disk.
 pub fn hide_file(path: &Path) {
-    change_buffers(|buffers| { buffers.hidden.insert(path.to_path_buf()); });
+    change_buffers(|buffers| {
+        buffers.ever.insert(path.to_path_buf());
+        buffers.hidden.insert(path.to_path_buf());
+    });
 }
 
 /// `path`'s overlay, if any: `Some(Some(text))` for a buffer, `Some(None)`
@@ -1236,33 +1263,40 @@ pub enum ListedKind {
 /// can't be read. `dirs` sorted: a directory whose listed parent lacks it
 /// is missing without asking the disk (resolution probes many such).
 pub fn dir_listings(dirs: &[(PathBuf, bool)], skip: &str, times: bool) -> Option<(Vec<Vec<Listed>>, (std::time::SystemTime, PathBuf))> {
-    let mut listings: Vec<Vec<Listed>> = Vec::with_capacity(dirs.len());
-    let mut newest = (std::time::SystemTime::UNIX_EPOCH, PathBuf::new());
     let missing = || vec![Listed { name: format!("{:?}", std::io::ErrorKind::NotFound), kind: ListedKind::Unlistable, len: 0, modified: 0 }];
     let mut at: crate::fx_hash::FxHashMap<&Path, usize> = crate::fx_hash::FxHashMap::default();
-    for (dir, read) in dirs {
-        let lacked = dir.parent().zip(dir.file_name()).and_then(|(parent, name)| {
-            let listing = &listings[*at.get(parent)?];
-            let name = name.to_string_lossy().to_lowercase();
-            // No such parent (or a file there): no child; one it may not read: ask.
-            Some(match listing.as_slice() {
-                [Listed { kind: ListedKind::Unlistable, name: why, .. }] => why == "NotFound" || why == "NotADirectory",
-                entries => entries.iter().all(|entry| entry.name.to_lowercase() != name),
-            })
-        }).unwrap_or(false);
-        at.insert(dir, listings.len());
-        if lacked { listings.push(missing()); continue }
+    at.reserve(dirs.len());
+    for (idx, (dir, _)) in dirs.iter().enumerate() {
+        at.insert(dir.as_path(), idx);
+    }
+    // Only parents that actually have a child in `dirs` need a lowercase lookup set.
+    let mut is_parent = vec![false; dirs.len()];
+    let mut by_depth: Vec<(usize, usize)> = Vec::with_capacity(dirs.len());
+    for (idx, (dir, _)) in dirs.iter().enumerate() {
+        if let Some(&parent_idx) = dir.parent().and_then(|p| at.get(p)) {
+            is_parent[parent_idx] = true;
+        }
+        by_depth.push((dir.components().count(), idx));
+    }
+    by_depth.sort_unstable();
+
+    let mut listings: Vec<Vec<Listed>> = vec![Vec::new(); dirs.len()];
+    let mut parent_names: Vec<Option<crate::fx_hash::FxHashSet<String>>> = vec![None; dirs.len()];
+    let mut parent_missing = vec![false; dirs.len()];
+    let mut newest = (std::time::SystemTime::UNIX_EPOCH, PathBuf::new());
+
+    let read_one = |dir: &Path, read: bool| -> Option<(Vec<Listed>, (std::time::SystemTime, PathBuf))> {
+        let mut local_newest = (std::time::SystemTime::UNIX_EPOCH, PathBuf::new());
         if times {
             if let Some(modified) = std::fs::metadata(dir).ok().and_then(|metadata| metadata.modified().ok()) {
-                if modified > newest.0 { newest = (modified, dir.clone()) }
+                if modified > local_newest.0 { local_newest = (modified, dir.to_path_buf()) }
             }
         }
         let listed = match std::fs::read_dir(dir) {
             Ok(listed) => listed,
             // A file, a folder this user may not read: what reads there met.
             Err(error) => {
-                listings.push(vec![Listed { name: format!("{:?}", error.kind()), kind: ListedKind::Unlistable, len: 0, modified: 0 }]);
-                continue;
+                return Some((vec![Listed { name: format!("{:?}", error.kind()), kind: ListedKind::Unlistable, len: 0, modified: 0 }], local_newest));
             }
         };
         let mut entries = Vec::new();
@@ -1279,7 +1313,7 @@ pub fn dir_listings(dirs: &[(PathBuf, bool)], skip: &str, times: bool) -> Option
             } else if kind.is_file() {
                 let metadata = entry.metadata().ok()?;
                 let modified = metadata.modified().ok()?;
-                if modified > newest.0 { newest = (modified, entry.path()) }
+                if modified > local_newest.0 { local_newest = (modified, entry.path()) }
                 (ListedKind::File, metadata.len(), ticks(modified))
             } else if kind.is_symlink() {
                 // Where a link leads, and a file it leads to as for a file.
@@ -1288,7 +1322,7 @@ pub fn dir_listings(dirs: &[(PathBuf, bool)], skip: &str, times: bool) -> Option
                 match std::fs::metadata(entry.path()) {
                     Ok(metadata) if metadata.is_file() => {
                         let modified = metadata.modified().ok()?;
-                        if modified > newest.0 { newest = (modified, entry.path()) }
+                        if modified > local_newest.0 { local_newest = (modified, entry.path()) }
                         (ListedKind::Link, to ^ metadata.len().rotate_left(17), ticks(modified))
                     }
                     _ => (ListedKind::Link, to, 0),
@@ -1299,7 +1333,75 @@ pub fn dir_listings(dirs: &[(PathBuf, bool)], skip: &str, times: bool) -> Option
             entries.push(Listed { name, kind, len, modified });
         }
         entries.sort_unstable();
-        listings.push(entries);
+        Some((entries, local_newest))
+    };
+
+    let mut pos = 0;
+    while pos < by_depth.len() {
+        let depth = by_depth[pos].0;
+        let end = by_depth[pos..].partition_point(|&(d, _)| d == depth) + pos;
+        let mut to_read = Vec::new();
+        for &(_, idx) in &by_depth[pos..end] {
+            let (dir, _) = &dirs[idx];
+            let lacked = dir.parent().zip(dir.file_name()).and_then(|(parent, name)| {
+                let &pidx = at.get(parent)?;
+                if parent_missing[pidx] { return Some(true) }
+                let names = parent_names[pidx].as_ref()?;
+                let lacked = match name.to_str() {
+                    Some(s) if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) => !names.contains(s),
+                    _ => !names.contains(&name.to_string_lossy().to_lowercase()),
+                };
+                Some(lacked)
+            }).unwrap_or(false);
+            if lacked {
+                listings[idx] = missing();
+                if is_parent[idx] { parent_missing[idx] = true; }
+            } else {
+                to_read.push(idx);
+            }
+        }
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(to_read.len());
+        let mut results: Vec<(usize, Option<(Vec<Listed>, (std::time::SystemTime, PathBuf))>)> = if workers <= 1 || to_read.len() <= 8 {
+            to_read.iter().map(|&idx| (idx, read_one(&dirs[idx].0, dirs[idx].1))).collect()
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let failed = std::sync::atomic::AtomicBool::new(false);
+            let chunks: Vec<Vec<(usize, Option<(Vec<Listed>, (std::time::SystemTime, PathBuf))>)>> = std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
+                    let mut out = Vec::new();
+                    loop {
+                        if failed.load(std::sync::atomic::Ordering::Relaxed) { break }
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&idx) = to_read.get(i) else { break };
+                        let res = read_one(&dirs[idx].0, dirs[idx].1);
+                        if res.is_none() { failed.store(true, std::sync::atomic::Ordering::Relaxed); }
+                        out.push((idx, res));
+                    }
+                    out
+                })).collect();
+                handles.into_iter().map(|h| h.join().unwrap_or_default()).collect()
+            });
+            let mut merged: Vec<_> = chunks.into_iter().flatten().collect();
+            merged.sort_unstable_by_key(|(idx, _)| *idx);
+            merged
+        };
+        for (idx, res) in results.drain(..) {
+            let (entries, local_newest) = res?;
+            if local_newest.0 > newest.0 { newest = local_newest; }
+            if is_parent[idx] {
+                match entries.as_slice() {
+                    [Listed { kind: ListedKind::Unlistable, name: why, .. }] if why == "NotFound" || why == "NotADirectory" => {
+                        parent_missing[idx] = true;
+                    }
+                    [Listed { kind: ListedKind::Unlistable, .. }] => {}
+                    _ => {
+                        parent_names[idx] = Some(entries.iter().map(|e| e.name.to_lowercase()).collect());
+                    }
+                }
+            }
+            listings[idx] = entries;
+        }
+        pos = end;
     }
     Some((listings, newest))
 }

@@ -76,7 +76,7 @@ impl Texts {
             .cloned().collect();
         files.sort_unstable();
         files.dedup();
-        files.retain(|path| self.text_of(path).is_some_and(|text| names.iter().any(|name| memchr::memmem::find(text.as_bytes(), name.as_bytes()).is_some())));
+        files.retain(|path| self.text_of(path).is_some_and(|text| names.iter().any(|name| crate::engine::navigation::contains_spelled(text.as_bytes(), name.as_bytes()))));
         files
     }
 }

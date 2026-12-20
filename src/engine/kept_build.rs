@@ -136,12 +136,24 @@ impl Candidate {
     /// nested configs found) and their texts are as then.
     pub fn built(self, root: &Path, nested: &[PathBuf], provider: &dyn SourceProvider) -> Option<(Built, Vec<PathBuf>)> {
         if nested_texts(nested, provider) != self.kept.nested { return None }
+        Some(self.into_built(root))
+    }
+
+    /// The kept build and the configs it folded, taking the nested configs
+    /// it found as all there are while each reads as then (a server before
+    /// its workspace search ends); also those nested configs.
+    pub fn built_assuming_nested(self, root: &Path, provider: &dyn SourceProvider) -> Option<(Built, Vec<PathBuf>, Vec<PathBuf>)> {
+        let assumed: Vec<PathBuf> = self.kept.nested.iter().map(|(path, _)| path.clone()).collect();
+        let (built, folded) = self.built(root, &assumed, provider)?;
+        Some((built, folded, assumed))
+    }
+
+    fn into_built(self, root: &Path) -> (Built, Vec<PathBuf>) {
         let Kept { notices, commands, compiled, folded, .. } = self.kept;
         let sources = Arc::new(self.sources);
         let commands = Arc::new(Commands::new(root.to_path_buf(), commands));
         let linter = Linter::new(Arc::new(compiled), sources.clone(), root.to_path_buf(), commands);
-        let built = Built { linter: Some(linter), errors: Vec::new(), notices, sources, symbols: None, phases: vec![("kept", self.started.elapsed())] };
-        Some((built, folded))
+        (Built { linter: Some(linter), errors: Vec::new(), notices, sources, symbols: None, phases: vec![("kept", self.started.elapsed())] }, folded)
     }
 }
 
@@ -166,6 +178,7 @@ pub struct Pending {
     entry: PathBuf,
     ignores: PathGlobs,
     nested: Vec<PathBuf>,
+    nested_hashes: Option<Vec<(PathBuf, Option<u64>)>>,
     folded: Vec<PathBuf>,
     notices: Vec<ConfigError>,
 }
@@ -174,22 +187,32 @@ pub struct Pending {
 /// its config file, the ignores the nested configs were looked for with,
 /// those found, and those folded. `None` for a build with errors.
 pub fn pending(built: &Built, entry: PathBuf, ignores: PathGlobs, nested: Vec<PathBuf>, folded: Vec<PathBuf>) -> Option<Pending> {
-    (built.linter.is_some() && built.errors.is_empty()).then(|| Pending { entry, ignores, nested, folded, notices: built.notices.clone() })
+    (built.linter.is_some() && built.errors.is_empty()).then(|| Pending { entry, ignores, nested, nested_hashes: None, folded, notices: built.notices.clone() })
+}
+
+/// Like [`pending`], snapshotting `nested`'s hashes immediately from `provider`
+/// so encoding later needs no source provider.
+pub fn pending_with_provider(built: &Built, entry: PathBuf, ignores: PathGlobs, nested: Vec<PathBuf>, folded: Vec<PathBuf>, provider: &dyn SourceProvider) -> Option<Pending> {
+    (built.linter.is_some() && built.errors.is_empty()).then(|| {
+        let nested_hashes = Some(nested_texts(&nested, provider));
+        Pending { entry, ignores, nested, nested_hashes, folded, notices: built.notices.clone() }
+    })
 }
 
 /// The keep of a build without errors that looked for no nested configs
 /// and shows no notices (`dxlint map`'s).
 pub fn plain(entry: PathBuf) -> Pending {
-    Pending { entry, ignores: PathGlobs::default(), nested: Vec::new(), folded: Vec::new(), notices: Vec::new() }
+    Pending { entry, ignores: PathGlobs::default(), nested: Vec::new(), nested_hashes: None, folded: Vec::new(), notices: Vec::new() }
 }
 
 impl Pending {
     /// The kept build of `linter`, the build this was made for, as bytes.
     pub fn encode(self, linter: &Linter, provider: &dyn SourceProvider) -> Option<Vec<u8>> {
+        let nested = self.nested_hashes.unwrap_or_else(|| nested_texts(&self.nested, provider));
         let kept = Kept {
             entry: self.entry,
             sources: Sources::of(&linter.sources),
-            nested: nested_texts(&self.nested, provider),
+            nested,
             ignores: self.ignores,
             folded: self.folded,
             notices: self.notices,

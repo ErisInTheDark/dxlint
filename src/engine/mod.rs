@@ -384,6 +384,9 @@ pub struct Linter {
     discoveries: std::sync::RwLock<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, reads::Cached<Option<Vec<PathBuf>>>>>,
     programs: program::Programs,
     module_graphs: std::sync::Arc<module_graph::ModuleGraphs>,
+    /// Per-(file, name) `definition` rule answers kept across navigation asks
+    /// and persisted in `.dxcache`.
+    pub(super) nav_cache: std::sync::Arc<navigation::NavCache>,
     /// Part reads judged against files as they read now ([`Linter::holds`]).
     parts: file_parts::Judged,
     pub sources: std::sync::Arc<SourceMap>,
@@ -402,6 +405,8 @@ pub struct Linter {
     rule_jobs: std::sync::atomic::AtomicUsize,
     /// Parallelism for whole-project graph/summary work when worker threads wait on it.
     graph_jobs: usize,
+    /// Freshly compiled config waiting to be saved into `.dxcache`'s kept build.
+    pending_build: std::sync::Mutex<Option<kept_build::Pending>>,
 }
 
 impl std::ops::Deref for Linter {
@@ -569,7 +574,7 @@ impl Stale {
 /// One read snapshot shared by files in a batch. Start another run after editing inputs.
 pub struct LintRun<'a> {
     linter: &'a Linter,
-    programs: program::Snapshot,
+    programs: std::sync::Arc<program::Snapshot>,
     /// Threads one big file's rule groups may use.
     rule_jobs: std::sync::atomic::AtomicUsize,
 }
@@ -598,7 +603,7 @@ impl LintRun<'_> {
     /// input lists and catalogs that hold start the run, and this run's,
     /// those of programs it retired too, are kept for the next
     /// ([`Self::keep_answers_in`]).
-    pub fn answering_from(mut self, cache: Option<&std::sync::Arc<cache::Cache>>) -> Self {
+    pub fn answering_from(self, cache: Option<&std::sync::Arc<cache::Cache>>) -> Self {
         let Some(cache) = cache else { return self };
         self.programs.keep_retired();
         self.programs.keep_from(cache.clone());
@@ -680,8 +685,9 @@ impl LintRun<'_> {
 }
 
 /// A finished run's answers, which a later run of the same linter starts
-/// from ([`Linter::run_after`]).
-pub struct Carried(program::Snapshot);
+/// from ([`Linter::run_after`]) or shares ([`Linter::run_shared`]).
+#[derive(Clone)]
+pub struct Carried(std::sync::Arc<program::Snapshot>);
 
 /// Invalidations kept for [`Linter::run_after`] and incremental module graph
 /// updates: large enough that heavy edit/agent bursts don't drop out of the
@@ -691,18 +697,33 @@ const INVALIDATIONS_KEPT: usize = 1024;
 impl Linter {
     pub fn run(&self) -> LintRun<'_> {
         let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
-        LintRun { linter: self, programs: program::Snapshot::new(revision), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
+        LintRun { linter: self, programs: std::sync::Arc::new(program::Snapshot::new(revision)), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
+    }
+
+    /// A run sharing `carried`'s snapshot (same revision, concurrent readers).
+    pub fn run_shared(&self, carried: &Carried) -> LintRun<'_> {
+        LintRun { linter: self, programs: carried.0.clone(), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
     }
 
     /// A run starting from `previous`'s answers that no invalidation since
-    /// broke: the edited files' readers are redone, the rest is kept.
+    /// broke, with editor per-file memory enabled.
     pub fn run_after(&self, previous: Option<Carried>) -> LintRun<'_> {
-        let Some(Carried(previous)) = previous else {
-            let mut run = self.run();
-            run.programs.editor = Some(Default::default());
-            return run;
-        };
+        self.carry_run(previous, true)
+    }
+
+    /// Like [`Self::run_after`], without editor per-file node memories (for
+    /// cursor navigation and partial-node queries).
+    pub fn run_carrying(&self, previous: Option<Carried>) -> LintRun<'_> {
+        self.carry_run(previous, false)
+    }
+
+    fn carry_run(&self, previous: Option<Carried>, editor: bool) -> LintRun<'_> {
         let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
+        let Some(previous) = previous.and_then(|Carried(arc)| std::sync::Arc::try_unwrap(arc).ok()) else {
+            let mut programs = program::Snapshot::new(revision);
+            if editor { programs.editor = Some(Default::default()); }
+            return LintRun { linter: self, programs: std::sync::Arc::new(programs), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) };
+        };
         let mut stale: crate::fx_hash::FxHashMap<u64, Option<Stale>> = Default::default();
         let mut programs = previous.carry(revision, &mut |at, reads, path| {
             let Some(stale) = stale.entry(at).or_insert_with(|| self.changed_since(at).map(|changed| {
@@ -712,8 +733,8 @@ impl Linter {
             })) else { return false };
             path.is_none_or(|path| !stale.files.contains(path) && !stale.holding.contains(path)) && reads.is_none_or(|reads| !self.is_stale(stale, reads))
         });
-        programs.editor.get_or_insert_with(Default::default);
-        LintRun { linter: self, programs, rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
+        if editor { programs.editor.get_or_insert_with(Default::default); } else { programs.editor = None; }
+        LintRun { linter: self, programs: std::sync::Arc::new(programs), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
     }
 
     /// The editor's memory of `path`, when nothing but edits of `path`
@@ -914,6 +935,7 @@ impl Linter {
             discoveries: Default::default(),
             programs: Default::default(),
             module_graphs: Default::default(),
+            nav_cache: Default::default(),
             parts: Default::default(),
             sources,
             root,
@@ -924,7 +946,19 @@ impl Linter {
             split_at: 32 * 1024,
             rule_jobs: std::sync::atomic::AtomicUsize::new(std::thread::available_parallelism().map_or(1, |n| n.get())),
             graph_jobs: std::thread::available_parallelism().map_or(1, |n| n.get()),
+            pending_build: std::sync::Mutex::new(None),
         }
+    }
+
+    /// Attaches a pending [`kept_build::Pending`] to be persisted on the next cache save.
+    pub fn set_pending_build(&self, pending: kept_build::Pending) {
+        *self.pending_build.lock().expect("pending build") = Some(pending);
+    }
+
+    /// Encodes and takes any pending [`kept_build::Pending`] for saving into `.dxcache`.
+    pub fn take_kept_build(&self) -> Option<Vec<u8>> {
+        let pending = self.pending_build.lock().expect("pending build").take()?;
+        pending.encode(self, &crate::config::source::Disk)
     }
 
     /// Whether a rule's `i`th condition holds.

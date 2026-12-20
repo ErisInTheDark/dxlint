@@ -56,7 +56,10 @@ impl LiveCaches {
         if stale {
             if let Some(live) = self.open.remove(&linter.root) { self.save_one(linter.root.clone(), live) }
         }
-        &self.open.entry(linter.root.clone()).or_insert_with(|| Live { cache: Cache::open(linter), revision, saved_at: now }).cache
+        &self.open.entry(linter.root.clone()).or_insert_with(|| {
+            crate::engine::cache::Stamp::note(&linter.root);
+            Live { cache: Cache::open(linter), revision, saved_at: now }
+        }).cache
     }
 
     /// Keeps what the batch found, however far it got.

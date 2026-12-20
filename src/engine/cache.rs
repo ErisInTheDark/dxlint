@@ -131,7 +131,7 @@ pub fn dep_kind(dep: &Dep) -> &'static str {
 }
 
 /// Bumped whenever the encoding changes.
-const MAGIC: &[u8; 4] = b"ZLCS";
+const MAGIC: &[u8; 4] = b"ZLCT";
 
 /// Deps, groups and scans, by index into the tables.
 #[derive(Default, Clone, PartialEq, Eq, Hash)]
@@ -213,6 +213,26 @@ struct Saved {
     /// Per-file module graph summaries (path, text hash, specifiers, links),
     /// so warm runs never re-parse unchanged files to verify `Dep::Module`.
     module_summaries: Vec<super::module_graph::SavedSummary>,
+    /// Per-(rel_path, name) `definition` rule answers kept across restarts.
+    nav_entries: HashMap<(String, String), SavedNav>,
+    /// Built module graphs kept across restarts.
+    module_graphs: Vec<SavedModuleGraph>,
+}
+
+struct SavedModuleGraph {
+    root: super::reads::DepPath,
+    settings: u32,
+    listing: Refs,
+    resolving: Refs,
+    paths: Vec<super::reads::DepPath>,
+    hashes: Vec<u64>,
+    specifier_targets: Vec<Vec<Option<u32>>>,
+}
+
+struct SavedNav {
+    content: u64,
+    defs: Vec<super::navigation::Definition>,
+    refs: Refs,
 }
 
 /// A program's input list or ambient catalog as saved, with what it read
@@ -279,6 +299,8 @@ impl Saved {
         let mut stack: Vec<&Refs> = self.entries.values().map(|entry| &entry.refs)
             .chain(self.answers.iter().map(|answer| &answer.refs))
             .chain(self.programs.iter().map(|(program, _)| program.refs()))
+            .chain(self.nav_entries.values().map(|entry| &entry.refs))
+            .chain(self.module_graphs.iter().flat_map(|graph| [&graph.listing, &graph.resolving]))
             .collect();
         while let Some(refs) = stack.pop() {
             for &dep in &refs.deps { deps[dep as usize] = true }
@@ -354,6 +376,8 @@ pub struct Cache {
     commands: Arc<super::commands::Commands>,
     /// Module graph summaries kept between runs.
     module_graphs: Arc<super::module_graph::ModuleGraphs>,
+    /// Per-(file, name) `definition` rule answers kept between runs.
+    nav_cache: Arc<super::navigation::NavCache>,
     /// The config items the key counts, saved so a later run can say which
     /// changed ([`Cold`]).
     items: ConfigItems,
@@ -370,14 +394,22 @@ pub struct Cache {
     same_shape: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, bool>>,
     /// Directories unchanged since the run that saved these results.
     unchanged: Option<Arc<Unchanged>>,
+    /// The linter's revision when opened: saved reads are judged for that
+    /// moment only ([`Cache::holds`]), so a cache kept across edits answers
+    /// nothing saved.
+    revision: u64,
     /// Whether this run asked for each saved module answer, and how many of
     /// those it was handed, still holding ([`KeptModules`]).
     answers_asked: Vec<AtomicBool>,
     answers_handed: AtomicUsize,
+    answers_kept: AtomicBool,
     /// Saved input lists and catalogs handed to it ([`Cache::saved_programs`]).
     programs_handed: AtomicUsize,
+    programs_kept: AtomicBool,
     /// The compiled config this run built, to keep ([`super::kept_build`]).
     kept: Option<Vec<u8>>,
+    /// What vouches for the saved results, written with them ([`Stamp`]).
+    stamp: Option<Vec<u8>>,
     /// What saves need to keep the `index` section, when an `index` rule is on.
     keeping: Option<super::kept_index::Keeping>,
     /// What runs of only the `index` rules filed, by file: its text hash and
@@ -520,6 +552,7 @@ impl Cache {
         Cache {
             commands: linter.commands.clone(),
             module_graphs: linter.module_graphs.clone(),
+            nav_cache: linter.nav_cache.clone(),
             rules_now,
             opened,
             path,
@@ -552,9 +585,13 @@ impl Cache {
             moved,
             same_shape: Default::default(),
             unchanged: None,
+            revision: linter.revision(),
             answers_handed: AtomicUsize::new(0),
+            answers_kept: AtomicBool::new(false),
             programs_handed: AtomicUsize::new(0),
+            programs_kept: AtomicBool::new(false),
             kept: None,
+            stamp: None,
             keeping,
             filed_only: Mutex::default(),
         }
@@ -575,6 +612,98 @@ impl Cache {
         if kept.is_some() { self.changed.store(true, Ordering::Relaxed) }
         self.kept = kept;
         self
+    }
+
+    /// Saves `stamp` ([`Stamp::at_close`]) with the results.
+    pub fn stamped(mut self, stamp: Option<Vec<u8>>) -> Cache {
+        if stamp.is_some() { self.changed.store(true, Ordering::Relaxed) }
+        self.stamp = stamp;
+        self
+    }
+
+    /// Opens `linter`'s cache vouched by the last saved [`Quick`] directory
+    /// listings when available, so unchanged files and program catalogs
+    /// validate in milliseconds instead of re-reading every file from disk.
+    pub fn open_vouched(linter: &Linter, has_buffers: bool) -> Cache {
+        let unchanged = Quick::read(&linter.root).filter(|kept| kept.whole).and_then(|kept| {
+            if kept.env.iter().any(|(name, hash)| super::reads::env_hash(name) != *hash) {
+                return None;
+            }
+            let consulted = kept.consulted();
+            let (now, _) = Quick::listings_now(&consulted, false)?;
+            super::reads::touch_again(&consulted);
+            let mut u = Unchanged::between(&kept, &now).with_buffers(has_buffers);
+            if !kept.paths.is_empty() {
+                u = u.with_ignores_changed();
+            }
+            Some(Arc::new(u))
+        });
+        let cache = Cache::open(linter).vouched(unchanged);
+        cache.preload_graphs(linter);
+        cache
+    }
+
+    /// Restores any saved module graphs whose listing/resolving reads still hold
+    /// into `linter.module_graphs`, applying edits only for files that changed.
+    pub fn preload_graphs(&self, linter: &Linter) -> usize {
+        if self.saved.module_graphs.is_empty() { return 0 }
+        let mut restored = 0;
+        let unchanged = self.unchanged.as_deref();
+        for sg in &self.saved.module_graphs {
+            if sg.paths.iter().any(|path| {
+                let rel = linter.relative(path);
+                self.moved.parse(&rel) || self.moved.layer(&rel)
+            }) {
+                continue;
+            }
+            if !self.holds(linter, &sg.listing) || !self.holds(linter, &sg.resolving) {
+                continue;
+            }
+            let to_check: Vec<usize> = (0..sg.paths.len()).filter(|&at| {
+                let path = &sg.paths[at];
+                !(unchanged.is_some_and(|u| u.entry(path, true)) && super::reads::overlaid(path).is_none())
+            }).collect();
+            let changed: Vec<PathBuf> = if to_check.len() <= 16 {
+                to_check.iter().filter_map(|&at| {
+                    let path = &sg.paths[at];
+                    let (_, hash) = super::reads::read_unrecorded(path);
+                    (hash != sg.hashes[at]).then(|| path.to_path_buf())
+                }).collect()
+            } else {
+                let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).clamp(1, 8).min(to_check.len());
+                let next = AtomicUsize::new(0);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..workers).map(|_| scope.spawn(|| {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            let Some(&at) = to_check.get(i) else { break };
+                            let path = &sg.paths[at];
+                            let (_, hash) = super::reads::read_unrecorded(path);
+                            if hash != sg.hashes[at] {
+                                out.push(path.to_path_buf());
+                            }
+                        }
+                        out
+                    })).collect();
+                    handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
+                })
+            };
+            let listing = Arc::new(self.reads(&sg.listing));
+            let resolving = Arc::new(self.reads(&sg.resolving));
+            if linter.restore_graph(super::module_graph::SavedGraph {
+                root: sg.root.clone(),
+                settings: sg.settings,
+                listing,
+                resolving,
+                paths: sg.paths.clone(),
+                hashes: sg.hashes.clone(),
+                specifier_targets: sg.specifier_targets.clone(),
+            }, &changed) {
+                restored += 1;
+            }
+        }
+        restored
     }
 
     /// Takes saved reads in `unchanged`'s directories as holding: they are
@@ -704,7 +833,8 @@ impl Cache {
     /// Like [`Self::holds`], ignoring [`Dep::Indexed`] reads (used when
     /// verifying cached `index` rule filings, which never read `indexed(...)`).
     fn holds_ignoring_index(&self, linter: &Linter, refs: &Refs) -> bool {
-        refs.deps.iter().all(|&i| matches!(self.saved.deps[i as usize], Dep::Indexed(..)) || self.dep_holds(linter, i))
+        linter.revision() == self.revision
+            && refs.deps.iter().all(|&i| matches!(self.saved.deps[i as usize], Dep::Indexed(..)) || self.dep_holds(linter, i))
             && refs.scans.iter().all(|&i| *self.scan_holds[i as usize].get_or_init(|| {
                 let scan = &self.saved.scans[i as usize];
                 let group = self.scanned_group(scan.files);
@@ -808,7 +938,8 @@ impl Cache {
     }
 
     fn holds(&self, linter: &Linter, refs: &Refs) -> bool {
-        refs.deps.iter().all(|&i| self.dep_holds(linter, i))
+        linter.revision() == self.revision
+            && refs.deps.iter().all(|&i| self.dep_holds(linter, i))
             && refs.scans.iter().all(|&i| *self.scan_holds[i as usize].get_or_init(|| {
                 let scan = &self.saved.scans[i as usize];
                 let group = self.scanned_group(scan.files);
@@ -1126,6 +1257,7 @@ impl Cache {
     /// they read changed ([`Cache::touched`]): those are checked, and gone
     /// when they no longer hold.
     pub(super) fn keep_answers(&self, linter: &Linter, answers: Vec<(super::program::ModuleKey, super::reads::Cached<Arc<[super::program::StableTarget]>>)>) {
+        self.answers_kept.store(true, Ordering::Relaxed);
         let mut tables = self.tables.lock().expect("cache tables");
         let mut new = false;
         for (key, answer) in &answers {
@@ -1226,6 +1358,7 @@ impl Cache {
 
     /// Keeps the input lists and catalogs a run finished, for the next.
     pub(super) fn keep_programs(&self, linter: &Linter, kept: &super::program::KeptPrograms) {
+        self.programs_kept.store(true, Ordering::Relaxed);
         let mut tables = self.tables.lock().expect("cache tables");
         let (mut handed, mut count) = (0, 0);
         // A handed one, unchanged, goes back as it was written.
@@ -1323,7 +1456,10 @@ impl Cache {
         let fresh = self.fresh.into_inner().unwrap_or_default();
         let pruned = prune && self.saved.entries.keys().any(|k| !fresh.contains_key(k));
         let new_summaries = self.saved.module_summaries.is_empty() && self.module_graphs.has_summaries();
-        if !self.changed.load(Ordering::Relaxed) && !pruned && !new_summaries {
+        let live_graphs = self.module_graphs.export_graphs();
+        let new_graphs = !live_graphs.is_empty() && self.saved.module_graphs.len() < live_graphs.len();
+        let new_nav = self.nav_cache.has_fresh();
+        if !self.changed.load(Ordering::Relaxed) && !pruned && !new_summaries && !new_graphs && !new_nav {
             return Ok((Save::Done, self.opened));
         }
         let on_disk = std::fs::read(&self.path).ok();
@@ -1374,6 +1510,92 @@ impl Cache {
             .map(|keeping| keeping.section(&self.root, entries.iter().map(|e| (e.0, e.1, e.4, fresh.contains_key(e.0))), &only))
             .unwrap_or_default();
 
+        let mut nav_map: HashMap<(String, String), (u64, Refs, Vec<super::navigation::Definition>)> = HashMap::new();
+        if !prune {
+            for ((rel, name), entry) in &self.saved.nav_entries {
+                if newer.is_none() {
+                    let refs = tables.kept_refs(&self.saved, &entry.refs);
+                    nav_map.insert((rel.clone(), name.clone()), (entry.content, refs, entry.defs.clone()));
+                }
+            }
+            if let Some(newer) = &newer {
+                for ((rel, name), entry) in &newer.nav_entries {
+                    let refs = tables.saved_refs(newer, &entry.refs);
+                    nav_map.insert((rel.clone(), name.clone()), (entry.content, refs, entry.defs.clone()));
+                }
+            }
+        }
+        for (rel, name, content, defs, reads) in self.nav_cache.export_fresh() {
+            let refs = tables.answer_refs(&reads);
+            nav_map.insert((rel, name), (content, refs, defs.to_vec()));
+        }
+        let mut nav_list: Vec<_> = nav_map.into_iter().collect();
+        nav_list.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+        // Carry forward saved answers/programs when this save didn't call keep_answers_in,
+        // and intern all module graph refs BEFORE taking `tables.writer`.
+        if !prune {
+            if !self.answers_kept.load(Ordering::Relaxed) {
+                let source = newer.as_ref().unwrap_or(&self.saved);
+                for saved in &source.answers {
+                    let refs = if newer.is_none() { tables.kept_refs(&self.saved, &saved.refs) } else { tables.saved_refs(source, &saved.refs) };
+                    let Tables { writer, answer_bytes, .. } = &mut tables;
+                    writer.into_section(answer_bytes, |w| w.answer(saved.place, saved.program, saved.outside.as_deref(), &saved.question, &saved.targets, &refs));
+                    tables.answer_count += 1;
+                }
+            }
+            if !self.programs_kept.load(Ordering::Relaxed) {
+                let source = newer.as_ref().unwrap_or(&self.saved);
+                for (saved, _) in &source.programs {
+                    let refs = if newer.is_none() { tables.kept_refs(&self.saved, saved.refs()) } else { tables.saved_refs(source, saved.refs()) };
+                    let Tables { writer, program_bytes, .. } = &mut tables;
+                    match saved {
+                        SavedProgram::Inputs { place, anchor, paths, .. } => {
+                            writer.into_section(program_bytes, |w| w.inputs(*place, anchor, paths.as_deref(), &refs));
+                        }
+                        SavedProgram::Catalog { place, program, classes, declarations, texts, .. } => {
+                            let key = super::program::CatalogKey { settings: 0, program: *program, classes: *classes };
+                            let texts: crate::fx_hash::FxHashMap<_, _> = texts.iter().cloned().collect();
+                            writer.into_section(program_bytes, |w| w.catalog(*place, &key, declarations, &texts, &refs));
+                        }
+                    }
+                    tables.program_count += 1;
+                }
+            }
+        }
+        let mut graphs_map: HashMap<(super::reads::DepPath, u32), SavedModuleGraph> = HashMap::new();
+        if !prune {
+            let source = newer.as_ref().unwrap_or(&self.saved);
+            for sg in &source.module_graphs {
+                let listing = if newer.is_none() { tables.kept_refs(&self.saved, &sg.listing) } else { tables.saved_refs(source, &sg.listing) };
+                let resolving = if newer.is_none() { tables.kept_refs(&self.saved, &sg.resolving) } else { tables.saved_refs(source, &sg.resolving) };
+                graphs_map.insert((sg.root.clone(), sg.settings), SavedModuleGraph {
+                    root: sg.root.clone(),
+                    settings: sg.settings,
+                    listing,
+                    resolving,
+                    paths: sg.paths.clone(),
+                    hashes: sg.hashes.clone(),
+                    specifier_targets: sg.specifier_targets.clone(),
+                });
+            }
+        }
+        for sg in live_graphs {
+            let listing = tables.answer_refs(&sg.listing);
+            let resolving = tables.answer_refs(&sg.resolving);
+            graphs_map.insert((sg.root.clone(), sg.settings), SavedModuleGraph {
+                root: sg.root,
+                settings: sg.settings,
+                listing,
+                resolving,
+                paths: sg.paths,
+                hashes: sg.hashes,
+                specifier_targets: sg.specifier_targets,
+            });
+        }
+        let mut graphs_list: Vec<SavedModuleGraph> = graphs_map.into_values().collect();
+        graphs_list.sort_unstable_by(|a, b| (&a.root, a.settings).cmp(&(&b.root, b.settings)));
+
         let mut w = std::mem::take(&mut tables.writer);
         w.var(known.len() as u64);
         for states in &known {
@@ -1416,6 +1638,11 @@ impl Cache {
         w.out.append(&mut tables.program_bytes);
         let mut summaries_map: crate::fx_hash::FxHashMap<super::reads::DepPath, super::module_graph::SavedSummary> = self.saved.module_summaries.into_iter()
             .map(|entry| (entry.0.clone(), entry)).collect();
+        if let Some(newer) = newer {
+            for entry in newer.module_summaries {
+                summaries_map.insert(entry.0.clone(), entry);
+            }
+        }
         for entry in self.module_graphs.export_summaries() {
             summaries_map.insert(entry.0.clone(), entry);
         }
@@ -1425,6 +1652,31 @@ impl Cache {
         for (path, hash, specifiers, links) in &summaries {
             w.module_summary(path, *hash, specifiers, links.as_deref());
         }
+        w.var(nav_list.len() as u64);
+        for ((rel, name), (content, refs, defs)) in &nav_list {
+            w.str(rel);
+            w.str(name);
+            w.out.extend_from_slice(&content.to_le_bytes());
+            w.refs(refs);
+            w.nav_defs(defs);
+        }
+        w.var(graphs_list.len() as u64);
+        for sg in &graphs_list {
+            w.path(&sg.root);
+            w.var(u64::from(sg.settings));
+            w.refs(&sg.listing);
+            w.refs(&sg.resolving);
+            w.var(sg.paths.len() as u64);
+            for (path, (&hash, targets)) in sg.paths.iter().zip(sg.hashes.iter().zip(&sg.specifier_targets)) {
+                w.path(path);
+                w.out.extend_from_slice(&hash.to_le_bytes());
+                w.var(targets.len() as u64);
+                for &target in targets {
+                    w.var(target.map_or(0, |id| u64::from(id) + 1));
+                }
+            }
+        }
+        self.nav_cache.clear_fresh();
         // The newest mappings this build's mapper saved, and the compiled
         // config: this run's when it built one, else as kept.
         let own = parts.filter(|parts| parts.build.hash == Build::this().hash);
@@ -1432,8 +1684,9 @@ impl Cache {
         let kept = self.kept.as_deref().or(own.map(|parts| parts.kept)).unwrap_or_default();
         let mut header = Vec::new();
         let config = encode_config(&self.items.labelled(&self.root), &self.scoped);
-        // The kept run vouches only for its own results ([`Quick::save`]).
-        w.header(&mut header, self.key, &[], &encode_runs(&self.commands.kept_runs()), mapped, &config, kept, &index);
+        // The kept run vouches only for its own results ([`Quick::save`]),
+        // as does a stamp ([`Stamp::at_close`]).
+        w.header(&mut header, self.key, self.stamp.as_deref().unwrap_or_default(), &encode_runs(&self.commands.kept_runs()), mapped, &config, kept, &index);
         write_aside(&self.path, &header, &w.out)?;
         remove_build_files(&self.root);
         header.extend_from_slice(&w.out);
@@ -1460,6 +1713,18 @@ impl super::program::KeptModules for Cache {
         // Its saved refs stand only over the saved tables.
         if tables.over { tables.known.insert(Arc::as_ptr(&reads) as usize, (Arc::downgrade(&reads), saved.refs.clone())); }
         Some(super::reads::Cached { value: saved.targets.clone().into(), reads })
+    }
+
+    fn nav_defs(&self, linter: &Linter, rel: &str, name: &str, content: u64) -> Option<(Vec<super::navigation::Definition>, Arc<Reads>)> {
+        let saved = self.saved.nav_entries.get(&(rel.to_owned(), name.to_owned()))?;
+        if saved.content != content { return None }
+        let rel_path = Path::new(rel);
+        if self.moved.parse(rel_path) || self.moved.layer(rel_path) { return None }
+        if !self.holds(linter, &saved.refs) { return None }
+        let reads = Arc::new(self.reads(&saved.refs));
+        let mut tables = self.tables.lock().expect("cache tables");
+        if tables.over { tables.known.insert(Arc::as_ptr(&reads) as usize, (Arc::downgrade(&reads), saved.refs.clone())); }
+        Some((saved.defs.clone(), reads))
     }
 }
 
@@ -1603,6 +1868,74 @@ impl Quick {
     }
 }
 
+/// A server's first look at a config's cache file, before any of its saves
+/// ([`Stamp::note`]), so its last save can stamp the results the way a
+/// whole lint run does ([`Stamp::at_close`]).
+pub struct Stamp {
+    /// Each directory a stamp then vouched, as it listed then, with whether
+    /// files there were read; `None` when some saved result was not known
+    /// to hold.
+    listed: Option<crate::fx_hash::FxHashMap<PathBuf, (bool, Vec<super::reads::Listed>)>>,
+}
+
+fn stamps() -> &'static Mutex<crate::fx_hash::FxHashMap<PathBuf, Stamp>> {
+    static STAMPS: std::sync::OnceLock<Mutex<crate::fx_hash::FxHashMap<PathBuf, Stamp>>> = std::sync::OnceLock::new();
+    STAMPS.get_or_init(Default::default)
+}
+
+impl Stamp {
+    /// Looks at `root`'s cache file the first time this process asks:
+    /// every saved result holds when there is none, or when its stamp
+    /// vouches for them all still.
+    pub fn note(root: &Path) {
+        let mut stamps = stamps().lock().expect("cache stamps");
+        if stamps.contains_key(root) { return }
+        let listed = if std::fs::metadata(path(root)).is_err() {
+            Some(Default::default())
+        } else {
+            Quick::read(root).filter(|kept| kept.whole
+                && kept.paths_stamp == super::reads::paths_stamp(&kept.paths)
+                && kept.env.iter().all(|(name, hash)| super::reads::env_hash(name) == *hash)).and_then(|kept| {
+                let consulted = kept.consulted();
+                let (now, _) = Quick::listings_now(&consulted, false)?;
+                let unchanged = Unchanged::between(&kept, &now);
+                (unchanged.changed.is_empty() && unchanged.renamed.is_empty())
+                    .then(|| consulted.into_iter().zip(now).map(|((dir, read), listing)| (dir, (read, listing))).collect())
+            })
+        };
+        stamps.insert(root.to_path_buf(), Stamp { listed });
+    }
+
+    /// The stamp for `root`'s results as this process leaves them: every
+    /// directory it consulted or the first stamp vouched, as listed before
+    /// this process read there, else as listed now. `None` unless every
+    /// saved result held at the start ([`Stamp::note`]), no file it lists
+    /// changed since [`super::reads::started`], and no buffer overlaid a
+    /// file there.
+    pub fn at_close(root: &Path) -> Option<Vec<u8>> {
+        let stamps = stamps().lock().expect("cache stamps");
+        let listed = stamps.get(root)?.listed.as_ref()?;
+        let mut consulted: crate::fx_hash::FxHashMap<PathBuf, bool> = super::reads::touched_dirs().into_iter().collect();
+        for (dir, (read, _)) in listed { *consulted.entry(dir.clone()).or_default() |= *read }
+        let overlaid = super::reads::ever_overlaid();
+        if overlaid.iter().any(|path| path.parent().is_some_and(|dir| consulted.contains_key(dir))) { return None }
+        let mut consulted: Vec<(PathBuf, bool)> = consulted.into_iter().collect();
+        consulted.sort_unstable();
+        // A listing without lengths and times can't stand for a directory read.
+        let before = |(dir, read): &(PathBuf, bool)| listed.get(dir).is_some_and(|(was, _)| *was || !read);
+        let fresh: Vec<(PathBuf, bool)> = consulted.iter().filter(|dir| !before(dir)).cloned().collect();
+        let (now, (newest, _)) = Quick::listings_now(&fresh, true)?;
+        if newest >= super::reads::started() { return None }
+        let mut now: crate::fx_hash::FxHashMap<PathBuf, Vec<super::reads::Listed>> = fresh.into_iter().map(|(dir, _)| dir).zip(now).collect();
+        let dirs = consulted.into_iter().filter_map(|(dir, read)| match now.remove(&dir) {
+            Some(listing) => Some((dir, read, listing)),
+            None => listed.get(&dir).map(|(was, listing)| (dir, *was, listing.clone())),
+        }).collect();
+        let paths_stamp = super::reads::paths_stamp(&[]);
+        Some(Quick { key: 0, dirs, paths: Vec::new(), paths_stamp, env: super::reads::env_reads(), whole: true, output: None }.encode())
+    }
+}
+
 const LISTED_KINDS: [super::reads::ListedKind; 4] = [super::reads::ListedKind::File, super::reads::ListedKind::Directory, super::reads::ListedKind::Link, super::reads::ListedKind::Unlistable];
 
 /// What changed since the last whole run of a config ([`Quick`]), by
@@ -1624,6 +1957,9 @@ pub struct Unchanged {
     /// contents and plain listings stay vouched, while walks (`Requested`,
     /// `Discovered`) are checked again.
     ignores_changed: bool,
+    /// Active unsaved editor buffers exist: directory listings and walks
+    /// cannot be vouched blindly, and file deps check `reads::overlaid`.
+    has_buffers: bool,
 }
 
 struct DirChange {
@@ -1672,11 +2008,16 @@ impl Unchanged {
             }
             dirs.insert(crate::config::source::normalize_path(dir).into_os_string(), DirChange { read: *read, names_same, entries });
         }
-        Unchanged { dirs, renamed, changed, non_config_changed, reignored, ignores_changed: false }
+        Unchanged { dirs, renamed, changed, non_config_changed, reignored, ignores_changed: false, has_buffers: false }
     }
 
     pub fn with_ignores_changed(mut self) -> Self {
         self.ignores_changed = true;
+        self
+    }
+
+    pub fn with_buffers(mut self, has_buffers: bool) -> Self {
+        self.has_buffers = has_buffers;
         self
     }
 
@@ -1718,21 +2059,22 @@ impl Unchanged {
 
     /// Whether `dep` holds because nothing it looked at changed.
     fn vouches(&self, dep: &Dep) -> bool {
+        let unoverlaid = |path: &Path| !self.has_buffers || super::reads::overlaid(path).is_none();
         match dep {
             // Nothing there then: nothing there while the entry stays away.
-            Dep::Text(path, super::reads::MISSING) => self.entry(path, false),
-            Dep::Text(path, _) | Dep::Outside(path, _) => self.entry(path, true),
-            Dep::Part(parts, _) => self.entry(&parts.path, true),
-            Dep::Mentions(m) => self.entry(&m.path, true),
-            Dep::IsFile(path, _) | Dep::IsDir(path, _) | Dep::Link(path, _) => self.entry(path, false),
-            Dep::List(dir, _) => self.dir(dir).is_some_and(|change| change.names_same),
+            Dep::Text(path, super::reads::MISSING) => unoverlaid(path) && self.entry(path, false),
+            Dep::Text(path, _) | Dep::Outside(path, _) => unoverlaid(path) && self.entry(path, true),
+            Dep::Part(parts, _) => unoverlaid(&parts.path) && self.entry(&parts.path, true),
+            Dep::Mentions(m) => unoverlaid(&m.path) && self.entry(&m.path, true),
+            Dep::IsFile(path, _) | Dep::IsDir(path, _) | Dep::Link(path, _) => unoverlaid(path) && self.entry(path, false),
+            Dep::List(dir, _) => !self.has_buffers && self.dir(dir).is_some_and(|change| change.names_same),
             // A walk sees names; a discovery reads what it finds.
-            Dep::Requested(request, _) => !self.ignores_changed && self.tree(&request.root, true),
-            Dep::Discovered(found) => !self.ignores_changed && self.tree(&found.dir, false),
+            Dep::Requested(request, _) => !self.has_buffers && !self.ignores_changed && self.tree(&request.root, true),
+            Dep::Discovered(found) => !self.has_buffers && !self.ignores_changed && self.tree(&found.dir, false),
             // A module answer depends on the program's files and configs;
             // hold when nothing consulted by the last whole-project run moved
             // (edits to `.dx` alone are checked separately via `Moved`).
-            Dep::Module(ask, _) => !self.non_config_changed && self.renamed.is_empty() && self.reignored.is_empty() && self.dir(&ask.root).is_some(),
+            Dep::Module(ask, _) => !self.has_buffers && !self.non_config_changed && self.renamed.is_empty() && self.reignored.is_empty() && self.dir(&ask.root).is_some(),
             // The run's index answers it (`Linter::holds`): a hash compare.
             // No listing shows a variable: read it again.
             Dep::Indexed(..) | Dep::Env(..) => false,
@@ -2731,6 +3073,28 @@ impl Writer {
         }
     }
 
+    fn nav_defs(&mut self, defs: &[super::navigation::Definition]) {
+        self.var(defs.len() as u64);
+        for d in defs {
+            self.var(d.start as u64);
+            self.var(d.end.saturating_sub(d.start) as u64);
+            self.var(d.places.len() as u64);
+            for p in &d.places {
+                self.path(&p.file);
+                self.var(p.start as u64);
+                self.var(p.end.saturating_sub(p.start) as u64);
+            }
+            let opt = |this: &mut Self, value: &Option<String>| match value {
+                None => this.out.push(0),
+                Some(s) => { this.out.push(1); this.str(s); }
+            };
+            opt(self, &d.alias);
+            opt(self, &d.exported_as);
+            self.out.push(u8::from(d.member));
+            opt(self, &d.spells);
+        }
+    }
+
     fn scan(&mut self, s: &SavedScan) {
         self.var(u64::from(s.files));
         let words = match &s.test {
@@ -3081,15 +3445,49 @@ fn decode(bytes: &[u8], key: u64, root: &Path) -> Option<Saved> {
     }).collect::<Option<Vec<_>>>()?;
     let summaries_at = r.at;
     let module_summaries = (0..r.count()?).map(|_| r.module_summary()).collect::<Option<Vec<_>>>()?;
+    let nav_count = r.count()?;
+    let mut nav_entries = HashMap::with_capacity(nav_count);
+    for _ in 0..nav_count {
+        let rel = r.str()?;
+        let name = r.str()?;
+        let content = r.u64()?;
+        let refs = r.refs(deps.len(), groups.len(), scans.len())?;
+        let defs = r.nav_defs()?;
+        nav_entries.insert((rel, name), SavedNav { content, defs, refs });
+    }
+    let graph_count = r.count()?;
+    let mut module_graphs = Vec::with_capacity(graph_count);
+    for _ in 0..graph_count {
+        let root = r.dep_path()?;
+        let settings = u32::try_from(r.var()?).ok()?;
+        let listing = r.refs(deps.len(), groups.len(), scans.len())?;
+        let resolving = r.refs(deps.len(), groups.len(), scans.len())?;
+        let file_count = r.count()?;
+        let mut paths = Vec::with_capacity(file_count);
+        let mut hashes = Vec::with_capacity(file_count);
+        let mut specifier_targets = Vec::with_capacity(file_count);
+        for _ in 0..file_count {
+            paths.push(r.dep_path()?);
+            hashes.push(r.u64()?);
+            let tcount = r.count()?;
+            let mut targets = Vec::with_capacity(tcount);
+            for _ in 0..tcount {
+                let raw = r.var()?;
+                targets.push(if raw == 0 { None } else { Some(u32::try_from(raw - 1).ok()?) });
+            }
+            specifier_targets.push(targets);
+        }
+        module_graphs.push(SavedModuleGraph { root, settings, listing, resolving, paths, hashes, specifier_targets });
+    }
     if std::env::var_os("DXLINT_CACHE_STATS").is_some() {
         let mb = |bytes: usize| bytes as f64 / 1048576.0;
         let strings: usize = written.strings.iter().map(String::len).sum();
-        eprintln!("cache: strings {} ({:.1} MB), parts {} ({:.1} MB), deps {} ({:.1} MB), groups {} ({:.1} MB), scans {} ({:.1} MB), entries {} ({:.1} MB), answers {} ({:.1} MB), programs {} ({:.1} MB), summaries {} ({:.1} MB)",
+        eprintln!("cache: strings {} ({:.1} MB), parts {} ({:.1} MB), deps {} ({:.1} MB), groups {} ({:.1} MB), scans {} ({:.1} MB), entries {} ({:.1} MB), answers {} ({:.1} MB), programs {} ({:.1} MB), summaries {} ({:.1} MB), nav {}, graphs {}",
             written.strings.len(), mb(strings), written.parts.len(), mb(written.part_bytes.len()), deps.len(), mb(written.dep_bytes.len()),
             groups.len(), mb(written.group_bytes.len()), scans.len(), mb(written.scan_bytes.len()), entries.len(), mb(start - entries_at),
-            answers.len(), mb(answer_bytes.len()), programs.len(), mb(summaries_at - programs_at), module_summaries.len(), mb(r.at - summaries_at));
+            answers.len(), mb(answer_bytes.len()), programs.len(), mb(summaries_at - programs_at), module_summaries.len(), mb(r.at - summaries_at), nav_entries.len(), module_graphs.len());
     }
-    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers, answer_bytes, answer_index, programs, module_summaries })
+    Some(Saved { deps, groups, scans, rule_states, entries, written: Some(written), answers, answer_bytes, answer_index, programs, module_summaries, nav_entries, module_graphs })
 }
 
 pub(super) struct Reader<'a> {
@@ -3436,6 +3834,29 @@ impl<'a> Reader<'a> {
         Some((path, hash, specifiers, links))
     }
 
+    fn nav_defs(&mut self) -> Option<Vec<super::navigation::Definition>> {
+        (0..self.count()?).map(|_| {
+            let start = usize::try_from(self.var()?).ok()?;
+            let end = start.checked_add(usize::try_from(self.var()?).ok()?)?;
+            let places = (0..self.count()?).map(|_| {
+                let file = self.dep_path()?.to_path_buf();
+                let start = usize::try_from(self.var()?).ok()?;
+                let end = start.checked_add(usize::try_from(self.var()?).ok()?)?;
+                Some(super::navigation::Place { file, start, end })
+            }).collect::<Option<Vec<_>>>()?;
+            let opt = |this: &mut Self| match this.u8()? {
+                0 => Some(None),
+                1 => Some(Some(this.str()?)),
+                _ => None,
+            };
+            let alias = opt(self)?;
+            let exported_as = opt(self)?;
+            let member = self.u8()? != 0;
+            let spells = opt(self)?;
+            Some(super::navigation::Definition { start, end, places, alias, exported_as, member, spells })
+        }).collect()
+    }
+
     fn string_list(&mut self) -> Option<Vec<Box<str>>> {
         let count = usize::try_from(self.var()?).ok()?;
         if count > self.bytes.len().saturating_sub(self.at) { return None; }
@@ -3521,6 +3942,25 @@ mod tests {
         assert!(!added.vouches(&walk(&top)) && added.vouches(&text("/p/sub/h.ts")));
         // A directory no run consulted vouches for nothing.
         assert!(!edited.vouches(&text("/q/x.ts")));
+    }
+
+    /// A result found before its file changed, saved as the process closes,
+    /// is checked again by the next one: no stamp vouches for it.
+    #[test]
+    fn a_closing_stamp_never_vouches_for_a_result_older_than_its_files() {
+        let root = project("stamp-after-edit");
+        let read = root.join("read.t");
+        std::fs::write(&read, "before").expect("write");
+        Stamp::note(&root);
+        let linter = crate::engine::tests::linter_at(&root, "");
+        let hash = super::super::reads::read_unrecorded(&read).1;
+        let cache = Cache::open(&linter);
+        let ((), reading) = super::super::reads::track(|| super::super::reads::note(Dep::Text(super::super::reads::dep_path(&read), hash)));
+        cache.store(&linter, "a.t", "text", &crate::engine::Linted::default(), Arc::new(reading));
+        std::fs::write(&read, "after the result").expect("write");
+        cache.stamped(Stamp::at_close(&root)).save(false).expect("save");
+        let linter = crate::engine::tests::linter_at(&root, "");
+        assert!(Cache::open_vouched(&linter, false).lookup(&linter, "a.t", "text").is_none());
     }
 
     #[test]

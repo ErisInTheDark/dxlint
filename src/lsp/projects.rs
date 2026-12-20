@@ -20,7 +20,7 @@ use crate::engine::{build, Linter};
 struct Project {
     /// The last good linter; a broken config keeps it.
     linter: Option<Arc<Linter>>,
-    /// Every name of the config as last parsed (even when broken).
+    /// Every name of the config as last parsed (lazily built if loaded from `kept_build`).
     symbols: Option<Arc<Symbols>>,
     /// Every `.dx` file the config reads, imports included.
     files: HashSet<PathBuf>,
@@ -29,6 +29,68 @@ struct Project {
     /// The text of every file it read when last built, hashed: a file saved
     /// again unchanged (a checkout, a formatter) builds nothing.
     texts: u64,
+    /// Nested configs checked when this project was built.
+    nested_checked: Vec<PathBuf>,
+}
+
+/// Output of loading/compiling one config (possibly on a background thread),
+/// ready to install into [`Projects`] on the main loop.
+pub struct PreparedProject {
+    pub config: PathBuf,
+    pub dir: PathBuf,
+    pub texts: u64,
+    pub nested_checked: Vec<PathBuf>,
+    pub folded: Vec<PathBuf>,
+    pub built: crate::engine::Built,
+    pub pending: Option<crate::engine::kept_build::Pending>,
+}
+
+fn hash_sources(sources: &crate::config::source::SourceMap) -> u64 {
+    let mut hasher = std::hash::DefaultHasher::new();
+    for (_, file) in sources.files() {
+        std::hash::Hash::hash(&(&file.name, &file.text), &mut hasher);
+    }
+    std::hash::Hasher::finish(&hasher)
+}
+
+/// Loads or compiles `config` (checking `.dxcache`'s kept build first).
+/// Safe to run off the main loop with an immutable source snapshot.
+pub fn prepare_load(
+    config: &Path,
+    nested: Vec<PathBuf>,
+    discovered: bool,
+    existing_texts: Option<u64>,
+    existing_folded: &[PathBuf],
+    sources: &dyn SourceProvider,
+) -> Option<PreparedProject> {
+    let dir = config.parent()?.to_path_buf();
+    // A config not loaded yet may assume the nested configs its kept build
+    // found until the workspace search ends.
+    let kept = |nested: &[PathBuf], assume: bool| {
+        let candidate = crate::engine::kept_build::candidate(config, sources)?;
+        let (built, folded, nested_checked) = if assume {
+            candidate.built_assuming_nested(&dir, sources)?
+        } else {
+            let (built, folded) = candidate.built(&dir, nested, sources)?;
+            (built, folded, nested.to_vec())
+        };
+        Some(PreparedProject { config: config.to_path_buf(), dir: dir.clone(), texts: hash_sources(&built.sources), nested_checked, folded, built, pending: None })
+    };
+    if existing_texts.is_none() {
+        if let Some(prepared) = kept(&nested, !discovered) { return Some(prepared) }
+    }
+    let ignored = std::cell::RefCell::new(crate::path_globs::PathGlobs::default());
+    let (loaded, folded) = config::load_tree(config, |ignores| { *ignored.borrow_mut() = ignores.clone(); nested.clone() }, None, sources);
+    let texts = hash_sources(&loaded.sources);
+    if existing_texts == Some(texts) && folded.len() == existing_folded.len() && folded.iter().all(|f| existing_folded.contains(f)) {
+        return None;
+    }
+    if existing_texts.is_some() {
+        if let Some(prepared) = kept(&nested, false) { return Some(prepared) }
+    }
+    let built = build(loaded, dir.clone());
+    let pending = crate::engine::kept_build::pending_with_provider(&built, config.to_path_buf(), ignored.into_inner(), nested.clone(), folded.clone(), sources);
+    Some(PreparedProject { config: config.to_path_buf(), dir, texts, nested_checked: nested, folded, built, pending })
 }
 
 #[derive(Default)]
@@ -134,16 +196,41 @@ impl Projects {
     }
 
     /// The symbols of a config that reads `file` (a `.dx` file, or one of
-    /// the read-only std copies), and the file's id in it.
-    pub fn config_file(&self, file: &Path) -> Option<(Arc<Symbols>, FileId)> {
+    /// the read-only std copies), and the file's id in it. Lazily computes
+    /// symbols when the config was loaded from `.dxcache`'s kept build.
+    pub fn config_file(&mut self, file: &Path, sources: &dyn SourceProvider) -> Option<(Arc<Symbols>, FileId)> {
         let std = super::config_docs::std_module(file);
-        self.by_dir.values().filter_map(|p| p.symbols.clone()).find_map(|symbols| {
+        let find_in = |symbols: &Arc<Symbols>| -> Option<(Arc<Symbols>, FileId)> {
             let id = symbols.sources.files().find(|(_, f)| match &std {
                 Some(name) => f.name == *name,
                 None => f.path.as_deref() == Some(file),
             })?.0;
-            Some((symbols, id))
-        })
+            Some((symbols.clone(), id))
+        };
+        if let Some(found) = self.by_dir.values().filter_map(|p| p.symbols.as_ref()).find_map(find_in) {
+            return Some(found);
+        }
+        let target_dir = self.by_dir.iter().find_map(|(dir, p)| {
+            (p.symbols.is_none() && (p.files.contains(file) || std.is_some())).then(|| dir.clone())
+        })?;
+        let config = target_dir.join(CONFIG_NAME);
+        let nested: Vec<PathBuf> = self.known.iter().filter(|c| c.parent().is_some_and(|d| d != target_dir && d.starts_with(&target_dir))).cloned().collect();
+        let (loaded, _) = config::load_tree(&config, |_| nested, None, sources);
+        let built = build(loaded, target_dir.clone());
+        let symbols = built.symbols?;
+        if let Some(project) = self.by_dir.get_mut(&target_dir) {
+            project.symbols = Some(symbols.clone());
+        }
+        find_in(&symbols)
+    }
+
+    /// Snapshot of `(texts, folded, nested_checked)` for a loaded config.
+    pub fn loaded_snapshot(&self, config: &Path) -> Option<(u64, Vec<PathBuf>, Vec<PathBuf>)> {
+        let dir = config.parent()?;
+        let p = self.by_dir.get(dir)?;
+        p.linter.as_ref()?;
+        let folded: Vec<PathBuf> = self.folded.iter().filter(|(_, root)| *root == dir).map(|(nested, _)| nested.join(CONFIG_NAME)).collect();
+        Some((p.texts, folded, p.nested_checked.clone()))
     }
 
     /// Whether a loaded config reads `file` (itself, or an import).
@@ -188,9 +275,15 @@ impl Projects {
     /// it. Returns whether the linters changed: a new good build, or a config
     /// that no longer exists.
     pub fn load(&mut self, config: &Path, sources: &dyn SourceProvider, uri_of: &dyn Fn(&Path) -> String) -> bool {
+        self.load_with(config, true, sources, uri_of)
+    }
+
+    /// Like [`Self::load`], allowing `.dxcache`'s kept build to assume its
+    /// recorded nested configs when workspace discovery has not completed yet.
+    pub fn load_with(&mut self, config: &Path, discovered: bool, sources: &dyn SourceProvider, uri_of: &dyn Fn(&Path) -> String) -> bool {
         let Some(dir) = config.parent() else { return false };
         if let Some(root) = self.folded.get(dir).cloned() {
-            return self.load(&root.join(CONFIG_NAME), sources, uri_of);
+            return self.load_with(&root.join(CONFIG_NAME), discovered, sources, uri_of);
         }
         self.known.insert(config.to_path_buf());
         if !config.is_file() {
@@ -199,20 +292,27 @@ impl Projects {
             return self.by_dir.remove(dir).is_some();
         }
         let nested: Vec<PathBuf> = self.known.iter().filter(|c| c.parent().is_some_and(|d| d != dir && d.starts_with(dir))).cloned().collect();
-        let (loaded, folded) = config::load_tree(config, |_| nested, None, sources);
-        let texts = {
-            let mut hasher = std::hash::DefaultHasher::new();
-            for (_, file) in loaded.sources.files() {
-                std::hash::Hash::hash(&(&file.name, &file.text), &mut hasher);
-            }
-            std::hash::Hasher::finish(&hasher)
+        let existing_texts = self.by_dir.get(dir).filter(|p| p.linter.is_some()).map(|p| p.texts);
+        let existing_folded: Vec<PathBuf> = self.folded.iter().filter(|(_, root)| *root == dir).map(|(nested, _)| nested.join(CONFIG_NAME)).collect();
+        let Some(prep) = prepare_load(config, nested, discovered, existing_texts, &existing_folded, sources) else {
+            return false;
         };
-        let unchanged = self.by_dir.get(dir).is_some_and(|p| p.linter.is_some() && p.texts == texts)
-            && folded.iter().all(|nested| nested.parent().is_some_and(|d| self.folded.get(d).is_some_and(|root| root == dir)));
+        self.install_prepared(prep, sources, uri_of)
+    }
+
+    /// Installs a [`PreparedProject`] built on this thread or a worker thread.
+    pub fn install_prepared(&mut self, prep: PreparedProject, sources: &dyn SourceProvider, uri_of: &dyn Fn(&Path) -> String) -> bool {
+        let PreparedProject { config, dir, texts, nested_checked, folded, built, pending } = prep;
+        self.known.insert(config.clone());
+        let unchanged = self.by_dir.get(&dir).is_some_and(|p| p.linter.is_some() && p.texts == texts)
+            && folded.iter().all(|nested| nested.parent().is_some_and(|d| self.folded.get(d).is_some_and(|root| root == &dir)));
         if unchanged {
+            if let Some(project) = self.by_dir.get_mut(&dir) {
+                project.nested_checked = nested_checked;
+            }
             return false;
         }
-        let built = build(loaded, dir.to_path_buf());
+        let dir = dir.as_path();
         // Folded folders are linted by this config's linter: their own
         // entries go, so the nearest entry above them is this one.
         let before: Vec<PathBuf> = self.folded.iter().filter(|(_, root)| *root == dir).map(|(nested, _)| nested.clone()).collect();
@@ -230,16 +330,20 @@ impl Projects {
         }
         let project = self.by_dir.entry(dir.to_path_buf()).or_default();
         project.texts = texts;
+        project.nested_checked = nested_checked;
         project.files = built.sources.files().filter_map(|(_, f)| f.path.clone()).collect();
         project.symbols = built.symbols.clone();
         project.errors.clear();
         let file_uri = |id| built.sources.get(id).path.as_deref().map(|p: &Path| uri_of(p));
         let notices = built.notices.iter().map(|e| (e, convert::INFORMATION));
         for (e, severity) in built.errors.iter().map(|e| (e, convert::ERROR)).chain(notices) {
-            let file = e.span.and_then(|s| built.sources.get(s.file).path.clone()).unwrap_or_else(|| config.to_path_buf());
+            let file = e.span.and_then(|s| built.sources.get(s.file).path.clone()).unwrap_or_else(|| config.clone());
             project.errors.entry(uri_of(&file)).or_default().push(convert::config_error(&built.sources, e, severity, &file_uri));
         }
         let Some(linter) = built.linter else { return false };
+        if let Some(pending) = pending {
+            linter.set_pending_build(pending);
+        }
         match &self.commands {
             Some(finished) => linter.commands.run_in_background(finished.clone()),
             None => linter.commands.disable(),

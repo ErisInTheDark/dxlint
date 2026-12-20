@@ -577,15 +577,19 @@ pub(super) struct Snapshot {
     uses: Mutex<Option<FxHashMap<(usize, u64), u64>>>,
     /// With [`Snapshot::keep_retired`], the module answers of programs
     /// retired mid-run, for the run's end ([`Snapshot::module_answers`]).
-    retired: Option<Mutex<Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>>>,
+    retired: Mutex<Option<Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)>>>,
     /// A saved run's module answers, taken when asked ([`Snapshot::module_answer`]).
     kept: RwLock<Option<Arc<dyn KeptModules>>>,
 }
 
-/// Module answers a saved run kept ([`super::cache::Cache`]).
+/// Module and navigation answers a saved run kept ([`super::cache::Cache`]).
 pub(super) trait KeptModules: Send + Sync {
     /// `key`'s saved answer, when what it read still holds.
     fn module(&self, linter: &super::Linter, key: &ModuleKey) -> Option<Cached<Arc<[StableTarget]>>>;
+    /// Saved `definition` rule answers for `(rel, name)` on text hashing `content`.
+    fn nav_defs(&self, _linter: &super::Linter, _rel: &str, _name: &str, _content: u64) -> Option<(Vec<super::navigation::Definition>, Arc<Reads>)> {
+        None
+    }
 }
 
 /// Lints a program or unit may sit unused before it goes. Too few costs
@@ -1072,7 +1076,7 @@ impl Snapshot {
     fn forget_program(&self, settings: usize, program: u64) {
         let other = |s: usize, p: u64| s != settings || p != program;
         self.answers.write().expect("run answers").retain(|key, _| other(key.0, key.1));
-        let mut retired = self.retired.as_ref().map(|retired| retired.lock().expect("retired answers"));
+        let mut retired = self.retired.lock().expect("retired answers");
         self.modules.write().expect("run modules").retain(|key, (_, answer)| {
             let keep = other(key.settings, key.program);
             if let (false, Some(retired)) = (keep, retired.as_mut()) { retired.push((key.clone(), answer.clone())) }
@@ -1092,13 +1096,13 @@ impl Snapshot {
 
     /// From now on, module answers of retired programs are kept for
     /// [`Snapshot::module_answers`].
-    pub(super) fn keep_retired(&mut self) {
-        self.retired = Some(Mutex::default());
+    pub(super) fn keep_retired(&self) {
+        self.retired.lock().expect("retired answers").get_or_insert_with(Vec::new);
     }
 
     /// Every module answer this run holds or retired.
     pub(super) fn module_answers(&self) -> Vec<(ModuleKey, Cached<Arc<[StableTarget]>>)> {
-        let mut answers: Vec<_> = self.retired.as_ref().map(|retired| std::mem::take(&mut *retired.lock().expect("retired answers"))).unwrap_or_default();
+        let mut answers: Vec<_> = self.retired.lock().expect("retired answers").as_mut().map(std::mem::take).unwrap_or_default();
         answers.extend(self.modules.read().expect("run modules").iter().map(|(key, (_, answer))| (key.clone(), answer.clone())));
         answers
     }
@@ -1112,6 +1116,12 @@ impl Snapshot {
     /// Lets go of what [`Self::keep_from`] took.
     pub(super) fn drop_kept(&self) {
         *self.kept.write().expect("kept answers") = None;
+    }
+
+    /// Saved `definition` rule answers for `(rel, name)` on text hashing `content`.
+    pub(super) fn nav_defs(&self, linter: &super::Linter, rel: &str, name: &str, content: u64) -> Option<(Vec<super::navigation::Definition>, Arc<Reads>)> {
+        let kept = self.kept.read().expect("kept answers").clone()?;
+        kept.nav_defs(linter, rel, name, content)
     }
 
     /// A run at revision `to` starting with this run's answers that still
@@ -1173,7 +1183,7 @@ impl Snapshot {
             editor,
             lints: Default::default(),
             uses: Default::default(),
-            retired: None,
+            retired: Mutex::new(None),
             kept: Default::default(),
         }
     }

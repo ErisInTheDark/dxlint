@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::fx_hash::{FxHashMap, FxHashSet};
-use crate::names::modules::resolution::{parse_metadata, program_sources, Configuration, DiscoveryRequest, Host, Json, Origin, Resolver, Settings};
+use crate::names::modules::resolution::{parse_metadata, program_sources, Configuration, DiscoveryRequest, Host, Json, Origin, Probe, Resolver, Settings};
 use crate::names::question::{Known, QueryContext, ScopeRef};
 use crate::path_globs::PathGlobs;
 
@@ -29,6 +29,19 @@ pub(super) struct ModuleGraphs {
 
 pub(super) type SavedSummary = (DepPath, u64, Specifiers, Option<Arc<Links>>);
 
+/// What a program's built module graph saves to `.dxcache` so a warm session
+/// can restore it without re-walking or re-resolving every import.
+#[derive(Clone)]
+pub(super) struct SavedGraph {
+    pub root: DepPath,
+    pub settings: u32,
+    pub listing: Arc<Reads>,
+    pub resolving: Arc<Reads>,
+    pub paths: Vec<DepPath>,
+    pub hashes: Vec<u64>,
+    pub specifier_targets: Vec<Vec<Option<u32>>>,
+}
+
 impl ModuleGraphs {
     pub(super) fn preload_summaries(&self, entries: impl IntoIterator<Item = SavedSummary>) {
         let mut summaries = self.summaries.write().expect("module summaries");
@@ -41,6 +54,29 @@ impl ModuleGraphs {
         self.summaries.read().expect("module summaries").iter()
             .map(|(path, summary)| (path.clone(), summary.hash, summary.specifiers.clone(), summary.links.clone()))
             .collect()
+    }
+
+    pub(super) fn export_graphs(&self) -> Vec<SavedGraph> {
+        let slots: Vec<((DepPath, u32), Arc<RwLock<Option<Graph>>>)> = self.graphs.read().expect("module graphs")
+            .iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        let mut out = Vec::new();
+        for ((root, settings), slot) in slots {
+            let guard = slot.read().expect("module graph");
+            if let Some(graph) = guard.as_ref() {
+                if graph.hashes.len() == graph.paths.len() && graph.specifier_targets.len() == graph.paths.len() {
+                    out.push(SavedGraph {
+                        root,
+                        settings,
+                        listing: graph.listing.clone(),
+                        resolving: graph.resolving.clone(),
+                        paths: graph.paths.clone(),
+                        hashes: graph.hashes.clone(),
+                        specifier_targets: graph.specifier_targets.clone(),
+                    });
+                }
+            }
+        }
+        out
     }
 
     pub(super) fn has_summaries(&self) -> bool {
@@ -138,10 +174,13 @@ struct Graph {
     listing: Arc<Reads>,
     resolving: Arc<Reads>,
     paths: Vec<DepPath>,
+    hashes: Vec<u64>,
     modules: Vec<Box<str>>,
     by_path: Arc<FxHashMap<DepPath, u32>>,
     by_module: FxHashMap<Box<str>, u32>,
     specifiers: Vec<Specifiers>,
+    /// Parallel to `specifiers[file]`: resolved target file index per specifier.
+    specifier_targets: Vec<Vec<Option<u32>>>,
     /// Every file's, once a question about exports asked.
     links: Option<Vec<Arc<Links>>>,
     name_uses: Option<NameUses>,
@@ -149,6 +188,9 @@ struct Graph {
     answers: FxHashMap<ModuleAsk, Arc<ModuleAnswer>>,
     /// By importer's directory and specifier.
     targets: FxHashMap<(PathBuf, Box<str>), Option<u32>>,
+    /// Directory-independent (bare / tsconfig-paths) specifier -> target file id,
+    /// shared across every directory in the program.
+    bare_targets: FxHashMap<Box<str>, Option<u32>>,
     imports: Vec<Vec<u32>>,
     importers: Vec<Vec<u32>>,
     reaches: FxHashMap<(Box<[Box<str>]>, Box<[Box<str>]>), Reaches>,
@@ -314,23 +356,58 @@ impl Graph {
 
     /// `specifier`'s target from `file`, resolving what no file asked yet.
     fn target_of(&mut self, resolver: &Resolver<'_, GraphHost<'_>>, file: usize, specifier: &str) -> Option<u32> {
+        let dir_dependent = resolver.settings.resolves_from_directory(specifier);
+        if !dir_dependent {
+            if let Some(&target) = self.bare_targets.get(specifier) {
+                return target;
+            }
+        }
         let directory = self.paths[file].parent()?.to_path_buf();
         let key = (directory, Box::<str>::from(specifier));
         if let Some(&target) = self.targets.get(&key) { return target }
         *resolver.host.program.borrow_mut() = self.paths[file].to_path_buf();
-        let found = resolver.resolve_path(&key.0, specifier, &QueryContext::once()).ok().flatten();
+        let (found, dir_independent) = if dir_dependent {
+            (resolver.resolve_path(&key.0, specifier, &QueryContext::once()).ok().flatten(), false)
+        } else {
+            resolver.file_of_tracked(&key.0, specifier, &QueryContext::once()).unwrap_or((None, false))
+        };
         let target = found.and_then(|path| self.by_path.get(&reads::dep_path(&path)).copied());
-        self.targets.insert(key, target);
+        if dir_independent && !dir_dependent {
+            self.bare_targets.insert(key.1, target);
+        } else {
+            self.targets.insert(key, target);
+        }
         target
     }
 
-    /// `specifiers`' targets from `file`.
-    fn targets_of(&mut self, resolver: &Resolver<'_, GraphHost<'_>>, file: usize, specifiers: &[Box<str>]) -> Vec<u32> {
-        let mut targets: Vec<u32> = specifiers.iter().filter_map(|specifier| self.target_of(resolver, file, specifier))
-            .filter(|&target| target as usize != file).collect();
+    /// `specifiers`' targets from `file`, returning both the deduped imports
+    /// and the per-specifier resolved target indices.
+    fn targets_of(&mut self, resolver: &Resolver<'_, GraphHost<'_>>, file: usize, specifiers: &[Box<str>]) -> (Vec<u32>, Vec<Option<u32>>) {
+        let mut per_spec = Vec::with_capacity(specifiers.len());
+        let mut targets = Vec::new();
+        for specifier in specifiers {
+            let target = self.target_of(resolver, file, specifier);
+            per_spec.push(target);
+            if let Some(target) = target {
+                if target as usize != file {
+                    targets.push(target);
+                }
+            }
+        }
         targets.sort_unstable();
         targets.dedup();
-        targets
+        (targets, per_spec)
+    }
+
+    /// Resolved target for `specifier` from `file`, reusing the already-built
+    /// `specifier_targets` table before touching `resolver`.
+    fn resolved_target(&mut self, resolver: &Resolver<'_, GraphHost<'_>>, file: usize, specifier: &str) -> Option<u32> {
+        if let Ok(pos) = self.specifiers[file].binary_search_by(|s| s.as_ref().cmp(specifier)) {
+            if let Some(&target) = self.specifier_targets.get(file).and_then(|v| v.get(pos)) {
+                return target;
+            }
+        }
+        self.target_of(resolver, file, specifier)
     }
 
     /// Who reads which name, from every file's [`Links`]. A name the target
@@ -352,21 +429,21 @@ impl Graph {
             let at = file as u32;
             uses.published[file] = links.published.iter().cloned().chain(links.forwards.iter().map(|(name, ..)| name.clone())).collect();
             for specifier in &links.whole {
-                if let Some(target) = self.target_of(resolver, file, specifier).filter(|&target| target != at) { uses.whole[target as usize].push(at) }
+                if let Some(target) = self.resolved_target(resolver, file, specifier).filter(|&target| target != at) { uses.whole[target as usize].push(at) }
             }
             for (name, specifier, forwarded) in &links.forwards {
-                if let Some(target) = self.target_of(resolver, file, specifier).filter(|&target| target != at) {
+                if let Some(target) = self.resolved_target(resolver, file, specifier).filter(|&target| target != at) {
                     uses.forwards[target as usize].push((at, name.clone(), forwarded.clone()));
                 }
             }
             for specifier in &links.stars {
-                if let Some(target) = self.target_of(resolver, file, specifier).filter(|&target| target != at) {
+                if let Some(target) = self.resolved_target(resolver, file, specifier).filter(|&target| target != at) {
                     uses.starred_by[target as usize].push(at);
                     uses.stars[file].push(target);
                 }
             }
             for (specifier, name) in &links.uses {
-                if let Some(target) = self.target_of(resolver, file, specifier).filter(|&target| target != at) { named.push((at, target, name)) }
+                if let Some(target) = self.resolved_target(resolver, file, specifier).filter(|&target| target != at) { named.push((at, target, name)) }
             }
         }
         for (at, target, name) in named {
@@ -393,6 +470,8 @@ struct GraphHost<'l> {
     listings: RefCell<FxHashMap<PathBuf, Option<Arc<reads::Listing>>>>,
     /// Directory link targets resolved once per graph build.
     links: RefCell<FxHashMap<PathBuf, Option<PathBuf>>>,
+    /// Package probes memoised per `(root, subpath, conditions)` for this build.
+    packages: RefCell<FxHashMap<(PathBuf, Box<str>, Box<[Box<str>]>), Probe<PathBuf>>>,
 }
 
 impl<'l> GraphHost<'l> {
@@ -404,6 +483,7 @@ impl<'l> GraphHost<'l> {
             metadata: RefCell::default(),
             listings: RefCell::default(),
             links: RefCell::default(),
+            packages: RefCell::default(),
         }
     }
 
@@ -422,6 +502,18 @@ impl Host for GraphHost<'_> {
     fn path(&self, _: u32) -> Known<PathBuf> { Known::Yes(self.program.borrow().clone()) }
 
     fn text(&self, path: &Path, _: &QueryContext) -> Known<Option<String>> {
+        if reads::overlaid(path).is_none() {
+            if let Some(missing) = reads::missing_ancestor(path, &|parent| self.listing(parent)) {
+                reads::note(Dep::IsDir(reads::dep_path(&missing), false));
+                return Known::Yes(None);
+            }
+            if let Some(listing) = path.parent().and_then(|dir| self.listing(dir)) {
+                if !reads::is_file_listed(path, &listing) {
+                    reads::note(Dep::Text(reads::dep_path(path), reads::MISSING));
+                    return Known::Yes(None);
+                }
+            }
+        }
         Known::Yes(reads::read(path).map(|text| text.to_string()))
     }
 
@@ -430,8 +522,35 @@ impl Host for GraphHost<'_> {
             Some(listing) => reads::is_file_listed(path, &listing),
             None => reads::is_file_unrecorded(path),
         };
-        reads::note(Dep::IsFile(reads::dep_path(path), found));
+        let read = if !found && reads::overlaid(path).is_none() {
+            match reads::missing_ancestor(path, &|parent| self.listing(parent)) {
+                Some(folder) => Dep::IsDir(reads::dep_path(&folder), false),
+                None => Dep::IsFile(reads::dep_path(path), false),
+            }
+        } else {
+            Dep::IsFile(reads::dep_path(path), found)
+        };
+        reads::note(read);
         Known::Yes(found)
+    }
+
+    fn package(&self, _: &Settings, root: &Path, subpath: &str, conditions: &[&str],
+        probe: &mut dyn FnMut() -> Result<Probe<PathBuf>, ()>) -> Result<Probe<PathBuf>, ()> {
+        if let Some(missing) = reads::missing_ancestor(root, &|parent| self.listing(parent)) {
+            reads::note(Dep::IsDir(reads::dep_path(&missing), false));
+            return Ok(Probe::Missing);
+        }
+        let key = (
+            root.to_path_buf(),
+            Box::<str>::from(subpath),
+            conditions.iter().map(|&c| Box::<str>::from(c)).collect::<Box<_>>(),
+        );
+        if let Some(found) = self.packages.borrow().get(&key) {
+            return Ok(found.clone());
+        }
+        let result = probe()?;
+        self.packages.borrow_mut().insert(key, result.clone());
+        Ok(result)
     }
 
     fn scope(&self, _: &Path, _: &QueryContext) -> Known<Option<ScopeRef>> { Known::Unknown }
@@ -539,7 +658,7 @@ impl Linter {
     /// Brings `graph` to where it answers who reads which name.
     fn know_names(&self, graph: &mut Graph, settings: &Settings, root: &Path) {
         if graph.links.is_none() {
-            let (_, links) = self.summaries_of_all(settings, &graph.paths, true);
+            let (_, _, links) = self.summaries_of_all(settings, &graph.paths, true);
             graph.links = Some(links);
         }
         if graph.name_uses.is_some() { return }
@@ -579,13 +698,92 @@ impl Linter {
         Some((changed, stayed))
     }
 
+    /// Restores a validated [`SavedGraph`] from `.dxcache` into
+    /// `self.module_graphs`, applying any `changed` files incrementally so
+    /// warm sessions answer `module_*` queries in milliseconds.
+    pub(super) fn restore_graph(&self, saved: SavedGraph, changed: &[PathBuf]) -> bool {
+        let Some(settings) = self.names.settings_at(saved.settings) else { return false };
+        let count = saved.paths.len();
+        if saved.hashes.len() != count || saved.specifier_targets.len() != count {
+            return false;
+        }
+        let summaries = self.module_graphs.summaries.read().expect("module summaries");
+        let mut specifiers = Vec::with_capacity(count);
+        let mut all_links = Vec::with_capacity(count);
+        let mut has_all_links = true;
+        for (at, path) in saved.paths.iter().enumerate() {
+            let Some(summary) = summaries.get(path) else { return false };
+            if summary.hash != saved.hashes[at] || summary.specifiers.len() != saved.specifier_targets[at].len() {
+                return false;
+            }
+            specifiers.push(summary.specifiers.clone());
+            if let Some(links) = &summary.links {
+                all_links.push(links.clone());
+            } else {
+                has_all_links = false;
+            }
+        }
+        drop(summaries);
+
+        let index = |at: usize| u32::try_from(at).expect("files fit u32");
+        let modules: Vec<Box<str>> = saved.paths.iter().map(|path| self.relative(path).to_string_lossy().replace('\\', "/").into()).collect();
+        let imports: Vec<Vec<u32>> = saved.specifier_targets.iter().enumerate().map(|(file, targets)| {
+            let mut list: Vec<u32> = targets.iter().flatten().copied().filter(|&t| t as usize != file && (t as usize) < count).collect();
+            list.sort_unstable();
+            list.dedup();
+            list
+        }).collect();
+        let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
+        let mut graph = Graph {
+            revision,
+            listing: saved.listing,
+            resolving: saved.resolving,
+            by_path: Arc::new(saved.paths.iter().enumerate().map(|(at, path)| (path.clone(), index(at))).collect()),
+            by_module: modules.iter().enumerate().map(|(at, module)| (module.clone(), index(at))).collect(),
+            imports,
+            importers: Vec::new(),
+            targets: FxHashMap::default(),
+            bare_targets: FxHashMap::default(),
+            reaches: FxHashMap::default(),
+            specifiers,
+            specifier_targets: saved.specifier_targets,
+            links: has_all_links.then_some(all_links),
+            name_uses: None,
+            answers: FxHashMap::default(),
+            paths: saved.paths,
+            hashes: saved.hashes,
+            modules,
+        };
+        graph.link();
+        if !changed.is_empty() {
+            self.apply_edits(&mut graph, settings, &saved.root, changed);
+        }
+        let key = (saved.root, saved.settings);
+        let reach = Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() };
+        let slot = {
+            let existing = self.module_graphs.graphs.read().expect("module graphs").get(&key).cloned();
+            match existing {
+                Some(slot) => slot,
+                None => self.module_graphs.graphs.write().expect("module graphs")
+                    .entry(key.clone()).or_insert_with(|| Arc::new(RwLock::new(None))).clone(),
+            }
+        };
+        let mut guard = slot.write().expect("module graph");
+        if guard.is_none() {
+            *guard = Some(graph);
+            self.module_graphs.reach.write().expect("program reach").insert(key, reach);
+        }
+        true
+    }
+
     fn apply_edits(&self, graph: &mut Graph, settings: &Settings, root: &Path, changed: &[PathBuf]) {
         let knows_links = graph.links.is_some();
         let mut edited: Vec<(usize, Specifiers)> = Vec::new();
         for path in changed.iter().collect::<FxHashSet<_>>() {
             let Some(&file) = graph.by_path.get(&reads::dep_path(path)) else { continue };
             let file = file as usize;
-            let (specifiers, links) = self.summary_of(settings, &graph.paths[file], knows_links);
+            let (hash, specifiers, links) = self.summary_of(settings, &graph.paths[file], knows_links);
+            graph.hashes[file] = hash;
             if specifiers != graph.specifiers[file] { edited.push((file, specifiers)) }
             if let (Some(all), Some(links)) = (&mut graph.links, links) {
                 if all[file] != links {
@@ -598,7 +796,9 @@ impl Linter {
         let host = GraphHost::new(self, root);
         let resolver = Resolver { host: &host, settings };
         let ((), resolved) = reads::track(|| for (file, specifiers) in &edited {
-            graph.imports[*file] = graph.targets_of(&resolver, *file, specifiers);
+            let (imports, per_spec) = graph.targets_of(&resolver, *file, specifiers);
+            graph.imports[*file] = imports;
+            graph.specifier_targets[*file] = per_spec;
             graph.specifiers[*file] = specifiers.clone();
         });
         graph.resolving = Arc::new(Reads { groups: vec![graph.resolving.clone(), Arc::new(resolved)], ..Default::default() });
@@ -615,7 +815,7 @@ impl Linter {
             .filter(|path| settings.origin(path) == Origin::Project && self.grammar.lang_for(&self.relative(path)).is_some())
             .map(|path| reads::dep_path(path)).collect();
         let modules: Vec<Box<str>> = paths.iter().map(|path| self.relative(path).to_string_lossy().replace('\\', "/").into()).collect();
-        let (specifiers, all_links) = self.summaries_of_all(settings, &paths, links);
+        let (hashes, specifiers, all_links) = self.summaries_of_all(settings, &paths, links);
         let index = |at: usize| u32::try_from(at).expect("files fit u32");
         let mut graph = Graph {
             revision,
@@ -626,30 +826,35 @@ impl Linter {
             imports: vec![Vec::new(); paths.len()],
             importers: Vec::new(),
             targets: FxHashMap::default(),
+            bare_targets: FxHashMap::default(),
             reaches: FxHashMap::default(),
             specifiers,
+            specifier_targets: vec![Vec::new(); paths.len()],
             links: links.then_some(all_links),
             name_uses: None,
             answers: FxHashMap::default(),
             paths,
+            hashes,
             modules,
         };
         let resolver = Resolver { host: &host, settings };
         let ((), resolving) = reads::track(|| for file in 0..graph.paths.len() {
             let specifiers = graph.specifiers[file].clone();
-            graph.imports[file] = graph.targets_of(&resolver, file, &specifiers);
+            let (imports, per_spec) = graph.targets_of(&resolver, file, &specifiers);
+            graph.imports[file] = imports;
+            graph.specifier_targets[file] = per_spec;
         });
         graph.resolving = Arc::new(resolving);
         graph.link();
         Ok(graph)
     }
 
-    /// Every file's specifiers and, if asked, links, parsing on several
+    /// Every file's hash, specifiers and, if asked, links, parsing on several
     /// threads what changed. Links lists are empty when not asked.
-    fn summaries_of_all(&self, settings: &Settings, paths: &[DepPath], links: bool) -> (Vec<Specifiers>, Vec<Arc<Links>>) {
-        type Found = (Specifiers, Option<Arc<Links>>);
+    fn summaries_of_all(&self, settings: &Settings, paths: &[DepPath], links: bool) -> (Vec<u64>, Vec<Specifiers>, Vec<Arc<Links>>) {
+        type Found = (u64, Specifiers, Option<Arc<Links>>);
         let workers = self.graph_jobs.clamp(1, paths.len().max(1));
-        let mut all: Vec<Found> = vec![(Arc::from([]), None); paths.len()];
+        let mut all: Vec<Found> = vec![(0, Arc::from([]), None); paths.len()];
         if workers == 1 {
             for (at, path) in paths.iter().enumerate() { all[at] = self.summary_of(settings, path, links) }
         } else {
@@ -669,28 +874,30 @@ impl Linter {
             });
             for (at, summary) in found.into_iter().flatten() { all[at] = summary }
         }
+        let mut hashes = Vec::with_capacity(all.len());
         let mut specifiers = Vec::with_capacity(all.len());
         let mut known = Vec::with_capacity(if links { all.len() } else { 0 });
-        for (found, links_found) in all {
+        for (hash, found, links_found) in all {
+            hashes.push(hash);
             specifiers.push(found);
             if links { known.push(links_found.unwrap_or_default()) }
         }
-        (specifiers, known)
+        (hashes, specifiers, known)
     }
 
     /// What `path` says now, parsed only when its text changed or when
     /// `links` are newly asked. `Some` links exactly when asked.
-    fn summary_of(&self, settings: &Settings, path: &DepPath, links: bool) -> (Specifiers, Option<Arc<Links>>) {
+    fn summary_of(&self, settings: &Settings, path: &DepPath, links: bool) -> (u64, Specifiers, Option<Arc<Links>>) {
         let (text, hash) = reads::read_unrecorded(path);
         if let Some(found) = self.module_graphs.summaries.read().expect("module summaries").get(path) {
             if found.hash == hash && (!links || found.links.is_some()) {
-                return (found.specifiers.clone(), found.links.clone().filter(|_| links));
+                return (hash, found.specifiers.clone(), found.links.clone().filter(|_| links));
             }
         }
         let (specifiers, found) = text.map_or_else(|| (Arc::from([]), links.then(Arc::default)), |text| self.parse_summary(settings, path, text, hash, links));
         self.module_graphs.summaries.write().expect("module summaries")
             .insert(path.clone(), Summary { hash, specifiers: specifiers.clone(), links: found.clone() });
-        (specifiers, found)
+        (hash, specifiers, found)
     }
 
     /// `text` parsed as its unit, read whole for structure (imports inside
@@ -752,14 +959,17 @@ mod tests {
             listing: Arc::default(),
             resolving: Arc::default(),
             paths: modules.iter().map(|module| reads::dep_path(Path::new(module))).collect(),
+            hashes: Vec::new(),
             modules: modules.iter().map(|&module| module.into()).collect(),
             by_path: Arc::default(),
             by_module: modules.iter().enumerate().map(|(at, &module)| (module.into(), at as u32)).collect(),
             specifiers: Vec::new(),
+            specifier_targets: Vec::new(),
             links: None,
             name_uses: None,
             answers: FxHashMap::default(),
             targets: FxHashMap::default(),
+            bare_targets: FxHashMap::default(),
             imports: imports.iter().map(|targets| targets.to_vec()).collect(),
             importers: Vec::new(),
             reaches: FxHashMap::default(),

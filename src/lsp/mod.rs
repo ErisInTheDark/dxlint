@@ -76,6 +76,12 @@ const COMMAND_DONE: &str = "dxlint/commandDone";
 /// Open documents whose dependencies changed on disk, posted back by
 /// [`scan::MaintenanceWorker`].
 const DEPS_DIRTY: &str = "dxlint/depsDirty";
+/// Workspace `.dx` configs discovered off the main request loop by
+/// [`scan::MaintenanceWorker`], so startup walks never block navigation or saves.
+pub(super) const CONFIGS_DISCOVERED: &str = "dxlint/configsDiscovered";
+/// One or more discovered configs compiled off the main request loop by
+/// [`scan::MaintenanceWorker`], ready for fast installation on the main loop.
+pub(super) const CONFIG_LOADED: &str = "dxlint/configLoaded";
 
 /// How long the request loop defers its background work.
 #[derive(Clone, Copy)]
@@ -126,6 +132,8 @@ struct Server {
     /// Find every config again (a `.dx` config created or deleted, a
     /// `.gitignore` changed); configs reload only when the set found differs.
     rediscover: bool,
+    /// Whether workspace config discovery has completed at least once.
+    discovered: bool,
     /// Reload every config even if the set found is the same (startup,
     /// settings changed).
     reload_all: bool,
@@ -193,6 +201,7 @@ pub fn run<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output
 
 /// [`run`] at another pace (tests: background work at once).
 pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, input: R, output: W, stderr: &mut dyn Write) -> u8 {
+    reads::mark_started();
     reads::host_keeps_reads();
     let (out, writer) = Outbox::spawn(output);
     let (tx, rx) = mpsc::channel();
@@ -214,6 +223,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
         warned_no_config: false,
         dirty: HashSet::new(),
         rediscover: false,
+        discovered: false,
         reload_all: false,
         rescan: false,
         reached: HashMap::new(),
@@ -278,12 +288,14 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
     // before joining `writer`, and drain request/maintenance workers.
     server.shared.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     server.shared.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+    let shared = server.shared.clone();
     let (interactive, maintenance) = {
         let Server { interactive, maintenance, .. } = { server };
         (interactive, maintenance)
     };
     interactive.finish();
     maintenance.finish();
+    shared.save_nav_caches_closing();
     drop(out);
     let _ = writer.join();
     code
@@ -337,11 +349,11 @@ impl Server {
                         self.handle_search(id, params);
                     }
                     "textDocument/definition" | "dxlint/definition" => {
-                        self.reload_if_dirty();
+                        self.reload_config_for(params);
                         self.handle_definition(id, params);
                     }
                     "textDocument/references" | "dxlint/references" => {
-                        self.reload_if_dirty();
+                        self.reload_config_for(params);
                         self.handle_references(id, params);
                     }
                     _ => {
@@ -354,12 +366,27 @@ impl Server {
                             }
                             "shutdown" => {
                                 *shutdown = true;
+                                self.shared.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                                self.shared.closing.store(true, std::sync::atomic::Ordering::SeqCst);
+                                self.shared.save_nav_caches_closing();
                                 if let Some(summary) = crate::alloc::heap::summary() { eprintln!("dxlint lsp: {summary}\n{}", crate::engine::reads::kept_census()) }
                                 self.out.respond(id, Value::Null);
                             }
-                            "dxlint/servers" => self.out.respond(id, self.servers()),
-                            "textDocument/documentSymbol" => self.out.respond(id, self.in_config(params, |c| c.outline())),
-                            "textDocument/completion" => self.out.respond(id, self.in_config(params, |c| c.complete(params))),
+                            "dxlint/servers" => {
+                                if self.projects.dirs().is_empty() {
+                                    self.stale.extend(self.roots.iter().filter_map(|r| config::find(r)));
+                                    self.reload_if_dirty();
+                                }
+                                self.out.respond(id, self.servers());
+                            }
+                            "textDocument/documentSymbol" => {
+                                let res = self.in_config(params, |c| c.outline());
+                                self.out.respond(id, res);
+                            }
+                            "textDocument/completion" => {
+                                let res = self.in_config(params, |c| c.complete(params));
+                                self.out.respond(id, res);
+                            }
                             _ => self.out.respond_error(id, -32601, &format!("method not supported: {method}")),
                         }
                     }
@@ -384,6 +411,8 @@ impl Server {
                         if self.ignored_tabs.contains(&path) { self.dirty_tabs.insert(path); }
                     }
                 }
+                CONFIGS_DISCOVERED => self.apply_discovered(params),
+                CONFIG_LOADED => self.apply_loaded_configs(params),
                 "dxlint/focus" => self.focus(params),
                 _ => {}
             },
@@ -409,6 +438,38 @@ impl Server {
         {
             self.reload_if_dirty();
         }
+    }
+
+    /// Loads only the config covering `params`'s file when it is missing or
+    /// stale, so navigation requests do not block waiting to compile unrelated
+    /// nested configs in large workspaces.
+    fn reload_config_for(&mut self, params: &Value) {
+        let Some((path, _)) = Self::doc_path(params) else { return };
+        if self.projects.is_config(&path) {
+            self.reload_if_dirty();
+            return;
+        }
+        let Some(config) = path.parent().and_then(config::find) else {
+            self.reload_if_dirty();
+            return;
+        };
+        let loader = self.projects.loader_of(&config);
+        let stale = self.stale.remove(&config) || self.stale.remove(&loader);
+        if !stale && self.projects.is_loaded(&loader) {
+            return;
+        }
+        let docs = &self.docs;
+        let uri_of = |p: &Path| docs.get(p).map(|d| d.uri.clone()).unwrap_or_else(|| uri::from_path(p));
+        if self.projects.load_with(&loader, self.discovered, &Overlay(docs), &uri_of) {
+            self.shared.prune_nav_caches(&self.projects.linters());
+            self.dirty.extend(self.docs.keys().cloned());
+            self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
+            self.out.notify("dxlint/configChanged", Value::Null);
+            if scan::walk_reaches(&self.roots, &loader) {
+                self.rescan = true;
+            }
+        }
+        self.projects.publish_errors(&self.out, &self.shared);
     }
 
     /// Does the deferred work of a burst of messages: at most one reload per
@@ -711,6 +772,77 @@ impl Server {
         })
     }
 
+    fn apply_discovered(&mut self, params: &Value) {
+        self.discovered = true;
+        let found: HashSet<PathBuf> = params["configs"].as_array().into_iter().flatten()
+            .filter_map(Value::as_str).map(PathBuf::from).collect();
+        self.gitignores = params["gitignores"].as_array().into_iter().flatten()
+            .filter_map(|pair| Some((PathBuf::from(pair[0].as_str()?), pair[1].as_u64()?)))
+            .collect();
+        let editor: Vec<PathBuf> = self.docs.keys().chain(&self.ignored_tabs).filter_map(|p| self.editor_config(p)).collect();
+        let wanted: HashSet<PathBuf> = found.into_iter().chain(editor).collect();
+        let reload_all = std::mem::take(&mut self.reload_all);
+        if reload_all || !self.projects.knows_exactly(&wanted) {
+            why(|| format!("reload every config: {} found", wanted.len()));
+            self.rescan |= self.projects.retain(&wanted);
+            let mut sorted: Vec<PathBuf> = wanted.iter().cloned().collect();
+            sorted.sort_by_key(|c| (c.components().count(), c.clone()));
+            let mut items = Vec::new();
+            for config in &sorted {
+                let Some(dir) = config.parent() else { continue };
+                let nested: Vec<PathBuf> = sorted.iter().filter(|c| c.parent().is_some_and(|d| d != dir && d.starts_with(dir))).cloned().collect();
+                if let Some((texts, folded, checked)) = self.projects.loaded_snapshot(config) {
+                    if checked == nested && !self.stale.contains(config) {
+                        continue;
+                    }
+                    items.push(scan::ConfigLoadItem { config: config.clone(), nested, existing: Some((texts, folded)) });
+                } else if !self.projects.is_loaded(config) {
+                    items.push(scan::ConfigLoadItem { config: config.clone(), nested, existing: None });
+                }
+            }
+            if items.is_empty() {
+                if !self.projects.dirs().is_empty() {
+                    self.rescan = true;
+                }
+            } else {
+                let snapshot: HashMap<PathBuf, String> = self.docs.iter().map(|(p, d)| (p.clone(), d.text.clone())).collect();
+                self.maintenance.enqueue_load_configs(scan::LoadConfigsBatch {
+                    items,
+                    sources: scan::SnapshotSources(snapshot),
+                });
+            }
+        }
+        if self.stale.is_empty() && wanted.is_empty() && self.projects.dirs().is_empty() && !self.warned_no_config {
+            self.warned_no_config = true;
+            self.show(3, &format!("dxlint: no {} found in the workspace; linting is off", config::CONFIG_NAME));
+        }
+    }
+
+    fn apply_loaded_configs(&mut self, params: &Value) {
+        let ready: Vec<projects::PreparedProject> = std::mem::take(&mut *self.shared.ready_configs.lock().expect("lock"));
+        let mut changed = false;
+        let docs = &self.docs;
+        let uri_of = |p: &Path| docs.get(p).map(|d| d.uri.clone()).unwrap_or_else(|| uri::from_path(p));
+        for prep in ready {
+            let config = prep.config.clone();
+            if self.projects.install_prepared(prep, &Overlay(docs), &uri_of) {
+                changed = true;
+                let reached = scan::walk_reaches(&self.roots, &config);
+                why(|| format!("{}: {} built in background", if reached { "rescan" } else { "relint editor files" }, config.display()));
+            }
+        }
+        if changed {
+            self.projects.publish_errors(&self.out, &self.shared);
+            self.shared.prune_nav_caches(&self.projects.linters());
+            self.dirty.extend(self.docs.keys().cloned());
+            self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
+            self.out.notify("dxlint/configChanged", Value::Null);
+        }
+        if params["done"].as_bool() == Some(true) && !self.projects.dirs().is_empty() {
+            self.rescan = true;
+        }
+    }
+
     fn show(&self, kind: u8, message: &str) {
         self.out.notify("window/showMessage", json!({ "type": kind, "message": message }));
     }
@@ -725,26 +857,22 @@ impl Server {
         let mut rescan = false;
         if std::mem::take(&mut self.rediscover) {
             self.reclassify_editor();
-            let found = if self.scan_workspace {
-                let (found, gitignores) = projects::discover(&self.roots);
-                self.gitignores = gitignores;
-                found
+            if self.scan_workspace {
+                self.maintenance.enqueue_discover(self.roots.clone());
             } else {
-                self.roots.iter().filter_map(|r| config::find(r)).collect()
-            };
-            let editor: Vec<PathBuf> = self.docs.keys().chain(&self.ignored_tabs).filter_map(|p| self.editor_config(p)).collect();
-            let wanted: HashSet<PathBuf> = found.into_iter().chain(editor).collect();
-            // A new or vanished config can change how others fold: reload
-            // everything kept, not just what was stale. The same set found
-            // again changes nothing.
-            if std::mem::take(&mut self.reload_all) || !self.projects.knows_exactly(&wanted) {
-                why(|| format!("reload every config: {} found", wanted.len()));
-                self.stale.extend(wanted);
-                rescan |= self.projects.retain(&self.stale);
-            }
-            if self.stale.is_empty() && self.projects.dirs().is_empty() && !self.warned_no_config {
-                self.warned_no_config = true;
-                self.show(3, &format!("dxlint: no {} found in the workspace; linting is off", config::CONFIG_NAME));
+                self.discovered = true;
+                let found: HashSet<PathBuf> = self.roots.iter().filter_map(|r| config::find(r)).collect();
+                let editor: Vec<PathBuf> = self.docs.keys().chain(&self.ignored_tabs).filter_map(|p| self.editor_config(p)).collect();
+                let wanted: HashSet<PathBuf> = found.into_iter().chain(editor).collect();
+                if std::mem::take(&mut self.reload_all) || !self.projects.knows_exactly(&wanted) {
+                    why(|| format!("reload every config: {} found", wanted.len()));
+                    self.stale.extend(wanted);
+                    rescan |= self.projects.retain(&self.stale);
+                }
+                if self.stale.is_empty() && self.projects.dirs().is_empty() && !self.warned_no_config {
+                    self.warned_no_config = true;
+                    self.show(3, &format!("dxlint: no {} found in the workspace; linting is off", config::CONFIG_NAME));
+                }
             }
         }
         // Each config once, through the one that loads it (a folded config's
@@ -767,7 +895,7 @@ impl Server {
                 continue;
             }
             loaded.push(config.clone());
-            if self.projects.load(config, &Overlay(docs), &uri_of) {
+            if self.projects.load_with(config, self.discovered, &Overlay(docs), &uri_of) {
                 changed = true;
                 let reached = scan::walk_reaches(&self.roots, config);
                 why(|| format!("{}: {} built again", if reached { "rescan" } else { "relint editor files" }, config.display()));
@@ -778,6 +906,7 @@ impl Server {
 
         // A broken config keeps its last good linter, so nothing to relint.
         if changed {
+            self.shared.prune_nav_caches(&self.projects.linters());
             self.dirty.extend(self.docs.keys().cloned());
             self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
             // What it colours and which servers it declares may differ: editors ask again.
@@ -849,6 +978,7 @@ impl Server {
         let config = if self.projects.is_config(&path) { None } else { self.editor_config(&path) };
         let text = td["text"].as_str().unwrap_or_default().to_string();
         let version = td["version"].as_i64().unwrap_or(0);
+        let text_hash = reads::hash_bytes(text.as_bytes());
         let doc = Doc { uri: u, text, version, opened_version: version, lint: config.is_some() };
         self.shared.texts.open(&path, &doc.text);
         self.docs.insert(path.clone(), doc);
@@ -861,7 +991,11 @@ impl Server {
         if let Some(config) = config {
             self.want_config(config);
         }
-        self.buffer_changed(&path);
+        // Opening a clean file whose text already matches disk needs no buffer
+        // overlay or cross-file invalidation (avoids churning cached runs).
+        if reads::overlaid(&path).is_some() || reads::disk_hash(&path) != text_hash {
+            self.buffer_changed(&path);
+        }
         self.dirty.insert(path);
     }
 
@@ -914,8 +1048,10 @@ impl Server {
         if self.projects.is_config(&path) {
             self.config_touched(&path);
         } else {
-            // Back to the disk's text, for this file and what reads it.
-            self.source_changed(&path);
+            // Back to the disk's text, when an overlay was actually active.
+            if reads::overlaid(&path).is_some() {
+                self.source_changed(&path);
+            }
             self.publish_disk(&path, &u);
         }
     }
@@ -1090,9 +1226,9 @@ impl Server {
     }
 
     /// Runs `f` on the `.dx` file of a request (null elsewhere).
-    fn in_config(&self, params: &Value, f: impl FnOnce(&config_docs::ConfigFile) -> Value) -> Value {
+    fn in_config(&mut self, params: &Value, f: impl FnOnce(&config_docs::ConfigFile) -> Value) -> Value {
         let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
-        match self.projects.config_file(&path) {
+        match self.projects.config_file(&path, &Overlay(&self.docs)) {
             Some((symbols, file)) => f(&config_docs::ConfigFile { symbols: &symbols, file }),
             None => Value::Null,
         }
@@ -1108,7 +1244,7 @@ impl Server {
         let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, none()); return };
         if path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name.ends_with(config::CONFIG_NAME)) {
             let text = self.shared.texts.text_of(&path).unwrap_or_else(|| Arc::from(""));
-            let built = self.projects.config_file(&path);
+            let built = self.projects.config_file(&path, &Overlay(&self.docs));
             let built = built.as_ref().map(|(symbols, file)| config_highlights::Built { symbols, file: *file });
             self.out.respond(id, convert::semantic_tokens(&text, &config_highlights::colour(&text, built)));
             return;
@@ -1165,7 +1301,7 @@ impl Server {
 
     fn handle_definition(&mut self, id: Value, params: &Value) {
         let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
-        if let Some((symbols, file)) = self.projects.config_file(&path) {
+        if let Some((symbols, file)) = self.projects.config_file(&path, &Overlay(&self.docs)) {
             self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.definition(params));
             return;
         }
@@ -1185,7 +1321,7 @@ impl Server {
 
     fn handle_references(&mut self, id: Value, params: &Value) {
         let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
-        if let Some((symbols, file)) = self.projects.config_file(&path) {
+        if let Some((symbols, file)) = self.projects.config_file(&path, &Overlay(&self.docs)) {
             self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.references(params));
             return;
         }
@@ -1253,7 +1389,7 @@ impl Server {
     /// the layers and facts at the cursor (run on [`scan::InteractivePool`]).
     fn handle_hover(&mut self, id: Value, params: &Value) {
         let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
-        if let Some((symbols, file)) = self.projects.config_file(&path) {
+        if let Some((symbols, file)) = self.projects.config_file(&path, &Overlay(&self.docs)) {
             self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.hover(params));
             return;
         }

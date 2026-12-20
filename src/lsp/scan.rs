@@ -72,6 +72,15 @@ pub struct Shared {
     /// Cached `index_of` map per `(linter ptr, filed_version)`, so `codeLens`
     /// and `inlayHint` never clone all ~5k files' filings on every request.
     index_cache: Mutex<Vec<(std::sync::Weak<Linter>, u64, Arc<IndexMap>)>>,
+    /// Shared navigation runs kept across `definition`/`references` requests
+    /// (preloaded from `.dxcache` and incrementally carried across edits).
+    nav_runs: Mutex<Vec<NavRun>>,
+    /// Per-linter initialization lock so concurrent callers (navigation and the
+    /// editor lint worker) share one `open_vouched` + `preload_graphs` pass
+    /// instead of racing `build_graph` from scratch.
+    nav_init: Mutex<HashMap<usize, Arc<Mutex<()>>>>,
+    /// Configs built on [`MaintenanceWorker`] waiting for the main loop to install.
+    pub ready_configs: Mutex<Vec<super::projects::PreparedProject>>,
     /// The editor asks again for every file's lenses and inlay hints when
     /// told to (`workspace/*/refresh`).
     pub refresh_shown: AtomicBool,
@@ -128,6 +137,13 @@ pub struct EditorLint {
     pub linter: Arc<Linter>,
     /// The buffer reads as it opened: any run may have linted that text.
     pub unedited: bool,
+}
+
+struct NavRun {
+    linter: Arc<Linter>,
+    revision: u64,
+    carried: Carried,
+    cache: Arc<crate::engine::cache::Cache>,
 }
 
 /// Editor files waiting for [`edit`], latest text each, and whether its
@@ -208,8 +224,117 @@ impl Shared {
             std::mem::take(&mut editing.carried)
         };
         drop(carried);
+        self.save_nav_caches();
         crate::alloc::release();
         true
+    }
+
+    /// Opens `linter`'s navigation run unless one is open, so its saved
+    /// module graphs are in place before the editor lint builds any.
+    pub fn open_nav(&self, linter: &Arc<Linter>) {
+        let open = self.nav_runs.lock().expect("lock").iter().any(|entry| Arc::ptr_eq(&entry.linter, linter));
+        if !open { self.nav_carried(linter); }
+    }
+
+    /// A shared navigation [`Carried`] snapshot for `linter` at its current
+    /// revision: reuses the warm snapshot when unchanged, carries it across
+    /// edits, and starts from `.dxcache` on first use. Its cache answers
+    /// saved questions only until the first edit ([`Cache`] judges one
+    /// moment); after that it is kept for saving what the runs found.
+    pub fn nav_carried(&self, linter: &Arc<Linter>) -> Carried {
+        let revision = linter.revision();
+        {
+            let runs = self.nav_runs.lock().expect("lock");
+            if let Some(found) = runs.iter().find(|entry| Arc::ptr_eq(&entry.linter, linter) && entry.revision == revision) {
+                return found.carried.clone();
+            }
+        }
+        // One open or carry per linter at a time: concurrent asks share it.
+        let gate = {
+            let mut init = self.nav_init.lock().expect("lock");
+            init.entry(Arc::as_ptr(linter) as usize).or_insert_with(|| Arc::new(Mutex::new(()))).clone()
+        };
+        let _guard = gate.lock().expect("lock");
+        {
+            let runs = self.nav_runs.lock().expect("lock");
+            if let Some(found) = runs.iter().find(|entry| Arc::ptr_eq(&entry.linter, linter) && entry.revision == revision) {
+                return found.carried.clone();
+            }
+        }
+        let previous = {
+            let mut runs = self.nav_runs.lock().expect("lock");
+            runs.iter().position(|entry| Arc::ptr_eq(&entry.linter, linter)).map(|i| runs.swap_remove(i))
+        };
+        let (carried, cache) = match previous {
+            Some(entry) => (linter.run_carrying(Some(entry.carried)).serial().carried(), entry.cache),
+            None => {
+                crate::engine::cache::Stamp::note(&linter.root);
+                let has_buffers = crate::engine::reads::overlays_changed() > 0;
+                let cache = Arc::new(crate::engine::cache::Cache::open_vouched(linter, has_buffers));
+                let run = linter.run().serial().answering_from(Some(&cache));
+                (run.carried(), cache)
+            }
+        };
+        let mut runs = self.nav_runs.lock().expect("lock");
+        if let Some(existing) = runs.iter().find(|entry| Arc::ptr_eq(&entry.linter, linter) && entry.revision == revision) {
+            return existing.carried.clone();
+        }
+        runs.retain(|entry| !Arc::ptr_eq(&entry.linter, linter));
+        runs.push(NavRun { linter: linter.clone(), revision, carried: carried.clone(), cache });
+        carried
+    }
+
+    /// Drops and saves navigation caches for linters no longer in `active`.
+    pub fn prune_nav_caches(&self, active: &Linters) {
+        let stale: Vec<NavRun> = {
+            let mut runs = self.nav_runs.lock().expect("lock");
+            let mut stale = Vec::new();
+            let mut i = 0;
+            while i < runs.len() {
+                if active.all().any(|l| Arc::ptr_eq(l, &runs[i].linter)) {
+                    i += 1;
+                } else {
+                    stale.push(runs.swap_remove(i));
+                }
+            }
+            stale
+        };
+        {
+            let mut init = self.nav_init.lock().expect("lock");
+            init.retain(|&ptr, _| active.all().any(|l| Arc::as_ptr(l) as usize == ptr));
+        }
+        // A save writes the whole `.dxcache`: never on the request loop.
+        if !stale.is_empty() {
+            let _ = std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn(move || Self::save_nav_entries(stale, false));
+        }
+    }
+
+    /// Saves navigation runs' accumulated program/module answers into `.dxcache`
+    /// and releases their snapshots.
+    pub fn save_nav_caches(&self) {
+        let entries = std::mem::take(&mut *self.nav_runs.lock().expect("lock"));
+        Self::save_nav_entries(entries, false);
+    }
+
+    /// [`Self::save_nav_caches`] as the server closes: the last save of
+    /// each cache, stamped when this process can vouch for what it holds
+    /// ([`crate::engine::cache::Stamp::at_close`]).
+    pub fn save_nav_caches_closing(&self) {
+        let entries = std::mem::take(&mut *self.nav_runs.lock().expect("lock"));
+        Self::save_nav_entries(entries, true);
+    }
+
+    fn save_nav_entries(entries: Vec<NavRun>, closing: bool) {
+        for NavRun { linter, carried, cache, .. } in entries {
+            let run = linter.run_shared(&carried).serial();
+            run.keep_answers_in(&cache);
+            drop(run);
+            drop(carried);
+            if let Ok(cache) = Arc::try_unwrap(cache) {
+                let stamp = closing.then(|| crate::engine::cache::Stamp::at_close(&linter.root)).flatten();
+                let _ = cache.keeping_build(linter.take_kept_build()).stamped(stamp).save_known(false);
+            }
+        }
     }
 
     /// Moves files to the front of the running scan.
@@ -447,7 +572,10 @@ pub fn edit(shared: &Arc<Shared>, out: &Outbox, lint: EditorLint) {
                 Some(text) => {
                     let saved = lint.unedited.then(|| Cache::open(&lint.linter))
                         .and_then(|cache| saved_result(&cache, &lint.linter, &lint.path, text, &shared));
-                    let found = shared.keep_filed(&lint.path, saved.unwrap_or_else(|| shared.lint_editor(run, &lint.path, text)));
+                    let found = shared.keep_filed(&lint.path, saved.unwrap_or_else(|| {
+                        shared.open_nav(&lint.linter);
+                        shared.lint_editor(run, &lint.path, text)
+                    }));
                     if std::env::var_os("DXLINT_EDITOR_CHECK").is_some() {
                         check_against_fresh(&lint.linter, &lint.path, text, &found);
                     }
@@ -774,7 +902,10 @@ impl Scan {
         }
         for run in data { let _ = run.join(); }
         // Files the editor owns were skipped, so nothing is pruned.
-        self.caches.lock().expect("lock").save();
+        // On server shutdown, `save_nav_caches` owns the final save with `Quick` vouching.
+        if !self.shared.closing.load(Ordering::SeqCst) {
+            self.caches.lock().expect("lock").save();
+        }
         runs.finish();
         if self.full && self.current() {
             self.sweep();
@@ -837,7 +968,9 @@ impl Scan {
         }
         self.shared.refresh_shown(&self.out);
         // A restart before the scan ends still finds it.
-        self.caches.lock().expect("lock").save();
+        if !self.shared.closing.load(Ordering::SeqCst) {
+            self.caches.lock().expect("lock").save();
+        }
     }
 
     /// Every file some config wants, in path order: a program's files lie
@@ -1088,8 +1221,36 @@ pub struct IndexReadersBatch {
     pub ignored_tabs: HashSet<PathBuf>,
 }
 
+/// Immutable snapshot of open editor buffers for background config compilation.
+pub struct SnapshotSources(pub HashMap<PathBuf, String>);
+
+impl crate::config::source::SourceProvider for SnapshotSources {
+    fn read(&self, path: &Path) -> std::io::Result<String> {
+        let key = crate::config::source::normalize_path(path);
+        match self.0.get(&key) {
+            Some(text) => Ok(text.clone()),
+            None => crate::config::source::SourceProvider::read(&crate::config::source::Disk, path),
+        }
+    }
+}
+
+/// One config to load/check on [`MaintenanceWorker`].
+pub struct ConfigLoadItem {
+    pub config: PathBuf,
+    pub nested: Vec<PathBuf>,
+    pub existing: Option<(u64, Vec<PathBuf>)>,
+}
+
+/// Batch of discovered configs compiled off the main loop.
+pub struct LoadConfigsBatch {
+    pub items: Vec<ConfigLoadItem>,
+    pub sources: SnapshotSources,
+}
+
 #[derive(Default)]
 struct MaintenanceQueue {
+    discover: Option<Vec<PathBuf>>,
+    load_configs: Option<LoadConfigsBatch>,
     deps: Option<DepsBatch>,
     index_readers: Option<IndexReadersBatch>,
     closed: bool,
@@ -1120,17 +1281,25 @@ impl MaintenanceWorker {
         let handle = std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn(move || {
             let _pool = crate::alloc::own_pool_in(crate::alloc::Family::Work);
             loop {
-                let (deps, index_readers) = {
+                let (discover, load_configs, deps, index_readers) = {
                     let (lock, cv) = &*state;
                     let mut q = lock.lock().expect("lock");
                     loop {
-                        if q.deps.is_some() || q.index_readers.is_some() {
-                            break (q.deps.take(), q.index_readers.take());
+                        if q.discover.is_some() || q.load_configs.is_some() || q.deps.is_some() || q.index_readers.is_some() {
+                            break (q.discover.take(), q.load_configs.take(), q.deps.take(), q.index_readers.take());
                         }
                         if q.closed { return }
                         q = cv.wait(q).expect("wait");
                     }
                 };
+                if shared.closing.load(Ordering::SeqCst) { return }
+                if let Some(roots) = discover {
+                    run_discover_batch(roots, &inject);
+                }
+                if shared.closing.load(Ordering::SeqCst) { return }
+                if let Some(batch) = load_configs {
+                    run_load_configs_batch(batch, &shared, &inject);
+                }
                 if shared.closing.load(Ordering::SeqCst) { return }
                 if let Some(batch) = deps {
                     run_deps_batch(batch, &shared, &out, &inject);
@@ -1143,6 +1312,22 @@ impl MaintenanceWorker {
             }
         }).expect("maintenance worker");
         self.thread = Some(handle);
+    }
+
+    pub fn enqueue_discover(&mut self, roots: Vec<PathBuf>) {
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().expect("lock");
+        q.discover = Some(roots);
+        cv.notify_one();
+    }
+
+    pub fn enqueue_load_configs(&mut self, batch: LoadConfigsBatch) {
+        self.ensure_started();
+        let (lock, cv) = &*self.state;
+        let mut q = lock.lock().expect("lock");
+        q.load_configs = Some(batch);
+        cv.notify_one();
     }
 
     pub fn enqueue_deps(&mut self, batch: DepsBatch) {
@@ -1196,6 +1381,48 @@ fn notify_dirty(inject: &super::Inbox, docs: Vec<PathBuf>, tabs: Vec<PathBuf>) {
         "params": { "docs": docs, "tabs": tabs },
     });
     let _ = inject.send(Ok(Some(msg)));
+}
+
+fn run_discover_batch(roots: Vec<PathBuf>, inject: &super::Inbox) {
+    let (found, gitignores) = super::projects::discover(&roots);
+    let configs: Vec<String> = found.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    let ignores: Vec<(String, u64)> = gitignores.into_iter().map(|(p, h)| (p.to_string_lossy().into_owned(), h)).collect();
+    let msg = json!({
+        "jsonrpc": "2.0",
+        "method": super::CONFIGS_DISCOVERED,
+        "params": { "configs": configs, "gitignores": ignores },
+    });
+    let _ = inject.send(Ok(Some(msg)));
+}
+
+fn run_load_configs_batch(batch: LoadConfigsBatch, shared: &Arc<Shared>, inject: &super::Inbox) {
+    let mut folded: HashSet<PathBuf> = HashSet::new();
+    for item in batch.items {
+        if shared.closing.load(Ordering::SeqCst) { return }
+        if folded.contains(&item.config) { continue }
+        let (existing_texts, existing_folded) = match &item.existing {
+            Some((texts, f)) => (Some(*texts), f.as_slice()),
+            None => (None, &[][..]),
+        };
+        if let Some(prep) = super::projects::prepare_load(&item.config, item.nested, true, existing_texts, existing_folded, &batch.sources) {
+            folded.extend(prep.folded.iter().cloned());
+            shared.ready_configs.lock().expect("lock").push(prep);
+            let msg = json!({
+                "jsonrpc": "2.0",
+                "method": super::CONFIG_LOADED,
+                "params": { "done": false },
+            });
+            let _ = inject.send(Ok(Some(msg)));
+        }
+    }
+    if !shared.closing.load(Ordering::SeqCst) {
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "method": super::CONFIG_LOADED,
+            "params": { "done": true },
+        });
+        let _ = inject.send(Ok(Some(msg)));
+    }
 }
 
 fn run_deps_batch(batch: DepsBatch, shared: &Arc<Shared>, out: &Outbox, inject: &super::Inbox) {
