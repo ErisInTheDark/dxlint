@@ -912,7 +912,6 @@ Rulesets are `rule` lines in `rules/<name>.dx`; no rule is in two of them, and l
 | `rules:formatting` | layout and spacing, as eslint's and @stylistic's defaults lay code out, and the `rs-*` rules |
 | `rules:es-no-semi` | semicolon-free JavaScript/TypeScript on top of `rules:formatting`: guard `;` at the start of lines beginning with `(`, `[` or a template |
 | `rules:recommended` | `import rules:bugs`, `rules:suspicious` and `rules:type-safety` |
-| `rules:navigation` | editor Go to Definition and Find All References (`ts-nav-*`) |
 | `rules:dx-off` | nothing: turns the `dx-*` rules off (below) |
 
 A `.dx` file is a config file: `import ../.dx` builds on the config

@@ -1,5 +1,6 @@
 # Editor navigation (Go to Definition & Find All References) for JS/TS.
-# Turn on with `import rules:navigation` or `rule ts-nav-*`.
+# On wherever `.ts` is: these rules run only when an editor asks.
+rule ts-nav-*
 
 define {
 

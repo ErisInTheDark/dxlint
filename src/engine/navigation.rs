@@ -563,7 +563,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("tmp dir");
 
-        let config = "import .ts\nrule * off\nignore \"**/tsconfig.json\"\nimport rules:navigation\n";
+        let config = "import .ts\nrule * off\nignore \"**/tsconfig.json\"\nrule ts-nav-*\n";
         let def_path = root.join("def.ts");
         let use_path = root.join("use.ts");
         std::fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"strict":true,"types":[],"lib":[],"module":"esnext","moduleResolution":"bundler"}}"#).expect("tsconfig");
@@ -636,7 +636,7 @@ mod tests {
         let root = normalize_path(&std::env::temp_dir().join("dxlint-nav-cache-tests").join("judged-once"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("tmp dir");
-        let config = "import .ts\nrule * off\nignore \"**/tsconfig.json\"\nimport rules:navigation\n";
+        let config = "import .ts\nrule * off\nignore \"**/tsconfig.json\"\nrule ts-nav-*\n";
         let (def_path, use_path) = (root.join("def.ts"), root.join("use.ts"));
         std::fs::write(root.join("tsconfig.json"), r#"{"compilerOptions":{"strict":true,"types":[],"lib":[],"module":"esnext","moduleResolution":"bundler"}}"#).expect("tsconfig");
         let use_text = "import { greet } from './def';\nexport const x = greet();\n";

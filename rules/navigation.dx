@@ -1,3 +1,0 @@
-# Editor navigation (Go to Definition & Find All References) for JS/TS.
-rule ts-nav-definition
-rule ts-nav-references

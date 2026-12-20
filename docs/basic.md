@@ -58,7 +58,6 @@ A ruleset turns on one kind of rule. No rule is in two rulesets, and rulesets sk
 | `rules:style` | one consistent, modern way to write things (`es-prefer-const`, `es-eqeqeq`, `es-prefer-optional-chain`, ...) | warn |
 | `rules:formatting` | layout and spacing, as ESLint Stylistic's defaults lay code out, and the `rs-*` Rust rules | warn |
 | `rules:es-no-semi` | after `rules:formatting`: no statement semicolons, with a guard `;` starting lines that begin with `(`, `[` or a template (`;[1, 2].forEach(f)`) | |
-| `rules:navigation` | editor Go to Definition and Find All References (`ts-nav-*`) across every file dxlint lints, mapped ones included; VS Code asks dxlint first and the hosted language server when dxlint can't be sure | |
 
 Each rule's page and [the rule list](rules/README.md) say which ruleset turns it on. Anything a ruleset turned on can be turned off again with `rule <name> off`, and `severity warn` sets every rule on above it to `warn` (or `hint`, `info`, `error`):
 
@@ -215,4 +214,4 @@ language .js {
 
 ## Editors
 
-The VS Code extension (`editors/vscode`) runs the project's own `@inthedark/dxlint` as a language server: diagnostics as you type from the unsaved buffer, quick fixes and suggestions (renaming any name a suggestion leaves to choose), fix-all on save, and background linting of the rest of the workspace. In `.dx` files it adds highlighting, hover, go to definition, references, completion and an outline. **dxlint: Search** (`ctrl+'`) searches what the config's `index` rules file, like `dxlint search`, opening on the config's `default` search; your own keybinding can open it with another prefix typed: `{ "key": "ctrl+alt+r", "command": "dxlint.search", "args": "registration:" }`. Any editor with LSP support can run `dxlint lsp` over stdio.
+The VS Code extension (`editors/vscode`) runs the project's own `@inthedark/dxlint` as a language server: diagnostics as you type from the unsaved buffer, quick fixes and suggestions (renaming any name a suggestion leaves to choose), fix-all on save, and background linting of the rest of the workspace. In `.dx` files it adds highlighting, hover, go to definition, references, completion and an outline. In JavaScript and TypeScript, mapped files included, it answers go to definition and find all references across every file dxlint lints, and leaves to the hosted language server what it can't be sure of (`rule ts-nav-* off` turns that off). **dxlint: Search** (`ctrl+'`) searches what the config's `index` rules file, like `dxlint search`, opening on the config's `default` search; your own keybinding can open it with another prefix typed: `{ "key": "ctrl+alt+r", "command": "dxlint.search", "args": "registration:" }`. Any editor with LSP support can run `dxlint lsp` over stdio.

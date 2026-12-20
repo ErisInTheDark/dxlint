@@ -859,7 +859,7 @@ fn ts_navigation_answers_definition_and_references_across_files() {
     let dir = std::env::temp_dir().join("dxlint-lsp-tests").join("lsp-ts-nav");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("tmp dir");
-    std::fs::write(dir.join(".dx"), "import .ts\nimport rules:navigation\n").expect("config");
+    std::fs::write(dir.join(".dx"), "import .ts\n").expect("config");
     std::fs::write(dir.join("tsconfig.json"), "{\"compilerOptions\":{\"lib\":[]}}\n").expect("tsconfig");
     let defs = dir.join("defs.ts");
     let user = dir.join("user.ts");

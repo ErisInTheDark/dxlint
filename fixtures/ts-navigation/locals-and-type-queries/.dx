@@ -1,4 +1,4 @@
 import .ts
 rule * off
 ignore "**/tsconfig.json"
-import rules:navigation
+rule ts-nav-*
