@@ -25,6 +25,7 @@ pub struct IndexAnswers {
     by: FxHashMap<Box<str>, FxHashMap<Box<str>, Answer>>,
 }
 
+#[derive(Clone)]
 struct Entry {
     file: u32,
     offset: usize,
@@ -110,6 +111,34 @@ impl<'a> Builder<'a> {
                 }
             }
         }
+    }
+
+    /// Builds an [`IndexAnswers`] containing only the named indexes so earlier
+    /// dependency waves can read their completed indexes without cloning large
+    /// indexes still being accumulated for later waves.
+    pub fn snapshot_indexes(&self, only: &[&str]) -> IndexAnswers {
+        let mut hashed = String::new();
+        let by = only.iter().filter_map(|&name| {
+            let keys = self.grouped.get(name)?;
+            let inner = keys.iter().map(|(key, found)| {
+                let mut found = found.clone();
+                if found.len() > 1 {
+                    let label = |e: &Entry| e.label.as_ref().map(Value::to_string);
+                    found.sort_by(|a, b| (&self.rels[a.file as usize], a.offset, a.end).cmp(&(&self.rels[b.file as usize], b.offset, b.end)).then_with(|| label(a).cmp(&label(b))));
+                }
+                hashed.clear();
+                for e in &found {
+                    let rel = &self.rels[e.file as usize];
+                    match &e.label {
+                        Some(label) => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0{label}", e.offset, e.end); }
+                        None => { let _ = writeln!(hashed, "{rel}\0{}\0{}\0null", e.offset, e.end); }
+                    }
+                }
+                (key.clone().into_boxed_str(), Answer { entries: found.into_boxed_slice(), hash: reads::hash_bytes(hashed.as_bytes()) })
+            }).collect();
+            Some((name.to_owned().into_boxed_str(), inner))
+        }).collect();
+        IndexAnswers { files: self.files.clone().into_boxed_slice(), by }
     }
 
     pub fn finish(self) -> IndexAnswers {

@@ -11,5 +11,6 @@ pub mod reads;
 pub mod recent;
 pub mod sampler;
 pub mod serial;
+pub mod watch;
 #[cfg(feature = "work")]
 pub mod work;

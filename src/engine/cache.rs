@@ -141,6 +141,17 @@ struct Refs {
     scans: Vec<u32>,
 }
 
+/// How many entries a changed listing may add before a scan stops testing
+/// them one by one and counts as broken.
+const SCAN_NEW_ENTRIES: usize = 256;
+
+/// Flattened deps and path indexes for a saved scan's file group.
+struct ScannedGroup {
+    deps: Vec<u32>,
+    text_paths: crate::fx_hash::FxHashSet<std::ffi::OsString>,
+    listed_dirs: crate::fx_hash::FxHashSet<std::ffi::OsString>,
+}
+
 /// A saved [`super::reads::Scan`]: its files are a group of text reads.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct SavedScan {
@@ -322,6 +333,9 @@ pub struct Cache {
     kinds: std::sync::RwLock<crate::fx_hash::FxHashMap<PathBuf, super::reads::PathKind>>,
     /// Re-walked discovery requests when a scan's listing changed, once per run.
     requests: std::sync::RwLock<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, Option<Arc<[PathBuf]>>>>,
+    /// Flattened scan-file groups, built once per group id so hundreds of scans
+    /// sharing the same file group don't rebuild path sets repeatedly.
+    scanned_groups: std::sync::RwLock<crate::fx_hash::FxHashMap<u32, Arc<ScannedGroup>>>,
     /// Texts of changed files that scans test ([`Cache::current_text`]).
     current: std::sync::RwLock<crate::fx_hash::FxHashMap<super::reads::DepPath, Option<Arc<str>>>>,
     fresh: Mutex<HashMap<String, Fresh>>,
@@ -522,6 +536,7 @@ impl Cache {
             texts: Default::default(),
             kinds: Default::default(),
             requests: Default::default(),
+            scanned_groups: Default::default(),
             current: Default::default(),
             saved,
             fresh: Mutex::default(),
@@ -667,10 +682,9 @@ impl Cache {
     }
 
     /// `rel`'s saved findings, its `filing` rules' among them, while its
-    /// text, those rules and everything that lint read still hold: what
-    /// running them now would file, as a lint's own result holds. `None` when
-    /// any doesn't, and for a lint that read the index, which holds only once
-    /// the run's index is set.
+    /// text, those rules and every non-index read of that lint still hold: what
+    /// running them now would file, as a lint's own result holds. `Dep::Indexed`
+    /// reads are ignored because `index` rules cannot call `indexed(...)`.
     pub fn kept_filing_diags<'a>(&'a self, linter: &Linter, rel: &str, path: &Path, filing: &[&str]) -> Option<&'a [Diagnostic]> {
         let entry = self.saved.entries.get(rel)?;
         let then = self.saved.rule_states.get(entry.state as usize)?;
@@ -679,9 +693,32 @@ impl Cache {
             && !self.moved.ignore(&linter.relative(path))
             && self.text_matches(path, entry.content)
             && self.reads_as_saved(linter, path, None)
-            && !self.reads_index(&entry.refs)
-            && self.holds(linter, &entry.refs);
+            && if self.reads_index(&entry.refs) {
+                self.holds_ignoring_index(linter, &entry.refs)
+            } else {
+                self.holds(linter, &entry.refs)
+            };
         holds.then_some(entry.diags.as_slice())
+    }
+
+    /// Like [`Self::holds`], ignoring [`Dep::Indexed`] reads (used when
+    /// verifying cached `index` rule filings, which never read `indexed(...)`).
+    fn holds_ignoring_index(&self, linter: &Linter, refs: &Refs) -> bool {
+        refs.deps.iter().all(|&i| matches!(self.saved.deps[i as usize], Dep::Indexed(..)) || self.dep_holds(linter, i))
+            && refs.scans.iter().all(|&i| *self.scan_holds[i as usize].get_or_init(|| {
+                let scan = &self.saved.scans[i as usize];
+                let group = self.scanned_group(scan.files);
+                group.deps.iter().all(|&dep| {
+                    self.dep_holds(linter, dep) || self.scan_dep_holds(linter, scan, dep, &group)
+                })
+            }))
+            && refs.groups.iter().all(|&i| {
+                if self.reads_index(&self.saved.groups[i as usize]) {
+                    self.holds_ignoring_index(linter, &self.saved.groups[i as usize])
+                } else {
+                    *self.group_holds[i as usize].get_or_init(|| self.holds(linter, &self.saved.groups[i as usize]))
+                }
+            })
     }
 
     /// Whether `refs` reach an index answer.
@@ -774,44 +811,90 @@ impl Cache {
         refs.deps.iter().all(|&i| self.dep_holds(linter, i))
             && refs.scans.iter().all(|&i| *self.scan_holds[i as usize].get_or_init(|| {
                 let scan = &self.saved.scans[i as usize];
-                let all_deps = self.scanned(scan.files);
-                let mut scanned_paths = None;
-                all_deps.iter().all(|&dep| {
-                    self.dep_holds(linter, dep) || self.scan_dep_holds(linter, scan, dep, &all_deps, &mut scanned_paths)
+                let group = self.scanned_group(scan.files);
+                group.deps.iter().all(|&dep| {
+                    self.dep_holds(linter, dep) || self.scan_dep_holds(linter, scan, dep, &group)
                 })
             }))
             && refs.groups.iter().all(|&i| *self.group_holds[i as usize].get_or_init(|| self.holds(linter, &self.saved.groups[i as usize])))
     }
 
-    fn scanned_text_paths(&self, all_deps: &[u32]) -> crate::fx_hash::FxHashSet<std::ffi::OsString> {
-        all_deps.iter()
-            .filter_map(|&i| {
-                let dep = &self.saved.deps[i as usize];
-                dep.reads_text().then(|| dep.path().as_os_str().to_os_string())
-            })
-            .collect()
+    fn scanned_group(&self, files: u32) -> Arc<ScannedGroup> {
+        if let Some(found) = self.scanned_groups.read().expect("cache scanned groups").get(&files) {
+            return found.clone();
+        }
+        let deps = self.scanned(files);
+        let mut text_paths = crate::fx_hash::FxHashSet::default();
+        let mut listed_dirs = crate::fx_hash::FxHashSet::default();
+        for &i in &deps {
+            let dep = &self.saved.deps[i as usize];
+            if dep.reads_text() {
+                text_paths.insert(dep.path().as_os_str().to_os_string());
+            } else if let Dep::List(dir, _) = dep {
+                listed_dirs.insert(dir.as_os_str().to_os_string());
+            }
+        }
+        let group = Arc::new(ScannedGroup { deps, text_paths, listed_dirs });
+        self.scanned_groups.write().expect("cache scanned groups").insert(files, group.clone());
+        group
     }
 
     fn request_paths(&self, request: &crate::names::modules::resolution::DiscoveryRequest) -> Option<Arc<[PathBuf]>> {
         if let Some(found) = self.requests.read().expect("cache requests").get(request) {
             return found.clone();
         }
-        let found = super::reads::request_paths(request, &|path| self.path_kind(path)).map(Arc::<[PathBuf]>::from);
+        let found = super::reads::request_paths(request, &|path| self.path_kind(path))
+            .map(|paths| paths.into_iter().map(|p| crate::config::source::normalize_path(&p)).collect::<Arc<[PathBuf]>>());
         self.requests.write().expect("cache requests").insert(request.clone(), found.clone());
         found
     }
 
+    fn scan_dir_holds(
+        &self,
+        linter: &Linter,
+        dir: &Path,
+        scan: &SavedScan,
+        group: &ScannedGroup,
+        budget: &mut usize,
+    ) -> bool {
+        if !matches!(self.path_kind(dir), super::reads::PathKind::Directory) {
+            // A missing/deleted directory cannot add new declarations; removed
+            // files that existed before are checked by their own deps.
+            return true;
+        }
+        let Some(listing) = self.listing(dir) else { return false };
+        let Some((files, dirs)) = listing.plain_entries() else { return false };
+        for name in files {
+            let path = crate::config::source::normalize_path(&dir.join(name));
+            if group.text_paths.contains(path.as_os_str()) { continue }
+            if *budget == 0 { return false }
+            *budget -= 1;
+            if !linter.passes(&path, self.current_text(&super::reads::dep_path(&path)).as_deref(), &scan.test) {
+                return false;
+            }
+        }
+        for name in dirs {
+            let sub = crate::config::source::normalize_path(&dir.join(name));
+            if group.listed_dirs.contains(sub.as_os_str()) { continue }
+            if *budget == 0 { return false }
+            *budget -= 1;
+            if !self.scan_dir_holds(linter, &sub, scan, group, budget) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether a single broken dep inside `scan.files` still satisfies `scan.test`:
-    /// re-tests modified/deleted files and, for `Ambient`/`Global`, tests only
-    /// newly appeared files from a changed `Requested` or `List` rather than
-    /// evicting every file in the program on a rename or file creation.
+    /// re-tests modified/deleted files and, for `Ambient`/`Global`/`Declares`/`Augments`,
+    /// tests only newly appeared files from a changed `Requested`, `List`, or `IsDir`
+    /// rather than evicting every file in the program on a rename or folder/file creation.
     fn scan_dep_holds(
         &self,
         linter: &Linter,
         scan: &SavedScan,
         dep: u32,
-        all_deps: &[u32],
-        scanned_paths: &mut Option<crate::fx_hash::FxHashSet<std::ffi::OsString>>,
+        group: &ScannedGroup,
     ) -> bool {
         let saved = &self.saved.deps[dep as usize];
         if saved.reads_text() {
@@ -823,20 +906,13 @@ impl Cache {
             }
             Dep::Requested(request, _) if !matches!(scan.test, ScanTest::Pulls { .. }) => {
                 let Some(current) = self.request_paths(request) else { return false };
-                let known = scanned_paths.get_or_insert_with(|| self.scanned_text_paths(all_deps));
-                current.iter().all(|path| {
-                    let norm = crate::config::source::normalize_path(path);
-                    known.contains(norm.as_os_str()) || linter.passes(&norm, self.current_text(&super::reads::dep_path(&norm)).as_deref(), &scan.test)
+                current.iter().all(|norm| {
+                    group.text_paths.contains(norm.as_os_str()) || linter.passes(norm, self.current_text(&super::reads::dep_path(norm)).as_deref(), &scan.test)
                 })
             }
-            Dep::List(dir, _) if !matches!(scan.test, ScanTest::Pulls { .. }) => {
-                let Some(listing) = self.listing(dir) else { return false };
-                let Some(mut files) = listing.flat_files() else { return false };
-                let known = scanned_paths.get_or_insert_with(|| self.scanned_text_paths(all_deps));
-                files.all(|name| {
-                    let path = crate::config::source::normalize_path(&dir.join(name));
-                    known.contains(path.as_os_str()) || linter.passes(&path, self.current_text(&super::reads::dep_path(&path)).as_deref(), &scan.test)
-                })
+            Dep::List(dir, _) | Dep::IsDir(dir, _) if !matches!(scan.test, ScanTest::Pulls { .. }) => {
+                let mut budget = SCAN_NEW_ENTRIES;
+                self.scan_dir_holds(linter, dir, scan, group, &mut budget)
             }
             _ => false,
         }
@@ -883,11 +959,10 @@ impl Cache {
         for &i in &refs.scans {
             if *self.scan_holds[i as usize].get().unwrap_or(&true) { continue }
             let scan = &self.saved.scans[i as usize];
-            let all_deps = self.scanned(scan.files);
-            let mut scanned_paths = None;
-            let file = all_deps.iter().copied()
+            let group = self.scanned_group(scan.files);
+            let file = group.deps.iter().copied()
                 .filter(|&dep| !self.dep_holds(linter, dep))
-                .find(|&dep| !self.scan_dep_holds(linter, scan, dep, &all_deps, &mut scanned_paths))
+                .find(|&dep| !self.scan_dep_holds(linter, scan, dep, &group))
                 .map(|dep| &self.saved.deps[dep as usize]);
             let kind = match &scan.test {
                 ScanTest::Global { name, .. } => format!("global {name}"),
@@ -896,7 +971,7 @@ impl Cache {
                 ScanTest::Augments { target, .. } => format!("augmentations of {}", target.display()),
                 ScanTest::Pulls { .. } => "program pulls".into(),
             };
-            return Some(format!("scan for {kind}: {}", file.map_or_else(|| "?".into(), |dep| dep.path().display().to_string())));
+            return Some(format!("scan for {kind}: {}", file.map_or_else(|| "?".into(), |dep| format!("{} of {}", dep_kind(dep), dep.path().display()))));
         }
         refs.groups.iter().find_map(|&i| self.broken(linter, &self.saved.groups[i as usize]))
     }
@@ -1779,6 +1854,37 @@ pub fn kept_build(root: &Path) -> Option<Vec<u8>> {
     (!kept.is_empty()).then_some(kept)
 }
 
+/// A mapper's config as it last built without errors, kept beside its
+/// mappings: a later mapper whose config sources all read as then answers
+/// from the cache, and builds (or restores `kept`) only on a miss.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct MapConfig {
+    /// The dxlint build that kept it: another may build it differently.
+    build: u64,
+    entry: PathBuf,
+    between: Vec<PathBuf>,
+    identity: u64,
+    sources: super::kept_build::Sources,
+    keys: Arc<MapKeys>,
+    /// The build itself ([`super::kept_build::plain`]).
+    kept: Option<Vec<u8>>,
+}
+
+/// A [`MappedCache`] opened from a kept [`MapConfig`] whose sources all read
+/// as then: watched (armed before they were checked) and stamped.
+pub struct FastMapped {
+    pub identity: u64,
+    pub sources: Vec<(PathBuf, super::reads::Stamp)>,
+    pub watch: dx_core::watch::Watch,
+    /// The kept build, for [`super::kept_build::from_bytes`].
+    pub kept: Option<Vec<u8>>,
+    pub cache: MappedCache,
+}
+
+/// A protocol method found to answer from one `map_file` of two of its
+/// params: `(protocol key, method, path param, text param)`.
+pub type ProtocolShape = (u64, String, String, String);
+
 /// `dxlint map`'s results kept in `.dxcache`: per file, the text it mapped,
 /// its mapping, and what else it was made from ([`MapKeys`]). Unlike lint's
 /// results they outlive dxlint builds that leave the mapping engine as it was.
@@ -1787,8 +1893,11 @@ pub struct MappedCache {
     root: PathBuf,
     key: u64,
     keys: Arc<MapKeys>,
+    config: Option<MapConfig>,
+    protocol_shapes: Vec<ProtocolShape>,
     saved: HashMap<String, MappedEntry>,
     fresh: HashMap<String, MappedEntry>,
+    dirty: bool,
 }
 
 struct MappedEntry {
@@ -1804,29 +1913,140 @@ struct MappedEntry {
     evaluated: Vec<u64>,
     helpers: u64,
     mapped: Mapped,
+    /// Cached serialized JSON response of a pure protocol method over this
+    /// mapping, keyed by `(protocol_key, method, extra_params)`.
+    protocol: Option<(u64, Vec<u8>)>,
+    /// Cached verdict of whether `parse`/`met`/`rest`/`helpers` still match
+    /// [`MappedCache::keys`].
+    valid: std::cell::Cell<Option<bool>>,
+}
+
+struct DecodedMapped {
+    config: Option<MapConfig>,
+    protocol_shapes: Vec<ProtocolShape>,
+    entries: HashMap<String, MappedEntry>,
 }
 
 impl MappedCache {
+    /// The saved mappings beside `root` without reading the config, when
+    /// this build kept it for `(entry, between)` and its sources all read
+    /// as then.
+    pub fn open_fast(root: &Path, entry: &Path, between: &[PathBuf]) -> Option<FastMapped> {
+        let path = path(root);
+        let key = mapped_key();
+        let bytes = std::fs::read(&path).ok()?;
+        let decoded = decode_mapped(sections(&bytes)?.mapped, key)?;
+        let config = decoded.config?;
+        if config.build != Build::this().hash || config.entry != entry || config.between != between { return None }
+        let watch = dx_core::watch::Watch::new(config.sources.paths().filter_map(Path::parent), false, dx_core::watch::Changes::Writes);
+        config.sources.check(&crate::config::source::Disk)?;
+        let sources = config.sources.paths().map(|source| (source.to_path_buf(), super::reads::stamp_unrecorded(source))).collect();
+        let cache = MappedCache {
+            path,
+            root: root.to_path_buf(),
+            key,
+            keys: config.keys,
+            config: None,
+            protocol_shapes: decoded.protocol_shapes,
+            saved: decoded.entries,
+            fresh: HashMap::new(),
+            dirty: false,
+        };
+        Some(FastMapped { identity: config.identity, sources, watch, kept: config.kept, cache })
+    }
+
     /// The mappings saved beside the config at `root`, held to `keys`.
     pub fn open(root: &Path, keys: Arc<MapKeys>) -> MappedCache {
         let path = path(root);
         let key = mapped_key();
-        let saved = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key)).unwrap_or_default();
-        MappedCache { path, root: root.to_path_buf(), key, keys, saved, fresh: HashMap::new() }
+        let decoded = std::fs::read(&path).ok().and_then(|bytes| decode_mapped(sections(&bytes)?.mapped, key));
+        let (saved, protocol_shapes) = match decoded {
+            Some(decoded) => (decoded.entries, decoded.protocol_shapes),
+            None => (HashMap::new(), Vec::new()),
+        };
+        MappedCache { path, root: root.to_path_buf(), key, keys, config: None, protocol_shapes, saved, fresh: HashMap::new(), dirty: false }
+    }
+
+    /// Keeps `linter`, the config at `entry` built without errors, for a
+    /// later mapper's [`Self::open_fast`].
+    pub fn keep_build(&mut self, entry: PathBuf, between: Vec<PathBuf>, linter: &Linter) {
+        let kept = super::kept_build::plain(entry.clone()).encode(linter, &crate::config::source::Disk);
+        self.config = Some(MapConfig {
+            build: Build::this().hash,
+            entry,
+            between,
+            identity: linter.identity,
+            sources: super::kept_build::Sources::of(&linter.sources),
+            keys: self.keys.clone(),
+            kept,
+        });
+        self.dirty = true;
+    }
+
+    pub fn protocol_shapes(&self) -> &[ProtocolShape] {
+        &self.protocol_shapes
+    }
+
+    pub fn record_protocol_shape(&mut self, protocol_key: u64, method: String, path_field: String, text_field: String) {
+        if !self.protocol_shapes.iter().any(|(k, m, _, _)| *k == protocol_key && m == &method) {
+            self.protocol_shapes.push((protocol_key, method, path_field, text_field));
+            self.dirty = true;
+        }
+    }
+
+    fn entry_valid(&self, rel: &str, entry: &MappedEntry) -> bool {
+        if let Some(ok) = entry.valid.get() { return ok }
+        let ok = entry.parse == self.keys.parse(Path::new(rel))
+            && entry.met.iter().all(|(name, state)| self.keys.transform(name).is_some_and(|now| now.state == *state))
+            && entry.rest == self.keys.rest(&entry.met)
+            && entry.helpers == self.keys.evaluated(&entry.evaluated);
+        entry.valid.set(Some(ok));
+        ok
     }
 
     /// The saved mapping of `rel`, if `text` is what it mapped and nothing
     /// that could shape it changed. With the same text and parse items the
     /// file's tree is the same, so a transform that met none of its nodes
     /// stays out of it until its targets change.
-    pub fn get(&self, rel: &str, text: &str) -> Option<Mapped> {
+    pub fn get_ref(&self, rel: &str, text: &str) -> Option<&Mapped> {
         let entry = self.fresh.get(rel).or_else(|| self.saved.get(rel))?;
-        let current = entry.content == hash_bytes(text.as_bytes())
-            && entry.parse == self.keys.parse(Path::new(rel))
-            && entry.met.iter().all(|(name, state)| self.keys.transform(name).is_some_and(|now| now.state == *state))
-            && entry.rest == self.keys.rest(&entry.met)
-            && entry.helpers == self.keys.evaluated(&entry.evaluated);
-        current.then(|| entry.mapped.clone())
+        if entry.content != hash_bytes(text.as_bytes()) { return None }
+        self.entry_valid(rel, entry).then_some(&entry.mapped)
+    }
+
+    /// Owned version of [`Self::get_ref`].
+    pub fn get(&self, rel: &str, text: &str) -> Option<Mapped> {
+        self.get_ref(rel, text).cloned()
+    }
+
+    /// The cached serialized protocol response for `rel` and `text` under
+    /// `req_key`, when the underlying mapping still holds.
+    pub fn get_protocol(&self, rel: &str, text: &str, req_key: u64) -> Option<&[u8]> {
+        let entry = self.fresh.get(rel).or_else(|| self.saved.get(rel))?;
+        if entry.content != hash_bytes(text.as_bytes()) { return None }
+        let (key, bytes) = entry.protocol.as_ref()?;
+        if *key != req_key { return None }
+        self.entry_valid(rel, entry).then_some(bytes.as_slice())
+    }
+
+    /// Attaches a pure protocol response to the entry for `rel` when its text
+    /// matches.
+    pub fn store_protocol(&mut self, rel: &str, text: &str, req_key: u64, json: Vec<u8>) {
+        let content = hash_bytes(text.as_bytes());
+        if let Some(entry) = self.fresh.get_mut(rel).filter(|e| e.content == content) {
+            entry.protocol = Some((req_key, json));
+            self.dirty = true;
+            return;
+        }
+        if let Some(mut entry) = self.saved.remove(rel) {
+            if entry.content == content {
+                entry.protocol = Some((req_key, json));
+                self.fresh.insert(rel.to_owned(), entry);
+                self.dirty = true;
+            } else {
+                self.saved.insert(rel.to_owned(), entry);
+            }
+        }
     }
 
     /// Keeps `mapped`, made from `text` by the transforms named in `met`,
@@ -1836,22 +2056,43 @@ impl MappedCache {
         let rest = self.keys.rest(&met);
         let parse = self.keys.parse(Path::new(rel));
         let helpers = self.keys.evaluated(evaluated);
-        self.fresh.insert(rel.to_owned(), MappedEntry { content: hash_bytes(text.as_bytes()), parse, met, rest, evaluated: evaluated.to_vec(), helpers, mapped: mapped.clone() });
+        self.fresh.insert(rel.to_owned(), MappedEntry {
+            content: hash_bytes(text.as_bytes()),
+            parse,
+            met,
+            rest,
+            evaluated: evaluated.to_vec(),
+            helpers,
+            mapped: mapped.clone(),
+            protocol: None,
+            valid: std::cell::Cell::new(Some(true)),
+        });
+        self.dirty = true;
     }
 
     /// Writes this run's mappings over the newest saved ones, dropping files
     /// that are gone; lint's section stays as the file has it. Nothing is
     /// written when a newer dxlint wrote the file.
     pub fn save(self) -> io::Result<Save> {
-        if self.fresh.is_empty() { return Ok(Save::Done) }
+        if !self.dirty { return Ok(Save::Done) }
         let bytes = std::fs::read(&self.path).ok();
         let parts = bytes.as_deref().and_then(sections);
         if let Some(newer) = Build::newer(parts.as_ref().map(|parts| parts.build)) { return Ok(Save::Outranked(newer)) }
         let own = parts.as_ref().filter(|parts| parts.build.hash == Build::this().hash);
-        let mut entries = parts.as_ref().and_then(|parts| decode_mapped(parts.mapped, self.key)).unwrap_or_default();
+        let decoded = parts.as_ref().and_then(|parts| decode_mapped(parts.mapped, self.key));
+        let (mut entries, disk_config, mut shapes) = match decoded {
+            Some(decoded) => (decoded.entries, decoded.config, decoded.protocol_shapes),
+            None => (HashMap::new(), None, Vec::new()),
+        };
+        for shape in self.protocol_shapes {
+            if !shapes.iter().any(|(k, m, _, _)| *k == shape.0 && m == &shape.1) {
+                shapes.push(shape);
+            }
+        }
+        let config = self.config.or(disk_config);
         entries.extend(self.fresh);
         entries.retain(|rel, _| super::reads::is_file_unrecorded(&self.root.join(rel)));
-        let mapped = encode_mapped(self.key, &entries);
+        let mapped = encode_mapped(self.key, config.as_ref(), &shapes, &entries);
         // Another build's lint results never pass as this one's; command
         // outputs outlive builds.
         let runs = parts.as_ref().map_or_else(|| encode_runs(&[]), |parts| parts.runs.to_vec());
@@ -1869,11 +2110,25 @@ impl MappedCache {
     }
 }
 
-fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
+fn encode_mapped(key: u64, config: Option<&MapConfig>, shapes: &[ProtocolShape], entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
     use write_text as text;
     let mut out = key.to_le_bytes().to_vec();
+    match config.and_then(|c| bincode::serialize(c).ok()) {
+        Some(bytes) => {
+            write_var(&mut out, bytes.len() as u64);
+            out.extend_from_slice(&bytes);
+        }
+        None => write_var(&mut out, 0),
+    }
+    write_var(&mut out, shapes.len() as u64);
+    for (pk, method, path_field, text_field) in shapes {
+        out.extend_from_slice(&pk.to_le_bytes());
+        text(&mut out, method);
+        text(&mut out, path_field);
+        text(&mut out, text_field);
+    }
     write_var(&mut out, entries.len() as u64);
-    for (rel, MappedEntry { content, parse, met, rest, evaluated, helpers, mapped }) in entries {
+    for (rel, MappedEntry { content, parse, met, rest, evaluated, helpers, mapped, protocol, .. }) in entries {
         text(&mut out, rel);
         out.extend_from_slice(&content.to_le_bytes());
         out.extend_from_slice(&parse.to_le_bytes());
@@ -1898,17 +2153,33 @@ fn encode_mapped(key: u64, entries: &HashMap<String, MappedEntry>) -> Vec<u8> {
             write_var(&mut out, problem.start as u64);
             write_var(&mut out, problem.end as u64);
         }
+        match protocol {
+            Some((req_key, bytes)) => {
+                out.push(1);
+                out.extend_from_slice(&req_key.to_le_bytes());
+                write_var(&mut out, bytes.len() as u64);
+                out.extend_from_slice(bytes);
+            }
+            None => out.push(0),
+        }
     }
     out
 }
 
 const PIECE_KINDS: [PieceKind; 4] = [PieceKind::Kept, PieceKind::Copy, PieceKind::Mirror, PieceKind::Renamed];
 
-fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>> {
+fn decode_mapped(bytes: &[u8], key: u64) -> Option<DecodedMapped> {
     let mut r = Reader::raw(bytes);
     if r.u64()? != key { return None }
+    let config_len = usize::try_from(r.var()?).ok()?;
+    let config = if config_len > 0 {
+        bincode::deserialize(r.take(config_len)?).ok()
+    } else {
+        None
+    };
+    let protocol_shapes = (0..r.var()?).map(|_| Some((r.u64()?, r.text()?, r.text()?, r.text()?))).collect::<Option<Vec<_>>>()?;
     let at = |r: &mut Reader<'_>| usize::try_from(r.var()?).ok();
-    (0..r.var()?).map(|_| {
+    let entries = (0..r.var()?).map(|_| {
         let rel = r.text()?;
         let content = r.u64()?;
         let parse = r.u64()?;
@@ -1923,8 +2194,23 @@ fn decode_mapped(bytes: &[u8], key: u64) -> Option<HashMap<String, MappedEntry>>
             kind: *PIECE_KINDS.get(usize::from(r.u8()?))?,
         })).collect::<Option<Vec<_>>>()?;
         let problems = (0..r.var()?).map(|_| Some(Problem { message: r.text()?, start: at(&mut r)?, end: at(&mut r)? })).collect::<Option<Vec<_>>>()?;
-        Some((rel, MappedEntry { content, parse, met, rest, evaluated, helpers, mapped: Mapped { text: mapped_text, pieces, problems } }))
-    }).collect()
+        let protocol = match r.u8()? {
+            0 => None,
+            1 => {
+                let req_key = r.u64()?;
+                let len = usize::try_from(r.var()?).ok()?;
+                Some((req_key, r.take(len)?.to_vec()))
+            }
+            _ => return None,
+        };
+        Some((rel, MappedEntry {
+            content, parse, met, rest, evaluated, helpers,
+            mapped: Mapped { text: mapped_text, pieces, problems },
+            protocol,
+            valid: std::cell::Cell::new(None),
+        }))
+    }).collect::<Option<HashMap<_, _>>>()?;
+    Some(DecodedMapped { config, protocol_shapes, entries })
 }
 
 /// The rule state the cache belongs to.

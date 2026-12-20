@@ -28,6 +28,7 @@ fn reached_names(words: FxHashSet<u64>, helpers: &[Helper<'_>]) -> Vec<u64> {
 /// from naming them).
 pub const ENGINE: &str = env!("DXLINT_MAP_STAMP");
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct MapKeys {
     /// The languages by their file globs, in the order
     /// [`crate::grammar::Grammar::lang_for`] reads them.
@@ -47,7 +48,7 @@ pub struct MapKeys {
 /// names of the helpers they reach, so a new helper that changes what a
 /// name means changes it; the bodies a file's run evaluated are the
 /// entry's own ([`MapKeys::evaluated`]). And what it targets.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TransformState {
     pub state: u64,
     pub targets: u64,
@@ -139,13 +140,13 @@ impl MapKeys {
 
     /// The names and targets of the transforms not in `met`.
     pub fn rest(&self, met: &[(String, u64)]) -> u64 {
-        let mut bytes = Vec::new();
+        let mut hash = FxHasher::default();
         for (name, state) in self.transforms.iter().filter(|(name, _)| !met.iter().any(|(met, _)| met == name)) {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(0);
-            bytes.extend_from_slice(&state.targets.to_le_bytes());
+            hash.write(name.as_bytes());
+            hash.write_u8(0);
+            hash.write_u64(state.targets);
         }
-        super::reads::hash_bytes(&bytes)
+        hash.finish()
     }
 }
 

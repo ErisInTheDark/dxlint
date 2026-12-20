@@ -903,10 +903,54 @@ pub static FUNCTIONS: &[Function] = &[
         min: 1,
         max: 1,
         call: |a| {
+            let items = a[0].item_slice();
+            if items.len() <= 8 {
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items {
+                    if !out.iter().any(|o| o.loose_eq(item)) {
+                        out.push(item.clone());
+                    }
+                }
+                return Ok(Value::list(out));
+            }
+            if items.iter().all(|v| matches!(v, Value::Num(_))) {
+                let mut seen = dx_core::fx_hash::FxHashSet::default();
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Num(n) = *item else { unreachable!() };
+                    let bits = if n == 0.0 { 0.0f64.to_bits() } else { n.to_bits() };
+                    if n.is_nan() || seen.insert(bits) {
+                        out.push(item.clone());
+                    }
+                }
+                return Ok(Value::list(out));
+            }
+            if items.iter().all(|v| matches!(v, Value::Str(_))) {
+                let mut seen = dx_core::fx_hash::FxHashSet::default();
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Str(ref s) = *item else { unreachable!() };
+                    if seen.insert(s.read()) {
+                        out.push(item.clone());
+                    }
+                }
+                return Ok(Value::list(out));
+            }
+            if items.iter().all(|v| matches!(v, Value::Node(..))) {
+                let mut seen = dx_core::fx_hash::FxHashSet::default();
+                let mut out: Vec<Value> = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Node(id, _) = *item else { unreachable!() };
+                    if seen.insert(id) {
+                        out.push(item.clone());
+                    }
+                }
+                return Ok(Value::list(out));
+            }
             let mut out: Vec<Value> = Vec::new();
-            for item in a[0].items() {
-                if !out.iter().any(|o| o.loose_eq(&item)) {
-                    out.push(item);
+            for item in items {
+                if !out.iter().any(|o| o.loose_eq(item)) {
+                    out.push(item.clone());
                 }
             }
             Ok(Value::list(out))

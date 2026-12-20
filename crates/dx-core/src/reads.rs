@@ -1539,6 +1539,12 @@ impl Listing {
     pub fn flat_files(&self) -> Option<impl Iterator<Item = &std::ffi::OsStr>> {
         (self.dirs.is_empty() && self.unsure.is_empty()).then(|| self.files.iter().map(std::ffi::OsString::as_os_str))
     }
+
+    /// If the directory holds no uncertain entries (like symlinks), yields its
+    /// plain file names and plain subdirectory names.
+    pub fn plain_entries(&self) -> Option<(&crate::fx_hash::FxHashSet<std::ffi::OsString>, &crate::fx_hash::FxHashSet<std::ffi::OsString>)> {
+        self.unsure.is_empty().then_some((&self.files, &self.dirs))
+    }
 }
 
 /// `dir`'s listing, unrecorded (empty when there is no such directory);

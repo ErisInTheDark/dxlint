@@ -230,14 +230,14 @@ impl Mapped {
     /// every piece is a mapping, copies included.
     pub fn source_map(&self, file: &str, original: &str) -> String {
         let columns = OriginalColumns::new(original);
-        let mut writer = MapWriter { text: &self.text, mappings: String::new(), at: 0, column: 0, first: true, written_column: 0, line: 0, source_column: 0 };
+        let mut writer = MapWriter { text: &self.text, mappings: String::with_capacity(self.pieces.len() * 8), at: 0, column: 0, first: true, written_column: 0, line: 0, source_column: 0 };
         for piece in &self.pieces {
             writer.advance(piece.output.start);
             writer.mark(columns.at(piece.source.start));
             // Each output line of a same-text piece starts a mapping too.
             let end = piece.output.end;
             while piece.kind != PieceKind::Renamed {
-                let Some(newline) = self.text[writer.at..end].find('\n') else { break };
+                let Some(newline) = memchr::memchr(b'\n', &self.text.as_bytes()[writer.at..end]) else { break };
                 let line_start = writer.at + newline + 1;
                 writer.advance(line_start);
                 if line_start < end { writer.mark(columns.at(piece.source.start + (line_start - piece.output.start))) }
@@ -245,7 +245,15 @@ impl Mapped {
             writer.advance(end);
         }
         writer.advance(self.text.len());
-        serde_json::json!({ "version": 3, "sources": [file], "sourcesContent": [original], "names": [], "mappings": writer.mappings }).to_string()
+        let mut out = Vec::with_capacity(original.len() + writer.mappings.len() + file.len() + 96);
+        out.extend_from_slice(b"{\"mappings\":");
+        crate::expr::json::write_json_str(&writer.mappings, &mut out);
+        out.extend_from_slice(b",\"names\":[],\"sources\":[");
+        crate::expr::json::write_json_str(file, &mut out);
+        out.extend_from_slice(b"],\"sourcesContent\":[");
+        crate::expr::json::write_json_str(original, &mut out);
+        out.extend_from_slice(b"],\"version\":3}");
+        String::from_utf8(out).expect("valid utf-8 json")
     }
 }
 
@@ -263,14 +271,28 @@ struct MapWriter<'a> {
 
 impl MapWriter<'_> {
     fn advance(&mut self, to: usize) {
-        for unit in self.text[self.at..to].chars() {
-            if unit == '\n' {
+        let slice = &self.text[self.at..to];
+        if slice.is_ascii() {
+            let bytes = slice.as_bytes();
+            let mut pos = 0;
+            while let Some(nl) = memchr::memchr(b'\n', &bytes[pos..]) {
                 self.mappings.push(';');
                 self.column = 0;
                 self.written_column = 0;
                 self.first = true;
-            } else {
-                self.column += unit.len_utf16() as i64;
+                pos += nl + 1;
+            }
+            self.column += (bytes.len() - pos) as i64;
+        } else {
+            for unit in slice.chars() {
+                if unit == '\n' {
+                    self.mappings.push(';');
+                    self.column = 0;
+                    self.written_column = 0;
+                    self.first = true;
+                } else {
+                    self.column += unit.len_utf16() as i64;
+                }
             }
         }
         self.at = to;
@@ -294,13 +316,15 @@ struct OriginalColumns<'a> {
 
 impl<'a> OriginalColumns<'a> {
     fn new(text: &'a str) -> Self {
-        let lines = std::iter::once(0).chain(text.match_indices('\n').map(|(at, _)| at + 1)).collect();
+        let lines = std::iter::once(0).chain(memchr::memchr_iter(b'\n', text.as_bytes()).map(|at| at + 1)).collect();
         OriginalColumns { text, lines }
     }
 
     fn at(&self, offset: usize) -> (i64, i64) {
         let line = self.lines.partition_point(|&start| start <= offset) - 1;
-        (line as i64, self.text[self.lines[line]..offset].chars().map(|c| c.len_utf16() as i64).sum())
+        let prefix = &self.text[self.lines[line]..offset];
+        let col = if prefix.is_ascii() { prefix.len() as i64 } else { prefix.chars().map(|c| c.len_utf16() as i64).sum() };
+        (line as i64, col)
     }
 }
 

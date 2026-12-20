@@ -568,6 +568,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     };
     shared_items.extend(unplaced.into_iter().map(|item| crate::config::ast::SharedItem::plain(item.at, item.hash, Default::default())));
     let mut index_readers = crate::fx_hash::FxHashSet::default();
+    let indexes_by_rule = super::prune::rule_indexes_read(&config);
     for rule in super::prune::rules_mentioning(&config, "indexed") {
         match rule.kind {
             RuleKind::Check | RuleKind::Highlight(_) => { index_readers.insert(rule.name.text.as_str()); }
@@ -578,6 +579,11 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
     }
     for rule in &mut rules {
         rule.reads_index = index_readers.contains(rule.name.as_str());
+        rule.indexes_read = if rule.reads_index {
+            indexes_by_rule.get(rule.name.as_str()).cloned().unwrap_or(super::IndexesRead::All)
+        } else {
+            super::IndexesRead::None
+        };
     }
     let reads_index = !index_readers.is_empty();
     let mut compiled = Compiled {
@@ -1496,6 +1502,7 @@ fn rule(def: &RuleDef, g: &Grammar, schemas: &Schemas, attrs: &AttrNames, tables
         default_severity: def.severity.unwrap_or(Severity::Warn),
         live: def.live(),
         reads_index: false,
+        indexes_read: super::IndexesRead::None,
         unfolded: false,
         folded: Vec::new(),
         options,

@@ -17,6 +17,7 @@ use crate::engine::cache::{self, Cache};
 use crate::engine::{Diagnostic, Edit, Fix, Linter, LintRun, Moves, Pass};
 use crate::line_index::LineIndex;
 use crate::engine::reads;
+use crate::engine::search::Filed;
 
 /// Files a lint worker lints between trims of its allocator pool.
 const TRIM_EVERY: usize = 16;
@@ -292,7 +293,147 @@ fn lint_miss(run: &LintRun<'_>, cache: &Cache, rel: &str, path: PathBuf, text: S
     Msg::File(FileResult { path, text, size, diags: linted.diags, fixed: 0, preview: None, unwritten: None })
 }
 
-fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u64, path: &Path, fix: bool, preview: bool) -> Msg {
+/// What every lint worker shares: the commands' lanes, the queue, where
+/// results go and the progress counts.
+struct Pool<'p> {
+    lanes: &'p crate::engine::commands::Lanes,
+    queue: &'p [(u64, PathBuf)],
+    tx: &'p mpsc::Sender<(usize, Msg)>,
+    working: &'p std::sync::atomic::AtomicUsize,
+    done: &'p std::sync::atomic::AtomicUsize,
+}
+
+impl Pool<'_> {
+    /// Runs `job` for each slot of `0..count` on up to `threads` workers
+    /// (one stands aside while another waits on a command), sending each
+    /// queue result it gives; `trim` trims a worker's heap now and then.
+    fn run(&self, threads: usize, count: usize, trim: bool, job: impl Fn(usize) -> Option<(usize, Msg)> + Sync) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let (next, job) = (&next, &job);
+        std::thread::scope(|scope| {
+            self.lanes.supervise(threads, || next.load(Relaxed) < count, || {
+                self.working.fetch_add(1, Relaxed);
+                let tx = self.tx.clone();
+                std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(scope, move || {
+                    let _lane = Lane(self.lanes);
+                    let _pool = crate::alloc::own_pool();
+                    for ran in 1usize.. {
+                        if self.lanes.surplus(threads) { break }
+                        let slot = next.fetch_add(1, Relaxed);
+                        if slot >= count { break }
+                        if let Some((index, msg)) = job(slot) {
+                            if tx.send((index, msg)).is_err() { break }
+                            self.done.fetch_add(1, Relaxed);
+                            if crate::alloc::heap::files_on() {
+                                let (now, peak) = crate::alloc::heap::stretch();
+                                eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, self.queue[index].1.display());
+                            }
+                        }
+                        // A trim walks every page the pool holds: now and then.
+                        if trim && ran % TRIM_EVERY == 0 { crate::alloc::trim() }
+                    }
+                    self.working.fetch_sub(1, Relaxed);
+                }).expect("lint worker thread");
+            });
+        });
+    }
+}
+
+/// Lints a whole project's queue while filing its index, each file once:
+/// files reading no index first, then each group of files reading the same
+/// indexes ("wave"), groups that file what others read first. Before a wave,
+/// the indexes it reads are completed by filing them for the files not
+/// linted yet (`index` rules only). Returns the index stats: time spent
+/// completing, files filed for that, and how many of those afresh.
+fn lint_in_waves(pool: &Pool<'_>, linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, jobs: usize, threads: usize, needed: &[bool]) -> (std::time::Duration, usize, usize) {
+    let queue = pool.queue;
+    let mut first = Vec::new();
+    let mut by_needs: crate::fx_hash::FxHashMap<Vec<usize>, Vec<usize>> = Default::default();
+    for (index, (_, path)) in queue.iter().enumerate() {
+        let needs = linter.file_needed_indexes(path, needed);
+        if needs.is_empty() { first.push(index) } else { by_needs.entry(needs).or_default().push(index) }
+    }
+    let mut waves: Vec<(Vec<usize>, Vec<usize>)> = by_needs.into_iter().collect();
+    let read: crate::fx_hash::FxHashSet<usize> = waves.iter().flat_map(|(needs, _)| needs.iter().copied()).collect();
+    // Whether a wave files an index another wave reads: it goes first, so
+    // that index is mostly filed by linting rather than completed.
+    let files_for_others = |needs: &[usize], files: &[usize]| -> bool {
+        let others: Vec<bool> = (0..linter.rules.len()).map(|i| read.contains(&i) && !needs.contains(&i)).collect();
+        others.contains(&true) && files.iter().any(|&index| linter.any_rule_applies(&linter.relative(&queue[index].1), &others))
+    };
+    let mut keyed: Vec<(bool, (Vec<usize>, Vec<usize>))> = waves.drain(..).map(|wave| (files_for_others(&wave.0, &wave.1), wave)).collect();
+    keyed.sort_by(|(a_first, a), (b_first, b)| b_first.cmp(a_first).then_with(|| a.1.len().cmp(&b.1.len())).then_with(|| a.0.cmp(&b.0)));
+    let waves: Vec<(Vec<usize>, Vec<usize>)> = keyed.into_iter().map(|(_, wave)| wave).collect();
+
+    fn named<'l>(linter: &'l Linter, mask: impl Fn(usize) -> bool) -> Vec<&'l str> {
+        linter.rules.iter().enumerate().filter(|&(i, _)| mask(i)).map(|(_, rule)| rule.name.as_str()).collect()
+    }
+    let names = |mask: &dyn Fn(usize) -> bool| named(linter, mask);
+    let mut completed = vec![false; linter.rules.len()];
+    let builder = std::sync::Mutex::new(crate::engine::index_answers::Builder::new(&linter.root));
+    let building = || builder.lock().expect("index builder");
+    let (mut spent, mut filed, mut afresh) = (std::time::Duration::ZERO, 0usize, 0usize);
+    let lint_wave = |files: &[usize], completed: &[bool]| {
+        let collecting = names(&|i| needed[i] && !completed[i]);
+        let items: Vec<(u64, PathBuf)> = files.iter().map(|&index| queue[index].clone()).collect();
+        let order = lint_order(&items, threads);
+        pool.run(threads, order.len(), true, |slot| {
+            let index = files[order[slot]];
+            let (size, path) = &queue[index];
+            let (msg, found) = crate::engine::timing::file(|| lint_file(linter, run, cache, *size, path, false, false));
+            let kept: Vec<Filed> = found.into_iter().filter(|f| collecting.contains(&f.index.as_str())).collect();
+            if !kept.is_empty() { building().add(path, &kept) }
+            Some((index, msg))
+        });
+    };
+    lint_wave(&first, &completed);
+    for (at, (needs, files)) in waves.iter().enumerate() {
+        let missing: Vec<bool> = (0..linter.rules.len()).map(|i| needs.contains(&i) && !completed[i]).collect();
+        if missing.contains(&true) {
+            let began = Instant::now();
+            let unlinted: Vec<PathBuf> = waves[at..].iter().flat_map(|(_, files)| files.iter())
+                .map(|&index| queue[index].1.clone())
+                .filter(|path| linter.any_rule_applies(&linter.relative(path), &missing))
+                .collect();
+            filed += unlinted.len();
+            let stale: Vec<PathBuf> = match cache {
+                Some(cache) => {
+                    let filing = names(&|i| missing[i]);
+                    unlinted.into_iter().filter(|path| {
+                        let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+                        match cache.kept_filing_diags(linter, &rel, path, &filing) {
+                            Some(diags) => { building().add_diagnostics(path, diags, &filing); false }
+                            None => true,
+                        }
+                    }).collect()
+                }
+                None => unlinted,
+            };
+            afresh += stale.len();
+            if !stale.is_empty() {
+                let _pool = crate::alloc::own_pool();
+                run.set_rule_jobs((jobs / jobs.min(stale.len()).max(1)).max(1));
+                linter.file_each_only_in(run, jobs, stale, &missing, |path, _, _, _, found| building().add(&path, &found));
+                run.set_rule_jobs((jobs / threads).max(1));
+            }
+            for (done, &now) in completed.iter_mut().zip(&missing) { *done |= now }
+            spent += began.elapsed();
+        }
+        let index = if at + 1 == waves.len() {
+            std::mem::replace(&mut *building(), crate::engine::index_answers::Builder::new(&linter.root)).finish()
+        } else {
+            building().snapshot_indexes(&names(&|i| needs.contains(&i)))
+        };
+        linter.set_index(index);
+        lint_wave(files, &completed);
+    }
+    (spent, filed, afresh)
+}
+
+/// Lints `path` (or takes its cached result), with the index filings that
+/// lint made; a `--fix` run hands back none.
+fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u64, path: &Path, fix: bool, preview: bool) -> (Msg, Vec<Filed>) {
     let result = |text: String, diags: Vec<Diagnostic>| {
         let size = text.len();
         FileResult { path: path.to_path_buf(), text, size, diags, fixed: 0, preview: None, unwritten: None }
@@ -305,7 +446,7 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u6
         };
         if let Some(saved) = fast {
             if saved.diags.is_empty() {
-                return Msg::File(FileResult {
+                return (Msg::File(FileResult {
                     path: path.to_path_buf(),
                     text: String::new(),
                     size: size as usize,
@@ -313,15 +454,16 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u6
                     fixed: 0,
                     preview: None,
                     unwritten: None,
-                });
+                }), saved.filed);
             }
-            return match std::fs::read(path) {
+            let msg = match std::fs::read(path) {
                 Ok(bytes) => match String::from_utf8(bytes) {
                     Ok(text) => Msg::File(result(text, saved.diags)),
                     Err(_) => Msg::File(result(String::new(), Vec::new())),
                 },
                 Err(e) => Msg::Error(path.to_path_buf(), e.to_string()),
             };
+            return (msg, saved.filed);
         }
     }
     let text = if let Some(text) = reads::buffer(path) {
@@ -332,9 +474,9 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u6
         match std::fs::read(path) {
             Ok(bytes) => match String::from_utf8(bytes) {
                 Ok(t) => t,
-                Err(_) => return Msg::File(result(String::new(), Vec::new())),
+                Err(_) => return (Msg::File(result(String::new(), Vec::new())), Vec::new()),
             },
-            Err(e) => return Msg::Error(path.to_path_buf(), e.to_string()),
+            Err(e) => return (Msg::Error(path.to_path_buf(), e.to_string()), Vec::new()),
         }
     };
     // With `--fix`, a cached result only saves work when there is nothing
@@ -345,25 +487,25 @@ fn lint_file(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, size: u6
     };
     if let Some(saved) = saved {
         if !fix || saved.diags.iter().all(|d| d.fix.is_none()) {
-            return Msg::File(result(text, saved.diags));
+            return (Msg::File(result(text, saved.diags)), if fix { Vec::new() } else { saved.filed });
         }
     }
     if !fix {
-        let diags = match cache {
+        let linted = match cache {
             Some(cache) => {
                 let (linted, reads) = run.lint_tracked(path, &text);
                 cache.store(run.linter(), &rel, &text, &linted, reads.into());
-                linted.diags
+                linted
             }
-            None => run.lint(path, &text),
+            None => run.linted(path, &text),
         };
-        let preview = preview.then(|| linter.fix_pass(path, &text, &diags));
-        return Msg::File(FileResult { preview, ..result(text, diags) });
+        let preview = preview.then(|| linter.fix_pass(path, &text, &linted.diags));
+        return (Msg::File(FileResult { preview, ..result(text, linted.diags) }), linted.filed);
     }
     let fixed = run.fix(path, &text, Moves::Follow);
     let changed = fixed.applied > 0 && (fixed.text != text || fixed.moved.is_some());
     let unwritten = changed.then(|| Unwritten { text, found: fixed.found, moved: fixed.moved });
-    Msg::File(FileResult { fixed: if changed { fixed.applied } else { 0 }, unwritten, ..result(fixed.text, fixed.remaining) })
+    (Msg::File(FileResult { fixed: if changed { fixed.applied } else { 0 }, unwritten, ..result(fixed.text, fixed.remaining) }), Vec::new())
 }
 
 /// Writes what `--fix` changed, once every file is done ([`writes::commit`]),
@@ -891,18 +1033,18 @@ pub(super) fn walk(roots: &[PathBuf], jobs: usize, base: &Path, ignores: &crate:
 /// filed then ([`Cache::kept_filing_diags`]), so the index is what a run
 /// without a cache builds; the rest run only their `index` rules in `run`,
 /// kept for search. Returns how many files it filed, and how many afresh.
-fn index_project(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, jobs: usize, project: Option<Vec<PathBuf>>) -> (usize, usize) {
-    let filing: Vec<bool> = linter.rules.iter().map(|rule| rule.files()).collect();
+fn index_project(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, jobs: usize, project: Option<Vec<PathBuf>>, filing: &[bool]) -> (usize, usize) {
     if !filing.iter().any(|&on| on) {
         linter.set_index(crate::engine::index_answers::Builder::new(&linter.root).finish());
         return (0, 0);
     }
-    let filing_names: Vec<&str> = linter.rules.iter().filter(|rule| rule.files()).map(|rule| rule.name.as_str()).collect();
+    let filing_all = linter.rules.iter().enumerate().all(|(i, rule)| !rule.files() || filing[i]);
+    let filing_names: Vec<&str> = linter.rules.iter().enumerate().filter(|(i, _)| filing[*i]).map(|(_, rule)| rule.name.as_str()).collect();
     let files = project.unwrap_or_else(|| {
         let walked = walk(std::slice::from_ref(&linter.root), jobs, &linter.root, &crate::path_globs::PathGlobs::default());
         lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect()
     });
-    let files: Vec<PathBuf> = files.into_iter().filter(|path| linter.any_rule_applies(&linter.relative(path), &filing)).collect();
+    let files: Vec<PathBuf> = files.into_iter().filter(|path| linter.any_rule_applies(&linter.relative(path), filing)).collect();
     let filed = files.len();
     let mut builder = crate::engine::index_answers::Builder::new(&linter.root);
     let stale: Vec<PathBuf> = match cache {
@@ -935,15 +1077,15 @@ fn index_project(linter: &Linter, run: &LintRun<'_>, cache: Option<&Cache>, jobs
             }
             if index_check() {
                 let kept: Vec<PathBuf> = files.into_iter().filter(|path| !stale.contains(path)).collect();
-                check_kept_filings(linter, run, cache, jobs, kept, &filing_names);
+                check_kept_filings(linter, run, cache, jobs, kept, filing, &filing_names);
             }
             stale
         }
     };
     let afresh = stale.len();
     run.set_rule_jobs((jobs / jobs.min(afresh).max(1)).max(1));
-    linter.file_each_in(run, jobs, stale, |path, rel, content, _, filed| {
-        if let Some(cache) = cache { cache.keep_filed(&rel, content, &filed) }
+    linter.file_each_only_in(run, jobs, stale, filing, |path, rel, content, _, filed| {
+        if let Some(cache) = cache.filter(|_| filing_all) { cache.keep_filed(&rel, content, &filed) }
         builder.add(&path, &filed);
     });
     linter.set_index(builder.finish());
@@ -958,7 +1100,7 @@ fn index_check() -> bool {
     *ON.get_or_init(|| std::env::var_os("DXLINT_INDEX_CHECK").is_some_and(|value| !value.is_empty()))
 }
 
-fn check_kept_filings(linter: &Linter, run: &LintRun<'_>, cache: &Cache, jobs: usize, kept: Vec<PathBuf>, filing_names: &[&str]) {
+fn check_kept_filings(linter: &Linter, run: &LintRun<'_>, cache: &Cache, jobs: usize, kept: Vec<PathBuf>, filing: &[bool], filing_names: &[&str]) {
     use crate::engine::search::Filed;
     let rows = |filed: &[Filed]| -> Vec<String> {
         let mut rows: Vec<String> = filed.iter().map(|f| {
@@ -976,7 +1118,7 @@ fn check_kept_filings(linter: &Linter, run: &LintRun<'_>, cache: &Cache, jobs: u
         Some((rel, rows(&filed)))
     }).collect();
     let mut differing = 0usize;
-    linter.file_each_in(run, jobs, kept, |_, rel, _, _, filed| {
+    linter.file_each_only_in(run, jobs, kept, filing, |_, rel, _, _, filed| {
         let rel = rel.replace('\\', "/");
         let (Some(saved), fresh) = (saved.get(&rel), rows(&filed)) else { return };
         if *saved == fresh { return }
@@ -1075,7 +1217,6 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             // In path order, a program's files lie together: its answers can
             // go once they are done ([`crate::engine::LintRun::retiring`]).
             queue.sort_unstable_by(|a, b| a.1.cmp(&b.1));
-            let next = std::sync::atomic::AtomicUsize::new(0);
             let threads = jobs.min(queue.len().max(1));
             let order = lint_order(&queue, threads);
             // File and rule workers share one budget, rather than multiplying it.
@@ -1084,13 +1225,19 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             let linter = &*linter;
             let preview = args.fix_preview;
             let run = linter.run().retiring().answering_from(cache);
-            let index_readers: Vec<bool> = linter.rules.iter().map(|r| r.checks() && r.reads_index).collect();
-            if linter.reads_index && queue.iter().any(|(_, path)| linter.any_rule_applies(&linter.relative(path), &index_readers)) {
+            let needed_filing = linter.needed_indexes_for(&queue);
+            let need_index = needed_filing.iter().any(|&on| on);
+            let two_phase = cache.filter(|c| !c.is_empty()).filter(|_| !fix && !preview);
+            // A whole-project run files the index while it lints
+            // ([`lint_in_waves`]); `DXLINT_INDEX_CHECK` needs the separate
+            // pass, which checks saved filings.
+            let single_pass_index = need_index && whole && walks && !fix && !preview && !(two_phase.is_some() && index_check());
+            if need_index && !single_pass_index {
                 let began = Instant::now();
                 let (filed, afresh) = {
                     let _pool = crate::alloc::own_pool();
                     let project = (whole && walks).then(|| queue.iter().map(|(_, path)| path.clone()).collect());
-                    index_project(linter, &run, cache.map(|cache| &**cache), jobs, project)
+                    index_project(linter, &run, cache.map(|cache| &**cache), jobs, project, &needed_filing)
                 };
                 run.set_rule_jobs((jobs / threads).max(1));
                 crate::alloc::release();
@@ -1098,7 +1245,6 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
             }
             let working = std::sync::atomic::AtomicUsize::new(0);
             let done = std::sync::atomic::AtomicUsize::new(0);
-            let two_phase = cache.filter(|c| !c.is_empty()).filter(|_| !fix && !preview);
             std::thread::scope(|w| {
                 if let (Some(every), Some(profile)) = (watch_every(), linter.profile.as_ref()) {
                     let working = &working;
@@ -1113,43 +1259,26 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                 // A worker waiting on a command isn't linting: another takes
                 // its place until it wakes.
                 let lanes = &linter.commands.lanes;
-                if let Some(cache_ref) = two_phase {
+                let pool = Pool { lanes, queue: &queue, tx: &tx, working: &working, done: &done };
+                if single_pass_index {
+                    let stats = lint_in_waves(&pool, linter, &run, cache.map(|cache| &**cache), jobs, threads, &needed_filing);
+                    *indexing.lock().expect("index stats") = Some(stats);
+                } else if let Some(cache_ref) = two_phase {
                     // Phase 1: check every file against the cache in parallel so
                     // Phase 2 knows how many files actually missed and can hand
                     // spare cores to per-file rule groups and unit prefetching.
                     working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     let misses: std::sync::Mutex<Vec<(usize, u64, String, PathBuf, String)>> = Default::default();
-                    std::thread::scope(|p1| {
-                        lanes.supervise(threads, || next.load(std::sync::atomic::Ordering::Relaxed) < queue.len(), || {
-                            working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            let tx = tx.clone();
-                            let (queue, next, working, done, misses) = (&queue, &next, &working, &done, &misses);
-                            let run = &run;
-                            let cache_ref = &**cache_ref;
-                            std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(p1, move || {
-                                let _lane = Lane(lanes);
-                                let _pool = crate::alloc::own_pool();
-                                loop {
-                                    if lanes.surplus(threads) { break }
-                                    let index = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                    let Some((size, path)) = queue.get(index) else { break };
-                                    match crate::engine::timing::file(|| check_cache(linter, run, cache_ref, *size, path)) {
-                                        Ok(msg) => {
-                                            if tx.send((index, msg)).is_err() { break }
-                                            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                            if crate::alloc::heap::files_on() {
-                                                let (now, peak) = crate::alloc::heap::stretch();
-                                                eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, path.display());
-                                            }
-                                        }
-                                        Err((rel, text)) => {
-                                            misses.lock().expect("cache misses").push((index, *size, rel, path.clone(), text));
-                                        }
-                                    }
-                                }
-                                working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                            }).expect("cache check worker thread");
-                        });
+                    let cache_ref = &**cache_ref;
+                    pool.run(threads, queue.len(), false, |index| {
+                        let (size, path) = &queue[index];
+                        match crate::engine::timing::file(|| check_cache(linter, &run, cache_ref, *size, path)) {
+                            Ok(msg) => Some((index, msg)),
+                            Err((rel, text)) => {
+                                misses.lock().expect("cache misses").push((index, *size, rel, path.clone(), text));
+                                None
+                            }
+                        }
                     });
                     let mut misses = misses.into_inner().expect("cache misses");
                     if !misses.is_empty() {
@@ -1165,64 +1294,17 @@ fn lint_project(output: &mut Output<'_>, args: &LintArgs, project: &mut Project,
                         }
                         let miss_slots: Vec<std::sync::Mutex<Option<(usize, u64, String, PathBuf, String)>>> =
                             misses.into_iter().map(|m| std::sync::Mutex::new(Some(m))).collect();
-                        let miss_next = std::sync::atomic::AtomicUsize::new(0);
-                        std::thread::scope(|p2| {
-                            lanes.supervise(miss_threads, || miss_next.load(std::sync::atomic::Ordering::Relaxed) < miss_slots.len(), || {
-                                working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                let tx = tx.clone();
-                                let (miss_slots, miss_order, miss_next, working, done) = (&miss_slots, &miss_order, &miss_next, &working, &done);
-                                let run = &run;
-                                let cache_ref = &**cache_ref;
-                                std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(p2, move || {
-                                    let _lane = Lane(lanes);
-                                    let _pool = crate::alloc::own_pool();
-                                    for linted in 1usize.. {
-                                        if lanes.surplus(miss_threads) { break }
-                                        let Some(&slot) = miss_order.get(miss_next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
-                                        let Some((index, _size, rel, path, text)) = miss_slots[slot].lock().expect("miss slot").take() else { continue };
-                                        let path_display = crate::alloc::heap::files_on().then(|| path.clone());
-                                        if tx.send((index, crate::engine::timing::file(|| lint_miss(run, cache_ref, &rel, path, text)))).is_err() {
-                                            break;
-                                        }
-                                        done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                        if let Some(p) = path_display {
-                                            let (now, peak) = crate::alloc::heap::stretch();
-                                            eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, p.display());
-                                        }
-                                        if linted % TRIM_EVERY == 0 { crate::alloc::trim() }
-                                    }
-                                    working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                                }).expect("lint worker thread");
-                            });
+                        pool.run(miss_threads, miss_order.len(), true, |slot| {
+                            let (index, _size, rel, path, text) = miss_slots[miss_order[slot]].lock().expect("miss slot").take()?;
+                            Some((index, crate::engine::timing::file(|| lint_miss(&run, cache_ref, &rel, path, text))))
                         });
                     }
                     working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 } else {
-                    lanes.supervise(threads, || next.load(std::sync::atomic::Ordering::Relaxed) < queue.len(), || {
-                        working.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        let tx = tx.clone();
-                        let (queue, order, next, working, done) = (&queue, &order, &next, &working, &done);
-                        let run = &run;
-                        std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(w, move || {
-                            let _lane = Lane(lanes);
-                            let _pool = crate::alloc::own_pool();
-                            // A trim walks every page the pool holds: now and then.
-                            for linted in 1usize.. {
-                                if lanes.surplus(threads) { break }
-                                let Some(&index) = order.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) else { break };
-                                let (size, path) = &queue[index];
-                                if tx.send((index, crate::engine::timing::file(|| lint_file(linter, run, cache.map(|cache| &**cache), *size, path, fix, preview)))).is_err() {
-                                    break;
-                                }
-                                done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                                if crate::alloc::heap::files_on() {
-                                    let (now, peak) = crate::alloc::heap::stretch();
-                                    eprintln!("heapfile {} {} {}", peak / 1048576, now / 1048576, path.display());
-                                }
-                                if linted % TRIM_EVERY == 0 { crate::alloc::trim() }
-                            }
-                            working.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
-                        }).expect("lint worker thread");
+                    pool.run(threads, order.len(), true, |slot| {
+                        let index = order[slot];
+                        let (size, path) = &queue[index];
+                        Some((index, crate::engine::timing::file(|| lint_file(linter, &run, cache.map(|cache| &**cache), *size, path, fix, preview)).0))
                     });
                 }
             });

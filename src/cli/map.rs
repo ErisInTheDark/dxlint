@@ -5,17 +5,20 @@
 //! such as std's TypeScript content mapper: adapters translate the neutral
 //! mapping ([`crate::engine::transform::Mapped`]) into what a tool wants.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+use dx_core::watch::{Changes, Watch};
 use serde_json::json;
 
 use super::{build_project, ConfigArg, Output, Project};
 use crate::config::{self, source::{normalize_path, Disk}};
 use crate::engine::cache::MappedCache;
-use crate::engine::reads::{stamp_unrecorded, Stamp};
+use crate::engine::reads::{hash_bytes, stamp_unrecorded, Stamp};
 use crate::engine::Purpose;
 use crate::engine::transform::Mapped;
 use crate::expr::Value;
@@ -54,10 +57,58 @@ struct Server {
     config: Option<PathBuf>,
     cache: bool,
     configs: HashMap<PathBuf, Config>,
+    nearest: Nearest,
+    /// Protocol methods found to answer from one `map_file` of two of their
+    /// params: `(protocol key, method) -> (path param, text param)`.
+    protocol_shapes: HashMap<(u64, String), (String, String)>,
+    /// The host calls of the `Declared` protocol method being answered.
+    trace: Option<ProtocolTrace>,
     stats: Option<Stats>,
     profile: bool,
     /// Reads as the Workbench view, kept current as other threads claim.
     view: bool,
+}
+
+#[derive(Default)]
+struct ProtocolTrace {
+    map_calls: Vec<(String, String)>,
+    other_calls: bool,
+}
+
+/// Each folder's nearest config ([`config::find`]), kept while nothing is
+/// made, removed or renamed below that config's folder and the view's
+/// overlays stay as they were.
+#[derive(Default)]
+struct Nearest {
+    found: HashMap<PathBuf, PathBuf>,
+    /// Name changes below each config folder found.
+    watches: HashMap<PathBuf, Watch>,
+    overlays: u64,
+}
+
+impl Nearest {
+    fn of(&mut self, dir: &Path, cwd: &Path) -> Option<PathBuf> {
+        let overlays = crate::engine::reads::overlays_changed();
+        if overlays != self.overlays {
+            self.found.clear();
+            self.overlays = overlays;
+        }
+        if let Some(config) = self.found.get(dir).cloned() {
+            let folder = config.parent().unwrap_or(Path::new(""));
+            if self.watches.get(folder).is_some_and(Watch::quiet) { return Some(config) }
+            self.found.retain(|_, found| found.parent() != Some(folder));
+        }
+        let config = config::find(dir).or_else(|| config::find(cwd))?;
+        // Only a config above `dir` is guarded by its folder's watch, which
+        // must be armed before the config counts as found.
+        let Some(folder) = config.parent().filter(|folder| dir.starts_with(folder)) else { return Some(config) };
+        if !self.watches.contains_key(folder) {
+            self.watches.insert(folder.to_path_buf(), Watch::new([folder], true, Changes::Names));
+            if config::find(dir).as_ref() != Some(&config) { return config::find(dir).or_else(|| config::find(cwd)) }
+        }
+        self.found.insert(dir.to_path_buf(), config.clone());
+        Some(config)
+    }
 }
 
 #[derive(Default)]
@@ -74,17 +125,31 @@ struct Stats {
     mapping: Duration,
 }
 
-/// A config as read, built when a file first needs it.
+/// A config as read (or as kept in `.dxcache`), built when a file first
+/// needs it.
 struct Config {
     root: PathBuf,
+    /// The config file and the folders between it and the root config.
+    entry: PathBuf,
+    between: Vec<PathBuf>,
     /// Each config file's stamp when read: one server outlives edits to them.
     sources: Vec<(PathBuf, Stamp)>,
+    /// Writes in the folders of [`Self::sources`], armed before they were read.
+    watch: Watch,
+    /// The view's overlays when the sources last read as stamped.
+    overlays: Cell<u64>,
+    /// Whether the sources, once watched and stamped, still read as built
+    /// from: an edit while reading leaves the config never current.
+    as_read: bool,
     state: State,
     cache: Option<MappedCache>,
     profile: bool,
 }
 
 enum State {
+    /// As kept in `.dxcache` by a build without errors from these sources:
+    /// its identity, and the build itself when kept.
+    Kept { identity: u64, build: Option<Vec<u8>> },
     Read(config::Loaded),
     Built(Project),
     /// It has errors, printed when it was built and kept as plain text for
@@ -94,7 +159,12 @@ enum State {
 
 impl Config {
     fn current(&self) -> bool {
-        self.sources.iter().all(|(path, stamp)| stamp_unrecorded(path) == *stamp)
+        if !self.as_read { return false }
+        let overlays = crate::engine::reads::overlays_changed();
+        if self.overlays.get() == overlays && self.watch.quiet() { return true }
+        let current = self.sources.iter().all(|(path, stamp)| stamp_unrecorded(path) == *stamp);
+        if current { self.overlays.set(overlays) }
+        current
     }
 
     /// `path` as its cache entry names it.
@@ -102,7 +172,33 @@ impl Config {
         path.strip_prefix(&self.root).unwrap_or(path).to_string_lossy().replace('\\', "/")
     }
 
+    /// The identity of the config built (kept builds answer without building).
+    fn identity(&mut self, cwd: &Path, stats: &mut Option<Stats>) -> Result<u64, String> {
+        if let State::Kept { identity, .. } = self.state { return Ok(identity) }
+        self.project(cwd, stats).map(|project| project.linter.identity)
+    }
+
     fn project(&mut self, cwd: &Path, stats: &mut Option<Stats>) -> Result<&Project, String> {
+        if let State::Kept { build, .. } = &mut self.state {
+            let started = Instant::now();
+            let restored = build.take()
+                .and_then(|bytes| crate::engine::kept_build::from_bytes(&bytes, &self.entry, &Disk))
+                .and_then(|candidate| candidate.built(&self.root, &[], &Disk))
+                .and_then(|(built, _)| built.linter);
+            self.state = match restored {
+                Some(mut linter) => {
+                    if self.profile { linter.enable_profile() }
+                    if let Some(stats) = stats { stats.builds.0 += 1; stats.builds.1 += started.elapsed() }
+                    State::Built(Project { linter, symbols: None, config_ok: true, load_time: Duration::ZERO, lex_time: Duration::ZERO, build_time: started.elapsed(), build_phases: Vec::new(), kept: None })
+                }
+                None => {
+                    let between = self.between.clone();
+                    let (loaded, _) = config::load_tree(&self.entry, |_| between, None, &Disk);
+                    if let Some(stats) = stats { stats.reads.0 += 1; stats.reads.1 += started.elapsed() }
+                    State::Read(loaded)
+                }
+            };
+        }
         if matches!(self.state, State::Read(_)) {
             let State::Read(loaded) = std::mem::replace(&mut self.state, State::Failed(String::new())) else { unreachable!() };
             let started = Instant::now();
@@ -115,6 +211,9 @@ impl Config {
             self.state = match built.and_then(|project| if project.config_ok { Ok(project) } else { Err(2) }) {
                 Ok(mut project) => {
                     if self.profile { project.linter.enable_profile() }
+                    if let Some(cache) = &mut self.cache {
+                        cache.keep_build(self.entry.clone(), self.between.clone(), &project.linter);
+                    }
                     State::Built(project)
                 }
                 Err(_) => State::Failed(printed),
@@ -126,7 +225,7 @@ impl Config {
                 let failed = format!("the `.dx` config in {} does not load", self.root.display());
                 Err(if errors.is_empty() { failed } else { format!("{failed}\n{errors}") })
             }
-            State::Read(_) => unreachable!("built above"),
+            State::Kept { .. } | State::Read(_) => unreachable!("built above"),
         }
     }
 }
@@ -135,6 +234,7 @@ impl Server {
     fn new(cwd: PathBuf, config: Option<PathBuf>, options: &Options) -> Server {
         Server {
             cwd, config, cache: options.cache && !options.profile, configs: HashMap::new(),
+            nearest: Nearest::default(), protocol_shapes: HashMap::new(), trace: None,
             stats: options.stats.then(Stats::default), profile: options.profile, view: false,
         }
     }
@@ -149,21 +249,41 @@ impl Server {
         config::find(directory).or_else(|| config::find(&self.cwd))
     }
 
+    /// [`Self::config_of`] for a file, kept per folder ([`Nearest`]).
+    fn config_of_file(&mut self, file: &Path) -> Option<PathBuf> {
+        if let Some(config) = &self.config { return Some(config.clone()) }
+        self.nearest.of(file.parent()?, &self.cwd)
+    }
+
     /// The config `path` falls under, by its key in [`Self::configs`]; read
     /// again when one of its files changed, in the view too: a file another
     /// thread claimed since reads as the view has it.
     fn config(&mut self, path: &Path) -> Result<PathBuf, String> {
+        self.config_inner(path, false)
+    }
+
+    fn config_for_file(&mut self, file: &Path) -> Result<PathBuf, String> {
+        self.config_inner(file, true)
+    }
+
+    fn config_inner(&mut self, path: &Path, is_file: bool) -> Result<PathBuf, String> {
         if self.view {
             let started = Instant::now();
             let refreshed = super::workbench::refresh(&self.cwd).map_err(|error| format!("workbench view not refreshed ({error})"))?;
             if let Some(stats) = &mut self.stats { stats.view += started.elapsed(); stats.refreshes += usize::from(refreshed) }
         }
-        let config = self.config_of(path).ok_or_else(|| format!("no `.dx` config for {}", path.display()))?;
+        let config = if is_file { self.config_of_file(path) } else { self.config_of(path) }
+            .ok_or_else(|| format!("no `.dx` config for {}", path.display()))?;
         if self.configs.get(&config).is_some_and(|read| !read.current()) {
             self.configs.remove(&config);
         }
         if !self.configs.contains_key(&config) {
             let read = self.read(&config);
+            if let Some(cache) = &read.cache {
+                for (pk, method, pf, tf) in cache.protocol_shapes() {
+                    self.protocol_shapes.entry((*pk, method.clone())).or_insert_with(|| (pf.clone(), tf.clone()));
+                }
+            }
             self.configs.insert(config.clone(), read);
         }
         Ok(config)
@@ -173,12 +293,31 @@ impl Server {
         let started = Instant::now();
         let (path, between) = if self.config.is_some() { (config.to_path_buf(), Vec::new()) } else { config::loader(config, &Disk) };
         let root = path.parent().map(Path::to_path_buf).unwrap_or_default();
-        let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
-        let sources = loaded.sources.files().filter_map(|(_, file)| file.path.clone())
-            .map(|path| { let stamp = stamp_unrecorded(&path); (path, stamp) })
-            .collect();
+        let overlays = crate::engine::reads::overlays_changed();
+        if self.cache {
+            if let Some(kept) = MappedCache::open_fast(&root, &path, &between) {
+                if let Some(stats) = &mut self.stats { stats.reads.0 += 1; stats.reads.1 += started.elapsed() }
+                return Config {
+                    root, entry: path, between,
+                    sources: kept.sources,
+                    watch: kept.watch,
+                    overlays: Cell::new(overlays),
+                    as_read: true,
+                    state: State::Kept { identity: kept.identity, build: kept.kept },
+                    cache: Some(kept.cache),
+                    profile: self.profile,
+                };
+            }
+        }
+        let (loaded, _) = config::load_tree(&path, |_| between.clone(), None, &Disk);
+        let files: Vec<(&Path, u64)> = loaded.sources.files().filter_map(|(_, file)| Some((file.path.as_deref()?, hash_bytes(file.text.as_bytes())))).collect();
+        // Armed before the files are stamped and checked against what was
+        // read: an edit since reading leaves the config not current.
+        let watch = Watch::new(files.iter().filter_map(|(path, _)| path.parent()), false, Changes::Writes);
+        let sources: Vec<(PathBuf, Stamp)> = files.iter().map(|&(path, _)| (path.to_path_buf(), stamp_unrecorded(path))).collect();
+        let as_read = files.iter().all(|&(path, read)| crate::engine::reads::read_unrecorded(path).0.is_some_and(|text| hash_bytes(text.as_bytes()) == read));
         let cache = self.cache.then(|| MappedCache::open(&root, std::sync::Arc::new(crate::engine::MapKeys::new(&loaded.config))));
-        let mut read = Config { root, sources, cache, state: State::Read(loaded), profile: self.profile };
+        let mut read = Config { root, entry: path, between, sources, watch, overlays: Cell::new(overlays), as_read, state: State::Read(loaded), cache, profile: self.profile };
         // Errors in reading it show at once, as building prints them.
         if matches!(&read.state, State::Read(loaded) if !loaded.errors.is_empty()) {
             let _ = read.project(&self.cwd, &mut None);
@@ -187,6 +326,7 @@ impl Server {
         read
     }
 
+    #[cfg(test)]
     fn project(&mut self, path: &Path) -> Result<&Project, String> {
         let key = self.config(path)?;
         let Server { cwd, configs, stats, .. } = self;
@@ -201,11 +341,12 @@ impl Server {
     fn mapped(&mut self, path: &str, text: &str) -> Result<Mapped, String> {
         let path = normalize_path(&self.cwd.join(path));
         let started = Instant::now();
-        let mapped = self.config(&path).and_then(|key| {
+        let mapped = self.config_for_file(&path).and_then(|key| {
             let Server { cwd, configs, stats, .. } = self;
             let config = configs.get_mut(&key).expect("read config");
             let rel = config.rel(&path);
-            if let Some(hit) = config.cache.as_ref().and_then(|cache| cache.get(&rel, text)) {
+            if let Some(hit) = config.cache.as_ref().and_then(|cache| cache.get_ref(&rel, text)) {
+                let hit = hit.clone();
                 if let Some(stats) = stats { stats.hits += 1 }
                 if crate::engine::transform::map_check() { config.project(cwd, stats)?.linter.check_kept(&path, text, &hit) }
                 return Ok(hit);
@@ -217,6 +358,100 @@ impl Server {
         });
         if let Some(stats) = &mut self.stats { stats.files += 1; stats.mapping += started.elapsed() }
         mapped
+    }
+
+    /// Fast path for `own` protocol `map` requests: checks cached serialized
+    /// JSON first, else maps and writes JSON directly without intermediate trees.
+    fn own_map_json(&mut self, raw_path: &str, text: &str, source_map: bool) -> Result<Vec<u8>, String> {
+        let path = normalize_path(&self.cwd.join(raw_path));
+        let started = Instant::now();
+        let req_key = own_req_key(raw_path, source_map);
+        let result = self.config_for_file(&path).and_then(|key| {
+            let Server { cwd, configs, stats, .. } = self;
+            let config = configs.get_mut(&key).expect("read config");
+            let rel = config.rel(&path);
+            if !crate::engine::transform::map_check() {
+                if let Some(bytes) = config.cache.as_ref().and_then(|cache| cache.get_protocol(&rel, text, req_key)) {
+                    if let Some(stats) = stats { stats.hits += 1 }
+                    return Ok(bytes.to_vec());
+                }
+            }
+            let json = if let Some(hit) = config.cache.as_ref().and_then(|cache| cache.get_ref(&rel, text)) {
+                let mut buf = Vec::with_capacity(hit.text.len() + hit.pieces.len() * 64 + 128);
+                write_mapped_json(hit, source_map.then(|| hit.source_map(raw_path, text)).as_deref(), &mut buf);
+                if let Some(stats) = stats { stats.hits += 1 }
+                if crate::engine::transform::map_check() {
+                    let hit_owned = hit.clone();
+                    config.project(cwd, stats)?.linter.check_kept(&path, text, &hit_owned);
+                }
+                buf
+            } else {
+                let made = config.project(cwd, stats)?.linter.mapped_meeting(&path, text);
+                if let (true, Some(stats)) = (made.gated, stats.as_mut()) { stats.gated += 1 }
+                let mut buf = Vec::with_capacity(made.mapped.text.len() + made.mapped.pieces.len() * 64 + 128);
+                write_mapped_json(&made.mapped, source_map.then(|| made.mapped.source_map(raw_path, text)).as_deref(), &mut buf);
+                if let Some(cache) = &mut config.cache { cache.store(&rel, text, &made.mapped, &made.met, &made.evaluated) }
+                buf
+            };
+            if let Some(cache) = &mut config.cache { cache.store_protocol(&rel, text, req_key, json.clone()) }
+            Ok(json)
+        });
+        if let Some(stats) = &mut self.stats { stats.files += 1; stats.mapping += started.elapsed() }
+        result
+    }
+
+    /// Attempts to serve a `Declared` protocol request directly from cached
+    /// serialized JSON when the method's `(path_field, text_field)` shape is known.
+    fn try_cached_protocol(&mut self, protocol_key: u64, method: &str, params: &serde_json::Value) -> Option<Vec<u8>> {
+        if !self.cache || crate::engine::transform::map_check() { return None }
+        let (path_field, text_field) = self.protocol_shapes.get(&(protocol_key, method.to_owned()))?.clone();
+        let obj = params.as_object()?;
+        let raw_path = obj.get(&path_field)?.as_str()?;
+        let text = obj.get(&text_field)?.as_str()?;
+        let path = normalize_path(&self.cwd.join(raw_path));
+        let started = Instant::now();
+        let key = self.config_for_file(&path).ok()?;
+        let req_key = protocol_req_key(protocol_key, method, obj, &text_field);
+        let config = self.configs.get(&key)?;
+        let rel = config.rel(&path);
+        let bytes = config.cache.as_ref()?.get_protocol(&rel, text, req_key)?.to_vec();
+        if let Some(stats) = &mut self.stats {
+            stats.files += 1;
+            stats.hits += 1;
+            stats.mapping += started.elapsed();
+        }
+        Some(bytes)
+    }
+
+    fn begin_trace(&mut self) {
+        if self.cache { self.trace = Some(ProtocolTrace::default()) }
+    }
+
+    fn finish_trace(&mut self, protocol_key: u64, method: &str, params: &serde_json::Value, json: &[u8]) {
+        let Some(trace) = self.trace.take() else { return };
+        if trace.other_calls || trace.map_calls.len() != 1 { return }
+        let Some(obj) = params.as_object() else { return };
+        let (called_path, called_text) = &trace.map_calls[0];
+        // Each must be exactly one param: one that only equals the path or
+        // text could be another value the method reads.
+        let only = |wanted: &str| -> Option<String> {
+            let mut matching = obj.iter().filter(|(_, value)| value.as_str() == Some(wanted)).map(|(key, _)| key);
+            let found = matching.next()?.clone();
+            matching.next().is_none().then_some(found)
+        };
+        let (Some(pf), Some(tf)) = (only(called_path), only(called_text)) else { return };
+        if pf == tf { return }
+        let path = normalize_path(&self.cwd.join(called_path));
+        let Some(cfg_key) = self.config_of_file(&path) else { return };
+        let req_key = protocol_req_key(protocol_key, method, obj, &tf);
+        self.protocol_shapes.entry((protocol_key, method.to_owned())).or_insert_with(|| (pf.clone(), tf.clone()));
+        if let Some(config) = self.configs.get_mut(&cfg_key) {
+            let rel = config.rel(&path);
+            if let Some(cache) = &mut config.cache {
+                cache.record_protocol_shape(protocol_key, method.to_owned(), pf, tf);
+                cache.store_protocol(&rel, called_text, req_key, json.to_vec());
+            }
+        }
     }
 
     /// Reads the view while reading the config the server will most likely
@@ -267,20 +502,151 @@ impl Drop for Server {
 
 impl crate::expr::protocol::Host for Server {
     fn map_file(&mut self, path: &str, text: &str) -> Result<Value<'static>, String> {
+        if let Some(trace) = &mut self.trace {
+            trace.map_calls.push((path.to_owned(), text.to_owned()));
+        }
         Ok(mapped_value(&self.mapped(path, text)?))
     }
 
-    /// Reads the config afresh: a tool asks when a project (re)opens.
+    /// The identity of the config `path` falls under, as built (a config
+    /// kept by an earlier build without errors answers without building).
     fn config_identity(&mut self, path: &str) -> Result<Value<'static>, String> {
         let Some(config) = self.config_of(Path::new(path)) else { return Ok(Value::from("no config")) };
-        self.configs.remove(&config);
-        let project = self.project(Path::new(path))?;
-        Ok(Value::from(format!("{:x}", project.linter.identity)))
+        let key = self.config(&config)?;
+        let Server { cwd, configs, stats, .. } = self;
+        let identity = configs.get_mut(&key).expect("read config").identity(cwd, stats)?;
+        Ok(Value::from(format!("{identity:x}")))
     }
 
     fn config_files(&mut self, path: &str) -> Result<Value<'static>, String> {
         Ok(Value::list(self.config_of(Path::new(path)).into_iter().map(|config| Value::from(config.display().to_string())).collect()))
     }
+}
+
+/// The [`Server`] as a declared protocol's host, shared with the loop
+/// answering requests; it notes every host call into the trace of the
+/// method being answered ([`Server::finish_trace`]).
+struct SharedHost(Rc<RefCell<Server>>);
+
+impl SharedHost {
+    /// The server, noting a host call that isn't `map_file`.
+    fn other(&self) -> std::cell::RefMut<'_, Server> {
+        let mut server = self.0.borrow_mut();
+        if let Some(trace) = &mut server.trace { trace.other_calls = true }
+        server
+    }
+}
+
+impl crate::expr::protocol::Host for SharedHost {
+    fn map_file(&mut self, path: &str, text: &str) -> Result<Value<'static>, String> {
+        self.0.borrow_mut().map_file(path, text)
+    }
+
+    fn config_identity(&mut self, path: &str) -> Result<Value<'static>, String> {
+        self.other().config_identity(path)
+    }
+
+    fn config_files(&mut self, path: &str) -> Result<Value<'static>, String> {
+        self.other().config_files(path)
+    }
+
+    fn forward(&mut self, params: Value<'static>) -> Result<Value<'static>, String> {
+        self.other().forward(params)
+    }
+
+    fn ask(&mut self, method: &str, params: Value<'static>) -> Result<Value<'static>, String> {
+        self.other().ask(method, params)
+    }
+
+    fn hover_at(&mut self, uri: &str, position: Value<'static>) -> Result<Value<'static>, String> {
+        self.other().hover_at(uri, position)
+    }
+
+    fn command_text(&mut self, name: &str, args: Vec<String>, reads: Vec<String>) -> Result<Value<'static>, String> {
+        self.other().command_text(name, args, reads)
+    }
+
+    fn list_files(&mut self, dir: &str, extension: &str) -> Result<Value<'static>, String> {
+        self.other().list_files(dir, extension)
+    }
+
+    fn read_text(&mut self, path: &str) -> Result<Value<'static>, String> {
+        self.other().read_text(path)
+    }
+
+    fn ask_server(&mut self, name: &str, method: &str, params: Value<'static>) -> Result<Value<'static>, String> {
+        self.other().ask_server(name, method, params)
+    }
+
+    fn document_source(&mut self, uri: &str, position: Value<'static>) -> Result<Value<'static>, String> {
+        self.other().document_source(uri, position)
+    }
+
+    fn indexed(&mut self, name: &str, key: &str) -> Result<Value<'static>, String> {
+        self.other().indexed(name, key)
+    }
+}
+
+/// What a kept `own` protocol reply answers besides the file's text: this
+/// build wrote it, and with a source map the path it names.
+fn own_req_key(raw_path: &str, source_map: bool) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::fx_hash::FxHasher::default();
+    h.write(b"own\0");
+    h.write_u64(crate::engine::reads::build_hash());
+    h.write_u8(u8::from(source_map));
+    if source_map { h.write(raw_path.as_bytes()); }
+    h.finish()
+}
+
+/// What a kept reply of a declared protocol's `method` answers besides the
+/// file's text (its `text_field` param, keyed by the entry): the protocol as
+/// this build runs it (`protocol_key`) and every other param as sent.
+fn protocol_req_key(protocol_key: u64, method: &str, obj: &serde_json::Map<String, serde_json::Value>, text_field: &str) -> u64 {
+    use std::hash::Hasher;
+    let mut h = crate::fx_hash::FxHasher::default();
+    h.write_u64(protocol_key);
+    h.write(method.as_bytes());
+    h.write_u8(0);
+    for (k, v) in obj {
+        if k == text_field { continue }
+        h.write(k.as_bytes());
+        h.write_u8(0);
+        if let Ok(s) = serde_json::to_string(v) { h.write(s.as_bytes()); }
+        h.write_u8(0);
+    }
+    h.finish()
+}
+
+/// Writes `Mapped` (with optional `sourceMap`) directly as JSON bytes with keys
+/// in alphabetical order matching `to_json(&mapped_value(...))`.
+fn write_mapped_json(mapped: &Mapped, source_map: Option<&str>, out: &mut Vec<u8>) {
+    use crate::expr::json::write_json_str;
+    out.extend_from_slice(b"{\"pieces\":[");
+    for (i, piece) in mapped.pieces.iter().enumerate() {
+        if i > 0 { out.push(b','); }
+        let _ = write!(
+            out,
+            "{{\"kind\":\"{}\",\"output\":{{\"end_offset\":{},\"offset\":{}}},\"source\":{{\"end_offset\":{},\"offset\":{}}}}}",
+            piece.kind.name(), piece.output.end, piece.output.start, piece.source.end, piece.source.start,
+        );
+    }
+    out.extend_from_slice(b"],\"problems\":[");
+    for (i, problem) in mapped.problems.iter().enumerate() {
+        if i > 0 { out.push(b','); }
+        let _ = write!(out, "{{\"end_offset\":{},\"message\":", problem.end);
+        write_json_str(&problem.message, out);
+        let _ = write!(out, ",\"offset\":{}}}", problem.start);
+    }
+    if let Some(sm) = source_map {
+        out.extend_from_slice(b"],\"sourceMap\":");
+        write_json_str(sm, out);
+        out.extend_from_slice(b",\"text\":");
+    } else {
+        out.extend_from_slice(b"],\"text\":");
+    }
+    write_json_str(&mapped.text, out);
+    out.push(b'}');
 }
 
 /// A mapping as protocol methods read it.
@@ -337,16 +703,36 @@ fn map(output: &mut Output<'_>, args: &MapArgs, config: &ConfigArg, mut options:
     match protocol {
         Some(protocol) => {
             // Its methods map files through this server.
-            let _host = crate::expr::protocol::install(Box::new(server));
-            serve(output, input, out, |method, params| protocol.answer(method, params))
+            // Replies and shapes kept for one build answer only for it: this
+            // file writes them, and the mapping stamp leaves it out.
+            let protocol_key = crate::engine::reads::hash_bytes(&[protocol.linter.fingerprint.to_le_bytes(), crate::engine::reads::build_hash().to_le_bytes()].concat());
+            let shared = Rc::new(RefCell::new(server));
+            let _host = crate::expr::protocol::install(Box::new(SharedHost(shared.clone())));
+            serve_raw(output, input, out, |method, params| {
+                if let Some(bytes) = shared.borrow_mut().try_cached_protocol(protocol_key, method, params) {
+                    return Ok(bytes);
+                }
+                shared.borrow_mut().begin_trace();
+                let res = protocol.answer_raw(method, params);
+                match res {
+                    Ok(bytes) => {
+                        shared.borrow_mut().finish_trace(protocol_key, method, params, &bytes);
+                        Ok(bytes)
+                    }
+                    Err(err) => {
+                        shared.borrow_mut().trace = None;
+                        Err(err)
+                    }
+                }
+            })
         }
-        None => serve(output, input, out, |method, params| own(&mut server, method, params)),
+        None => serve_raw(output, input, out, |method, params| own_raw(&mut server, method, params)),
     }
 }
 
-/// Answers each request until input ends.
-fn serve(output: &mut Output<'_>, input: &mut impl BufRead, out: &mut impl Write,
-    mut answer: impl FnMut(&str, &serde_json::Value) -> Result<serde_json::Value, String>) -> u8
+/// Answers each request until input ends, writing pre-serialized JSON result bytes directly.
+fn serve_raw(output: &mut Output<'_>, input: &mut impl BufRead, out: &mut impl Write,
+    mut answer: impl FnMut(&str, &serde_json::Value) -> Result<Vec<u8>, String>) -> u8
 {
     loop {
         let message = match transport::read(input) {
@@ -358,28 +744,24 @@ fn serve(output: &mut Output<'_>, input: &mut impl BufRead, out: &mut impl Write
             }
         };
         // Notifications want no answer.
-        let Some(id) = message.get("id").cloned() else { continue };
-        let reply = match answer(message["method"].as_str().unwrap_or(""), &message["params"]) {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error } }),
+        let Some(id) = message.get("id") else { continue };
+        let write_res = match answer(message["method"].as_str().unwrap_or(""), &message["params"]) {
+            Ok(result_bytes) => transport::write_raw_result(out, id, &result_bytes),
+            Err(error) => transport::write(out, &json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": error } })),
         };
-        if transport::write(out, &reply).is_err() { return 1 }
+        if write_res.is_err() { return 1 }
     }
 }
 
-/// dxlint's own protocol.
-fn own(server: &mut Server, method: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+/// dxlint's own protocol, serialized directly to JSON bytes.
+fn own_raw(server: &mut Server, method: &str, params: &serde_json::Value) -> Result<Vec<u8>, String> {
     match method {
-        "initialize" => Ok(json!({ "protocolVersion": PROTOCOL_VERSION, "positionEncoding": "utf-8" })),
+        "initialize" => Ok(format!("{{\"positionEncoding\":\"utf-8\",\"protocolVersion\":{PROTOCOL_VERSION}}}").into_bytes()),
         "map" => {
             let path = params["path"].as_str().ok_or("map without path")?;
             let text = params["text"].as_str().ok_or("map without text")?;
-            let mapped = server.mapped(path, text)?;
-            let mut result = to_json(&mapped_value(&mapped));
-            if params["sourceMap"].as_bool() == Some(true) {
-                result["sourceMap"] = serde_json::Value::String(mapped.source_map(path, text));
-            }
-            Ok(result)
+            let source_map = params["sourceMap"].as_bool() == Some(true);
+            server.own_map_json(path, text, source_map)
         }
         _ => Err(format!("unknown method `{method}`")),
     }
@@ -392,9 +774,12 @@ struct Declared {
 }
 
 impl Declared {
-    fn answer(&self, method: &str, params: &serde_json::Value) -> Result<serde_json::Value, String> {
+    fn answer_raw(&self, method: &str, params: &serde_json::Value) -> Result<Vec<u8>, String> {
         let (_, function) = self.methods.iter().find(|(name, _)| name == method).ok_or_else(|| format!("unknown method `{method}`"))?;
-        crate::expr::Ctx::call_static(&self.linter.grammar, function, vec![from_json(params)]).map(|answer| to_json(&answer))
+        let answer = crate::expr::Ctx::call_static(&self.linter.grammar, function, vec![from_json(params)])?;
+        let mut out = Vec::with_capacity(256);
+        write_json(&answer, &mut out);
+        Ok(out)
     }
 }
 
@@ -455,7 +840,7 @@ fn preview(output: &mut Output<'_>, server: &mut Server, paths: &[PathBuf]) -> u
     code
 }
 
-use crate::expr::json::{from_json, to_json};
+use crate::expr::json::{from_json, write_json};
 
 #[cfg(test)]
 mod tests {
@@ -502,6 +887,36 @@ mod tests {
 
     fn request(id: u64, method: &str, params: serde_json::Value) -> serde_json::Value {
         json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params })
+    }
+
+    /// The `own` protocol writes a mapping as its protocol value prints.
+    #[test]
+    fn written_mappings_are_what_their_values_print() {
+        let dir = dir("written", CONFIG, TEXT);
+        let mut server = server(&dir, None, false);
+        let path = dir.join("a.wts").to_string_lossy().into_owned();
+        let mapped = server.mapped(&path, TEXT).unwrap();
+        for source_map in [None, Some(mapped.source_map(&path, TEXT))] {
+            let mut written = Vec::new();
+            write_mapped_json(&mapped, source_map.as_deref(), &mut written);
+            let mut expected = crate::expr::json::to_json(&mapped_value(&mapped));
+            if let Some(map) = &source_map { expected["sourceMap"] = json!(map) }
+            assert_eq!(String::from_utf8(written).unwrap(), expected.to_string());
+        }
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A config that reads but fails to build has no identity, for this
+    /// mapper and the next one: only a built config is kept for later ones.
+    #[test]
+    fn a_config_that_fails_to_build_has_no_identity() {
+        use crate::expr::protocol::Host;
+        let dir = dir("unbuilt", "lang js \"*.wts\"\nrule no-such-rule\n", "x\n");
+        for mapper in ["first", "next"] {
+            let mut server = server(&dir, None, true);
+            assert!(server.config_identity(&dir.to_string_lossy()).is_err(), "the {mapper} mapper");
+        }
+        std::fs::remove_dir_all(dir).ok();
     }
 
     /// dxlint's own protocol: the mapped text, each piece pointing at the

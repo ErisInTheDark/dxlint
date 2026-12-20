@@ -226,16 +226,23 @@ impl Linter {
 
     /// Runs only the `index` rules of each of `files` inside `run` across up
     /// to `jobs` threads, delivering results to `each` in `files` order.
-    pub fn file_each_in(&self, run: &LintRun<'_>, jobs: usize, files: Vec<PathBuf>, mut each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
+    pub fn file_each_in(&self, run: &LintRun<'_>, jobs: usize, files: Vec<PathBuf>, each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
         let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
+        self.file_each_only_in(run, jobs, files, &only, each);
+    }
+
+    /// Runs only the `index` rules marked in `only` of each of `files` inside
+    /// `run` across up to `jobs` threads, delivering results to `each` in
+    /// `files` order.
+    pub fn file_each_only_in(&self, run: &LintRun<'_>, jobs: usize, files: Vec<PathBuf>, only: &[bool], mut each: impl FnMut(PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)) {
         if !only.iter().any(|&on| on) { return }
-        let files: Vec<PathBuf> = files.into_iter().filter(|path| self.any_rule_applies(&self.relative(path), &only)).collect();
+        let files: Vec<PathBuf> = files.into_iter().filter(|path| self.any_rule_applies(&self.relative(path), only)).collect();
         if files.is_empty() { return }
         let threads = jobs.max(1).min(files.len());
         if threads <= 1 {
             for path in files {
                 let (Some(text), content) = reads::read_unrecorded(&path) else { continue };
-                let found = self.split(run.lint_only(&path, &text, &only)).filed;
+                let found = self.split(run.lint_only(&path, &text, only)).filed;
                 let rel = self.relative(&path).to_string_lossy().replace('\\', "/");
                 each(path, rel, content, text, found);
             }
@@ -244,7 +251,7 @@ impl Linter {
         let next = AtomicUsize::new(0);
         let mut results: Vec<(usize, PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)> = std::thread::scope(|s| {
             let handles: Vec<_> = (0..threads).map(|_| {
-                let (files, only, next) = (&files, &only, &next);
+                let (files, only, next) = (&files, only, &next);
                 std::thread::Builder::new().stack_size(super::WORKER_STACK).spawn_scoped(s, move || {
                     let _pool = crate::alloc::own_pool();
                     let mut out = Vec::new();

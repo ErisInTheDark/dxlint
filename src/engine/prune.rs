@@ -532,6 +532,197 @@ pub(super) fn rules_mentioning<'a>(config: &'a Config, name: &str) -> Vec<&'a cr
     }).map(|r| &**r).collect()
 }
 
+/// Which `index` names each live rule reads through `indexed(...)`, resolved
+/// through helper functions (including single-hop/chained parameter forwarding
+/// such as `fn f(idx, k) = indexed(idx, k)` called with `f("my-index", x)`).
+pub(super) fn rule_indexes_read(config: &Config) -> FxHashMap<&str, crate::engine::IndexesRead> {
+    use crate::engine::IndexesRead;
+
+    #[derive(Default, Clone, PartialEq, Eq)]
+    struct FnInfo {
+        names: Vec<String>,
+        /// Parameter positions forwarded straight into `indexed`'s first arg.
+        params: Vec<usize>,
+        all: bool,
+    }
+
+    fn push_name(names: &mut Vec<String>, s: &str) {
+        if !names.iter().any(|existing| existing == s) {
+            names.push(s.to_owned());
+        }
+    }
+
+    /// What reading `callee` (a helper or attribute) reads, its forwarded
+    /// parameters aside.
+    fn absorb(out: &mut FnInfo, callee: Option<&FnInfo>) {
+        let Some(callee) = callee else { return };
+        out.all |= callee.all;
+        for n in &callee.names { push_name(&mut out.names, n); }
+    }
+
+    fn push_param(params: &mut Vec<usize>, slot: usize) {
+        if !params.contains(&slot) {
+            params.push(slot);
+        }
+    }
+
+    fn resolve_arg(arg: Option<&Expr>, param_names: &[&str], out: &mut FnInfo) {
+        match arg.map(|e| &e.kind) {
+            Some(ExprKind::Str(s)) => push_name(&mut out.names, s),
+            Some(ExprKind::Var(path)) if path.len() == 1 => {
+                if let Some(pos) = param_names.iter().position(|&p| p == path[0].text.as_str()) {
+                    push_param(&mut out.params, pos);
+                } else {
+                    out.all = true;
+                }
+            }
+            _ => out.all = true,
+        }
+    }
+
+    fn scan_expr(
+        e: &Expr,
+        param_names: &[&str],
+        fn_info: &FxHashMap<&str, FnInfo>,
+        attr_info: &FxHashMap<&str, FnInfo>,
+        out: &mut FnInfo,
+    ) {
+        match &e.kind {
+            ExprKind::Call(name, args) => {
+                if name.text == "indexed" {
+                    resolve_arg(args.first(), param_names, out);
+                } else if let Some(callee) = fn_info.get(name.text.as_str()) {
+                    absorb(out, Some(callee));
+                    for &slot in &callee.params {
+                        resolve_arg(args.get(slot), param_names, out);
+                    }
+                }
+                for a in args { scan_expr(a, param_names, fn_info, attr_info, out); }
+            }
+            ExprKind::NodeCall(recv, name, args) => {
+                scan_expr(recv, param_names, fn_info, attr_info, out);
+                absorb(out, attr_info.get(name.text.as_str()));
+                for a in args { scan_expr(a, param_names, fn_info, attr_info, out); }
+            }
+            ExprKind::Var(path) => {
+                for seg in path {
+                    absorb(out, attr_info.get(seg.text.as_str()));
+                }
+            }
+            ExprKind::Key(base, key) => {
+                scan_expr(base, param_names, fn_info, attr_info, out);
+                absorb(out, attr_info.get(key.text.as_str()));
+            }
+            ExprKind::Template(parts) => {
+                for p in parts {
+                    if let TemplatePart::Expr(inner, _) = p {
+                        scan_expr(inner, param_names, fn_info, attr_info, out);
+                    }
+                }
+            }
+            ExprKind::List(items) => {
+                for i in items { scan_expr(i, param_names, fn_info, attr_info, out); }
+            }
+            ExprKind::Record(entries) => {
+                for (_, v) in entries { scan_expr(v, param_names, fn_info, attr_info, out); }
+            }
+            ExprKind::Lambda(params, body) => {
+                // Shadow outer parameter names inside the lambda.
+                let shadowed: Vec<&str> = param_names.iter().copied()
+                    .map(|p| if params.iter().any(|lp| lp.text == p) { "" } else { p })
+                    .collect();
+                scan_expr(body, &shadowed, fn_info, attr_info, out);
+            }
+            ExprKind::Unary(_, a) | ExprKind::Test(a, _) | ExprKind::Is(a, _) | ExprKind::Trait(a, _, _) => {
+                scan_expr(a, param_names, fn_info, attr_info, out);
+            }
+            ExprKind::Binary(_, a, b) | ExprKind::Nullish(a, b) | ExprKind::Index(a, b) => {
+                scan_expr(a, param_names, fn_info, attr_info, out);
+                scan_expr(b, param_names, fn_info, attr_info, out);
+            }
+            ExprKind::If(c, a, b) => {
+                scan_expr(c, param_names, fn_info, attr_info, out);
+                scan_expr(a, param_names, fn_info, attr_info, out);
+                scan_expr(b, param_names, fn_info, attr_info, out);
+            }
+            ExprKind::Pipeline(steps) => {
+                for step in steps {
+                    match &step.stage {
+                        PipelineStage::Value(v) | PipelineStage::Then(_, v) => {
+                            scan_expr(v, param_names, fn_info, attr_info, out);
+                        }
+                        PipelineStage::Call(name, args) => {
+                            if name.text == "indexed" {
+                                // First arg is piped value (unknown statically).
+                                out.all = true;
+                            } else if let Some(callee) = fn_info.get(name.text.as_str()) {
+                                absorb(out, Some(callee));
+                                for &slot in &callee.params {
+                                    if slot == 0 {
+                                        out.all = true;
+                                    } else {
+                                        resolve_arg(args.get(slot - 1), param_names, out);
+                                    }
+                                }
+                            }
+                            for a in args { scan_expr(a, param_names, fn_info, attr_info, out); }
+                        }
+                    }
+                }
+            }
+            ExprKind::Str(_) | ExprKind::Num(_) | ExprKind::Bool(_) | ExprKind::Null => {}
+        }
+    }
+
+    let mut fn_info: FxHashMap<&str, FnInfo> = FxHashMap::default();
+    let mut attr_info: FxHashMap<&str, FnInfo> = FxHashMap::default();
+    // Fixed-point over functions and attributes (typically 2-3 iterations).
+    loop {
+        let mut changed = false;
+        for f in &config.functions {
+            let params: Vec<&str> = f.params.iter().map(|p| p.text.as_str()).collect();
+            let mut next = fn_info.get(f.name.text.as_str()).cloned().unwrap_or_default();
+            let before = next.clone();
+            scan_expr(&f.body, &params, &fn_info, &attr_info, &mut next);
+            if next != before {
+                fn_info.insert(f.name.text.as_str(), next);
+                changed = true;
+            }
+        }
+        for a in &config.attrs {
+            let mut next = attr_info.get(a.name.text.as_str()).cloned().unwrap_or_default();
+            let before = next.clone();
+            scan_expr(&a.expr, &[], &fn_info, &attr_info, &mut next);
+            if next != before {
+                attr_info.insert(a.name.text.as_str(), next);
+                changed = true;
+            }
+        }
+        if !changed { break }
+    }
+
+    let mut result: FxHashMap<&str, IndexesRead> = FxHashMap::default();
+    for r in config.rules.iter().filter(|r| r.live()) {
+        let mut info = FnInfo::default();
+        for e in rule_exprs(r) {
+            scan_expr(e, &[], &fn_info, &attr_info, &mut info);
+        }
+        let read = if info.all {
+            IndexesRead::All
+        } else if !info.names.is_empty() {
+            info.names.sort();
+            info.names.dedup();
+            IndexesRead::Named(info.names)
+        } else {
+            IndexesRead::None
+        };
+        if read != IndexesRead::None {
+            result.insert(r.name.text.as_str(), read);
+        }
+    }
+    result
+}
+
 /// Adds to `needed` everything its names depend on.
 fn close<'a>(needed: &mut Names<'a>, dependencies: &FxHashMap<&'a str, Names<'a>>) {
     let mut queue: Vec<&str> = needed.iter().copied().collect();
@@ -592,14 +783,21 @@ fn mentioned<'a>(slot: &'a Mentions, out: &mut Names<'a>, find: impl FnOnce(&mut
 
 /// Names a rule's clauses mention.
 fn rule_names<'a>(r: &'a crate::config::ast::RuleDef, out: &mut Names<'a>) {
-    let indent_levels = r.indents.iter().flat_map(|i| i.by.iter().chain(&i.from));
-    let fixes = r.fix.iter().flat_map(|f| f.exprs()).chain(r.suggestions.iter().flat_map(|s| s.exprs()));
-    for e in r.when.iter().chain(&r.message).chain(fixes).chain(&r.report_at).chain(r.each.as_ref().map(|(_, e)| e)).chain(r.locals.iter().map(|(_, e)| e)).chain(&r.item_when).chain(r.item_locals.iter().map(|(_, e)| e)).chain(indent_levels).chain(&r.indent_reset) {
+    for e in rule_exprs(r) {
         expr_names(e, out);
     }
     for i in &r.indents {
         out.extend(i.targets.iter().filter_map(|(p, _)| parent_name(p)));
     }
+}
+
+/// Every expression a rule's clauses hold.
+fn rule_exprs(r: &crate::config::ast::RuleDef) -> impl Iterator<Item = &Expr> {
+    let indent_levels = r.indents.iter().flat_map(|i| i.by.iter().chain(&i.from));
+    let fixes = r.fix.iter().flat_map(|f| f.exprs()).chain(r.suggestions.iter().flat_map(|s| s.exprs()));
+    r.when.iter().chain(&r.message).chain(fixes).chain(&r.report_at).chain(r.each.as_ref().map(|(_, e)| e))
+        .chain(r.locals.iter().map(|(_, e)| e)).chain(&r.item_when).chain(r.item_locals.iter().map(|(_, e)| e))
+        .chain(indent_levels).chain(&r.indent_reset)
 }
 
 #[cfg(test)]

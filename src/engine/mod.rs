@@ -85,6 +85,17 @@ pub enum NodeSelection {
     Attribute(u16),
 }
 
+/// Which `index` rules a rule reads through `indexed(...)`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum IndexesRead {
+    #[default]
+    None,
+    /// Reads only these specific `index` rule names.
+    Named(Vec<String>),
+    /// Reads `indexed(...)` with a non-literal index name (may read any index).
+    All,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 pub struct Rule {
     /// A `transform` runs only when a file is mapped ([`transform`]), a
@@ -103,6 +114,8 @@ pub struct Rule {
     pub(crate) live: bool,
     /// Whether it, or a helper or `let` it reaches, reads `indexed()`.
     pub(crate) reads_index: bool,
+    /// Which `index` names this rule reads through `indexed(...)`.
+    pub(crate) indexes_read: IndexesRead,
     /// A `files` block copy whose options are read at runtime instead of
     /// folded in ([`scopes`]).
     pub(crate) unfolded: bool,
@@ -1204,10 +1217,14 @@ impl Linter {
     fn mentions_global(&self, path: &Path, name: &str) -> bool {
         use crate::names::modules::index::PublicationKind;
         let Some(unit) = self.unit_quiet(path, None).1 else { return true };
-        let Some(front) = unit.parsed.front else { return true };
         let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None };
-        let native = self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone());
-        let index = crate::names::modules::index::module_index(&unit.parsed.tree, &self.names, &unit.text, &|text| native.name_key(text), None);
+        let native = unit.parsed.front.map(|front| {
+            self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone())
+        });
+        let index = crate::names::modules::index::module_index(&unit.parsed.tree, &self.names, &unit.text, &|text| match &native {
+            Some(native) => native.name_key(text),
+            None => std::borrow::Cow::Borrowed(text),
+        }, None);
         let links = index.links(unit.parsed.tree.root);
         if links.is_empty() && !index.mentions(name, u64::MAX, PublicationKind::Globals) { return false }
         let plans: Vec<_> = index.plans(unit.parsed.tree.root, Some((name, u64::MAX)), PublicationKind::Globals)
@@ -1333,6 +1350,69 @@ impl Linter {
         let severity = |i: usize| settings.as_ref().map_or(self.rules[i].severity, |s| s.severity[i]);
         let occurs = &self.occurs[lang];
         self.rules.iter().enumerate().any(|(i, f)| only[i] && f.applies_to(rel, lang, occurs, severity(i)))
+    }
+
+    /// Which of the index-reading checks not yet in `found` run on `path`
+    /// (applies there and its `requires` hold), marked into `found`, indexed
+    /// like the rules. True when every reader is found.
+    fn note_index_readers(&self, path: &Path, found: &mut [bool]) -> bool {
+        let reader = |i: usize| self.rules[i].checks() && self.rules[i].reads_index;
+        let rel = self.relative(path);
+        if self.ignores.matches(&rel) { return false }
+        let Some(lang) = self.grammar.lang_for(&rel) else { return false };
+        let settings = self.scopes.for_file(&rel, &self.rules);
+        let severity = |i: usize| settings.as_ref().map_or(self.rules[i].severity, |s| s.severity[i]);
+        let occurs = &self.occurs[lang];
+        let mut text: Option<Option<std::sync::Arc<str>>> = None;
+        let unfound: Vec<usize> = (0..self.rules.len()).filter(|&i| reader(i) && !found[i]).collect();
+        for i in unfound {
+            let rule = &self.rules[i];
+            if !rule.applies_to(&rel, lang, occurs, severity(i)) { continue }
+            if !rule.requires.is_empty() {
+                let text = text.get_or_insert_with(|| reads::read_unrecorded(path).0);
+                if !text.as_deref().is_some_and(|t| rule.requires.iter().all(|re| re.is_match(t))) { continue }
+            }
+            found[i] = true;
+        }
+        (0..self.rules.len()).all(|i| !reader(i) || found[i])
+    }
+
+    /// The `index` rules the readers `readers` marks read, as a mask over the rules.
+    fn indexes_read_by(&self, readers: &[bool]) -> Vec<bool> {
+        let mut all = false;
+        let mut names = crate::fx_hash::FxHashSet::default();
+        for (rule, _) in self.rules.iter().zip(readers).filter(|(_, &on)| on) {
+            match &rule.indexes_read {
+                IndexesRead::None => {}
+                IndexesRead::All => all = true,
+                IndexesRead::Named(list) => names.extend(list.iter().map(String::as_str)),
+            }
+        }
+        self.rules.iter().map(|rule| rule.files() && (all || names.contains(rule.name.as_str()))).collect()
+    }
+
+    /// The `index` rules some check running on one of `files` reads, as a
+    /// mask over the rules: a run linting none of their readers files nothing.
+    pub fn needed_indexes_for(&self, files: &[(u64, PathBuf)]) -> Vec<bool> {
+        let mut readers = vec![false; self.rules.len()];
+        if self.reads_index {
+            for (_, path) in files {
+                if self.note_index_readers(path, &mut readers) { break }
+            }
+        }
+        self.indexes_read_by(&readers)
+    }
+
+    /// Of `needed`, the `index` rules the checks running on `path` read, by
+    /// rule position.
+    pub fn file_needed_indexes(&self, path: &Path, needed: &[bool]) -> Vec<usize> {
+        let mut readers = vec![false; self.rules.len()];
+        self.note_index_readers(path, &mut readers);
+        if !readers.contains(&true) { return Vec::new() }
+        self.indexes_read_by(&readers).into_iter().zip(needed).enumerate()
+            .filter(|(_, (read, &need))| *read && need)
+            .map(|(i, _)| i)
+            .collect()
     }
 
     /// A lint with the rules `only` marks (`None`: all).

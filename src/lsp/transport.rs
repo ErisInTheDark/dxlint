@@ -38,6 +38,24 @@ pub fn write(out: &mut impl Write, msg: &Value) -> io::Result<()> {
     out.flush()
 }
 
+/// Writes a JSON-RPC success reply whose `result` is already serialized JSON bytes.
+pub fn write_raw_result(out: &mut impl Write, id: &Value, result_json: &[u8]) -> io::Result<()> {
+    let id_json = serde_json::to_string(id)?;
+    let prefix = b"{\"jsonrpc\":\"2.0\",\"id\":";
+    let mid = b",\"result\":";
+    let suffix = b"}";
+    let len = prefix.len() + id_json.len() + mid.len() + result_json.len() + suffix.len();
+    let mut frame = Vec::with_capacity(len + 32);
+    write!(&mut frame, "Content-Length: {len}\r\n\r\n")?;
+    frame.extend_from_slice(prefix);
+    frame.extend_from_slice(id_json.as_bytes());
+    frame.extend_from_slice(mid);
+    frame.extend_from_slice(result_json);
+    frame.extend_from_slice(suffix);
+    out.write_all(&frame)?;
+    out.flush()
+}
+
 /// Cloneable handle that serialises every outgoing message through one
 /// writer thread, so background scans can publish while requests run.
 #[derive(Clone)]

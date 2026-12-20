@@ -1520,6 +1520,32 @@ in entry rule dead-entry warn "nothing uses {slice(text, 6)}" { when count(index
 }
 
 #[test]
+fn files_reading_an_index_see_it_whole_while_the_lint_files_it() {
+    // a.t reads `uses` and files `leads`, b.t reads `leads` and files `uses`,
+    // c.t reads nothing: whichever group lints first, each reads every filing.
+    let config = r#"
+lang t "*.t"
+in .t match use /use \w+/
+in use index uses by slice(text, 4)
+in .t match lead /lead \w+/
+in lead index leads by slice(text, 5)
+in .t match entry /entry \w+/
+in entry rule unused warn "nothing uses {slice(text, 6)}" { when count(indexed("uses", slice(text, 6))) == 0 }
+in .t match want /want \w+/
+in want rule unled warn "nothing leads {slice(text, 5)}" { when count(indexed("leads", slice(text, 5))) == 0 }
+"#;
+    let files = [(".dx", config), ("a.t", "entry Apple\nentry Kiwi\nentry Plum\nlead Pear\n"), ("b.t", "want Pear\nwant Fig\nuse Kiwi\n"), ("c.t", "use Apple\nlead Fig2\n")];
+    let dir = project("cli-index-waves", &files);
+    let lint = |args: &[&str]| stdout(&dxlint(&dir, args));
+    let cold = lint(&["--no-cache", "--jobs", "1"]);
+    let reported = |name: &str| cold.contains(&format!("nothing {name}"));
+    assert!(reported("uses Plum") && reported("leads Fig"), "{cold}");
+    assert!(!reported("uses Apple") && !reported("uses Kiwi") && !reported("leads Pear"), "{cold}");
+    assert_eq!(cold, lint(&["--jobs", "1"]));
+    assert_eq!(cold, lint(&["--jobs", "1"]), "a warm run reads the index as the cold one");
+}
+
+#[test]
 fn a_filing_that_reads_another_file_files_again_when_that_file_changes() {
     let config = r#"
 import .ts
