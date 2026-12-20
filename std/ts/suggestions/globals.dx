@@ -18,10 +18,13 @@ fn ts_global_visible(n, key) = {
   })
 }
 fn ts_global_alias(n) = {
-  value declaration: n.declaration.node
-  value declarator: declaration.parent.node
-  value writes: any([...declaration.references], reference => contains(["write", "read_write"], reference.access))
-  value if n not ts_identifier || declaration not ts_declarator.name || writes then null else declarator.init.node
+  value declaration: if n is ts_identifier then n.declaration.node else null
+  value if declaration not ts_declarator.name then null else {
+    value declarator: declaration.parent.node
+    value init: declarator.init.node
+    value if init == null || any([...declaration.references], reference => contains(["write", "read_write"], reference.access))
+      then null else init
+  }
 }
 fn ts_global_value_compute(n) =
   when {
@@ -54,11 +57,10 @@ fn ts_global_method_candidate(n, name) = {
 }
 fn ts_global_method_compute(n) = {
   value bare: unparenthesised_node(n)
-  value program: ts_module_program(bare)
   value if bare is (ts_member, ts_index) then {
-    value global: bare.object.global_value
     value name: ts_global_method_name(bare)
-    value if global == null || name == null || contains(program.ts_global_written, global) then null else global "." name
+    value global: if name == null then null else bare.object.global_value
+    value if global == null || contains(ts_module_program(bare).ts_global_written, global) then null else global "." name
   } else if bare is ts_identifier then { value alias: ts_global_alias(bare); value alias.ts_reference_method }
     else null
 }

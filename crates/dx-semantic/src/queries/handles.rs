@@ -37,6 +37,8 @@ pub(super) static FUNCTIONS: &[QueryFunction] = &[
     QueryFunction { name: "value_children", arity: 3, call: |semantic, at, args| children(semantic, semantic.values().values(at), args) },
     QueryFunction { name: "value_signatures", arity: 1, call: |semantic, at, args| signatures(semantic, semantic.values().values(at), args) },
     QueryFunction { name: "value_constructors", arity: 1, call: |semantic, at, args| constructors(semantic, semantic.values().values(at), args) },
+    QueryFunction { name: "value_signature_sites", arity: 1, call: |semantic, at, args| signature_sites(semantic, semantic.values().values(at), args) },
+    QueryFunction { name: "value_constructor_sites", arity: 1, call: |semantic, at, args| constructor_sites(semantic, semantic.values().values(at), args) },
     QueryFunction { name: "value_bases", arity: 1, call: |semantic, at, args| bases(semantic, semantic.values().values(at), args) },
     QueryFunction { name: "call_selection", arity: 1, call: selection },
     QueryFunction { name: "call_binding", arity: 1, call: |semantic, at, _| binding(semantic, at, None) },
@@ -79,6 +81,8 @@ static HANDLES: &[HandleFunction] = &[
     HandleFunction { name: "value_children", call: children },
     HandleFunction { name: "value_signatures", call: signatures },
     HandleFunction { name: "value_constructors", call: constructors },
+    HandleFunction { name: "value_signature_sites", call: signature_sites },
+    HandleFunction { name: "value_constructor_sites", call: constructor_sites },
     HandleFunction { name: "value_bases", call: bases },
     HandleFunction { name: "value_constituents", call: |semantic, value, _| project(semantic, value) },
     HandleFunction { name: "value_trait_parts", call: trait_parts },
@@ -428,6 +432,17 @@ fn constructors(semantic: &Semantic<'_>, value: NodeValue, _: &[Value<'static>])
     headers_of(semantic, value, crate::names::calls::InvokeKind::Construct)
 }
 
+/// Only the `{file, node}` sites of each union arm's call signatures, without
+/// evaluating their parameter, receiver, or result values.
+fn signature_sites(semantic: &Semantic<'_>, value: NodeValue, _: &[Value<'static>]) -> Known<Value<'static>> {
+    header_sites_of(semantic, value, crate::names::calls::InvokeKind::Call)
+}
+
+/// [`signature_sites`] for `new`.
+fn constructor_sites(semantic: &Semantic<'_>, value: NodeValue, _: &[Value<'static>]) -> Known<Value<'static>> {
+    header_sites_of(semantic, value, crate::names::calls::InvokeKind::Construct)
+}
+
 /// The headers a call or `new` node selects: `{selected: [site], uncertain,
 /// choices: [{site, parameters: [site]}]}` (several sites when the choice
 /// stays open); null when unknown or not an invocation.
@@ -712,6 +727,21 @@ fn site_value(site:crate::names::question::Leaf) -> Value<'static> {
         ]),
         _ => Value::Null,
     }
+}
+
+fn header_sites_of(semantic: &Semantic<'_>, value: NodeValue, kind: crate::names::calls::InvokeKind) -> Known<Value<'static>> {
+    let calls = semantic.calls();
+    let Known::Yes(arms) = calls.headers(&value, kind) else { return Known::Unknown };
+    let mut alternatives = Vec::with_capacity(arms.len());
+    for arm in arms {
+        let mut sites = Vec::with_capacity(arm.len());
+        for header in arm {
+            if !semantic.question.budget.step() { return Known::Unknown }
+            sites.push(site_value(header.site));
+        }
+        alternatives.push(Value::list(sites));
+    }
+    Known::Yes(Value::list(alternatives))
 }
 
 fn headers_of(semantic: &Semantic<'_>, value: NodeValue, kind: crate::names::calls::InvokeKind) -> Known<Value<'static>> {

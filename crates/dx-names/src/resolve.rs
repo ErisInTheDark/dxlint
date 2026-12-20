@@ -404,6 +404,16 @@ impl Names {
         let mut uses = Vec::new();
         let mut declared = Vec::new();
         let mut passed = Vec::new();
+        // When no `declares` or `targets` path can walk upward or jump via an
+        // attribute, a node's own `out.declared` bitmask is final once we
+        // finish its declarations, so redundant `resolves` on `id` itself
+        // (masked by `out.declared` or preempted by an earlier live use) can
+        // skip their `when` conditions.
+        let declares_down_only = self.kinds.iter().all(|k| {
+            k.declares.iter().all(|d| d.path.iter().all(|&l| l != dx_tree::steps::PARENT && l < dx_tree::steps::ATTR_STEP))
+                && k.targets.iter().all(|(g, _)| g.iter().all(|p| p.iter().all(|&l| l != dx_tree::steps::PARENT && l < dx_tree::steps::ATTR_STEP)))
+        });
+        let mut first_use_want = if declares_down_only { vec![0u64; tree.nodes.len()] } else { Vec::new() };
         // Node opening a scope `within` some fields -> those fields, and the
         // scope its other children sit in.
         let mut limited: FxHashMap<u32, (&[u16], Option<usize>)> = FxHashMap::default();
@@ -525,11 +535,25 @@ impl Names {
                 out.failure(id, "outside lookup requires an active scope".into());
             }
             if let Some(here) = here {
-                for r in kind.resolves.iter().filter(|r| holds(id, r.when)) {
+                let own_declared = if declares_down_only {
+                    out.declared.get(&id).map_or(0, |&(_, _, classes, _)| classes)
+                } else { 0 };
+                for r in &kind.resolves {
                     if r.path.is_empty() {
+                        if declares_down_only {
+                            let prev = first_use_want[id as usize];
+                            if (prev != 0 && own_declared & prev == 0) || (own_declared & r.classes != 0) {
+                                continue;
+                            }
+                        }
+                        if !holds(id, r.when) { continue; }
                         uses.push((id, here, r.classes, id, r.key, r.outside));
+                        if declares_down_only {
+                            first_use_want[id as usize] = r.classes;
+                        }
                         continue;
                     }
+                    if !holds(id, r.when) { continue; }
                     // A use aimed at a qualified name or parentheses passes
                     // on through `targets` (`A.B` in a type looks up `A`).
                     declared.clear();
@@ -545,7 +569,12 @@ impl Names {
                         }
                     }
                     passed.clear();
-                    uses.extend(declared.iter().map(|&name| (name, here, r.classes, id, r.key, r.outside)));
+                    for &name in &declared {
+                        uses.push((name, here, r.classes, id, r.key, r.outside));
+                        if declares_down_only && first_use_want[name as usize] == 0 {
+                            first_use_want[name as usize] = r.classes;
+                        }
+                    }
                 }
             }
         }

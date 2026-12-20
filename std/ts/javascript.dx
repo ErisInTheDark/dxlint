@@ -351,22 +351,28 @@ fn js_escape_part(token, quote, template) = {
 # surrogates become U+FFFD in `text`.
 fn js_string_parts(text) = {
   value t: "{text}"
-  value quote: slice(t, 0, 1)
-  value body: slice(t, 1, -1)
+  value quote: when {
+    starts_with(t, "\"") then "\""
+    starts_with(t, "'") then "'"
+    starts_with(t, "`") then "`"
+    else then ""
+  }
   value template: quote == "`"
-  value closed: (quote == "'" || quote == "\"" || template) && len(t) >= 2 && ends_with(t, quote)
-  value when {
-    !closed then null
-    template && re_test(body, /(?:^|[^\\])(?:\\\\)*\$\{/) then null
-    !contains(body, "\\") then
-      if contains(body, quote) || !template && re_test(body, /[\r\n]/) then null else {
-        value units: text_units(body, 1)
-        value { text: body, spans: units.spans, units: units.units }
+  value closed: quote != "" && byte_len(t) >= 2 && ends_with(t, quote)
+  value if !closed then null else {
+    value body: byte_slice(t, 1, -1)
+    value when {
+      template && re_test(body, /(?:^|[^\\])(?:\\\\)*\$\{/) then null
+      !contains(body, "\\") then
+        if contains(body, quote) || !template && (contains(body, "\n") || contains(body, "\r")) then null else {
+          value units: text_units(body, 1)
+          value { text: body, spans: units.spans, units: units.units }
+        }
+      else then {
+        value tokens: re_matches(body, /\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|([0-3][0-7]{0,2}|[4-7][0-7]?)|(\r\n|[\r\n\u{2028}\u{2029}])|([xu])|([\s\S]))|[\s\S]/)
+        value parts: map(tokens, token => js_escape_part(token, quote, template))
+        value if any(parts, part => part == null) then null else text_from_units({ value parts; filter (part) part.skip != true })
       }
-    else then {
-      value tokens: re_matches(body, /\\(?:x([0-9a-fA-F]{2})|u\{([0-9a-fA-F]+)\}|u([0-9a-fA-F]{4})|([0-3][0-7]{0,2}|[4-7][0-7]?)|(\r\n|[\r\n\u{2028}\u{2029}])|([xu])|([\s\S]))|[\s\S]/)
-      value parts: map(tokens, token => js_escape_part(token, quote, template))
-      value if any(parts, part => part == null) then null else text_from_units({ value parts; filter (part) part.skip != true })
     }
   }
 }
@@ -375,10 +381,14 @@ fn js_string_parts(text) = {
 # null for broken syntax and templates.
 fn js_string(text) = {
   value t: "{text}"
-  value quote: slice(t, 0, 1)
-  value if (quote != "'" && quote != "\"") || len(t) < 2 || !ends_with(t, quote) then null else {
-    value body: slice(t, 1, -1)
-    value if !contains(body, "\\") then (if contains(body, quote) || re_test(body, /[\r\n]/) then null else body)
+  value quote: when {
+    starts_with(t, "\"") then "\""
+    starts_with(t, "'") then "'"
+    else then ""
+  }
+  value if quote == "" || byte_len(t) < 2 || !ends_with(t, quote) then null else {
+    value body: byte_slice(t, 1, -1)
+    value if !contains(body, "\\") then (if contains(body, quote) || contains(body, "\n") || contains(body, "\r") then null else body)
       else js_string_parts(t).text
   }
 }

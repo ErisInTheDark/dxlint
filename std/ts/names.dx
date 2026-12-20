@@ -154,8 +154,8 @@ in ts_identifier {
     containing(ts_computed_key) != null && name_type_access then "query"
     else then "value"
   }
-  when ts_name_resolution == "outside" { resolves value outside ts_name_outside_method }
   when ts_name_resolution == "value" { resolves value }
+  when ts_name_resolution == "outside" { resolves value outside ts_name_outside_method }
   when ts_name_resolution == "query" { resolves query }
   when ts_name_resolution == "entity" { resolves value, type }
 }

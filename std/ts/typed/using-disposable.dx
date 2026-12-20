@@ -77,17 +77,19 @@ fn using_disposable_aliases(binding) = {
   }
   filter (alias) alias != null
 }
-fn using_disposable_owner(n) = {
-  value n.parent.node
-  walk (current) current.parent.node
-  find (current) current is (ts_function, ts_arrow, ts_method)
+fn using_disposable_skip_syntax(n) = {
+  value bare: unparenthesised_node(n)
+  value if bare is ts_assignment && bare.operator == "=" then using_disposable_skip_syntax(bare.right.node)
+    else bare == null || using_disposable_primitive(bare) || using_disposable_plain_object(bare) || using_disposable_given_literal_callback(bare)
 }
+group using_disposable_scope ts_function, ts_arrow, ts_method
+in ts_node let using_disposable_owner = containing(using_disposable_scope)
 fn using_disposable_escapes(binding) = binding != null && {
   value binding
   walk (current) using_disposable_aliases(current)
   any (current) {
-    value owner: using_disposable_owner(current)
-    value any(current.references, read => using_disposable_owner(read) != owner
+    value owner: current.using_disposable_owner
+    value any(current.references, read => read.using_disposable_owner != owner
       || any(using_disposable_carriers(read), carrier => using_disposable_leaves(carrier)))
   }
 }
@@ -99,7 +101,7 @@ fn using_disposable_declared(initializer) = {
     else kind
 }
 in ts_declarator let using_disposable_initializer = {
-  value if init == null || using_disposable_escapes(name) then null else using_disposable_declared(init.node)
+  value if init == null || using_disposable_skip_syntax(init.node) || using_disposable_escapes(name) then null else using_disposable_declared(init.node)
 }
 
 in ts_declarator.name rule es-use-using-disposable:declare {

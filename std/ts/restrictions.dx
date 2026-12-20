@@ -22,7 +22,6 @@ in ts_program rule es-module-only-used-from {
 
 # One name's sites (overloads, merges) decide together, and report once.
 fn export_usage_site(owner, name, at, before) = { owner: owner, name: name, at: at, before: before }
-fn export_usage_tagged(text, tags) = text != null && any(tags, tag => re_test(text, ("(?:^|[\\s*/])" re_escape(tag) "(?:$|[^\\w-])")))
 fn export_usage_bound(declarator) = if declarator.name.node is ts_identifier then [declarator.name.node] else {
   value [declarator.name.node]
   walk (current) current.children.nodes
@@ -48,15 +47,27 @@ in ts_program let export_usage_sites = {
   filter (statement) statement is (ts_export, ts_export_assignment)
   flat_map (statement) export_usage_statement_sites(statement, source)
 }
-fn export_usage_reports(sites, names, tags) = {
-  value sites
-  reported: filter (site) contains(names, site.name)
-    && find(sites, other => other.name == site.name).owner == site.owner
-    && !any(sites, other => other.name == site.name && export_usage_tagged(other.before, tags))
-  unique_by (site) site.owner
-  map (site) {
-    at: site.at,
-    names: { value reported; filter (other) other.owner == site.owner; map (other) other.name },
+fn export_usage_reports(sites, names, tags) = if count(names) == 0 || count(sites) == 0 then [] else {
+  value candidates: filter(sites, site => contains(names, site.name))
+  value if count(candidates) == 0 then [] else {
+    value tag_re: if count(tags) == 0 then null else {
+      value escaped: { value tags; map (tag) re_escape(tag); join "|" }
+      value "(?:^|[\\s*/])(?:" escaped ")(?:$|[^\\w-])"
+    }
+    value tagged: if tag_re == null then [] else {
+      value candidates
+      filter (site) site.before != null && re_test(site.before, tag_re)
+      map (site) site.name
+      unique
+    }
+    value untagged: if count(tagged) == 0 then candidates else filter(candidates, site => !contains(tagged, site.name))
+    value firsts: unique_by(untagged, site => site.name)
+    value reported: if count(firsts) == count(untagged) then untagged else filter(untagged, site => find(firsts, other => other.name == site.name).owner == site.owner)
+    value owners: unique_by(reported, site => site.owner)
+    value if count(owners) == count(reported) then map(owners, site => { at: site.at, names: [site.name] }) else map(owners, site => {
+      at: site.at,
+      names: { value reported; filter (other) other.owner == site.owner; map (other) other.name },
+    })
   }
 }
 @macro export_usage_options {
