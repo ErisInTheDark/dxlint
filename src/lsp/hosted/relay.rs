@@ -1,7 +1,8 @@
-//! `dxlint host <server>`: runs a `server` the root config declares, standing
-//! between it and the editor. A request its `protocol` has a method for is
-//! answered by that method, which may `forward` it, `ask` the server more and
-//! read the config's `hover`s; everything else passes through as it is.
+//! One hosted server's relay, on a thread of its own: it stands between the
+//! server and the language server's request loop (its "editor" side). A
+//! request its `protocol` has a method for is answered by that method, which
+//! may `forward` it, `ask` the server more and read the config's `hover`s;
+//! everything else passes through as it is.
 //!
 //! The server's `document`s open unsaved after `initialized`. One computed
 //! by an expression (`document "path" as ...`) is worked out on a thread of
@@ -11,15 +12,14 @@
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use serde_json::{json, Value as Json};
 
-use crate::config::ast::{DocumentSource, ServerDocument};
+use crate::config::ast::{DocumentSource, ServerDef, ServerDocument};
 use crate::config::source::{normalize_path, Disk};
 use crate::config::{self};
 use crate::engine::cache::MappedCache;
@@ -28,10 +28,19 @@ use crate::engine::Linter;
 use crate::expr::json::{from_json, to_json};
 use crate::expr::Value;
 use crate::line_index::LineIndex;
-use crate::lsp::{transport, uri};
+use crate::lsp::uri;
+
+/// The linter of the config declaring the server: the request loop swaps in
+/// the new one when the config builds again, so methods, hovers and
+/// documents always read the current config.
+pub(super) type Slot = Arc<RwLock<Arc<Linter>>>;
+
+fn current(slot: &Slot) -> Arc<Linter> {
+    slot.read().expect("linter slot").clone()
+}
 
 /// A message from either side, one side ending, or computed documents.
-enum Event {
+pub(super) enum Event {
     Editor(Json),
     Server(Json),
     EditorClosed,
@@ -45,7 +54,7 @@ enum Event {
 /// protocol's `dxlint/progress` method words it (`{ message, percentage }`
 /// from the step as a record), else [`Step::plain`] does.
 #[derive(Clone, Default)]
-struct Step {
+pub(super) struct Step {
     /// `command`, `listing`, `asking` or `document`.
     kind: &'static str,
     /// The command, folder, helper server or document.
@@ -92,7 +101,7 @@ type Wording = Box<dyn Fn(&Step) -> Option<(String, Option<u32>)>>;
 /// (or why it failed) and where the stretches of assembled ones came from.
 /// A pass posts one as each document or set is ready (a slow one doesn't
 /// hold back the rest), the last with `finished`.
-struct Computed {
+pub(super) struct Computed {
     texts: Vec<(String, Result<String, String>)>,
     sources: Vec<(String, Vec<Source>)>,
     /// For a `documents as` line (by index): the files it read.
@@ -265,7 +274,7 @@ fn assemble(linter: &Linter, cache: &mut Option<MappedCache>, root: &Path, docum
 }
 
 /// Both sides of the line, as methods reach them while they run.
-struct Line {
+pub(super) struct Line {
     to_server: Sender<Json>,
     to_editor: Sender<Json>,
     events: Receiver<Event>,
@@ -302,6 +311,12 @@ fn is_cancel_of(event: &Event, id: &Json) -> bool {
 }
 
 impl Line {
+    /// `to_server` and `to_editor` carry what the relay says to each side;
+    /// `events` is what both sides (and its own threads, through `wake`) say.
+    pub(super) fn new(to_server: Sender<Json>, to_editor: Sender<Json>, events: Receiver<Event>, wake: Sender<Event>) -> Line {
+        Line { to_server, to_editor, events, wake, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None, answering: None, spent: Spent::default() }
+    }
+
     fn id(&mut self) -> String {
         self.next += 1;
         format!("dxlint-host-{}", self.next)
@@ -364,7 +379,7 @@ impl Line {
 /// What a running method's `forward`, `ask` and `hover_at` reach.
 struct Hosted {
     line: Rc<RefCell<Line>>,
-    linter: Arc<Linter>,
+    linter: Slot,
     /// The request the running method answers.
     method: Rc<RefCell<String>>,
     sources: Sources,
@@ -405,7 +420,7 @@ impl crate::expr::protocol::Host for Hosted {
         let character = position["character"].as_u64().unwrap_or(0) as u32;
         let offset = LineIndex::new(&text).from_utf16(&text, line, character);
         let started = std::time::Instant::now();
-        let hover = self.linter.hover(&path, &text, offset);
+        let hover = current(&self.linter).hover(&path, &text, offset);
         self.line.borrow_mut().spent.hover += started.elapsed();
         Ok(hover.map_or(Value::Null, Value::from))
     }
@@ -483,7 +498,7 @@ impl crate::expr::protocol::Host for Computing {
             let name = name.to_owned();
             Arc::new(move |line: &str| {
                 // The server's output keeps every line, the status the last.
-                eprintln!("dxlint host: `{name}`: {line}");
+                eprintln!("dxlint:`{name}`: {line}");
                 *last.lock().expect("last line") = line.to_owned();
                 report();
             })
@@ -504,7 +519,7 @@ impl crate::expr::protocol::Host for Computing {
             Answer::Disabled => "commands don't run in an untrusted workspace".to_owned(),
             Answer::Pending | Answer::Unknown => "no answer".to_owned(),
         };
-        eprintln!("dxlint host: command `{name}` failed: {why}");
+        eprintln!("dxlint:command `{name}` failed: {why}");
         Ok(Value::Null)
     }
 
@@ -549,8 +564,21 @@ struct Mappings {
 }
 
 impl Mappings {
+    #[cfg(test)]
     fn new(root: PathBuf, config: &crate::config::ast::Config) -> Mappings {
         Mappings { root, keys: Arc::new(crate::engine::MapKeys::new(config)) }
+    }
+
+    /// The keys of the config at `root` as saved, read only when `server`
+    /// lists documents (nothing else maps files).
+    fn load(root: &Path, server: &ServerDef) -> Mappings {
+        let config = if server.document_sets.is_empty() {
+            crate::config::ast::Config::default()
+        } else {
+            let (path, between) = config::loader(&root.join(config::CONFIG_NAME), &Disk);
+            config::load_tree(&path, |_| between, None, &Disk).0.config
+        };
+        Mappings { root: root.to_path_buf(), keys: Arc::new(crate::engine::MapKeys::new(&config)) }
     }
 
     fn open(&self) -> MappedCache {
@@ -617,7 +645,7 @@ fn compute(linter: Arc<Linter>, mappings: Arc<Mappings>, shared: Shared, documen
                 }
                 post(texts, sources, Some((index, std::mem::take(&mut *read.borrow_mut()))));
             }
-            if let Some(Err(why)) = cache.map(MappedCache::save) { eprintln!("dxlint host: cannot keep mappings: {why}") }
+            if let Some(Err(why)) = cache.map(MappedCache::save) { eprintln!("dxlint:cannot keep mappings: {why}") }
         }
         let mut inputs: Vec<PathBuf> = ran.borrow().iter().flat_map(|(name, args)| linter.commands.inputs(name, args)).collect();
         inputs.sort();
@@ -698,7 +726,7 @@ impl<'d> Documents<'d> {
         if let Some(dir) = std::env::var_os("DXLINT_HOST_DOCUMENTS") {
             let copy = PathBuf::from(dir).join(path);
             let written = copy.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&copy, &text));
-            if let Err(why) = written { eprintln!("dxlint host: cannot write {}: {why}", copy.display()) }
+            if let Err(why) = written { eprintln!("dxlint:cannot write {}: {why}", copy.display()) }
         }
         match self.opened.get_mut(path) {
             Some((_, _, same)) if *same == text => {}
@@ -760,7 +788,7 @@ impl<'d> Documents<'d> {
             match text {
                 Ok(text) => self.send(line, &path, text),
                 Err(why) => {
-                    eprintln!("dxlint host: document {path}: {why}");
+                    eprintln!("dxlint:document {path}: {why}");
                     self.failed = true;
                 }
             }
@@ -785,7 +813,7 @@ impl<'d> Documents<'d> {
             if std::mem::take(&mut self.again) { self.recompute(line, linter) }
             return;
         }
-        eprintln!("dxlint host: documents worked out in {:.1} s", finished.took.as_secs_f64());
+        eprintln!("dxlint:documents worked out in {:.1} s", finished.took.as_secs_f64());
         let message = if std::mem::take(&mut self.failed) { "failed (see this server's output)" } else { "ready" };
         line.reporting = false;
         line.progress(json!({ "kind": "end", "message": message }));
@@ -816,15 +844,23 @@ impl<'d> Documents<'d> {
 
 const PROGRESS: &str = "dxlint-host-documents";
 
+/// Runs `server`'s relay on this thread until a side ends: its methods are
+/// its protocol's, its documents and helper servers its own.
+pub(super) fn run(slot: Slot, server: &ServerDef, line: Line) {
+    let root = current(&slot).root.clone();
+    let mappings = Mappings::load(&root, server);
+    let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::helpers::Helpers::new(root.clone(), &current(&slot).servers))) };
+    relay(slot, mappings, shared, &server.methods, &server.documents, &server.document_sets, &root, line);
+}
+
 /// The relay itself: answers the editor's messages until a side ends.
 /// `methods`: the protocol's (request method, `fn` answering it).
-fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String, String)], documents: &[ServerDocument], sets: &[(String, String)], root: &Path, line: Line) {
-    let linter = Arc::new(linter);
+fn relay(slot: Slot, mappings: Mappings, shared: Shared, methods: &[(String, String)], documents: &[ServerDocument], sets: &[(String, String)], root: &Path, line: Line) {
     let mut line = line;
     line.wording = methods.iter().find(|(name, _)| name == "dxlint/progress").map(|(_, function)| {
-        let (linter, function) = (linter.clone(), function.clone());
+        let (slot, function) = (slot.clone(), function.clone());
         Box::new(move |step: &Step| {
-            let answer = to_json(&crate::expr::Ctx::call_static(&linter.grammar, &function, vec![step.value()]).ok()?);
+            let answer = to_json(&crate::expr::Ctx::call_static(&current(&slot).grammar, &function, vec![step.value()]).ok()?);
             let message = answer["message"].as_str()?.to_owned();
             Some((message, answer["percentage"].as_f64().map(|p| p.clamp(0.0, 100.0) as u32)))
         }) as Wording
@@ -835,8 +871,9 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
     let sources: Sources = Rc::default();
     let mut documents = Documents::new(documents, sets, sources.clone(), Arc::new(mappings), shared.clone(), root);
     let mut held: Vec<Json> = Vec::new();
-    let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: linter.clone(), method: running.clone(), sources, shared: shared.clone() }));
+    let _host = crate::expr::protocol::install(Box::new(Hosted { line: line.clone(), linter: slot.clone(), method: running.clone(), sources, shared: shared.clone() }));
     loop {
+        let linter = current(&slot);
         // Busy traffic doesn't hold back what edits made due.
         if documents.due.is_some_and(|due| due <= std::time::Instant::now()) {
             documents.flush(&mut line.borrow_mut(), &linter);
@@ -904,7 +941,7 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
                 // Methods run one at a time: one the editor gave up on while
                 // it waited its turn never runs.
                 if line.borrow().queued.iter().any(|event| is_cancel_of(event, id)) {
-                    if times { eprintln!("dxlint host: {name}: cancelled before it ran") }
+                    if times { eprintln!("dxlint:{name}: cancelled before it ran") }
                     let _ = line.borrow().to_editor.send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32800, "message": "cancelled" } }));
                     continue;
                 }
@@ -925,7 +962,7 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
                     let Spent { asks, server, hover } = line.spent;
                     let millis = |d: std::time::Duration| d.as_secs_f64() * 1000.0;
                     eprintln!(
-                        "dxlint host: {name} {:.0} ms: server {:.0} ms ({asks} asks), dxlint hover {:.0} ms, {} waiting behind",
+                        "dxlint:{name} {:.0} ms: server {:.0} ms ({asks} asks), dxlint hover {:.0} ms, {} waiting behind",
                         millis(started.elapsed()), millis(server), millis(hover), line.queued.len(),
                     );
                 }
@@ -945,76 +982,6 @@ fn relay(linter: Linter, mappings: Mappings, shared: Shared, methods: &[(String,
             }
         }
     }
-}
-
-/// Runs server `name` of the config `cwd` lints with, relaying `input` and
-/// `output` (the editor's side) until either side ends.
-pub(super) fn run(cwd: &Path, name: &str, input: impl Read + Send + 'static, output: impl Write + Send + 'static, err: &mut impl Write) -> u8 {
-    let Some(nearest) = config::find(cwd) else {
-        let _ = writeln!(err, "dxlint host: {}", config::not_found_message());
-        return 2;
-    };
-    let (path, between) = config::loader(&nearest, &Disk);
-    let root = path.parent().map(Path::to_path_buf).unwrap_or_else(|| cwd.to_path_buf());
-    let (loaded, _) = config::load_tree(&path, |_| between, None, &Disk);
-    let protocols = loaded.config.protocols.clone();
-    let mappings = Mappings::new(root.clone(), &loaded.config);
-    let built = crate::engine::build_for_lint(loaded, root.clone());
-    // What breaks the config breaks what the server's protocol can do.
-    for error in &built.errors {
-        let _ = writeln!(err, "dxlint host: config error: {}", error.message);
-    }
-    let Some(linter) = built.linter else {
-        let _ = writeln!(err, "dxlint host: the config does not build");
-        return 2;
-    };
-    let Some(server) = linter.servers.iter().find(|server| server.name.text == name).cloned() else {
-        let _ = writeln!(err, "dxlint host: the config declares no server `{name}`");
-        return 2;
-    };
-    let methods: Vec<(String, String)> = match &server.protocol {
-        None => Vec::new(),
-        Some(wanted) => match protocols.iter().find(|protocol| protocol.name.text == wanted.text) {
-            Some(protocol) => protocol.methods.iter().map(|(method, function)| (method.text.clone(), function.clone())).collect(),
-            None => {
-                let _ = writeln!(err, "dxlint host: server `{name}` names an unknown protocol `{}`", wanted.text);
-                return 2;
-            }
-        },
-    };
-    let mut child = match super::helpers::spawn(&server.argv, &[], &root) {
-        Ok(child) => child,
-        Err(error) => {
-            let _ = writeln!(err, "dxlint host: cannot run `{}`: {error}", server.argv[0]);
-            return 2;
-        }
-    };
-    let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::helpers::Helpers::new(root.clone(), &linter.servers))) };
-    let (events_tx, events) = mpsc::channel();
-    let pump = |events_tx: Sender<Event>, read: Box<dyn Read + Send>, wrap: fn(Json) -> Event, closed: Event| std::thread::spawn(move || {
-        let mut read = BufReader::new(read);
-        while let Ok(Some(message)) = transport::read(&mut read) {
-            if events_tx.send(wrap(message)).is_err() { return }
-        }
-        let _ = events_tx.send(closed);
-    });
-    pump(events_tx.clone(), Box::new(input), Event::Editor, Event::EditorClosed);
-    pump(events_tx.clone(), Box::new(child.stdout.take().expect("piped")), Event::Server, Event::ServerClosed);
-    let write = |out: Box<dyn Write + Send>| {
-        let (tx, rx) = mpsc::channel::<Json>();
-        std::thread::spawn(move || {
-            let mut out = out;
-            for message in rx {
-                if transport::write(&mut out, &message).is_err() { return }
-            }
-        });
-        tx
-    };
-    let to_server = write(Box::new(child.stdin.take().expect("piped")));
-    let to_editor = write(Box::new(output));
-    relay(linter, mappings, shared, &methods, &server.documents, &server.document_sets, &root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None, answering: None, spent: Spent::default() });
-    let _ = child.kill();
-    0
 }
 
 #[cfg(test)]
@@ -1050,6 +1017,8 @@ mod tests {
         assert!(built.errors.is_empty(), "{:?}", built.errors.iter().map(|e| e.message.clone()).collect::<Vec<_>>());
         let linter = built.linter.expect("builds");
         let methods: Vec<(String, String)> = protocols.iter().flat_map(|p| p.methods.iter().map(|(m, f)| (m.text.clone(), f.clone()))).collect();
+        let slot: Slot = Arc::new(RwLock::new(Arc::new(linter)));
+        let linter = current(&slot);
         let documents = linter.servers.first().map(|server| server.documents.clone()).unwrap_or_default();
         let sets = linter.servers.first().map(|server| server.document_sets.clone()).unwrap_or_default();
         let (events_tx, events) = mpsc::channel();
@@ -1101,7 +1070,7 @@ mod tests {
             events_tx.send(Event::Editor(message)).expect("send");
         }
         let shared = Shared { buffers: Buffers::default(), helpers: Arc::new(std::sync::Mutex::new(super::super::helpers::Helpers::new(root.to_path_buf(), &linter.servers))) };
-        relay(linter, mappings, shared, &methods, &documents, &sets, root, Line { to_server, to_editor, events, wake: events_tx, queued: VecDeque::new(), next: 0, ours: HashSet::new(), reporting: false, wording: None, answering: None, spent: Spent::default() });
+        relay(slot, mappings, shared, &methods, &documents, &sets, root, Line::new(to_server, to_editor, events, events_tx));
         (editor_rx.try_iter().collect(), server.join().expect("server"))
     }
 

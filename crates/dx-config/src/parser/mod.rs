@@ -3440,7 +3440,7 @@ impl<'a> Parser<'a> {
         if self.expect(Tk::LBrace, "`{` after the server name").is_none() { return }
         let mut server = ServerDef {
             name, argv: Vec::new(), run_computed: None, lines: false, files: Vec::new(), options: None, settings: Vec::new(), merged_settings: false,
-            commands: Vec::new(), documents: Vec::new(), document_sets: Vec::new(), protocol: None, span: kw.span,
+            commands: Vec::new(), documents: Vec::new(), document_sets: Vec::new(), protocol: None, methods: Vec::new(), span: kw.span,
         };
         loop {
             let Some(token) = self.peek() else {
@@ -3625,7 +3625,7 @@ impl<'a> Parser<'a> {
 
     /// A `document` line's text: `.rs/x` is the library's `std/rust/x`, any
     /// other path is relative to the file declaring it.
-    /// An expression `dxlint host` works out: kept as the `fn` `function`
+    /// An expression the language server works out: kept as the `fn` `function`
     /// (no parameters); its source text, so an edit to it changes the server.
     fn computed(&mut self, function: String, span: Span) -> Option<String> {
         let start = self.peek().map(|t| t.span);

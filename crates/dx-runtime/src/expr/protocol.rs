@@ -1,6 +1,6 @@
 //! What `protocol` methods ask the process serving them: a file's mapping
 //! and its config's identity (`dxlint map --protocol`), or the server a
-//! `server` block runs and its `hover`s (`dxlint host`). The serving process
+//! `server` block runs and its `hover`s (the language server's relay). The serving process
 //! installs a [`Host`] for its lifetime; elsewhere these functions fail.
 
 use std::cell::{Cell, RefCell};
@@ -50,7 +50,7 @@ pub trait Host {
     fn ask_server(&mut self, _name: &str, _method: &str, _params: Value<'static>) -> Result<Value<'static>, String> {
         Err(HOSTED.to_owned())
     }
-    /// Where a position in a document `dxlint host` assembled came from:
+    /// Where a position in a document a hosted server was given came from:
     /// `{ uri, position }` in the source file, or null.
     fn document_source(&mut self, _uri: &str, _position: Value<'static>) -> Result<Value<'static>, String> {
         Err(HOSTED.to_owned())
@@ -66,7 +66,7 @@ const ASKED: &str = "answers in rules once the project is indexed, never in `ind
 
 const COMPUTING: &str = "answers in a `server`'s `document(s) ... as` expression";
 
-const HOSTED: &str = "only a `server`'s protocol, which `dxlint host` runs, fronts a server";
+const HOSTED: &str = "only a `server`'s protocol, which the language server runs, fronts a server";
 
 thread_local! {
     static HOST: RefCell<Option<Box<dyn Host>>> = const { RefCell::new(None) };

@@ -375,7 +375,7 @@ pub static FUNCTIONS: &[Function] = &[
     Function {
         name: "ask_server",
         signature: "ask_server(name, method, params)",
-        doc: "in `dxlint host` (a `server`'s documents or protocol): `method` with `params` asked of the config's server `name`, one without `files`, which starts the first time it is asked; its JSON-RPC result",
+        doc: "in a hosted `server`'s documents or protocol: `method` with `params` asked of the config's server `name`, one without `files`, which starts the first time it is asked; its JSON-RPC result",
         min: 3,
         max: 3,
         call: |a| super::protocol::with("ask_server", |host| host.ask_server(&a[0].text(), &a[1].text(), a[2].clone().into_owned())),

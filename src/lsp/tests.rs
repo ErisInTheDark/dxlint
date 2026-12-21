@@ -98,10 +98,15 @@ fn read_message(r: &mut impl BufRead) -> Option<Value> {
 
 impl Client {
     fn start(root: &Path) -> Client {
+        Client::hosting(root, super::hosted::processes())
+    }
+
+    /// [`Client::start`], hosted servers started by `spawn`.
+    fn hosting(root: &Path, spawn: super::hosted::Spawn) -> Client {
         let (stdin, input) = pipe();
         let (output, stdout) = pipe();
         let pace = super::Pace { settle: Duration::ZERO, ..super::Pace::EDITOR };
-        let server = std::thread::spawn(move || super::serve(pace, input, output, &mut io::sink()));
+        let server = std::thread::spawn(move || super::serve(pace, spawn, input, output, &mut io::sink()));
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut r = BufReader::new(stdout);
@@ -169,6 +174,19 @@ impl Client {
         self.send(json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params }));
         let msg = self.wait(method, |m| m["id"] == id && m.get("method").is_none());
         msg["result"].clone()
+    }
+
+    /// Answers the server's requests `answers` names (by method, in any
+    /// order they come); the requests, in that order.
+    fn answer(&mut self, answers: &[(&str, Value)]) -> Vec<Value> {
+        let mut asked: Vec<Option<Value>> = vec![None; answers.len()];
+        while asked.iter().any(Option::is_none) {
+            let request = self.wait("requests", |m| m.get("id").is_some() && answers.iter().zip(&asked).any(|((method, _), done)| done.is_none() && m["method"] == *method));
+            let at = answers.iter().zip(&asked).position(|((method, _), done)| done.is_none() && request["method"] == *method).expect("asked");
+            self.send(json!({ "jsonrpc": "2.0", "id": request["id"], "result": answers[at].1 }));
+            asked[at] = Some(request);
+        }
+        asked.into_iter().flatten().collect()
     }
 
     fn diagnostics_for(&mut self, file: &Path) -> Vec<Value> {
@@ -424,22 +442,203 @@ fn dx_files_are_coloured_by_what_their_words_are() {
     c.shutdown();
 }
 
+/// A server a config declares, living in the test: each message it is sent
+/// goes to `seen`, and `behave` says what it sends back. Counts its starts.
+fn hosted_server(behave: fn(&Value) -> Vec<Value>) -> (super::hosted::Spawn, Receiver<Value>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    let (seen_tx, seen) = mpsc::channel();
+    let seen_tx = std::sync::Mutex::new(seen_tx);
+    let starts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = starts.clone();
+    let spawn: super::hosted::Spawn = std::sync::Arc::new(move |_argv, _root| {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let (to_server, inbox) = mpsc::channel::<Value>();
+        let (said, from_server) = mpsc::channel();
+        let seen = seen_tx.lock().expect("seen").clone();
+        std::thread::spawn(move || {
+            for message in inbox {
+                let _ = seen.send(message.clone());
+                for reply in behave(&message) {
+                    if said.send(reply).is_err() { return }
+                }
+            }
+        });
+        Ok(super::hosted::Pipes { to_server, from_server, process: None })
+    });
+    (spawn, seen, starts)
+}
+
+/// Answers like a small TypeScript: definitions, code actions it resolves,
+/// files of its own it registers (`*.x`), settings it asks for, problems it
+/// pushes for what it opens.
+fn typescript_like(message: &Value) -> Vec<Value> {
+    let answer = |result: Value| vec![json!({ "jsonrpc": "2.0", "id": message["id"], "result": result })];
+    match message["method"].as_str() {
+        Some("initialize") => answer(json!({ "capabilities": {
+            "definitionProvider": true,
+            "codeActionProvider": { "codeActionKinds": ["quickfix", "source.fixAll.ts"] },
+            "renameProvider": true,
+        } })),
+        Some("initialized") => vec![
+            json!({ "jsonrpc": "2.0", "id": "r1", "method": "client/registerCapability", "params": { "registrations": [
+                { "id": "x-open", "method": "textDocument/didOpen", "registerOptions": { "documentSelector": [{ "pattern": "**/*.x" }] } },
+            ] } }),
+            json!({ "jsonrpc": "2.0", "id": "c1", "method": "workspace/configuration", "params": { "items": [{ "section": "fake" }, { "section": "editor" }] } }),
+            json!({ "jsonrpc": "2.0", "id": "e1", "method": "workspace/applyEdit", "params": { "edit": {} } }),
+        ],
+        Some("textDocument/didOpen") => vec![json!({ "jsonrpc": "2.0", "method": "textDocument/publishDiagnostics", "params": {
+            "uri": message["params"]["textDocument"]["uri"], "diagnostics": [{ "message": "from the server", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 1 } } }],
+        } })],
+        Some("textDocument/definition") => answer(json!([{ "uri": "file:///server", "range": { "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 0 } } }])),
+        Some("textDocument/codeAction") => answer(json!([{ "title": "server fix", "data": { "n": 1 } }])),
+        Some("codeAction/resolve") => {
+            let mut resolved = message["params"].clone();
+            resolved["edit"] = json!({ "changes": {} });
+            answer(resolved)
+        }
+        Some(_) if message.get("id").is_some() => answer(Value::Null),
+        _ => Vec::new(),
+    }
+}
+
+fn hosted_project(name: &str, options: &str) -> PathBuf {
+    let dir = project(name);
+    std::fs::write(dir.join(".dx"), format!("{CONFIG}\nin bad definition jump as {{ file: \"a.t\", offset: 0, end: 3 }}\nserver ts {{\n  run \"fake --lsp\"\n  files \"**/*.t\"\n  options \"{options}\"\n  settings \"fake\"\n}}\n")).expect("config");
+    dir
+}
+
+fn open(c: &mut Client, path: &Path, language: &str, text: &str) {
+    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(path), "languageId": language, "version": 1, "text": text } }));
+}
+
+fn seen_until(seen: &Receiver<Value>, what: &str, pred: impl Fn(&Value) -> bool) -> Vec<Value> {
+    let mut all = Vec::new();
+    loop {
+        let message = seen.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|_| panic!("the server never got {what}: {all:#?}"));
+        let found = pred(&message);
+        all.push(message);
+        if found { return all }
+    }
+}
+
 #[test]
-fn servers_run_through_dxlint_host_with_what_it_reads() {
-    let dir = project("lsp-servers");
-    std::fs::write(dir.join("project.json"), "{}").expect("document");
-    std::fs::write(dir.join(".dx"), format!("{CONFIG}\nserver ls {{\n  run \"bin/ls --lsp\"\n  files \"**/*.t\"\n  options \"{{ \\\"a\\\": 1 }}\"\n  document \"tsconfig.json\" from \"project.json\"\n}}\nserver path {{\n  run \"ls\"\n  files \"*\"\n}}\n")).expect("config");
-    let mut c = Client::start(&dir);
-    c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&dir.join("a.t")), "languageId": "t", "version": 1, "text": "BAD\n" } }));
-    c.diagnostics_for(&dir.join("a.t"));
-    let servers = c.request("dxlint/servers", json!({}));
-    // The editor runs each through `dxlint host`, which runs its program.
-    let library = crate::config::std_lib::root().expect("library").to_string_lossy().into_owned();
-    assert_eq!(servers[0]["argv"].as_array().map(|argv| argv[1..].to_vec()), Some(vec![json!("host"), json!("ls"), json!("--library"), json!(library)]),
-        "the host reads this server's library: {servers:#?}");
-    assert_eq!(servers[0]["program"], json!(["bin/ls", "--lsp"]));
-    assert_eq!(servers[0]["options"], json!({ "a": 1 }));
-    assert_eq!(servers[0]["documents"], json!([{ "path": "tsconfig.json", "text": "{}" }]));
+fn a_hosted_server_starts_with_the_editors_capabilities_and_gets_the_files_it_serves() {
+    let dir = hosted_project("lsp-hosted-start", "{ \\\"a\\\": 1 }");
+    let (spawn, seen, _) = hosted_server(typescript_like);
+    let mut c = Client::hosting(&dir, spawn);
+    open(&mut c, &dir.join("a.t"), "t", "BAD\n");
+    open(&mut c, &dir.join("b.other"), "other", "no\n");
+    let got = seen_until(&seen, "a.t", |m| m["method"] == "textDocument/didOpen");
+    assert_eq!(got[0]["method"], "initialize");
+    assert_eq!(got[0]["params"]["initializationOptions"], json!({ "a": 1 }));
+    assert_eq!(got[0]["params"]["capabilities"]["window"]["workDoneProgress"], true, "the editor's own capabilities");
+    assert!(got.iter().any(|m| m["method"] == "initialized"));
+    assert!(got.last().is_some_and(|m| m["params"]["textDocument"]["uri"].as_str().is_some_and(|u| same_uri(u, &uri(&dir.join("a.t"))))));
+    // A file it registered for later reaches it; one it never asked for doesn't.
+    open(&mut c, &dir.join("c.x"), "x", "x\n");
+    let got = seen_until(&seen, "c.x", |m| m["method"] == "textDocument/didOpen");
+    assert!(!got.iter().any(|m| m.to_string().contains("b.other")), "{got:#?}");
+    // Its problems show with dxlint's own.
+    let diags = loop {
+        let diags = c.diagnostics_for(&dir.join("a.t"));
+        if diags.len() == 2 { break diags }
+    };
+    assert!(diags.iter().any(|d| d["message"] == "from the server") && diags.iter().any(|d| d["source"] == "dxlint"), "{diags:#?}");
+    c.shutdown();
+}
+
+#[test]
+fn definitions_answer_from_dxlint_first_and_from_the_server_when_dxlint_is_unsure() {
+    let dir = hosted_project("lsp-hosted-definition", "{}");
+    let (spawn, seen, _) = hosted_server(typescript_like);
+    let mut c = Client::hosting(&dir, spawn);
+    let a = dir.join("a.t");
+    open(&mut c, &a, "t", "BAD x\n");
+    seen_until(&seen, "a.t", |m| m["method"] == "textDocument/didOpen");
+    let ours = c.request("textDocument/definition", json!({ "textDocument": { "uri": uri(&a) }, "position": { "line": 0, "character": 1 } }));
+    assert!(ours.to_string().contains("a.t"), "{ours:#?}");
+    let theirs = c.request("textDocument/definition", json!({ "textDocument": { "uri": uri(&a) }, "position": { "line": 0, "character": 4 } }));
+    assert_eq!(theirs[0]["uri"], "file:///server", "{theirs:#?}");
+    let asked: Vec<Value> = seen.try_iter().filter(|m| m["method"] == "textDocument/definition").collect();
+    assert_eq!(asked.len(), 1, "the server is asked only where dxlint was unsure: {asked:#?}");
+    // A feature only the server has: answered at once on a file it doesn't serve.
+    let other = dir.join("b.other");
+    open(&mut c, &other, "other", "x\n");
+    assert_eq!(c.request("textDocument/rename", json!({ "textDocument": { "uri": uri(&other) }, "position": { "line": 0, "character": 0 }, "newName": "y" })), Value::Null);
+    c.shutdown();
+}
+
+#[test]
+fn code_actions_join_resolve_with_their_maker_and_fix_all_on_save_never_waits_on_the_server() {
+    let dir = hosted_project("lsp-hosted-actions", "{}");
+    let (spawn, seen, _) = hosted_server(typescript_like);
+    let mut c = Client::hosting(&dir, spawn);
+    let a = dir.join("a.t");
+    open(&mut c, &a, "t", "BAD\n");
+    // dxlint's own problem, which its fix answers for.
+    let diags = loop {
+        let diags = c.diagnostics_for(&a);
+        if diags.iter().any(|d| d["source"] == "dxlint") { break diags }
+    };
+    seen_until(&seen, "a.t", |m| m["method"] == "textDocument/didOpen");
+    let range = json!({ "start": { "line": 0, "character": 0 }, "end": { "line": 0, "character": 3 } });
+    let actions = c.request("textDocument/codeAction", json!({ "textDocument": { "uri": uri(&a) }, "range": range, "context": { "diagnostics": diags } }));
+    let titles: Vec<&str> = actions.as_array().into_iter().flatten().filter_map(|a| a["title"].as_str()).collect();
+    assert!(titles.contains(&"server fix") && titles.iter().any(|t| t.starts_with("Fix")), "{actions:#?}");
+    let theirs = actions.as_array().into_iter().flatten().find(|a| a["title"] == "server fix").cloned().expect("theirs");
+    let resolved = c.request("codeAction/resolve", theirs);
+    assert_eq!(resolved["edit"], json!({ "changes": {} }));
+    assert_eq!(resolved["title"], "server fix");
+    let resolves: Vec<Value> = seen_until(&seen, "the resolve", |m| m["method"] == "codeAction/resolve");
+    assert_eq!(resolves.last().map(|m| m["params"]["data"].clone()), Some(json!({ "n": 1 })), "it gets its item back as it made it");
+    let saved = c.request("textDocument/codeAction", json!({ "textDocument": { "uri": uri(&a) }, "range": range, "context": { "diagnostics": diags, "only": ["source.fixAll.dx"] } }));
+    assert!(saved.as_array().is_some_and(|actions| actions.iter().all(|a| a["title"] != "server fix")), "{saved:#?}");
+    c.shutdown();
+    assert!(!seen.try_iter().any(|m| m["method"] == "textDocument/codeAction" && m["params"]["context"]["only"].is_array()), "dxlint's fix-all never reaches it");
+}
+
+#[test]
+fn a_servers_requests_reach_the_editor_and_its_settings_answer_what_it_asks() {
+    let dir = hosted_project("lsp-hosted-requests", "{}");
+    let (spawn, seen, _) = hosted_server(typescript_like);
+    let mut c = Client::hosting(&dir, spawn);
+    open(&mut c, &dir.join("a.t"), "t", "BAD\n");
+    let asked = c.answer(&[
+        ("dxlint/settings", json!([{ "defaults": { "x": 1 }, "explicit": { "y": 2 } }])),
+        ("workspace/configuration", json!([{ "ignored": true }, { "tabSize": 4 }])),
+        ("workspace/applyEdit", json!({ "applied": true })),
+    ]);
+    assert_eq!(asked[0]["params"]["sections"], json!(["fake"]));
+    assert_eq!(asked[1]["params"]["items"], json!([{ "section": "fake" }, { "section": "editor" }]));
+    assert_ne!(asked[2]["id"], "e1", "its ids are its own to the editor");
+    let mut got: Vec<Value> = Vec::new();
+    while !(got.iter().any(|m| m["id"] == "c1") && got.iter().any(|m| m["id"] == "e1")) {
+        got.extend(seen_until(&seen, "its answers", |m| m["id"] == "c1" || m["id"] == "e1"));
+    }
+    assert!(got.iter().any(|m| m["id"] == "c1" && m["result"] == json!([{ "x": 1, "y": 2 }, { "tabSize": 4 }])), "its section from settings, the rest from the editor: {got:#?}");
+    assert!(got.iter().any(|m| m["method"] == "workspace/didChangeConfiguration" && m["params"]["settings"] == json!({ "fake": { "x": 1, "y": 2 } })), "{got:#?}");
+    assert!(got.iter().any(|m| m["id"] == "e1" && m["result"] == json!({ "applied": true })), "{got:#?}");
+    c.shutdown();
+}
+
+#[test]
+fn a_config_edit_keeps_its_server_and_a_changed_declaration_starts_it_again() {
+    let dir = hosted_project("lsp-hosted-reload", "{}");
+    let (spawn, seen, starts) = hosted_server(typescript_like);
+    let mut c = Client::hosting(&dir, spawn);
+    let a = dir.join("a.t");
+    open(&mut c, &a, "t", "BAD\n");
+    seen_until(&seen, "a.t", |m| m["method"] == "textDocument/didOpen");
+    let config = dir.join(".dx");
+    let text = std::fs::read_to_string(&config).expect("config");
+    open(&mut c, &config, "dx", &text);
+    let edit = |c: &mut Client, version: i64, text: String| c.notify("textDocument/didChange", json!({ "textDocument": { "uri": uri(&config), "version": version }, "contentChanges": [{ "text": text }] }));
+    edit(&mut c, 2, format!("{text}\n# a comment\n"));
+    c.request("textDocument/definition", json!({ "textDocument": { "uri": uri(&a) }, "position": { "line": 0, "character": 1 } }));
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 1, "an unrelated edit keeps it running");
+    edit(&mut c, 3, text.replace("options \"{}\"", "options \"{ \\\"b\\\": 2 }\""));
+    let got = seen_until(&seen, "a second start", |m| m["method"] == "initialize");
+    assert_eq!(got.last().map(|m| m["params"]["initializationOptions"].clone()), Some(json!({ "b": 2 })));
+    assert_eq!(starts.load(std::sync::atomic::Ordering::SeqCst), 2);
     c.shutdown();
 }
 
@@ -877,17 +1076,17 @@ fn ts_navigation_answers_definition_and_references_across_files() {
     c.notify("textDocument/didOpen", json!({ "textDocument": { "uri": uri(&user), "languageId": "typescript", "version": 1, "text": user_text } }));
 
     // 1. Go to definition on module specifier `"./defs"` (line 0, char 34) -> defs.ts:0:0
-    let mod_def = c.request("dxlint/definition", json!({ "textDocument": { "uri": uri(&user) }, "position": { "line": 0, "character": 34 } }));
+    let mod_def = c.request("textDocument/definition", json!({ "textDocument": { "uri": uri(&user) }, "position": { "line": 0, "character": 34 } }));
     assert!(same_uri(mod_def[0]["uri"].as_str().unwrap_or(""), &uri(&defs)), "{mod_def:#?}");
     assert_eq!(mod_def[0]["range"]["start"]["line"], 0);
 
     // 2. Go to definition on `helper` call in `user.ts` (line 2, char 2) -> defs.ts line 6
-    let fn_def = c.request("dxlint/definition", json!({ "textDocument": { "uri": uri(&user) }, "position": { "line": 2, "character": 2 } }));
+    let fn_def = c.request("textDocument/definition", json!({ "textDocument": { "uri": uri(&user) }, "position": { "line": 2, "character": 2 } }));
     assert!(same_uri(fn_def[0]["uri"].as_str().unwrap_or(""), &uri(&defs)), "{fn_def:#?}");
     assert_eq!(fn_def[0]["range"]["start"]["line"], 6, "{fn_def:#?}");
 
     // 3. Find all references on exported `helper` (line 6, char 17 in defs.ts) -> includes user.ts AND aliased `runHelper` in alias.ts!
-    let exp_refs = c.request("dxlint/references", json!({
+    let exp_refs = c.request("textDocument/references", json!({
         "textDocument": { "uri": uri(&defs) },
         "position": { "line": 6, "character": 17 },
         "context": { "includeDeclaration": true }

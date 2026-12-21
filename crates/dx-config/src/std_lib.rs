@@ -29,13 +29,6 @@ pub fn short_name(name: &str) -> &str {
 
 static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
 
-/// Makes `dir` the library for this process, for a dxlint whose caller
-/// names it (a copy of the executable has no library beside it). False when
-/// the library was already in use.
-pub fn use_root(dir: PathBuf) -> bool {
-    ROOT.set(Some(dir)).is_ok()
-}
-
 /// The library directory: `DXLINT_LIBRARY=<dir>`, else the nearest directory
 /// holding both `std/` and `rules/`, from the executable's own directory up
 /// (a checkout, or an installed package). `None` when there is none. Root,
@@ -44,8 +37,7 @@ pub fn root() -> Option<&'static Path> {
     ROOT.get_or_init(found).as_deref()
 }
 
-/// Where [`root`] finds the library when nothing named it, without settling
-/// it: what asks before [`use_root`] may run (`--version`) leaves it open.
+/// Where [`root`] finds the library, without settling it.
 pub fn found() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("DXLINT_LIBRARY") {
         return Some(PathBuf::from(dir));

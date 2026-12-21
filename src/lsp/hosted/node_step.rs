@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 /// where it was started, then the rest, run from `DXLINT_NODE_CWD` with
 /// `DXLINT_NODE`. Arguments holding `&` or `|` don't survive it.
 const STEP: &str = "@echo off\r
-rem Written by dxlint host: runs node from the project, so nothing node starts\r
+rem Written by dxlint: runs node from the project, so nothing node starts\r
 rem stays in the folder it was started from.\r
 setlocal\r
 set DXLINT_NODE_ARGS=%1\r

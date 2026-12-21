@@ -166,7 +166,7 @@ function onPackageChanged() {
     }
     const build = workspaceBinary();
     if (build && (libraryChanged || build.key !== runningBuild)) {
-      restartServer({ hosted: false });
+      restart();
     }
   }, PACKAGE_SETTLE_MS);
 }
@@ -215,15 +215,6 @@ function createClient({ command, library, shell }) {
     synchronize: {
       // Disk changes refresh background results and reload the config.
       fileEvents: vscode.workspace.createFileSystemWatcher("**/*"),
-    },
-    middleware: {
-      // For files owned by a hosted server (e.g. TypeScript), HostedServers'
-      // middleware calls dxlint first and falls back to the hosted server:
-      // suppress dxlint's direct provider there to avoid duplicate calls.
-      provideDefinition: (document, position, token, next) =>
-        hosted.servesDocument(document) ? null : next(document, position, token),
-      provideReferences: (document, position, context, token, next) =>
-        hosted.servesDocument(document) ? null : next(document, position, context, token),
     },
   };
   return new LanguageClient("dxlint", "dxlint", serverOptions, clientOptions);
@@ -280,11 +271,12 @@ async function start(settle = starting()) {
     await client.start();
     runningBuild = server.build && server.build.key;
     settle(client);
-    // A config reload may change how files are coloured and which servers run.
-    client.onNotification("dxlint/configChanged", () => {
-      recolour();
-      hostServers(client);
-    });
+    // A config reload may change how files are coloured.
+    client.onNotification("dxlint/configChanged", recolour);
+    // Hosted servers' settings, with defaults and set values apart.
+    client.onRequest("dxlint/settings", ({ sections }) => servers.readSettings(vscode, sections ?? []));
+    // Hosted servers started or stopped: what auto insert runs on.
+    client.onNotification("dxlint/serversChanged", () => askAutoInsert(client));
     // A newer dxlint owns the cache: restart if that starts another binary
     // (the server shows the error otherwise).
     client.onNotification("dxlint/outdated", onPackageChanged);
@@ -292,7 +284,7 @@ async function start(settle = starting()) {
     legend = client.initializeResult?.capabilities?.experimental?.highlights?.tokenTypes ?? [];
     recolour();
     sendFocus();
-    hostServers(client);
+    askAutoInsert(client);
   } catch (error) {
     settle(undefined);
     uncolour();
@@ -326,9 +318,11 @@ async function serverTokens(uri) {
 }
 
 // Other servers' tokens for the whole document, in `legend`: a hosted
-// server's own answer, else other extensions' range providers.
+// server's own answer (`dxlint/hostedTokens`), else other extensions' range
+// providers.
 async function otherTokens(document, entry) {
-  const own = await hosted.tokens(document);
+  const running = await ready;
+  const own = running && await running.sendRequest("dxlint/hostedTokens", { textDocument: { uri: running.code2ProtocolConverter.asUri(document.uri) } }).catch(() => undefined);
   if (own) {
     return tokens.translate(own.data, own.legend, legend);
   }
@@ -347,65 +341,29 @@ async function otherTokens(document, entry) {
 // through. By file: its colours, and its provider while it is highlighted.
 const coloured = new Map();
 
-// Asks dxlint for Go to Definition / Find All References first on files owned
-// by a hosted server; returns undefined when disabled, unavailable, or unknown
-// so HostedServers seamlessly falls back to the hosted server (e.g. TS).
-async function dxlintDefinition(document, position, token) {
-  if (!vscode.workspace.getConfiguration("dxlint").get("navigation", true) || !client?.isRunning()) {
-    return undefined;
-  }
-  const params = client.code2ProtocolConverter.asTextDocumentPositionParams(document, position);
-  const found = await client.sendRequest("dxlint/definition", params, token);
-  if (!Array.isArray(found) || !found.length) {
-    return undefined;
-  }
-  return found.map((loc) => client.protocol2CodeConverter.asLocation(loc));
-}
+// The characters hosted servers run Visual Studio's auto insert on.
+let autoInsertTriggers = [];
+let autoInsertListener;
 
-async function dxlintReferences(document, position, context, token) {
-  if (!vscode.workspace.getConfiguration("dxlint").get("navigation", true) || !client?.isRunning()) {
-    return undefined;
-  }
-  const params = {
-    ...client.code2ProtocolConverter.asTextDocumentPositionParams(document, position),
-    context: { includeDeclaration: Boolean(context?.includeDeclaration) },
-  };
-  const found = await client.sendRequest("dxlint/references", params, token);
-  if (!Array.isArray(found)) {
-    return undefined;
-  }
-  return found.map((loc) => client.protocol2CodeConverter.asLocation(loc));
-}
-
-// Language servers the project's `.dx` declares, run here (see servers.js).
-const outputs = new Map();
-const hosted = new servers.HostedServers({
-  vscode,
-  LanguageClient,
-  isColoured: (document) => coloured.get(document.uri.toString())?.legendKey !== undefined,
-  output: (name) => outputs.get(name) ?? outputs.set(name, vscode.window.createOutputChannel(`dxlint: ${name}`)).get(name),
-  navigation: { definition: dxlintDefinition, references: dxlintReferences },
-});
-
-async function hostServers(running) {
-  try {
-    await hosted.update(await running.sendRequest("dxlint/servers"));
-  } catch {
-    // An older server has no `dxlint/servers`; the hosted ones keep running.
-  }
+async function askAutoInsert(running) {
+  autoInsertTriggers = await running.sendRequest("dxlint/autoInsertTriggers").catch(() => []) ?? [];
+  autoInsertListener ??= servers.autoInsert(vscode, () => client, () => autoInsertTriggers);
 }
 
 // `.dx`-declared commands of the servers serving the active file, picked by title.
 async function serverCommand() {
   const editor = vscode.window.activeTextEditor;
-  const found = hosted.commandsFor(editor?.document);
-  if (!found.length) {
+  const running = await ready;
+  const found = editor && running
+    ? await running.sendRequest("dxlint/commands", { textDocument: { uri: running.code2ProtocolConverter.asUri(editor.document.uri) } }).catch(() => [])
+    : [];
+  if (!found?.length) {
     vscode.window.showInformationMessage("dxlint: no server declares a command for this file");
     return;
   }
-  const picked = await vscode.window.showQuickPick(found.map((item) => ({ label: item.command.title, item })));
+  const picked = await vscode.window.showQuickPick(found.map((command) => ({ label: command.title, command })));
   if (picked) {
-    await servers.runCommand(vscode, picked.item, editor);
+    await servers.runCommand(vscode, picked.command, running, editor);
   }
 }
 
@@ -573,22 +531,11 @@ async function renamePlaceholder(uri, position) {
   await vscode.commands.executeCommand("editor.action.rename");
 }
 
-// Asked for (command, settings, trust): hosted servers restart too, as they
-// may run dxlint themselves (TypeScript 7 maps `.wts` through `dxlint map`).
-function restart() {
-  return restartServer({ hosted: true });
-}
-
-// Without `hosted`, start keeps the hosted servers whose entry is unchanged
-// (a library edit), and restarts the rest (a new binary names a new exe):
-// a TypeScript restart costs half a minute.
-async function restartServer({ hosted: stopHosted }) {
+// The server runs the hosted servers: they restart with it.
+async function restart() {
   const settle = starting();
   if (client && client.needsStop()) {
     await client.stop();
-  }
-  if (stopHosted) {
-    await hosted.update([]);
   }
   await start(settle);
 }
@@ -604,7 +551,7 @@ async function activate(context) {
     vscode.commands.registerCommand("dxlint.renamePlaceholder", renamePlaceholder),
     vscode.commands.registerCommand("dxlint.serverCommand", serverCommand),
     vscode.commands.registerCommand("dxlint.search", search),
-    vscode.commands.registerCommand("dxlint.restartServers", () => hosted.restart()),
+    vscode.commands.registerCommand("dxlint.restartServers", async () => (await ready)?.sendRequest("dxlint/restartServers")),
     vscode.commands.registerCommand("dxlint.showLocations", (uri, position, locations) => servers.showLocations(vscode, uri, position, locations)),
     vscode.workspace.onDidChangeConfiguration(async (e) => {
       if (e.affectsConfiguration("dxlint")) {
@@ -628,7 +575,8 @@ async function activate(context) {
 function deactivate() {
   clearTimeout(rebuildTimer);
   unwatchBuilds();
-  return Promise.all([hosted.dispose(), client && client.needsStop() ? client.stop() : undefined]);
+  autoInsertListener?.dispose();
+  return client && client.needsStop() ? client.stop() : undefined;
 }
 
 module.exports = { activate, deactivate };

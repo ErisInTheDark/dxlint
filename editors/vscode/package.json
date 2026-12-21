@@ -2,7 +2,7 @@
   "name": "dxlint",
   "displayName": "dxlint",
   "description": "let you and your agents own your linter",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "publisher": "ErisInTheDark",
   "license": "MIT",
   "repository": {
@@ -512,11 +512,6 @@
           "type": "boolean",
           "default": false,
           "description": "For writing rules: hovering in a linted file shows the dxlint layers at the cursor, the field each sits in, and the native facts (type, resolved, ...) there."
-        },
-        "dxlint.navigation": {
-          "type": "boolean",
-          "default": true,
-          "description": "Use dxlint's own Go to Definition and Find All References rules first before falling back to hosted language servers (such as TypeScript)."
         }
       }
     },

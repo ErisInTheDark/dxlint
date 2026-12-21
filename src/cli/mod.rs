@@ -3,13 +3,9 @@
 mod conformance;
 mod eval;
 mod fixtures;
-mod helpers;
-mod host;
 mod info;
 mod lint;
 mod map;
-#[cfg(windows)]
-mod node_step;
 mod render;
 mod search;
 mod suggest;
@@ -295,14 +291,6 @@ enum Command {
     Conformance,
     /// Run the language server on stdio
     Lsp,
-    /// Run a `server` the config declares, relaying it with an editor on stdio
-    Host {
-        /// The server's name
-        server: String,
-        /// The library (`std/`, `rules/`) to read, when not beside the executable
-        #[arg(long)]
-        library: Option<PathBuf>,
-    },
 }
 
 thread_local! {
@@ -421,14 +409,6 @@ where
         }
         return crate::lsp::run(input, stdout, &mut stderr);
     }
-    if let Some(Command::Host { server, library }) = &cli.command {
-        if let Some(library) = library {
-            if !crate::config::std_lib::use_root(library.clone()) {
-                let _ = writeln!(stderr, "dxlint host: the library was settled before `--library` could name it");
-            }
-        }
-        return host::run(cwd, server, input, stdout, &mut stderr);
-    }
     overlay_from_env(cwd);
     if let Some(Command::Map(args)) = &cli.command {
         if cli.lint.sources.is_some() || !cli.lint.paths.is_empty() || cli.lint.fix || cli.lint.fix_preview
@@ -537,7 +517,7 @@ where
         Some(Command::Functions) => info::functions(&mut output),
         Some(Command::Conformance) => unreachable!("conformance owns its input"),
         Some(Command::Map(_)) => unreachable!("map owns its streams"),
-        Some(Command::Lsp | Command::Host { .. }) => unreachable!("they own their streams"),
+        Some(Command::Lsp) => unreachable!("it owns its streams"),
     }
 }
 

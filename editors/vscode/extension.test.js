@@ -49,7 +49,7 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
       isTrusted: true, workspaceFolders: [{ uri: { scheme: "file", fsPath: root } }],
       getConfiguration: () => ({ get: (name, fallback) => name === "path" ? configured : fallback }),
       onDidChangeWorkspaceFolders: noop, onDidChangeConfiguration: noop,
-      onDidGrantWorkspaceTrust: noop, createFileSystemWatcher, onDidCloseTextDocument: noop,
+      onDidGrantWorkspaceTrust: noop, createFileSystemWatcher, onDidCloseTextDocument: noop, onDidChangeTextDocument: noop,
     },
     RelativePattern: class { constructor(base, pattern) { this.base = base.fsPath; this.pattern = pattern; } },
     Uri: { file: (fsPath) => ({ scheme: "file", fsPath }) },
@@ -62,22 +62,17 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
     languages: { registerDocumentSemanticTokensProvider: noop },
     EventEmitter: class { event() {} fire() {} dispose() {} },
   };
-  // Each dxlint server declares one hosted server, run by its own exe.
-  const hostedClients = [];
   class LanguageClient {
-    constructor(id, _name, server) {
-      this.server = server;
-      if (id === "dxlint") servers.push(server);
-      else hostedClients.push(this);
+    constructor(_id, _name, server) {
+      servers.push(server);
     }
     async start() {}
     isRunning() { return false; }
     needsStop() { return true; }
     async stop() { this.stopped = true; }
     onNotification() {}
-    async sendRequest(method) {
-      return method === "dxlint/servers" ? [{ name: "ts", cwd: root, argv: [this.server.command, "host", "ts"], files: [], settings: [], commands: [] }] : undefined;
-    }
+    onRequest() {}
+    async sendRequest() { return undefined; }
   }
   const copies = new Set();
   const io = {
@@ -108,7 +103,7 @@ async function activate({ files = {}, dirs = [], configured } = {}) {
     polls.filter((poll) => poll.file === file).forEach((poll) => poll.listener({ mtimeMs, size: 1 }, { mtimeMs: before, size: 1 }));
   };
   await settled();
-  return { servers, hostedClients, errors, timers, watchers, libraryEdit, binaryEdit };
+  return { servers, errors, timers, watchers, libraryEdit, binaryEdit };
 }
 
 const library = dir => [path.join(dir, "std"), path.join(dir, "rules")];
@@ -162,17 +157,14 @@ test("a library edit restarts the server once the edits settle", async () => {
   project.timers.run();
   await settled();
   assert.equal(project.servers.length, 2, "the new server's start is no change");
-  assert.equal(project.hostedClients.length, 1, "a hosted server whose entry is unchanged keeps running");
-  assert.equal(project.hostedClients[0].stopped, undefined);
 });
 
-test("a new binary restarts the hosted servers it runs", async () => {
+test("a new binary restarts the server", async () => {
   const project = await activate({ files: { [installedBinary]: 1 }, dirs: library(installed) });
   project.binaryEdit(installedBinary, 2);
   project.timers.run();
   await settled();
-  assert.equal(project.hostedClients.length, 2);
-  assert.equal(project.hostedClients[0].stopped, true);
+  assert.equal(project.servers.length, 2);
 });
 
 test("a publish's binary and library writes restart once", async () => {

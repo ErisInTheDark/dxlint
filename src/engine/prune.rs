@@ -465,7 +465,7 @@ fn decide(config: &Config, runtime: bool) -> Option<Decision> {
     for protocol in &config.protocols {
         needed.extend(protocol.methods.iter().map(|(_, function)| function.as_str()));
     }
-    // Computed server documents answer `dxlint host`.
+    // Computed server documents answer the language server.
     for server in &config.servers {
         for document in &server.documents {
             if let crate::config::ast::DocumentSource::Computed { function, .. } = &document.source { needed.insert(function.as_str()); }

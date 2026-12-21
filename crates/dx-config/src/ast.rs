@@ -62,7 +62,7 @@ pub struct ServerDef {
     /// `run "program args"`, split like a command line.
     pub argv: Vec<String>,
     /// `run as <expr>`: the `fn` working out `{ program, args, env }` (for a
-    /// helper `dxlint host` starts) and the expression's source.
+    /// helper the language server starts) and the expression's source.
     pub run_computed: Option<(String, String)>,
     /// `framing lines`: a helper speaking one JSON value per line (asked
     /// `{ "Method": params }`, answering a line) instead of JSON-RPC with
@@ -86,6 +86,9 @@ pub struct ServerDef {
     /// `protocol name`: the `protocol` whose methods answer the editor's
     /// requests (`forward` asks the server); the rest pass to the server.
     pub protocol: Option<Name>,
+    /// That protocol's methods (request method, the `fn` answering it),
+    /// filled in when the config builds.
+    pub methods: Vec<(String, String)>,
     pub span: Span,
 }
 
@@ -104,7 +107,7 @@ pub enum DocumentSource {
     /// `from "file"`: that file's text, read with the config.
     Text(String),
     /// `as <expr>`: what the `fn` named `function` (no parameters) gives,
-    /// computed by `dxlint host`; `expression` is its source, so an edit to
+    /// computed by the language server; `expression` is its source, so an edit to
     /// it changes the server.
     Computed { function: String, expression: String },
 }

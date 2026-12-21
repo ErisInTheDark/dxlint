@@ -1,7 +1,7 @@
 //! `textDocument/definition` and `textDocument/references` for source files,
 //! answered by the config's `definition` and `references` rules
 //! ([`crate::engine::navigation`]) off the request loop. Null: unknown, so
-//! the editor asks a hosted server instead.
+//! a hosted server serving the file answers instead.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};

@@ -39,8 +39,11 @@ pub struct Shared {
     /// Files the request loop lints itself (open buffers, gitignored tabs);
     /// scans leave them and their diagnostics alone.
     pub editor: Mutex<HashSet<PathBuf>>,
-    /// URIs that currently show at least one diagnostic.
-    pub published: Mutex<HashSet<String>>,
+    /// URIs that currently show at least one diagnostic, with dxlint's own
+    /// part of them (and their version): a hosted server's joins it.
+    pub published: Mutex<HashMap<String, (Option<i64>, Vec<serde_json::Value>)>>,
+    /// What hosted servers pushed, by URI and server.
+    hosted: Mutex<HashMap<String, Vec<(u32, Vec<serde_json::Value>)>>>,
     /// Config errors and notices by URI: a `.dx` file is linted too, and
     /// shows both.
     pub config: Mutex<HashMap<String, Vec<serde_json::Value>>>,
@@ -175,21 +178,49 @@ struct Priority {
 impl Shared {
     /// Publishes, with the uri's config diagnostics, skipping the message
     /// when a clean file was already clean.
-    pub fn publish(&self, out: &Outbox, uri: &str, version: Option<i64>, mut diagnostics: serde_json::Value) {
-        if let Some(list) = diagnostics.as_array_mut() {
-            list.extend(self.config.lock().expect("lock").get(uri).into_iter().flatten().cloned());
-            list.extend(self.outdated.lock().expect("lock").get(uri).cloned());
+    pub fn publish(&self, out: &Outbox, uri: &str, version: Option<i64>, diagnostics: serde_json::Value) {
+        let own = match diagnostics {
+            serde_json::Value::Array(own) => own,
+            _ => Vec::new(),
+        };
+        self.send_diagnostics(out, uri, version, own);
+    }
+
+    /// What hosted server `server` pushed for `uri`, shown with dxlint's own.
+    pub fn publish_hosted(&self, out: &Outbox, server: u32, uri: &str, diagnostics: Vec<serde_json::Value>) {
+        {
+            let mut hosted = self.hosted.lock().expect("lock");
+            let entry = hosted.entry(uri.to_owned()).or_default();
+            entry.retain(|(from, _)| *from != server);
+            if !diagnostics.is_empty() { entry.push((server, diagnostics)) }
+            if entry.is_empty() { hosted.remove(uri); }
         }
-        let empty = diagnostics.as_array().is_some_and(Vec::is_empty);
+        let (version, own) = self.published.lock().expect("lock").get(uri).cloned().unwrap_or_default();
+        self.send_diagnostics(out, uri, version, own);
+    }
+
+    /// A hosted server stopped: what it pushed goes.
+    pub fn forget_hosted(&self, out: &Outbox, server: u32) {
+        let uris: Vec<String> = self.hosted.lock().expect("lock").iter().filter(|(_, from)| from.iter().any(|(s, _)| *s == server)).map(|(uri, _)| uri.clone()).collect();
+        for uri in uris { self.publish_hosted(out, server, &uri, Vec::new()) }
+    }
+
+    fn send_diagnostics(&self, out: &Outbox, uri: &str, version: Option<i64>, own: Vec<serde_json::Value>) {
+        let mut list = own.clone();
+        list.extend(self.config.lock().expect("lock").get(uri).into_iter().flatten().cloned());
+        list.extend(self.outdated.lock().expect("lock").get(uri).cloned());
+        list.extend(self.hosted.lock().expect("lock").get(uri).into_iter().flatten().flat_map(|(_, pushed)| pushed.iter().cloned()));
+        let empty = list.is_empty();
         {
             let mut published = self.published.lock().expect("lock");
-            if empty && !published.remove(uri) {
+            if empty && published.remove(uri).is_none() {
                 return;
             }
             if !empty {
-                published.insert(uri.to_string());
+                published.insert(uri.to_string(), (version, own));
             }
         }
+        let diagnostics = serde_json::Value::Array(list);
         let mut params = json!({ "uri": uri, "diagnostics": diagnostics });
         if let Some(v) = version {
             params["version"] = json!(v);
@@ -1052,7 +1083,7 @@ impl Scan {
         let editor = self.shared.editor.lock().expect("lock").clone();
         let owned = |u: &str| uri::to_path(u).is_some_and(|p| editor.contains(&p));
         let stale: Vec<String> =
-            self.shared.published.lock().expect("lock").iter().filter(|u| !touched.contains(*u) && !owned(u)).cloned().collect();
+            self.shared.published.lock().expect("lock").keys().filter(|u| !touched.contains(*u) && !owned(u)).cloned().collect();
         for u in stale {
             self.shared.publish(&self.out, &u, None, json!([]));
         }
@@ -1065,7 +1096,7 @@ impl Scan {
 
 /// Standard LSP `RequestCancelled` error code for superseded or cancelled
 /// interactive requests.
-const REQUEST_CANCELLED: i64 = -32800;
+pub(crate) const REQUEST_CANCELLED: i64 = -32800;
 
 /// Coalescing key for interactive requests: a newer request for the same
 /// document/feature supersedes any older queued one.
@@ -1084,6 +1115,33 @@ struct InteractiveJob {
     key: Option<JobKey>,
     cancel: Arc<AtomicBool>,
     run: Box<dyn FnOnce(&AtomicBool) -> serde_json::Value + Send>,
+    /// Where its answer goes: the editor, or (for a request joined with
+    /// hosted servers' answers) the request loop.
+    to: Answer,
+}
+
+/// Where an interactive job's answer goes.
+#[derive(Clone)]
+pub enum Answer {
+    Editor,
+    /// Posted to the request loop as [`super::OWN_ANSWER`].
+    Joined(super::Inbox),
+}
+
+impl Answer {
+    fn give(&self, out: &Outbox, id: serde_json::Value, answer: Result<serde_json::Value, &str>) {
+        match (self, answer) {
+            (Answer::Editor, Ok(result)) => out.respond(id, result),
+            (Answer::Editor, Err(why)) => out.respond_error(id, REQUEST_CANCELLED, why),
+            (Answer::Joined(inbox), answer) => {
+                let params = match answer {
+                    Ok(result) => json!({ "id": id, "result": result }),
+                    Err(why) => json!({ "id": id, "error": { "code": REQUEST_CANCELLED, "message": why } }),
+                };
+                let _ = inbox.send(Ok(Some(json!({ "jsonrpc": "2.0", "method": super::OWN_ANSWER, "params": params }))));
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -1137,11 +1195,7 @@ impl InteractivePool {
                         let mut q = lock.lock().expect("lock");
                         q.running.retain(|(id, _)| *id != job.id);
                     }
-                    if cancelled {
-                        out.respond_error(job.id, REQUEST_CANCELLED, "request cancelled");
-                    } else {
-                        out.respond(job.id, result);
-                    }
+                    job.to.give(&out, job.id, if cancelled { Err("request cancelled") } else { Ok(result) });
                     crate::alloc::trim();
                 }
             }).expect("interactive worker");
@@ -1149,11 +1203,11 @@ impl InteractivePool {
         }
     }
 
-    pub fn submit(&mut self, id: serde_json::Value, key: Option<JobKey>, run: impl FnOnce() -> serde_json::Value + Send + 'static) {
-        self.submit_cancellable(id, key, move |_| run());
+    pub fn submit(&mut self, id: serde_json::Value, key: Option<JobKey>, to: Answer, run: impl FnOnce() -> serde_json::Value + Send + 'static) {
+        self.submit_cancellable(id, key, to, move |_| run());
     }
 
-    pub fn submit_cancellable(&mut self, id: serde_json::Value, key: Option<JobKey>, run: impl FnOnce(&AtomicBool) -> serde_json::Value + Send + 'static) {
+    pub fn submit_cancellable(&mut self, id: serde_json::Value, key: Option<JobKey>, to: Answer, run: impl FnOnce(&AtomicBool) -> serde_json::Value + Send + 'static) {
         self.ensure_started();
         let (lock, cv) = &*self.state;
         let mut q = lock.lock().expect("lock");
@@ -1162,14 +1216,14 @@ impl InteractivePool {
             while i < q.queue.len() {
                 if q.queue[i].key.as_ref() == Some(k) {
                     if let Some(old) = q.queue.remove(i) {
-                        self.out.respond_error(old.id, REQUEST_CANCELLED, "request superseded");
+                        old.to.give(&self.out, old.id, Err("request superseded"));
                     }
                 } else {
                     i += 1;
                 }
             }
         }
-        q.queue.push_back(InteractiveJob { id, key, cancel: Arc::new(AtomicBool::new(false)), run: Box::new(run) });
+        q.queue.push_back(InteractiveJob { id, key, cancel: Arc::new(AtomicBool::new(false)), run: Box::new(run), to });
         cv.notify_one();
     }
 
@@ -1178,7 +1232,7 @@ impl InteractivePool {
         let mut q = lock.lock().expect("lock");
         if let Some(pos) = q.queue.iter().position(|job| &job.id == id) {
             if let Some(old) = q.queue.remove(pos) {
-                self.out.respond_error(old.id, REQUEST_CANCELLED, "request cancelled");
+                old.to.give(&self.out, old.id, Err("request cancelled"));
             }
             return;
         }

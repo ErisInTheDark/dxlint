@@ -540,9 +540,9 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
             if command.batch { " (once for every argument list)" } else { "" })))
         .chain(config.servers.iter().map(|server| ConfigError::new(crate::config::source::Span { end: server.name.span.end, ..server.span },
             match (&server.run_computed, server.files.is_empty()) {
-                (Some((_, expression)), _) => format!("`dxlint host` runs what `{expression}` says when `.dx` asks server `{}`", server.name.text),
-                (None, true) => format!("`dxlint host` runs `{}` when `.dx` asks server `{}`", server.argv.join(" "), server.name.text),
-                (None, false) => format!("editors run `{}` for {}", server.argv.join(" "), server.files.join(" ")),
+                (Some((_, expression)), _) => format!("the language server runs what `{expression}` says when `.dx` asks server `{}`", server.name.text),
+                (None, true) => format!("the language server runs `{}` when `.dx` asks server `{}`", server.argv.join(" "), server.name.text),
+                (None, false) => format!("the language server runs `{}` for {}", server.argv.join(" "), server.files.join(" ")),
             })))
         .chain(config.command_imports.iter().map(|(span, path)| ConfigError::new(*span,
             format!("lets `{path}` declare commands and servers, which run programs"))))
@@ -586,6 +586,16 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         };
     }
     let reads_index = !index_readers.is_empty();
+    let servers = config.servers.iter().map(|server| {
+        let mut server = server.clone();
+        if let Some(wanted) = &server.protocol {
+            match config.protocols.iter().find(|protocol| protocol.name.text == wanted.text) {
+                Some(protocol) => server.methods = protocol.methods.iter().map(|(method, function)| (method.text.clone(), function.clone())).collect(),
+                None => errors.push(ConfigError::new(wanted.span, format!("server `{}` names no `protocol` this config declares", server.name.text))),
+            }
+        }
+        server
+    }).collect();
     let mut compiled = Compiled {
         identity,
         fronts: super::fronts::Fronts::new(scoped),
@@ -606,7 +616,7 @@ fn compile(loaded: Loaded, root: PathBuf, purpose: Purpose) -> Built {
         rules,
         inert,
         ignores,
-        servers: config.servers.clone(),
+        servers,
         searches: config.searches.clone(),
         by_matcher,
         by_field,

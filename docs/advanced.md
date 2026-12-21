@@ -1020,8 +1020,8 @@ in rs_fn.name rule fn-snake-case warn "function names are snake_case" fix as sna
 | `in A highlight name <token type>` | how editors colour `A`'s nodes, see [Highlighting](#highlighting) |
 | `in A hover name as <markdown>` | what editors show for `A`'s nodes, see [Hovers](#hovers) |
 | `in A lens name before\|after as <parts>`, `in A inlay name start\|end as <parts>`, `in A index name by <keys> [as <label>]` | code lenses, inlay hints and what `indexed` finds across files, see [Lenses, inlay hints and indexes](#lenses-inlay-hints-and-indexes) |
-| `in A definition name as <places>`, `in A references name as <places>` | editor Go to Definition and Find All References. A definition answers `{ file, offset, end }` places, or `{ places, alias?, exported_as?, member?, spells? }`: the same thing's name in this file, its name in importing files, whether the node declares a member, the name a quoted key spells. References answer places, or a search `{ targets, names, files?, local?, member? }`: every node in `files` (default: every file holding a name) spelling one of `names` whose definition is a target. A search is all or nothing: a spelling node with no definition, or one declaring another member while `member` searches, makes it unknown. `null` or unknown: the editor asks a hosted server |
-| `server name { ... }` | a language server the VS Code extension runs, see [Editor servers](#editor-servers) |
+| `in A definition name as <places>`, `in A references name as <places>` | editor Go to Definition and Find All References. A definition answers `{ file, offset, end }` places, or `{ places, alias?, exported_as?, member?, spells? }`: the same thing's name in this file, its name in importing files, whether the node declares a member, the name a quoted key spells. References answer places, or a search `{ targets, names, files?, local?, member? }`: every node in `files` (default: every file holding a name) spelling one of `names` whose definition is a target. A search is all or nothing: a spelling node with no definition, or one declaring another member while `member` searches, makes it unknown. `null` or unknown: a hosted server serving the file answers |
+| `server name { ... }` | a language server the language server runs, see [Editor servers](#editor-servers) |
 | `protocol name { method m (params) = expr }` | an adapter `dxlint map --protocol` serves, see [Adapters](#adapters-speaking-a-tools-own-protocol) |
 | `override <definition>`, `drop ...` | replace or remove what an import defined, see [Changing imported definitions](#changing-imported-definitions-override-drop) |
 | `ignore "glob" "!glob"` | never lint matching files (`!` takes some back; the last matching glob decides) |
@@ -1595,8 +1595,8 @@ it is. There, methods call `forward(params)` (the same request, answered by
 the server), `ask(method, params)` (another request to the server) and
 `hover_at(uri, position)` (what the config's [hovers](#hovers) say there,
 or null), `read_text(uri)` (the file as the editor has it). A
-`method "dxlint/progress" (step)` words the status bar while `dxlint host`
-works out the server's documents: `step` is `{ step, name, index, total,
+`method "dxlint/progress" (step)` words the status bar while the language
+server works out the server's documents: `step` is `{ step, name, index, total,
 part, parts, elapsed, said }` (`step`: `command`, `listing`, `asking` or
 `document`; a document is `index` of its set's `total`, `part` of `parts`
 in; a command has run `elapsed` seconds and last printed `said`), and the
@@ -1736,7 +1736,7 @@ an inline source map) or `{ errors }` as esbuild messages, and
 closes; it holds only the configs' transforms, and an edited `.dx` applies
 from the next file it maps.
 
-`dxlint map` (and `dxlint host`'s documents) keep mappings in the config's
+`dxlint map` (and hosted servers' documents) keep mappings in the config's
 `.dxcache` beside lint's results, and answer a file from there, without
 building the config, while nothing that could shape its mapping changed:
 its text; the items its language parses with (its `lang` line, `parser`,
@@ -2002,7 +2002,7 @@ Normal CLI linting compiles enabled rules and reachable helpers only. Errors in 
 ### Editor servers
 
 The root config, or a file it imports `with commands`, may declare language
-servers for the VS Code extension to run (trusted workspaces only, like
+servers for the language server to run (trusted workspaces only, like
 `command`s), in place of the extensions that would run them:
 
 ```dx
@@ -2021,9 +2021,9 @@ server typescript {
   as a path runs from the root config's folder
 - `files`: the files the editor attaches to it; files the server registers
   for itself (TypeScript 7's content-mapped extensions) attach too. A server
-  without `files` is no editor's: it is a helper `.dx` asks from `dxlint
-  host` with `ask_server(name, method, params)` (JSON-RPC, LSP's framing),
-  started the first time it is asked and stopped with the host. A helper
+  without `files` is no editor's: it is a helper a server's documents or
+  protocol ask with `ask_server(name, method, params)` (JSON-RPC, LSP's
+  framing), started the first time it is asked and stopped with its server. A helper
   may `run as <expression>`: `{ program, args, env }` worked out before the
   documents (so it may use `command_text`), and speak `framing lines`: one
   JSON value per line, `ask_server` sending `{ "method": params }` and
@@ -2068,20 +2068,42 @@ server typescript {
 - servers announcing Visual Studio's auto insert (`_vs_onAutoInsert`, such as
   closing tags) get it as you type
 
-The extension runs each as `dxlint host <name>`, which starts the program
-and stands between it and the editor (opening its documents, answering its
-protocol's methods), so how a hosted server behaves changes with dxlint and
-the `.dx`, never with the extension. Everything else they offer works as
-with any language client. On Windows, a `node` a hosted server starts
+`dxlint lsp` starts each when its config loads and stands between it and
+the editor on its own connection (opening its documents, answering its
+protocol's methods, with the linter it lints with), so how a hosted server
+behaves changes with dxlint and the `.dx`, never with an editor extension,
+and any editor gets them. A server keeps running while its declaration
+stays the same (other config edits reach its protocol at once), starts
+again when it changes, and one that stops on its own stays stopped until
+then. Their features are declared when the editor connects, before any
+server starts; on a file no server serves they answer nothing at once.
+Requests on a server's files are answered:
+
+- go to definition, find references, formatting, document symbols and
+  completion: by dxlint, then by the server when dxlint has nothing (its
+  `definition`/`references` rules answer only what they can be sure of)
+- code actions, code lenses, inlay hints and hovers: by both, joined; a
+  resolve goes back to whoever made the item. A server is asked only for
+  what it declared (its code action kinds, trigger characters), so saving
+  with `source.fixAll.dx` never waits on it
+- everything else (rename, signature help, folding, pull diagnostics, its
+  own `custom/...` requests...): by the server; a `protocol` method of the
+  request's name answers it instead in any case
+
+Its pushed diagnostics show with dxlint's, its log lines in dxlint's output
+named after it, and its settings come from the editor with defaults and set
+values apart where the editor says (VS Code's extension does), else as the
+editor's `workspace/configuration` gives them. On Windows, a `node` a hosted server starts
 (TypeScript 7 runs content mappers, dxlint's included, as `node <script>`
 inside their package folder) runs from the root config's folder instead,
 so nothing it leaves running keeps an install from replacing that package.
 Turn off the
 extensions that would start the same server (for TypeScript 7: *TypeScript 7*
 and the built-in *TypeScript and JavaScript Language Features*, for the
-workspace), or both run. **dxlint: Restart hosted servers** restarts them;
-each has its own output channel. VS Code features still behind proposed APIs
-(multi-file highlights, hover verbosity) are not available to them.
+workspace), or both run. **dxlint: Restart hosted servers** restarts them,
+and they restart with the language server. VS Code features still behind
+proposed APIs (multi-file highlights, hover verbosity) are not available to
+them.
 
 ### Packed sources
 

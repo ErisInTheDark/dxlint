@@ -7,6 +7,7 @@
 mod config_docs;
 mod config_highlights;
 mod convert;
+mod hosted;
 mod live_cache;
 mod nav;
 mod projects;
@@ -48,6 +49,8 @@ const FIX_ALL_KINDS: [&str; 2] = ["source.fixAll.dx", "source.fixAll.dxlint"];
 
 struct Doc {
     uri: String,
+    /// The editor's `languageId`: hosted servers are sent it.
+    language: String,
     text: String,
     version: i64,
     opened_version: i64,
@@ -69,10 +72,13 @@ impl SourceProvider for Overlay<'_> {
 
 /// What the request loop receives: client messages, and the server's own
 /// (finished command runs).
-type Inbox = mpsc::Sender<io::Result<Option<Value>>>;
+pub(crate) type Inbox = mpsc::Sender<io::Result<Option<Value>>>;
 
 /// A finished background command run, posted to the request loop.
 const COMMAND_DONE: &str = "dxlint/commandDone";
+/// The language server's half of a request joined with hosted servers'
+/// answers, posted by [`scan::InteractivePool`]: `{ id, result | error }`.
+pub(crate) const OWN_ANSWER: &str = "dxlint/ownAnswer";
 /// Open documents whose dependencies changed on disk, posted back by
 /// [`scan::MaintenanceWorker`].
 const DEPS_DIRTY: &str = "dxlint/depsDirty";
@@ -108,6 +114,7 @@ impl Pace {
 struct Server {
     out: Outbox,
     inject: Inbox,
+    hosted: hosted::Hosted,
     shared: Arc<Shared>,
     interactive: scan::InteractivePool,
     maintenance: scan::MaintenanceWorker,
@@ -196,11 +203,12 @@ fn why(reason: impl FnOnce() -> String) {
 }
 
 pub fn run<R: Read + Send + 'static, W: Write + Send + 'static>(input: R, output: W, stderr: &mut dyn Write) -> u8 {
-    serve(Pace::EDITOR, input, output, stderr)
+    serve(Pace::EDITOR, hosted::processes(), input, output, stderr)
 }
 
-/// [`run`] at another pace (tests: background work at once).
-pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, input: R, output: W, stderr: &mut dyn Write) -> u8 {
+/// [`run`] at another pace (tests: background work at once), starting
+/// hosted servers with `spawn`.
+fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, spawn: hosted::Spawn, input: R, output: W, stderr: &mut dyn Write) -> u8 {
     reads::mark_started();
     reads::host_keeps_reads();
     let (out, writer) = Outbox::spawn(output);
@@ -208,6 +216,7 @@ pub fn serve<R: Read + Send + 'static, W: Write + Send + 'static>(pace: Pace, in
     let shared = Arc::new(Shared::default());
     let mut server = Server {
         inject: tx.clone(),
+        hosted: hosted::Hosted::new(spawn, out.clone(), tx.clone()),
         out: out.clone(),
         interactive: scan::InteractivePool::new(out.clone()),
         maintenance: scan::MaintenanceWorker::new(shared.clone(), out.clone(), tx.clone()),
@@ -307,23 +316,42 @@ impl Server {
         let method = msg.get("method").and_then(Value::as_str).unwrap_or_default();
         let params = msg.get("params").unwrap_or(&Value::Null);
         match msg.get("id").cloned() {
-            // Responses to our own requests (progress tokens) need nothing.
-            Some(_) if method.is_empty() => {}
+            // The editor answering a request of ours, or of a hosted
+            // server's; ours for progress tokens need nothing.
+            Some(_) if method.is_empty() => {
+                self.hosted.answered(msg);
+            }
             Some(id) => {
+                // Hosted servers' files: what they answer joins ours, or
+                // answers alone.
+                let plan = self.hosted.plan(method, params, &self.docs, |path| self.coloured(path));
+                let joined = match plan {
+                    Some(hosted::Plan::Empty(answer)) => {
+                        self.out.respond(id, answer);
+                        return false;
+                    }
+                    Some(hosted::Plan::Join { feature, servers }) => {
+                        if !self.hosted.join(id.clone(), feature, params, servers) { return false }
+                        true
+                    }
+                    None => false,
+                };
                 match method {
                     // On-save and quick-fix requests must never block behind
                     // config scans or dependency sweeps: they read only the
                     // open buffer and already-shown problems.
                     "textDocument/codeAction" => {
                         self.ensure_config_for(params);
-                        self.out.respond(id, self.code_actions(params));
+                        let actions = self.code_actions(params);
+                        self.reply(id, actions, joined);
                     }
                     "codeAction/resolve" => {
                         self.out.respond(id, self.resolve_action(params));
                     }
                     "textDocument/formatting" => {
                         self.ensure_config_for(params);
-                        self.out.respond(id, self.format(params));
+                        let edits = self.format(params, joined);
+                        self.reply(id, edits, joined);
                     }
                     // Heavy interactive requests see fresh configs (if dirty)
                     // and run on the interactive worker pool so they never
@@ -332,29 +360,30 @@ impl Server {
                         self.reload_if_dirty();
                         self.handle_semantic_tokens(id, params);
                     }
+                    "dxlint/hostedTokens" => self.hosted.tokens(id, params, &self.docs),
                     "textDocument/codeLens" => {
                         self.reload_if_dirty();
-                        self.handle_shown(id, params, true);
+                        self.handle_shown(id, params, true, joined);
                     }
                     "textDocument/inlayHint" => {
                         self.reload_if_dirty();
-                        self.handle_shown(id, params, false);
+                        self.handle_shown(id, params, false, joined);
                     }
                     "textDocument/hover" => {
                         self.reload_if_dirty();
-                        self.handle_hover(id, params);
+                        self.handle_hover(id, params, joined);
                     }
                     "dxlint/search" => {
                         self.reload_if_dirty();
                         self.handle_search(id, params);
                     }
-                    "textDocument/definition" | "dxlint/definition" => {
+                    "textDocument/definition" => {
                         self.reload_config_for(params);
-                        self.handle_definition(id, params);
+                        self.handle_definition(id, params, joined);
                     }
-                    "textDocument/references" | "dxlint/references" => {
+                    "textDocument/references" => {
                         self.reload_config_for(params);
-                        self.handle_references(id, params);
+                        self.handle_references(id, params, joined);
                     }
                     _ => {
                         // Requests see the latest config; lints are only queued.
@@ -366,27 +395,33 @@ impl Server {
                             }
                             "shutdown" => {
                                 *shutdown = true;
+                                self.hosted.stop_all();
                                 self.shared.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                                 self.shared.closing.store(true, std::sync::atomic::Ordering::SeqCst);
                                 self.shared.save_nav_caches_closing();
                                 if let Some(summary) = crate::alloc::heap::summary() { eprintln!("dxlint lsp: {summary}\n{}", crate::engine::reads::kept_census()) }
                                 self.out.respond(id, Value::Null);
                             }
-                            "dxlint/servers" => {
-                                if self.projects.dirs().is_empty() {
-                                    self.stale.extend(self.roots.iter().filter_map(|r| config::find(r)));
-                                    self.reload_if_dirty();
-                                }
-                                self.out.respond(id, self.servers());
+                            "dxlint/commands" => {
+                                let commands = self.hosted.commands(params, &self.docs);
+                                self.out.respond(id, commands);
+                            }
+                            "dxlint/autoInsertTriggers" => self.out.respond(id, self.hosted.auto_insert_triggers()),
+                            "dxlint/restartServers" => {
+                                self.hosted.restart(&self.projects.linters(), self.projects.commands.is_some());
+                                self.out.respond(id, Value::Null);
                             }
                             "textDocument/documentSymbol" => {
                                 let res = self.in_config(params, |c| c.outline());
-                                self.out.respond(id, res);
+                                self.reply(id, res, joined);
                             }
                             "textDocument/completion" => {
                                 let res = self.in_config(params, |c| c.complete(params));
-                                self.out.respond(id, res);
+                                self.reply(id, res, joined);
                             }
+                            // A hosted server's own request (`custom/...`)
+                            // passes to the server serving its file.
+                            _ if self.hosted.pass(msg, &self.docs) => {}
                             _ => self.out.respond_error(id, -32601, &format!("method not supported: {method}")),
                         }
                     }
@@ -394,13 +429,38 @@ impl Server {
             }
             None => match method {
                 "exit" => return true,
-                "initialized" | "workspace/didChangeConfiguration" => (self.rediscover, self.reload_all) = (true, true),
-                "textDocument/didOpen" => self.did_open(params),
-                "textDocument/didChange" => self.did_change(params),
-                "textDocument/didSave" => self.did_save(params),
-                "textDocument/didClose" => self.did_close(params),
-                "workspace/didChangeWatchedFiles" => self.watched_files(params),
-                "$/cancelRequest" => self.interactive.cancel(&params["id"]),
+                "initialized" => (self.rediscover, self.reload_all) = (true, true),
+                "workspace/didChangeConfiguration" => {
+                    (self.rediscover, self.reload_all) = (true, true);
+                    self.hosted.settings_changed();
+                }
+                "textDocument/didOpen" | "textDocument/didChange" | "textDocument/didSave" | "textDocument/didClose" => {
+                    match method {
+                        "textDocument/didOpen" => self.did_open(params),
+                        "textDocument/didChange" => self.did_change(params),
+                        "textDocument/didSave" => self.did_save(params),
+                        _ => self.did_close(params),
+                    }
+                    self.hosted.document(method, msg, &self.docs);
+                }
+                "workspace/didChangeWatchedFiles" => {
+                    self.watched_files(params);
+                    self.hosted.broadcast(msg);
+                }
+                "$/cancelRequest" => {
+                    self.interactive.cancel(&params["id"]);
+                    self.hosted.cancel(params);
+                }
+                "window/workDoneProgress/cancel" => self.hosted.cancel_progress(params),
+                OWN_ANSWER => {
+                    let answer = match params.get("error") {
+                        Some(error) => Err((error["code"].as_i64().unwrap_or(-32603), error["message"].as_str().unwrap_or_default().to_owned())),
+                        None => Ok(params["result"].clone()),
+                    };
+                    self.hosted.own(&params["id"], answer);
+                }
+                hosted::SAID => self.hosted.said(params, &self.docs, &self.shared),
+                hosted::GONE => self.hosted.gone(params, &self.shared),
                 // Its marker's buffer changed: the lints that waited relint.
                 COMMAND_DONE => self.changed.extend(params["path"].as_str().map(PathBuf::from)),
                 DEPS_DIRTY => {
@@ -461,10 +521,7 @@ impl Server {
         let docs = &self.docs;
         let uri_of = |p: &Path| docs.get(p).map(|d| d.uri.clone()).unwrap_or_else(|| uri::from_path(p));
         if self.projects.load_with(&loader, self.discovered, &Overlay(docs), &uri_of) {
-            self.shared.prune_nav_caches(&self.projects.linters());
-            self.dirty.extend(self.docs.keys().cloned());
-            self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
-            self.out.notify("dxlint/configChanged", Value::Null);
+            self.linters_changed();
             if scan::walk_reaches(&self.roots, &loader) {
                 self.rescan = true;
             }
@@ -752,8 +809,9 @@ impl Server {
                 let _ = inbox.lock().expect("inbox").send(Ok(Some(done)));
             }));
         }
+        self.hosted.initialize(params);
         json!({
-            "capabilities": {
+            "capabilities": hosted::capabilities(json!({
                 "textDocumentSync": { "openClose": true, "change": 2, "save": { "includeText": false } },
                 "codeActionProvider": { "codeActionKinds": ["quickfix", FIX_ALL_KINDS[0], FIX_ALL_KINDS[1]], "resolveProvider": true },
                 "documentFormattingProvider": true,
@@ -767,7 +825,7 @@ impl Server {
                 // `dxlint/semanticTokens`: what a file's `highlight`s colour,
                 // as semantic token data over this legend.
                 "experimental": { "highlights": { "tokenTypes": crate::engine::highlight::legend() } },
-            },
+            })),
             "serverInfo": { "name": "dxlint", "version": env!("CARGO_PKG_VERSION") },
         })
     }
@@ -833,10 +891,7 @@ impl Server {
         }
         if changed {
             self.projects.publish_errors(&self.out, &self.shared);
-            self.shared.prune_nav_caches(&self.projects.linters());
-            self.dirty.extend(self.docs.keys().cloned());
-            self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
-            self.out.notify("dxlint/configChanged", Value::Null);
+            self.linters_changed();
         }
         if params["done"].as_bool() == Some(true) && !self.projects.dirs().is_empty() {
             self.rescan = true;
@@ -906,13 +961,35 @@ impl Server {
 
         // A broken config keeps its last good linter, so nothing to relint.
         if changed {
-            self.shared.prune_nav_caches(&self.projects.linters());
-            self.dirty.extend(self.docs.keys().cloned());
-            self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
-            // What it colours and which servers it declares may differ: editors ask again.
-            self.out.notify("dxlint/configChanged", Value::Null);
+            self.linters_changed();
         }
         rescan || reach_changed
+    }
+
+    /// Linters changed: open files relint, the editor asks again what files
+    /// colour, and hosted servers follow what their configs declare now.
+    fn linters_changed(&mut self) {
+        self.shared.prune_nav_caches(&self.projects.linters());
+        self.dirty.extend(self.docs.keys().cloned());
+        self.dirty_tabs.extend(self.ignored_tabs.iter().cloned());
+        self.out.notify("dxlint/configChanged", Value::Null);
+        self.hosted.sync(&self.projects.linters(), self.projects.commands.is_some());
+    }
+
+    /// Whether dxlint colours `path` itself (a hosted server's tokens then
+    /// join dxlint's instead of answering alone).
+    fn coloured(&self, path: &Path) -> bool {
+        self.projects.linter_for(path).is_some_and(|linter| linter.highlights_anything())
+    }
+
+    /// A request's answer: to the editor, or to its join with hosted servers'.
+    fn reply(&mut self, id: Value, answer: Value, joined: bool) {
+        if joined { self.hosted.own(&id, Ok(answer)) } else { self.out.respond(id, answer) }
+    }
+
+    /// Where an interactive job's answer goes.
+    fn answer_to(&self, joined: bool) -> scan::Answer {
+        if joined { scan::Answer::Joined(self.inject.clone()) } else { scan::Answer::Editor }
     }
 
     /// A `.dx` file changed in the editor or on disk: reload what reads it.
@@ -979,7 +1056,8 @@ impl Server {
         let text = td["text"].as_str().unwrap_or_default().to_string();
         let version = td["version"].as_i64().unwrap_or(0);
         let text_hash = reads::hash_bytes(text.as_bytes());
-        let doc = Doc { uri: u, text, version, opened_version: version, lint: config.is_some() };
+        let language = td["languageId"].as_str().unwrap_or_default().to_owned();
+        let doc = Doc { uri: u, language, text, version, opened_version: version, lint: config.is_some() };
         self.shared.texts.open(&path, &doc.text);
         self.docs.insert(path.clone(), doc);
         self.shared.editor.lock().expect("lock").insert(path.clone());
@@ -1261,7 +1339,7 @@ impl Server {
             return;
         }
         let shared = self.shared.clone();
-        self.interactive.submit(id, Some(scan::JobKey::SemanticTokens(path.clone())), move || {
+        self.interactive.submit(id, Some(scan::JobKey::SemanticTokens(path.clone())), scan::Answer::Editor, move || {
             let kept = shared.highlights.lock().expect("lock").get(&path).filter(|(of, _)| *of == stamp).map(|(_, kept)| kept.clone());
             let found = kept.unwrap_or_else(|| {
                 let found = linter.highlights(&path, &text);
@@ -1272,22 +1350,23 @@ impl Server {
         });
     }
 
-    fn handle_shown(&mut self, id: Value, params: &Value, lens: bool) {
-        let Some((path, u)) = Self::doc_path(params) else { self.out.respond(id, json!([])); return };
-        let Some(linter) = self.projects.linter_for(&path).cloned() else { self.out.respond(id, json!([])); return };
+    fn handle_shown(&mut self, id: Value, params: &Value, lens: bool, joined: bool) {
+        let Some((path, u)) = Self::doc_path(params) else { self.reply(id, json!([]), joined); return };
+        let Some(linter) = self.projects.linter_for(&path).cloned() else { self.reply(id, json!([]), joined); return };
         if !linter.has_shown(lens) {
-            self.out.respond(id, json!([]));
+            self.reply(id, json!([]), joined);
             return;
         }
-        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, json!([])); return };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.reply(id, json!([]), joined); return };
         let linters = self.projects.linters();
         let shared = self.shared.clone();
         let key = if lens { scan::JobKey::CodeLens(path.clone()) } else { scan::JobKey::InlayHint(path.clone()) };
+        let to = self.answer_to(joined);
         if lens {
             let client = self.client.clone();
-            self.interactive.submit(id, Some(key), move || shown::compute_code_lenses(&shared, &linters, &linter, &path, &u, &text, &client));
+            self.interactive.submit(id, Some(key), to, move || shown::compute_code_lenses(&shared, &linters, &linter, &path, &u, &text, &client));
         } else {
-            self.interactive.submit(id, Some(key), move || shown::compute_inlay_hints(&shared, &linters, &linter, &path, &u, &text));
+            self.interactive.submit(id, Some(key), to, move || shown::compute_inlay_hints(&shared, &linters, &linter, &path, &u, &text));
         }
     }
 
@@ -1296,112 +1375,77 @@ impl Server {
         let limit = params["limit"].as_u64().map_or(200, |n| n as usize);
         let linters = self.projects.linters();
         let shared = self.shared.clone();
-        self.interactive.submit(id, Some(scan::JobKey::Search), move || shown::compute_search(&shared, &linters, &query, limit));
+        self.interactive.submit(id, Some(scan::JobKey::Search), scan::Answer::Editor, move || shown::compute_search(&shared, &linters, &query, limit));
     }
 
-    fn handle_definition(&mut self, id: Value, params: &Value) {
-        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
+    /// Answered from the `.dx` navigation rules; `null` where they can't be
+    /// sure (a hosted server answers then).
+    fn handle_definition(&mut self, id: Value, params: &Value, joined: bool) {
+        let Some((path, _)) = Self::doc_path(params) else { self.reply(id, Value::Null, joined); return };
         if let Some((symbols, file)) = self.projects.config_file(&path, &Overlay(&self.docs)) {
-            self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.definition(params));
+            let found = config_docs::ConfigFile { symbols: &symbols, file }.definition(params);
+            self.reply(id, found, joined);
             return;
         }
         let Some(linter) = self.projects.linter_for(&path).filter(|l| l.has_definition()).cloned() else {
-            self.out.respond(id, Value::Null);
+            self.reply(id, Value::Null, joined);
             return;
         };
-        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, Value::Null); return };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.reply(id, Value::Null, joined); return };
         let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
         let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
         let linters = self.projects.linters();
         let shared = self.shared.clone();
-        self.interactive.submit(id, Some(scan::JobKey::Definition), move || {
+        let to = self.answer_to(joined);
+        self.interactive.submit(id, Some(scan::JobKey::Definition), to, move || {
             nav::compute_definition(&shared, &linters, &linter, &path, &text, line, character)
         });
     }
 
-    fn handle_references(&mut self, id: Value, params: &Value) {
-        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
+    /// Like [`Server::handle_definition`]: a list only when it is complete.
+    fn handle_references(&mut self, id: Value, params: &Value, joined: bool) {
+        let Some((path, _)) = Self::doc_path(params) else { self.reply(id, Value::Null, joined); return };
         if let Some((symbols, file)) = self.projects.config_file(&path, &Overlay(&self.docs)) {
-            self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.references(params));
+            let found = config_docs::ConfigFile { symbols: &symbols, file }.references(params);
+            self.reply(id, found, joined);
             return;
         }
         let Some(linter) = self.projects.linter_for(&path).filter(|l| l.has_references()).cloned() else {
-            self.out.respond(id, Value::Null);
+            self.reply(id, Value::Null, joined);
             return;
         };
-        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, Value::Null); return };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.reply(id, Value::Null, joined); return };
         let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
         let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
         let include_declaration = params["context"]["includeDeclaration"].as_bool().unwrap_or(true);
         let linters = self.projects.linters();
         let shared = self.shared.clone();
         let roots = if self.roots.is_empty() { self.projects.dirs() } else { self.roots.clone() };
-        self.interactive.submit_cancellable(id, Some(scan::JobKey::References), move |cancel| {
+        let to = self.answer_to(joined);
+        self.interactive.submit_cancellable(id, Some(scan::JobKey::References), to, move |cancel| {
             nav::compute_references(&shared, &linters, &linter, &roots, &path, &text, line, character, include_declaration, cancel)
         });
     }
 
-    /// `dxlint/servers`: the language servers loaded root configs declare
-    /// (none in an untrusted workspace), for the editor to run: each through
-    /// `dxlint host`, which runs its program from the config's folder and
-    /// answers what its `protocol` covers. The editor restarts one whose
-    /// entry changes (its `documents`, `protocol`, `program`...).
-    fn servers(&self) -> Value {
-        if self.projects.commands.is_none() {
-            return json!([]);
-        }
-        let exe = std::env::current_exe().map(|exe| exe.to_string_lossy().into_owned()).unwrap_or_else(|_| "dxlint".to_owned());
-        // A server without `files` is no editor's: `.dx` asks it.
-        let servers = self.projects.linters().all().flat_map(|linter| linter.servers.iter().filter(|server| !server.files.is_empty()).map(|server| {
-            use crate::config::ast::{DocumentSource, ServerAction};
-            let mut argv = vec![exe.clone(), "host".to_owned(), server.name.text.clone()];
-            // The host reads the library this server reads, wherever its
-            // executable lies.
-            if let Some(library) = crate::config::std_lib::root() {
-                argv.extend(["--library".to_owned(), library.to_string_lossy().into_owned()]);
-            }
-            let commands: Vec<Value> = server.commands.iter().map(|command| match &command.action {
-                ServerAction::SourceAction(kind) => json!({ "title": command.title, "sourceAction": kind }),
-                ServerAction::Locations(method) => json!({ "title": command.title, "locations": method }),
-            }).collect();
-            json!({
-                "name": server.name.text,
-                "cwd": linter.root,
-                "argv": argv,
-                "files": server.files,
-                "options": server.options.as_deref().and_then(|o| serde_json::from_str::<Value>(o).ok()),
-                "settings": server.settings,
-                "mergedSettings": server.merged_settings,
-                "commands": commands,
-                "program": server.argv,
-                "protocol": server.protocol.as_ref().map(|protocol| protocol.text.as_str()),
-                "documents": server.documents.iter().map(|document| match &document.source {
-                    DocumentSource::Text(text) => json!({ "path": document.path, "text": text }),
-                    DocumentSource::Computed { expression, .. } => json!({ "path": document.path, "expression": expression }),
-                }).chain(server.document_sets.iter().map(|(_, expression)| json!({ "expression": expression }))).collect::<Vec<_>>(),
-            })
-        })).collect::<Vec<_>>();
-        Value::Array(servers)
-    }
-
-
     /// In `.dx` files: what the name is. In source files, when enabled:
     /// the layers and facts at the cursor (run on [`scan::InteractivePool`]).
-    fn handle_hover(&mut self, id: Value, params: &Value) {
-        let Some((path, _)) = Self::doc_path(params) else { self.out.respond(id, Value::Null); return };
+    fn handle_hover(&mut self, id: Value, params: &Value, joined: bool) {
+        let Some((path, _)) = Self::doc_path(params) else { self.reply(id, Value::Null, joined); return };
         if let Some((symbols, file)) = self.projects.config_file(&path, &Overlay(&self.docs)) {
-            self.out.respond(id, config_docs::ConfigFile { symbols: &symbols, file }.hover(params));
+            let shown = config_docs::ConfigFile { symbols: &symbols, file }.hover(params);
+            self.reply(id, shown, joined);
             return;
         }
         if !self.inspect_hover {
-            self.out.respond(id, Value::Null);
+            self.reply(id, Value::Null, joined);
             return;
         }
-        let Some(linter) = self.projects.linter_for(&path).cloned() else { self.out.respond(id, Value::Null); return };
-        let Some(text) = self.shared.texts.text_of(&path) else { self.out.respond(id, Value::Null); return };
+        let Some(linter) = self.projects.linter_for(&path).cloned() else { self.reply(id, Value::Null, joined); return };
+        let Some(text) = self.shared.texts.text_of(&path) else { self.reply(id, Value::Null, joined); return };
         let line = params["position"]["line"].as_u64().unwrap_or(0) as u32;
         let character = params["position"]["character"].as_u64().unwrap_or(0) as u32;
-        self.interactive.submit(id, None, move || {
+        let to = self.answer_to(joined);
+        self.interactive.submit(id, None, to, move || {
             let lines = LineIndex::new(&text);
             let offset = lines.from_utf16(&text, line, character);
             match linter.inspect(&path, &text, offset) {
@@ -1411,8 +1455,12 @@ impl Server {
         });
     }
 
-    fn format(&self, params: &Value) -> Value {
+    /// dxlint's fixes. Joined with a hosted server's formatting: `null` on a
+    /// file no config lints, so the server formats it.
+    fn format(&self, params: &Value, joined: bool) -> Value {
         let Some((path, _)) = Self::doc_path(params) else { return Value::Null };
+        let linted = self.docs.get(&path).is_some_and(|doc| doc.lint) && self.projects.linter_for(&path).is_some();
+        if joined && !linted { return Value::Null }
         // Formatting only edits text: the file stays where it is.
         match self.fix_all(&path, Moves::Never) {
             Some((edit, _)) => json!([edit]),

@@ -41,7 +41,7 @@ fn editor_relabel_contents(contents, language, rewrites) = when {
 fn editor_relabel_markdown(text, language, rewrites) = editor_rewritten(re_replace(text, /(?m)^([ \t]*(?:```|~~~))[\w+-]+[ \t]*$/, ("${{1}}" language)), rewrites)
 fn editor_rewritten(text, rewrites) = fold(rewrites, text, (done, r) => re_replace(done, r.pattern, r.text))
 
-# The status bar while `dxlint host` works out documents: which document of
+# The status bar while a hosted server's documents are worked out: which document of
 # its set and how far into it (`12/113 - tokio.d.ts 120/373`), the
 # percentage over both; a command with its time and last words.
 fn editor_progress(step) = when {

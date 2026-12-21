@@ -1,5 +1,5 @@
 //! The config's `server`s without `files`: no editor attaches to them, `.dx`
-//! asks them (`ask_server`) from `dxlint host`. Each starts the first time
+//! asks them (`ask_server`) from a hosted server's relay. Each starts the first time
 //! it is asked and stops with the process that asked; requests are JSON-RPC
 //! with LSP's framing, one at a time, or with `framing lines` one JSON value
 //! per line (`{ "Method": params }` out, the answer's line back). A `run as
@@ -94,7 +94,7 @@ impl Helpers {
                     (declared.argv, declared.env) = (argv, env);
                     self.running.remove(name);
                 },
-                Err(why) => eprintln!("dxlint host: server `{name}`: `run as` gave no program: {why}"),
+                Err(why) => eprintln!("dxlint: server `{name}`: `run as` gave no program: {why}"),
             }
         }
     }
