@@ -75,6 +75,9 @@ pub struct Shared {
     /// Cached `index_of` map per `(linter ptr, filed_version)`, so `codeLens`
     /// and `inlayHint` never clone all ~5k files' filings on every request.
     index_cache: Mutex<Vec<(std::sync::Weak<Linter>, u64, Arc<IndexMap>)>>,
+    /// Linters whose `.dxcache` was saved during background scans, so clean
+    /// server shutdown stamps them with `Stamp::at_close` even if no nav run opened.
+    saved_linters: Mutex<Vec<Arc<Linter>>>,
     /// Shared navigation runs kept across `definition`/`references` requests
     /// (preloaded from `.dxcache` and incrementally carried across edits).
     nav_runs: Mutex<Vec<NavRun>>,
@@ -352,7 +355,16 @@ impl Shared {
     /// ([`crate::engine::cache::Stamp::at_close`]).
     pub fn save_nav_caches_closing(&self) {
         let entries = std::mem::take(&mut *self.nav_runs.lock().expect("lock"));
+        let stamped_roots: HashSet<PathBuf> = entries.iter().map(|e| e.linter.root.clone()).collect();
         Self::save_nav_entries(entries, true);
+        let extra = std::mem::take(&mut *self.saved_linters.lock().expect("lock"));
+        for linter in extra {
+            if stamped_roots.contains(&linter.root) { continue }
+            if let Some(stamp) = crate::engine::cache::Stamp::at_close(&linter.root) {
+                let cache = crate::engine::cache::Cache::open(&linter);
+                let _ = cache.stamped(Some(stamp)).save_known(false);
+            }
+        }
     }
 
     fn save_nav_entries(entries: Vec<NavRun>, closing: bool) {
@@ -483,9 +495,9 @@ impl<'a> Runs<'a> {
     /// Background lints run each file on one thread: nobody waits on one
     /// file, and split rule groups would each hold its facts. Like a CLI
     /// run, a program's answers go once its files are done, not at the end
-    /// of the batch.
+    /// of the batch (kept for `.dxcache` when saved).
     fn background(linters: impl IntoIterator<Item = &'a Linter>) -> Self {
-        Self::new(linters, |linter| linter.run().serial().retiring())
+        Self::new(linters, |linter| linter.run().serial().retiring().keeping_answers())
     }
 
     fn new(linters: impl IntoIterator<Item = &'a Linter>, mut run: impl FnMut(&'a Linter) -> LintRun<'a>) -> Self {
@@ -973,34 +985,127 @@ impl Scan {
         self.out.notify("$/progress", json!({ "token": self.token, "value": { "kind": "end", "message": message } }));
     }
 
-    /// Runs only the `index` rules of `stale` files (no full lint: most
-    /// never parse, their rules' `requires` turn them away), keeping what
+    /// Runs only the `index` rules of `stale` files in parallel (no full lint:
+    /// most never parse, their rules' `requires` turn them away), keeping what
     /// they file in the table and the cache's index.
     fn reindex(&self, stale: &[PathBuf], runs: &Runs<'_>) {
         if stale.is_empty() { return }
         self.begin("rebuilding search index");
         let editor = self.shared.editor.lock().expect("lock").clone();
-        for (done, path) in stale.iter().enumerate() {
-            if !self.current() { return }
-            if done.is_multiple_of(50) {
-                self.report(format!("rebuilding search index {done}/{}", stale.len()), done, stale.len());
+        // Pre-compute each linter's `index` rule mask once and filter out
+        // editor-owned or non-applicable files before touching disk.
+        let mut ptrs: Vec<*const Linter> = Vec::new();
+        let mut masks: Vec<Vec<bool>> = Vec::new();
+        for linter in self.linters.all() {
+            let ptr = &**linter as *const Linter;
+            if !ptrs.contains(&ptr) {
+                ptrs.push(ptr);
+                masks.push(linter.rules.iter().map(|rule| rule.files()).collect());
             }
-            // The editor's buffer files for files it owns.
-            if editor.contains(path) { continue }
-            let Some(linter) = self.linters.for_path(path).filter(|l| l.wants(path)) else { continue };
-            let Some(run) = runs.of(linter) else { continue };
-            let Ok(text) = std::fs::read_to_string(path) else { continue };
-            let only: Vec<bool> = linter.rules.iter().map(|rule| rule.files()).collect();
-            let filed = linter.split(run.lint_only(path, &text, &only)).filed;
-            let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
-            self.caches.lock().expect("lock").of(linter).keep_filed(&rel, crate::engine::reads::hash_bytes(text.as_bytes()), &filed);
-            self.shared.keep_filed(path, crate::engine::Linted { diags: Vec::new(), filed });
-            crate::alloc::trim();
         }
+        let work: Vec<(&PathBuf, &Linter, &LintRun<'_>, usize)> = stale.iter().filter_map(|path| {
+            if editor.contains(path) { return None }
+            let linter = self.linters.for_path(path).filter(|l| l.wants(path))?;
+            let run = runs.of(linter)?;
+            let ptr = &**linter as *const Linter;
+            let mask_idx = ptrs.iter().position(|&p| p == ptr)?;
+            let rel = linter.relative(path);
+            if !linter.any_rule_applies(&rel, &masks[mask_idx]) { return None }
+            Some((path, &**linter, run, mask_idx))
+        }).collect();
+        if work.is_empty() { return }
+        let total = work.len();
+        let done = AtomicUsize::new(0);
+        let threads = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .saturating_sub(1)
+            .clamp(1, 16)
+            .min(total);
+        let queue = crate::engine::WorkSteal::new(total, threads);
+        let batch_results: Vec<Vec<(&PathBuf, &Linter, String, u64, Vec<Filed>)>> = if threads <= 1 {
+            let mut out = Vec::with_capacity(total);
+            for &(path, linter, run, mask_idx) in &work {
+                if !self.current() || self.shared.closing.load(Ordering::Relaxed) { break }
+                let n = done.fetch_add(1, Ordering::Relaxed);
+                if n.is_multiple_of(50) {
+                    self.report(format!("rebuilding search index {n}/{total}"), n, total);
+                }
+                let Ok(text) = std::fs::read_to_string(path) else { continue };
+                let filed = linter.split(run.lint_only(path, &text, &masks[mask_idx])).filed;
+                let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+                out.push((path, linter, rel, crate::engine::reads::hash_bytes(text.as_bytes()), filed));
+            }
+            crate::alloc::trim();
+            vec![out]
+        } else {
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..threads).map(|worker_id| {
+                    let (work, masks, queue, done) = (&work, &masks, &queue, &done);
+                    std::thread::Builder::new().stack_size(crate::engine::WORKER_STACK).spawn_scoped(scope, move || {
+                        let _worker = crate::engine::worker_active();
+                        let _pool = crate::alloc::own_pool_in(crate::alloc::Family::Work);
+                        let mut out = Vec::new();
+                        let mut local = 0usize;
+                        loop {
+                            if !self.current() || self.shared.closing.load(Ordering::Relaxed) { break }
+                            let Some(idx) = queue.next(worker_id) else { break };
+                            let Some(&(path, linter, run, mask_idx)) = work.get(idx) else { break };
+                            let n = done.fetch_add(1, Ordering::Relaxed);
+                            if n.is_multiple_of(100) {
+                                self.report(format!("rebuilding search index {n}/{total}"), n, total);
+                            }
+                            let Ok(text) = std::fs::read_to_string(path) else { continue };
+                            let filed = linter.split(run.lint_only(path, &text, &masks[mask_idx])).filed;
+                            let rel = linter.relative(path).to_string_lossy().replace('\\', "/");
+                            out.push((path, linter, rel, crate::engine::reads::hash_bytes(text.as_bytes()), filed));
+                            local += 1;
+                            if local.is_multiple_of(128) { crate::alloc::trim() }
+                        }
+                        crate::alloc::trim();
+                        out
+                    }).expect("reindex worker")
+                }).collect();
+                handles.into_iter().map(|h| h.join().expect("reindex worker")).collect()
+            })
+        };
+        if !self.current() { return }
+        // Commit filings in one batch per table so we don't lock or save 5,000 times.
+        let editor_now = self.shared.editor.lock().expect("lock").clone();
+        let mut changed = false;
+        {
+            let mut filed_map = self.shared.filed.lock().expect("lock");
+            let mut caches = self.caches.lock().expect("lock");
+            for chunk in batch_results {
+                for (path, linter, rel, hash, filed) in chunk {
+                    caches.of(linter).keep_filed(&rel, hash, &filed);
+                    if editor_now.contains(path) { continue }
+                    let before = if filed.is_empty() {
+                        filed_map.remove(path)
+                    } else {
+                        filed_map.insert(path.clone(), filed.into())
+                    };
+                    if before.as_deref().unwrap_or_default() != filed_map.get(path).map_or(&[][..], |now| &now[..]) {
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed { self.shared.filings_changed() }
         self.shared.refresh_shown(&self.out);
-        // A restart before the scan ends still finds it.
+        // A restart before the scan ends still finds it, along with the warm
+        // programs and module answers this reindex already resolved.
         if !self.shared.closing.load(Ordering::SeqCst) {
-            self.caches.lock().expect("lock").save();
+            let mut caches = self.caches.lock().expect("lock");
+            for &(linter, ref run) in &runs.0 {
+                run.keep_answers_in(caches.of(linter));
+            }
+            caches.save();
+            let mut saved = self.shared.saved_linters.lock().expect("lock");
+            for linter in self.linters.all() {
+                if !saved.iter().any(|existing| Arc::ptr_eq(existing, linter)) {
+                    saved.push(linter.clone());
+                }
+            }
         }
     }
 
@@ -1019,7 +1124,11 @@ impl Scan {
     fn seed(&self, files: &[PathBuf]) -> Vec<PathBuf> {
         let mut stale = Vec::new();
         for linter in self.linters.all().filter(|linter| linter.indexes()) {
-            let own: Vec<PathBuf> = files.iter().filter(|path| self.linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, &**linter))).cloned().collect();
+            let only: Vec<bool> = linter.rules.iter().map(|rule| rule.files()).collect();
+            let own: Vec<PathBuf> = files.iter().filter(|path| {
+                self.linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, &**linter))
+                    && linter.any_rule_applies(&linter.relative(path), &only)
+            }).cloned().collect();
             let Some(index) = crate::engine::kept_index::KeptIndex::read(linter) else {
                 stale.extend(own);
                 continue;

@@ -201,13 +201,14 @@ impl Linter {
     /// worker drains its share of the loaded units through `worker`.
     pub(super) fn prefetch_units(&self, paths: &[PathBuf], run: &super::program::Snapshot,
         worker: impl Fn(&mut dyn Iterator<Item = Arc<Unit>>) + Sync) {
-        let workers = self.graph_jobs.max(self.rule_jobs()).min(paths.len());
+        let workers = super::nested_workers(self.graph_jobs.max(self.rule_jobs())).min(paths.len());
         if workers <= 1 { return }
         let next = std::sync::atomic::AtomicUsize::new(0);
         let family = crate::alloc::family();
         std::thread::scope(|scope| {
             for _ in 0..workers {
                 scope.spawn(|| {
+                    let _worker = super::worker_active();
                     let _pool = crate::alloc::own_pool_in(family);
                     worker(&mut std::iter::from_fn(|| loop {
                         let path = paths.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))?;

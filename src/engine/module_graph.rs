@@ -534,6 +534,20 @@ impl Host for GraphHost<'_> {
         Known::Yes(found)
     }
 
+    fn is_dir(&self, path: &Path, _: &QueryContext) -> Known<bool> {
+        let missing = reads::missing_ancestor(path, &|parent| self.listing(parent));
+        if let Some(folder) = missing {
+            reads::note(Dep::IsDir(reads::dep_path(&folder), false));
+            return Known::Yes(false);
+        }
+        let found = match path.parent().and_then(|directory| self.listing(directory)) {
+            Some(listing) => reads::is_dir_listed(path, &listing),
+            None => reads::is_dir_unrecorded(path),
+        };
+        reads::note(Dep::IsDir(reads::dep_path(path), found));
+        Known::Yes(found)
+    }
+
     fn package(&self, _: &Settings, root: &Path, subpath: &str, conditions: &[&str],
         probe: &mut dyn FnMut() -> Result<Probe<PathBuf>, ()>) -> Result<Probe<PathBuf>, ()> {
         if let Some(missing) = reads::missing_ancestor(root, &|parent| self.listing(parent)) {

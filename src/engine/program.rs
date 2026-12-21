@@ -180,6 +180,11 @@ impl Catalog {
             .flat_map(|layer| layer.sources.iter().map(|&index| &layer.declarations[index]));
         named.chain(augmented).filter(move |declaration| declaration.classes & classes != 0)
     }
+
+    /// Whether any layer holds an augmentation declaration matching `classes`.
+    pub fn has_augmentations(&self, classes: u64) -> bool {
+        self.layers().any(|layer| layer.sources.iter().any(|&index| layer.declarations[index].classes & classes != 0))
+    }
 }
 
 enum Entry<V> {
@@ -242,6 +247,7 @@ impl<K: Clone + Eq + Hash, V: Clone> Memo<K, V> {
                         REENTRIES.with(|count| count.set(count.get() + 1));
                         return Known::Unknown;
                     }
+                    let _parked = super::park_worker();
                     entries = self.changed.wait(entries).expect("program cache");
                 }
                 _ => {
@@ -500,6 +506,8 @@ pub(super) struct Pulled {
     pub specifiers: Vec<String>,
     /// It may publish globals, so it joins a program that reaches it.
     pub joins: bool,
+    /// It may declare an ambient module scope.
+    pub ambient: bool,
 }
 
 #[derive(Default)]
@@ -537,8 +545,29 @@ pub(super) struct Snapshot {
     /// Files read ahead for this run ([`Snapshot::warm`]).
     warmer: reads::Warmer,
     warmed: Mutex<crate::fx_hash::FxHashSet<OsString>>,
-    /// [`Snapshot::pulled`] by (settings, path), with the revision each holds at.
-    pulled: RwLock<FxHashMap<(usize, OsString), (u64, Arc<Pulled>)>>,
+    /// [`Snapshot::pulled`] by settings -> path, with the revision each holds at.
+    pulled: RwLock<FxHashMap<usize, FxHashMap<OsString, (u64, Arc<Pulled>)>>>,
+    /// Relative specifier resolutions during `pulled_inputs`, shared across all
+    /// programs in the run with zero-alloc lookups on hits.
+    pulled_relative: RwLock<FxHashMap<usize, FxHashMap<OsString, FxHashMap<Box<str>, (u64, Cached<Option<PathBuf>>)>>>>,
+    /// Config `Paths`/`Base` bare specifier resolutions, shared across all
+    /// sibling programs with the same `Configuration::resolution_key` (zero-alloc on hits).
+    config_resolves: RwLock<FxHashMap<(usize, u64), FxHashMap<Box<str>, (u64, Cached<Option<PathBuf>>)>>>,
+    /// Package (`node_modules`) bare specifier resolutions, shared across all
+    /// subdirectories and sibling programs sharing the same existing ancestor
+    /// package directories (zero-alloc on hits).
+    pulled_packages: RwLock<FxHashMap<(usize, bool, u64), FxHashMap<Box<str>, (u64, Cached<PackageProbe>)>>>,
+    /// Whether each file's text may declare an ambient module, shared across
+    /// all programs in the run (zero-alloc on hits).
+    ambient: RwLock<FxHashMap<usize, FxHashMap<OsString, (u64, Option<(u64, bool)>)>>>,
+    /// Ambient module declarations per `(path, classes)`, shared across all
+    /// sibling programs while `path`'s text hash matches (including the opener's
+    /// `modules_read` `Dep` so sibling programs skip `load_unit` + `parts_now`).
+    module_decls: RwLock<FxHashMap<(reads::DepPath, u64), (u64, u64, Cached<Option<(Arc<[Declaration]>, reads::Dep)>>)>>,
+    /// Program-independent `Publication { kind: Exports }` answers (those that
+    /// touched no program-specific query other than empty `module_scopes` checks
+    /// on `checked_scopes`), shared across all sibling programs.
+    unaugmented_exports: RwLock<FxHashMap<UnaugmentedExportKey, (u64, UnaugmentedExport)>>,
     /// Per program (settings, identity) and global name: the inputs whose
     /// text may publish it, as positions in the program's survey.
     candidates: Slots<(usize, u64, Box<str>), Arc<[u32]>>,
@@ -594,7 +623,7 @@ pub(super) trait KeptModules: Send + Sync {
 
 /// Lints a program or unit may sit unused before it goes. Too few costs
 /// computing it again, never a different answer.
-const PROGRAM_IDLE_LINTS: u64 = 32;
+const PROGRAM_IDLE_LINTS: u64 = 512;
 const UNIT_IDLE_LINTS: u64 = 512;
 /// Lints between sweeps of the run's units.
 const UNIT_SWEEP_LINTS: u64 = 16;
@@ -1017,6 +1046,19 @@ pub(super) enum StableTarget {
     Scope(Layout, u32),
 }
 
+/// Key for [`Snapshot::unaugmented_exports`]:
+/// `(settings, config_extensions_hash, layout, scope, name, class)`.
+pub(super) type UnaugmentedExportKey = (usize, u64, Layout, u32, Box<str>, u64);
+
+/// A program-independent `Publication { kind: Exports }` answer valid in any
+/// program where every scope in `checked_scopes` has no augmentations.
+#[derive(Clone)]
+pub(super) struct UnaugmentedExport {
+    pub targets: Arc<[StableTarget]>,
+    pub own_reads: Arc<Reads>,
+    pub checked_scopes: Box<[(Layout, u32)]>,
+}
+
 /// One file's run unit: its text hash and the unit, when it parses.
 #[derive(Default)]
 struct UnitSlot {
@@ -1053,7 +1095,6 @@ impl Snapshot {
             // Drop raw text/mention/scan scratch caches from retired programs
             // (active units and surveys already keep their own `Arc<str>`).
             self.texts.write().expect("run texts").clear();
-            self.pulled.write().expect("run pulled").clear();
             self.tested.write().expect("run tested").clear();
             self.mentions.write().expect("run mentions").clear();
             // A program's worth of pages went free: the system can have them.
@@ -1118,6 +1159,11 @@ impl Snapshot {
         *self.kept.write().expect("kept answers") = None;
     }
 
+    /// Whether a saved cache is attached to this run for answering module questions.
+    pub(super) fn has_kept(&self) -> bool {
+        self.kept.read().expect("kept answers").is_some()
+    }
+
     /// Saved `definition` rule answers for `(rel, name)` on text hashing `content`.
     pub(super) fn nav_defs(&self, linter: &super::Linter, rel: &str, name: &str, content: u64) -> Option<(Vec<super::navigation::Definition>, Arc<Reads>)> {
         let kept = self.kept.read().expect("kept answers").clone()?;
@@ -1128,7 +1174,7 @@ impl Snapshot {
     /// hold: an editor's next lint after a keystroke redoes only what read
     /// the edited files.
     pub(super) fn carry(self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
-            let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, anchors, listings, links, texts, warmer, warmed: _, pulled: _,
+        let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, anchors, listings, links, texts, warmer, warmed: _, pulled, pulled_relative, config_resolves, pulled_packages, ambient, module_decls, unaugmented_exports,
             candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, products, modified, editor, lints: _, uses: _, retired: _, kept: _ } = self;
         // A survey holds while its listing does; inputs whose text changed
         // are read again, and what was built from them patched to match.
@@ -1165,7 +1211,46 @@ impl Snapshot {
             texts: carried(texts, |path, (at, text, hash)| keep(at, None, Some(std::path::Path::new(&path))).then_some((path, (to, text, hash)))),
             warmer,
             warmed: Default::default(),
-            pulled: Default::default(),
+            pulled: carried(pulled, |settings, inner| {
+                let kept: FxHashMap<_, _> = inner.into_iter()
+                    .filter(|(path, (at, _))| keep(*at, None, Some(std::path::Path::new(path))))
+                    .map(|(path, (_, info))| (path, (to, info)))
+                    .collect();
+                (!kept.is_empty()).then_some((settings, kept))
+            }),
+            pulled_relative: carried(pulled_relative, |settings, dirs| {
+                let kept_dirs: FxHashMap<_, _> = dirs.into_iter().filter_map(|(dir, specs)| {
+                    let kept_specs: FxHashMap<_, _> = specs.into_iter()
+                        .filter(|(_, (at, cached))| keep(*at, Some(&cached.reads), None))
+                        .map(|(spec, (_, cached))| (spec, (to, cached)))
+                        .collect();
+                    (!kept_specs.is_empty()).then_some((dir, kept_specs))
+                }).collect();
+                (!kept_dirs.is_empty()).then_some((settings, kept_dirs))
+            }),
+            config_resolves: carried(config_resolves, |outer, specs| {
+                let kept: FxHashMap<_, _> = specs.into_iter()
+                    .filter(|(_, (at, cached))| keep(*at, Some(&cached.reads), None))
+                    .map(|(spec, (_, cached))| (spec, (to, cached)))
+                    .collect();
+                (!kept.is_empty()).then_some((outer, kept))
+            }),
+            pulled_packages: carried(pulled_packages, |outer, specs| {
+                let kept: FxHashMap<_, _> = specs.into_iter()
+                    .filter(|(_, (at, cached))| keep(*at, Some(&cached.reads), None))
+                    .map(|(spec, (_, cached))| (spec, (to, cached)))
+                    .collect();
+                (!kept.is_empty()).then_some((outer, kept))
+            }),
+            ambient: carried(ambient, |settings, inner| {
+                let kept: FxHashMap<_, _> = inner.into_iter()
+                    .filter(|(path, (at, _))| keep(*at, None, Some(std::path::Path::new(path))))
+                    .map(|(path, (_, info))| (path, (to, info)))
+                    .collect();
+                (!kept.is_empty()).then_some((settings, kept))
+            }),
+            module_decls: carried(module_decls, |(path, classes), (at, hash, cached)| keep(at, Some(&cached.reads), Some(&path)).then(|| ((path, classes), (to, hash, cached)))),
+            unaugmented_exports: carried(unaugmented_exports, |key, (at, entry)| keep(at, Some(&entry.own_reads), Some(&key.2.path)).then(|| (key, (to, entry)))),
             candidates,
             words,
             surveys: Mutex::new(surveys),
@@ -1221,6 +1306,18 @@ impl Snapshot {
         }
     }
 
+    /// Whether `path` is a directory, from its parent directory's listing;
+    /// the caller records the read.
+    pub(super) fn is_dir(&self, revision: u64, path: &std::path::Path) -> bool {
+        if self.missing_folder(revision, path).is_some() {
+            return false;
+        }
+        match path.parent().and_then(|dir| self.listing(revision, dir)) {
+            Some(listing) => reads::is_dir_listed(path, &listing),
+            None => reads::is_dir_unrecorded(path),
+        }
+    }
+
     /// The missing folder a probe of `path` answers no through, if any
     /// ([`reads::missing_ancestor`]).
     pub(super) fn missing_folder(&self, revision: u64, path: &std::path::Path) -> Option<std::path::PathBuf> {
@@ -1256,18 +1353,179 @@ impl Snapshot {
     /// (with its text's hash), worked out once per revision: programs
     /// follow the same files, which need not stay in memory for it.
     pub(super) fn pulled(&self, revision: u64, settings: usize, path: &std::path::Path, compute: impl FnOnce() -> Pulled) -> Arc<Pulled> {
-        let key = (settings, path.as_os_str().to_os_string());
-        if let Some((at, found)) = self.pulled.read().expect("run pulls").get(&key) {
+        let key = path.as_os_str();
+        if let Some((at, found)) = self.pulled.read().expect("run pulls").get(&settings).and_then(|m| m.get(key)) {
             if *at == revision { return found.clone() }
         }
         let found = Arc::new(compute());
-        self.pulled.write().expect("run pulls").insert(key, (revision, found.clone()));
+        self.pulled.write().expect("run pulls").entry(settings).or_default().insert(key.to_os_string(), (revision, found.clone()));
         found
     }
 
     /// Reads `path` ahead of this run's own read of it, once per run.
     pub(super) fn warm(&self, path: &std::path::Path) {
         if self.warmed.lock().expect("run warmed").insert(path.as_os_str().to_os_string()) { self.warmer.warm(path) }
+    }
+
+    /// Relative specifier resolution during `pulled_inputs`, shared across
+    /// every program in the run while preserving all recorded filesystem reads.
+    pub(super) fn pulled_relative(
+        &self,
+        revision: u64,
+        settings: usize,
+        dir: &std::path::Path,
+        specifier: &str,
+        resolve: impl FnOnce() -> Result<Option<PathBuf>, ()>,
+    ) -> Result<Option<PathBuf>, ()> {
+        let dir_key = dir.as_os_str();
+        if let Some((at, found)) = self.pulled_relative.read().expect("run pulled relative")
+            .get(&settings)
+            .and_then(|by_dir| by_dir.get(dir_key))
+            .and_then(|by_spec| by_spec.get(specifier))
+        {
+            if *at == revision {
+                reads::note_group(&found.reads);
+                return Ok(found.value.clone());
+            }
+        }
+        let computed = Cached::compute(resolve);
+        reads::note_group(&computed.reads);
+        let value = computed.value?;
+        self.pulled_relative.write().expect("run pulled relative")
+            .entry(settings).or_default()
+            .entry(dir_key.to_os_string()).or_default()
+            .insert(Box::<str>::from(specifier), (revision, Cached { value: value.clone(), reads: computed.reads }));
+        Ok(value)
+    }
+
+    /// Config `Paths`/`Base` resolution of a bare `specifier` shared across all
+    /// sibling programs with the same `(settings, config_key)`, preserving all
+    /// recorded filesystem reads.
+    pub(super) fn config_resolve(
+        &self,
+        revision: u64,
+        settings: usize,
+        config_key: u64,
+        specifier: &str,
+        resolve: impl FnOnce() -> Result<Option<PathBuf>, ()>,
+    ) -> Result<Option<PathBuf>, ()> {
+        if let Some((at, found)) = self.config_resolves.read().expect("run config resolves")
+            .get(&(settings, config_key))
+            .and_then(|by_spec| by_spec.get(specifier))
+        {
+            if *at == revision {
+                reads::note_group(&found.reads);
+                return Ok(found.value.clone());
+            }
+        }
+        let computed = Cached::compute(resolve);
+        reads::note_group(&computed.reads);
+        let value = computed.value?;
+        self.config_resolves.write().expect("run config resolves")
+            .entry((settings, config_key)).or_default()
+            .insert(Box::<str>::from(specifier), (revision, Cached { value: value.clone(), reads: computed.reads }));
+        Ok(value)
+    }
+
+    /// Package (`node_modules`) resolution of a bare `specifier` shared across
+    /// all subdirectories and sibling programs with the same existing ancestor
+    /// package directories, preserving all recorded filesystem reads.
+    pub(super) fn pulled_package(
+        &self,
+        revision: u64,
+        settings: usize,
+        preserves_links: bool,
+        pkg_dirs_hash: u64,
+        specifier: &str,
+        resolve: impl FnOnce() -> Result<PackageProbe, ()>,
+    ) -> Result<PackageProbe, ()> {
+        if let Some((at, found)) = self.pulled_packages.read().expect("run pulled packages")
+            .get(&(settings, preserves_links, pkg_dirs_hash))
+            .and_then(|by_spec| by_spec.get(specifier))
+        {
+            if *at == revision {
+                reads::note_group(&found.reads);
+                return Ok(found.value.clone());
+            }
+        }
+        let computed = Cached::compute(resolve);
+        reads::note_group(&computed.reads);
+        let value = computed.value?;
+        self.pulled_packages.write().expect("run pulled packages")
+            .entry((settings, preserves_links, pkg_dirs_hash)).or_default()
+            .insert(Box::<str>::from(specifier), (revision, Cached { value: value.clone(), reads: computed.reads }));
+        Ok(value)
+    }
+
+    /// Cached ambient module declarations for `(path, classes)` when `path`'s
+    /// text still hashes to `hash`.
+    pub(super) fn module_decls(&self, revision: u64, path: &reads::DepPath, hash: u64, classes: u64) -> Option<Option<(Arc<[Declaration]>, reads::Dep)>> {
+        let guard = self.module_decls.read().expect("run module decls");
+        let (at, stored_hash, cached) = guard.get(&(path.clone(), classes))?;
+        if *at != revision || *stored_hash != hash { return None }
+        Some(cached.value.clone())
+    }
+
+    pub(super) fn keep_module_decls(&self, revision: u64, path: reads::DepPath, hash: u64, classes: u64, cached: Cached<Option<(Arc<[Declaration]>, reads::Dep)>>) {
+        self.module_decls.write().expect("run module decls").insert((path, classes), (revision, hash, cached));
+    }
+
+    pub(super) fn unaugmented_export(&self, revision: u64, key: &UnaugmentedExportKey) -> Option<UnaugmentedExport> {
+        let guard = self.unaugmented_exports.read().expect("run unaugmented exports");
+        let (at, entry) = guard.get(key)?;
+        (*at == revision).then(|| entry.clone())
+    }
+
+    pub(super) fn keep_unaugmented_export(&self, revision: u64, key: UnaugmentedExportKey, entry: UnaugmentedExport) {
+        self.unaugmented_exports.write().expect("run unaugmented exports").insert(key, (revision, entry));
+    }
+
+    /// Whether `path` already has a `Pulled` entry at `revision`.
+    pub(super) fn has_pulled(&self, revision: u64, settings: usize, path: &std::path::Path) -> bool {
+        self.pulled.read().expect("run pulls")
+            .get(&settings)
+            .and_then(|m| m.get(path.as_os_str()))
+            .is_some_and(|(at, _)| *at == revision)
+    }
+
+    /// Records `path`'s `(hash, may_declare_ambient)` result from `pulled_inputs`
+    /// so `catalog_declarations` across all programs reuses it without re-reading.
+    pub(super) fn note_ambient(&self, revision: u64, settings: usize, path: &std::path::Path, hash: u64, ambient: bool) {
+        self.ambient.write().expect("run ambient")
+            .entry(settings).or_default()
+            .insert(path.as_os_str().to_os_string(), (revision, Some((hash, ambient))));
+    }
+
+    /// `path`'s `(hash, may_declare_ambient)` at `revision`, computed once across
+    /// all programs in the run (`None` when the file is unreadable).
+    pub(super) fn ambient_of(&self, revision: u64, settings: usize, path: &std::path::Path, check: impl FnOnce(&str) -> bool) -> Option<(u64, bool)> {
+        let key = path.as_os_str();
+        if let Some((at, found)) = self.ambient.read().expect("run ambient").get(&settings).and_then(|m| m.get(key)) {
+            if *at == revision { return *found }
+        }
+        if let Some((at, info)) = self.pulled.read().expect("run pulls").get(&settings).and_then(|m| m.get(key)) {
+            if *at == revision && info.hash != reads::MISSING {
+                let found = Some((info.hash, info.ambient));
+                self.ambient.write().expect("run ambient").entry(settings).or_default().insert(key.to_os_string(), (revision, found));
+                return found;
+            }
+        }
+        let (text, hash) = self.text_peek(revision, path);
+        let found = text.map(|text| (hash, check(&text)));
+        self.ambient.write().expect("run ambient").entry(settings).or_default().insert(key.to_os_string(), (revision, found));
+        found
+    }
+
+    /// Reads `path`'s text without recording, consulting cached listings first
+    /// so probes of nonexistent paths avoid `ZwCreateFile`.
+    fn read_if_present(&self, revision: u64, path: &std::path::Path) -> (Option<Arc<str>>, u64) {
+        if reads::overlaid(path).is_none()
+            && (self.missing_folder(revision, path).is_some()
+                || path.parent().and_then(|dir| self.listing(revision, dir)).is_some_and(|listing| !reads::is_file_listed(path, &listing)))
+        {
+            return (None, reads::MISSING);
+        }
+        reads::read_unrecorded(path)
     }
 
     /// `path`'s text and hash, read once per revision; the caller records
@@ -1283,7 +1541,7 @@ impl Snapshot {
             .and_then(|(_, unit)| unit.as_ref()) {
             return (Some(unit.text.clone()), unit.hash);
         }
-        let (text, hash) = reads::read_unrecorded(path);
+        let (text, hash) = self.read_if_present(revision, path);
         self.texts.write().expect("run texts").insert(key.to_os_string(), (revision, text.clone(), hash));
         (text, hash)
     }
@@ -1317,7 +1575,7 @@ impl Snapshot {
             .and_then(|(_, unit)| unit.as_ref()) {
             return (Some(unit.text.clone()), unit.hash);
         }
-        reads::read_unrecorded(path)
+        self.read_if_present(revision, path)
     }
 
     /// A program configuration, loaded once per run (`load` records its

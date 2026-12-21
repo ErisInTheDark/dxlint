@@ -1741,6 +1741,24 @@ pub fn is_dir(path: &Path) -> bool {
     found
 }
 
+/// Whether `path` is a directory, unrecorded.
+pub fn is_dir_unrecorded(path: &Path) -> bool {
+    directory_exists(path)
+}
+
+/// Whether `path` is a directory, unrecorded, answered from its parent's
+/// `listing` where that is certain (an exact plain-dir name, or no entry
+/// of that name even ignoring case); a real probe otherwise.
+pub fn is_dir_listed(path: &Path, listing: &Listing) -> bool {
+    if buffers().read().is_ok_and(|b| b.directories.contains_key(path)) {
+        return true;
+    }
+    let Some(name) = path.file_name() else { return directory_exists(path) };
+    if listing.dirs.contains(name) { return true }
+    if listing.files.contains(name) || lacks_entry(listing, name) { return false }
+    directory_exists(path)
+}
+
 /// Whether `path` may be a symlink or junction, from its parent directory's
 /// `listing`. When `listing` holds no unsure entries (and `path`'s name is
 /// normal), `path` is surely no link, so callers can skip `read_link`.

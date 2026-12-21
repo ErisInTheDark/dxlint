@@ -10,7 +10,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 use super::cache::{write_text, write_var, Reader};
 use super::reads::{self, ListedKind};
@@ -202,12 +201,15 @@ impl Linter {
     /// listing `stamp` shows unchanged, else by running just their `index`
     /// rules.
     pub fn index_now(&self, files: Vec<PathBuf>, kept: Option<&KeptIndex>, stamp: impl Fn(&Path) -> Option<(u64, u64)>) -> Indexed {
+        let only: Vec<bool> = self.rules.iter().map(|rule| rule.files()).collect();
+        let files: Vec<PathBuf> = files.into_iter().filter(|path| self.any_rule_applies(&self.relative(path), &only)).collect();
         let Current { mut filed, kept, stale } = match kept {
             Some(index) => index.current(&self.root, &files, stamp),
             None => Current { stale: files, ..Current::default() },
         };
         let (read, mut texts, mut refiled) = (stale.len(), HashMap::new(), HashMap::new());
-        self.file_each(stale, |path, rel, content, text, found| {
+        let run = self.run().retiring().serial();
+        self.file_each_only_in(&run, self.graph_jobs.max(1), stale, &only, |path, rel, content, text, found| {
             refiled.insert(rel, (content, found.clone()));
             if !found.is_empty() {
                 texts.insert(path.clone(), text);
@@ -248,21 +250,22 @@ impl Linter {
             }
             return;
         }
-        let next = AtomicUsize::new(0);
+        let queue = super::WorkSteal::new(files.len(), threads);
         let mut results: Vec<(usize, PathBuf, String, u64, std::sync::Arc<str>, Vec<Filed>)> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..threads).map(|_| {
-                let (files, only, next) = (&files, only, &next);
+            let handles: Vec<_> = (0..threads).map(|worker_id| {
+                let (files, only, queue) = (&files, only, &queue);
                 std::thread::Builder::new().stack_size(super::WORKER_STACK).spawn_scoped(s, move || {
+                    let _worker = super::worker_active();
                     let _pool = crate::alloc::own_pool();
                     let mut out = Vec::new();
-                    loop {
-                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                    while let Some(idx) = queue.next(worker_id) {
                         let Some(path) = files.get(idx) else { break };
                         let (Some(text), content) = reads::read_unrecorded(path) else { continue };
                         let found = self.split(run.lint_only(path, &text, only)).filed;
                         let rel = self.relative(path).to_string_lossy().replace('\\', "/");
                         out.push((idx, path.clone(), rel, content, text, found));
                     }
+                    crate::alloc::trim();
                     out
                 }).expect("index worker thread")
             }).collect();

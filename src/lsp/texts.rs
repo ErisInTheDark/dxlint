@@ -70,13 +70,90 @@ impl Texts {
         if !self.listed.load(Ordering::Relaxed) {
             self.listed(&super::scan::project_files(roots, linters, &|| true));
         }
-        let mut files: Vec<PathBuf> = self.disk.read().expect("lock").keys()
-            .chain(self.buffers.read().expect("lock").keys())
-            .filter(|path| linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, linter)) && linter.wants(path))
-            .cloned().collect();
-        files.sort_unstable();
-        files.dedup();
-        files.retain(|path| self.text_of(path).is_some_and(|text| names.iter().any(|name| crate::engine::navigation::contains_spelled(text.as_bytes(), name.as_bytes()))));
-        files
+        let mut entries: Vec<(PathBuf, Option<Arc<str>>)> = {
+            let buffers = self.buffers.read().expect("lock");
+            let disk = self.disk.read().expect("lock");
+            let mut seen: Vec<(PathBuf, Option<Arc<str>>)> = disk.iter()
+                .filter(|(path, _)| linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, linter)) && linter.wants(path))
+                .map(|(path, text)| (path.clone(), buffers.get(path).cloned().or_else(|| text.clone())))
+                .collect();
+            for (path, text) in buffers.iter() {
+                if !disk.contains_key(path)
+                    && linters.for_path(path).is_some_and(|l| std::ptr::eq(&**l, linter))
+                    && linter.wants(path)
+                {
+                    seen.push((path.clone(), Some(text.clone())));
+                }
+            }
+            seen
+        };
+        entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let threads = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8).min(entries.len().div_ceil(128).max(1));
+        let check = |text: &str| names.iter().any(|name| crate::engine::navigation::contains_spelled(text.as_bytes(), name.as_bytes()));
+        if threads <= 1 {
+            let mut loaded = Vec::new();
+            let mut found = Vec::new();
+            for (path, cached) in entries {
+                let text = match cached {
+                    Some(text) => text,
+                    None => match std::fs::read_to_string(&path).ok() {
+                        Some(s) => {
+                            let text: Arc<str> = Arc::from(s);
+                            loaded.push((path.clone(), text.clone()));
+                            text
+                        }
+                        None => continue,
+                    },
+                };
+                if check(&text) { found.push(path); }
+            }
+            if !loaded.is_empty() {
+                let mut disk = self.disk.write().expect("lock");
+                for (path, text) in loaded {
+                    if let Some(slot) = disk.get_mut(&path) { *slot = Some(text); }
+                }
+            }
+            return found;
+        }
+        let chunk_size = entries.len().div_ceil(threads);
+        let parts: Vec<(Vec<PathBuf>, Vec<(PathBuf, Arc<str>)>)> = std::thread::scope(|s| {
+            let handles: Vec<_> = entries.chunks(chunk_size).map(|chunk| {
+                s.spawn(move || {
+                    let mut found = Vec::new();
+                    let mut loaded = Vec::new();
+                    for (path, cached) in chunk {
+                        let text = match cached {
+                            Some(text) => text.clone(),
+                            None => match std::fs::read_to_string(path).ok() {
+                                Some(s) => {
+                                    let text: Arc<str> = Arc::from(s);
+                                    loaded.push((path.clone(), text.clone()));
+                                    text
+                                }
+                                None => continue,
+                            },
+                        };
+                        if check(&text) { found.push(path.clone()); }
+                    }
+                    (found, loaded)
+                })
+            }).collect();
+            handles.into_iter().map(|h| h.join().expect("texts holding worker")).collect()
+        });
+        let mut found = Vec::new();
+        let mut any_loaded = false;
+        for (f, l) in &parts {
+            found.extend(f.iter().cloned());
+            any_loaded |= !l.is_empty();
+        }
+        if any_loaded {
+            let mut disk = self.disk.write().expect("lock");
+            for (_, loaded) in parts {
+                for (path, text) in loaded {
+                    if let Some(slot) = disk.get_mut(&path) { *slot = Some(text); }
+                }
+            }
+        }
+        found
     }
 }

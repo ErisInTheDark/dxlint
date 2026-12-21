@@ -14,6 +14,11 @@ pub trait Host {
     fn path(&self, file: u32) -> Known<PathBuf>;
     fn text(&self, path: &Path, question: &QueryContext) -> Known<Option<String>>;
     fn is_file(&self, path: &Path, question: &QueryContext) -> Known<bool>;
+    /// Whether `path` is a directory (default: true so hosts that don't track
+    /// directory existence still probe inside it).
+    fn is_dir(&self, _path: &Path, _question: &QueryContext) -> Known<bool> {
+        Known::Yes(true)
+    }
     fn scope(&self, path: &Path, question: &QueryContext) -> Known<Option<ScopeRef>>;
     fn ambient(&self, importer: u32, name: &str, classes: u64, question: &QueryContext) -> Known<Option<ScopeRef>>;
     fn discover(&self, _: &DiscoveryRequest, _: &QueryContext) -> Known<Vec<PathBuf>> {
@@ -228,6 +233,11 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
     }
 
     /// The program's configuration, through the host's cache.
+    pub fn configuration_for(&self, question: &QueryContext) -> Result<Arc<Configuration>, ()> {
+        self.configuration(question)
+    }
+
+    /// The program's configuration, through the host's cache.
     pub(super) fn configuration(&self, question: &QueryContext) -> Result<Arc<Configuration>, ()> {
         let directory = self.program_directory()?;
         self.host.configuration(self.settings, &directory, &mut || Configuration::load(self, &directory, question).map(Arc::new))
@@ -319,6 +329,7 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
         let name = self.settings.packages.type_name(name);
         for root in roots {
             spend(question)?;
+            if !self.host.is_dir(root, question).known().ok_or(())? { continue }
             match self.package_path(&root.join(&name), ".", &[], question)? {
                 Probe::Found(path) => return Ok(Some(path)),
                 Probe::Blocked => return Err(()),
@@ -389,6 +400,7 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
         for ancestor in dir.ancestors() {
             for package in &self.settings.packages.directories {
                 let package_dir = ancestor.join(&**package);
+                if !self.host.is_dir(&package_dir, question).known().ok_or(())? { continue }
                 for template in &self.settings.globals.libraries {
                     spend(question)?;
                     let path = self.physical(Path::new(&expand(template, &[("package_dir", &package_dir.to_string_lossy()), ("name", name)])?), question)?;
@@ -427,9 +439,126 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
         self.candidate_path(dir, name, question)?.map(|path| found(&path)).transpose().map(Option::flatten)
     }
 
+    /// Resolves a non-relative `specifier` using ONLY `config`'s `Paths`/`Base`
+    /// steps that precede any `Packages` or `Ambient` step, without consulting
+    /// the host's configuration loader (so callers sharing `config.resolution_key`
+    /// can cache the result and its filesystem probes across sibling programs).
+    pub fn config_file_of(&self, config: &Configuration, specifier: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
+        if is_relative(specifier) { return Ok(None) }
+        let known = if self.settings.config.extensions.is_empty() {
+            std::borrow::Cow::Borrowed(self.settings.extensions.as_slice())
+        } else {
+            config.extensions(self.settings)
+        };
+        let base = config.base(&self.settings.config.base)?;
+        for search in &self.settings.search {
+            spend(question)?;
+            match search {
+                Search::Relative => {}
+                Search::Base => {
+                    if let Some(base) = base.as_deref() {
+                        if let Some(path) = self.candidate_path_with(base, specifier, &known, question)? {
+                            return Ok(Some(path));
+                        }
+                    }
+                }
+                Search::Paths => {
+                    if let Some(paths) = config.options.get(&*self.settings.config.paths) {
+                        if let Some((targets, capture)) = mapped(&paths.value, specifier) {
+                            let root = base.as_deref().unwrap_or(&paths.directory);
+                            for target in targets.array().ok_or(())? {
+                                let target = target.text().ok_or(())?.replace('*', capture);
+                                if let Some(path) = self.candidate_path_with(root, &target, &known, question)? {
+                                    return Ok(Some(path));
+                                }
+                            }
+                        }
+                    }
+                }
+                Search::Packages | Search::Ambient => break,
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether this profile includes `Search::Packages` in its resolution order.
+    pub fn searches_packages(&self) -> bool {
+        self.settings.search.iter().any(|s| matches!(s, Search::Packages))
+    }
+
+    /// Whether this program's configuration sets `preserveSymlinks`.
+    pub fn preserves_links_for(&self, question: &QueryContext) -> Result<bool, ()> {
+        self.preserves_links(question)
+    }
+
+    /// Existing ancestor package directories (`node_modules`) visible from
+    /// `dir`, nearest first, recording `Host::is_dir` for every ancestor probed.
+    pub fn package_dirs(&self, dir: &Path, question: &QueryContext) -> Result<Vec<PathBuf>, ()> {
+        let mut dirs = Vec::new();
+        for ancestor in dir.ancestors() {
+            spend(question)?;
+            for directory in &self.settings.packages.directories {
+                let candidate = ancestor.join(&**directory);
+                if self.host.is_dir(&candidate, question).known().ok_or(())? {
+                    dirs.push(candidate);
+                }
+            }
+        }
+        Ok(dirs)
+    }
+
+    /// Resolves a bare `specifier` through `package_dirs` (already filtered to
+    /// existing directories), preserving `Found` / `Blocked` / `Missing`.
+    pub fn package_probe_in(&self, package_dirs: &[PathBuf], specifier: &str, question: &QueryContext) -> Result<Probe<PathBuf>, ()> {
+        let parts = specifier.split('/').collect::<Vec<_>>();
+        if parts.is_empty() || parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") { return Ok(Probe::Blocked) }
+        let count = if !self.settings.packages.scoped_prefix.is_empty() && specifier.starts_with(&*self.settings.packages.scoped_prefix) { 2 } else { 1 };
+        if parts.len() < count { return Ok(Probe::Blocked) }
+        let mut pkg_root = PathBuf::new();
+        for part in &parts[..count] { pkg_root.push(part); }
+        let subpath = if parts.len() == count { ".".to_owned() } else { format!("./{}", parts[count..].join("/")) };
+        let types = &*self.settings.packages.type_directory;
+        let typed = (!types.is_empty() && !parts[0].eq(types))
+            .then(|| {
+                let package = parts[..count].join("/");
+                Path::new(types).join(self.settings.packages.type_name(&package))
+            });
+        let found = |path: &Path| Ok(Some(path.to_path_buf()));
+        for directory in package_dirs {
+            spend(question)?;
+            let own = self.package(&directory.join(&pkg_root), &subpath, &[], question, &found)?;
+            if let Probe::Found(_) = own { return Ok(own) }
+            if let Some(typed) = &typed {
+                match self.package(&directory.join(typed), &subpath, &[], question, &found)? {
+                    Probe::Missing => {}
+                    result => return Ok(result),
+                }
+            }
+            if let Probe::Blocked = own { return Ok(own) }
+        }
+        Ok(Probe::Missing)
+    }
+
+    /// Resolves a bare `specifier` through `package_dirs` (already filtered to
+    /// existing directories), returning `Ok(None)` when absent or blocked.
+    pub fn package_file_in(&self, package_dirs: &[PathBuf], specifier: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
+        Ok(match self.package_probe_in(package_dirs, specifier, question)? {
+            Probe::Found(path) => Some(path),
+            Probe::Missing | Probe::Blocked => None,
+        })
+    }
+
     fn candidate_path(&self, dir: &Path, name: &str, question: &QueryContext) -> Result<Option<PathBuf>, ()> {
+        let known = if self.settings.substitutions.iter().any(|(suffix, _)| name.ends_with(&**suffix)) {
+            std::borrow::Cow::Borrowed(&[][..])
+        } else {
+            self.extensions(question)
+        };
+        self.candidate_path_with(dir, name, &known, question)
+    }
+
+    fn candidate_path_with(&self, dir: &Path, name: &str, known: &[Box<str>], question: &QueryContext) -> Result<Option<PathBuf>, ()> {
         let substitution = self.settings.substitutions.iter().find(|(suffix, _)| name.ends_with(&**suffix));
-        let known = if substitution.is_none() { self.extensions(question) } else { std::borrow::Cow::Borrowed(&[][..]) };
         let (base, mut extensions): (&str, Vec<&str>) = match substitution {
             Some((suffix, replacements)) => (&name[..name.len() - suffix.len()], replacements.iter().map(|value| &**value).chain(std::iter::once(&**suffix)).collect()),
             None => (name, std::iter::once("").chain(known.iter().map(|value| &**value)).collect()),
@@ -479,18 +608,23 @@ impl<H: Host + ?Sized> Resolver<'_, H> {
         if parts.is_empty() || parts.iter().any(|part| part.is_empty() || *part == "." || *part == "..") { return Ok(Probe::Blocked) }
         let count = if !self.settings.packages.scoped_prefix.is_empty() && specifier.starts_with(&*self.settings.packages.scoped_prefix) { 2 } else { 1 };
         if parts.len() < count { return Ok(Probe::Blocked) }
-        let package = parts[..count].join("/");
+        let mut pkg_root = PathBuf::new();
+        for part in &parts[..count] { pkg_root.push(part); }
         let subpath = if parts.len() == count { ".".to_owned() } else { format!("./{}", parts[count..].join("/")) };
         // A package without its own declarations reads its types package
         // (`pg` -> `@types/pg`) in the same directory, before going up.
         let types = &*self.settings.packages.type_directory;
-        let typed = (!types.is_empty() && !package.starts_with(&format!("{types}/")))
-            .then(|| format!("{types}/{}", self.settings.packages.type_name(&package)));
+        let typed = (!types.is_empty() && !parts[0].eq(types))
+            .then(|| {
+                let package = parts[..count].join("/");
+                Path::new(types).join(self.settings.packages.type_name(&package))
+            });
         for ancestor in dir.ancestors() {
             spend(question)?;
             for directory in &self.settings.packages.directories {
                 let directory = ancestor.join(&**directory);
-                let own = self.package(&directory.join(&package), &subpath, conditions, question, found)?;
+                if !self.host.is_dir(&directory, question).known().ok_or(())? { continue }
+                let own = self.package(&directory.join(&pkg_root), &subpath, conditions, question, found)?;
                 if let Probe::Found(_) = own { return Ok(own) }
                 if let Some(typed) = &typed {
                     match self.package(&directory.join(typed), &subpath, conditions, question, found)? {
@@ -650,6 +784,26 @@ impl Settings {
     /// every linted file outside one) gets the same answer.
     pub fn resolves_from_directory(&self, specifier: &str) -> bool {
         is_relative(specifier) || self.library_name(specifier).is_some()
+    }
+
+    /// Whether `specifier` is a plain bare specifier (not relative, not a
+    /// library or type-reference prefix) eligible for `config_file_of`.
+    pub fn is_config_bare(&self, specifier: &str) -> bool {
+        !is_relative(specifier) && self.library_name(specifier).is_none() && self.type_reference_name(specifier).is_none()
+    }
+
+    /// Whether all `Paths`/`Base` search steps precede any `Ambient`/`Packages`
+    /// step (so `config_file_of` covers every config step in order).
+    pub fn config_before_rest(&self) -> bool {
+        let mut saw_other = false;
+        for search in &self.search {
+            match search {
+                Search::Paths | Search::Base if saw_other => return false,
+                Search::Ambient | Search::Packages => saw_other = true,
+                _ => {}
+            }
+        }
+        true
     }
 
     pub fn origin(&self, path: &Path) -> Origin {

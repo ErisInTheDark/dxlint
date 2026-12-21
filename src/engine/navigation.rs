@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde_json::Value;
@@ -24,6 +24,13 @@ use super::{LintRun, Linter};
 use crate::config::ast::RuleKind;
 use crate::config::source::normalize_path;
 use crate::fx_hash::FxHashMap;
+
+/// `DXLINT_NAV_WHY=1`: logs why `references` returned `None` or how many candidate
+/// files it checked, to stderr.
+fn nav_why() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("DXLINT_NAV_WHY").is_some())
+}
 
 /// Above this many files to verify, a search answers unknown instead.
 pub const MAX_CANDIDATE_FILES: usize = 350;
@@ -249,6 +256,11 @@ impl Linter {
         self.rules.iter().any(|rule| matches!(rule.kind, RuleKind::References))
     }
 
+    /// Whether any `definition` or `references` rule reads the symbol index.
+    pub fn nav_reads_index(&self) -> bool {
+        self.rules.iter().any(|rule| matches!(rule.kind, RuleKind::Definition | RuleKind::References) && rule.reads_index)
+    }
+
     /// `kind`'s rule answers in `text`: per node, the one defined last, as
     /// `(start, end, payload)` in text order. With `offsets` (sorted), only
     /// nodes covering one of them.
@@ -341,7 +353,7 @@ impl Linter {
         target_files.sort_unstable();
         target_files.dedup();
         for target in target_files {
-            let (_, hash) = reads::read_unrecorded(&target);
+            let (_, hash) = run.programs.text(rev, &target);
             reads.deps.push(reads::Dep::Text(reads::dep_path(&target), hash));
         }
         let reads = Arc::new(reads);
@@ -368,7 +380,16 @@ impl Linter {
     #[allow(clippy::too_many_arguments)]
     pub fn references(&self, run: &LintRun<'_>, path: &Path, text: &str, offset: usize, include_declaration: bool, texts: &(dyn Texts + Sync), cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Place>> {
         let answers = self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::References), Some(&[offset]));
-        let (_, _, answer) = answers.into_iter().filter(|(start, end, _)| *start <= offset && offset <= *end).min_by_key(|(start, end, _)| end - start)?;
+        let (_, _, answer) = match answers.into_iter().filter(|(start, end, _)| *start <= offset && offset <= *end).min_by_key(|(start, end, _)| end - start) {
+            Some(found) => found,
+            None => {
+                if nav_why() { eprintln!("dxlint nav: {}@{offset} -> rule returned null/no match", self.relative(path).display()); }
+                return None;
+            }
+        };
+        if nav_why() && answer.is_null() {
+            eprintln!("dxlint nav: {}@{offset} -> rule returned explicit null", self.relative(path).display());
+        }
         self.resolve_references(run, path, &answer, include_declaration, texts, cancelled)
     }
 
@@ -437,11 +458,18 @@ impl Search<'_> {
         let mut files = files;
         let mut new = names;
         loop {
+            let narrowed = files.is_some();
             let files_now = match files.take() {
                 Some(files) => files,
                 None => self.texts.holding(linter, &new)?,
             };
-            if files_now.len() > MAX_CANDIDATE_FILES { return None }
+            if nav_why() {
+                eprintln!("dxlint nav: search names={new:?} member={} narrowed={narrowed} files={}", self.member, files_now.len());
+            }
+            if files_now.len() > MAX_CANDIDATE_FILES {
+                if nav_why() { eprintln!("dxlint nav: ABORT too many candidate files ({} > {MAX_CANDIDATE_FILES})", files_now.len()); }
+                return None;
+            }
             let mut candidates: Vec<(PathBuf, Vec<String>)> = Vec::new();
             for file in files_now.iter().filter(|file| !self.skip.contains(*file)) {
                 if (self.cancelled)() { return None }
@@ -464,7 +492,7 @@ impl Search<'_> {
             let threads = if candidates.len() < 4 {
                 1
             } else {
-                std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 8).min(candidates.len())
+                std::thread::available_parallelism().map_or(2, usize::from).clamp(2, 16).min(candidates.len())
             };
             if threads <= 1 {
                 for (file, names) in &candidates {
@@ -472,12 +500,14 @@ impl Search<'_> {
                     forwarded.extend(check_one(file, names, &mut found)?);
                 }
             } else {
-                let next = AtomicUsize::new(0);
+                let queue = super::WorkSteal::new(candidates.len(), threads);
                 let aborted = AtomicBool::new(false);
                 let results = std::thread::scope(|scope| {
                     let mut handles = Vec::with_capacity(threads);
-                    for _ in 0..threads {
-                        handles.push(std::thread::Builder::new().stack_size(super::WORKER_STACK).spawn_scoped(scope, || {
+                    for worker_id in 0..threads {
+                        let (queue, aborted, candidates, check_one) = (&queue, &aborted, &candidates, &check_one);
+                        handles.push(std::thread::Builder::new().stack_size(super::WORKER_STACK).spawn_scoped(scope, move || {
+                            let _worker = super::worker_active();
                             let _pool = crate::alloc::own_pool_in(crate::alloc::Family::Editor);
                             let mut local_found = Vec::new();
                             let mut local_forwarded = Vec::new();
@@ -486,7 +516,7 @@ impl Search<'_> {
                                     aborted.store(true, Ordering::Relaxed);
                                     break;
                                 }
-                                let i = next.fetch_add(1, Ordering::Relaxed);
+                                let Some(i) = queue.next(worker_id) else { break };
                                 let Some((file, names)) = candidates.get(i) else { break };
                                 match check_one(file, names, &mut local_found) {
                                     Some(more) => local_forwarded.extend(more),
@@ -526,12 +556,16 @@ impl Search<'_> {
             let mut aliases = Vec::new();
             for definition in linter.cached_definitions_for(run, file, rel, text, content, &names) {
                 if !names.iter().any(|name| name == definition.spelling(text)) { continue }
-                if definition.places.is_empty() { return None }
+                if definition.places.is_empty() {
+                    if nav_why() { eprintln!("dxlint nav: ABORT empty places in {rel}@{}..{} spelling={:?}", definition.start, definition.end, definition.spelling(text)); }
+                    return None;
+                }
                 if self.defines_target(&definition.places) {
                     found.push(Place { file: file.to_path_buf(), start: definition.start, end: definition.end });
                     aliases.extend(definition.alias.clone());
                     forwarded.extend(definition.exported_as.clone());
                 } else if self.member && definition.member {
+                    if nav_why() { eprintln!("dxlint nav: ABORT other member decl in {rel}@{}..{} spelling={:?}", definition.start, definition.end, definition.spelling(text)); }
                     return None;
                 }
             }

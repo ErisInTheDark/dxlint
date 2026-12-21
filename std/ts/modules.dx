@@ -119,8 +119,8 @@ import .ts/comments
     }
   }
 }
-@ts_module_profile(ts, [relative, config_paths, config_base, ambient, packages], "import")
-@ts_module_profile(ts_require, [relative, config_paths, config_base, ambient, packages], "require")
+@ts_module_profile(ts, [relative, config_paths, config_base, packages, ambient], "import")
+@ts_module_profile(ts_require, [relative, config_paths, config_base, packages, ambient], "require")
 @ts_module_profile(ts_augmentation, [relative, config_paths, config_base, packages], "import")
 
 fn ts_compiler_option(n, name) = {

@@ -381,7 +381,7 @@ pub struct Linter {
     /// an edit of a file that stays changes no directory listing.
     existed: std::sync::Mutex<crate::fx_hash::FxHashMap<PathBuf, bool>>,
     units: std::sync::Mutex<crate::fx_hash::FxHashMap<PathBuf, std::sync::Arc<units::Unit>>>,
-    discoveries: std::sync::RwLock<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, reads::Cached<Option<Vec<PathBuf>>>>>,
+    discoveries: std::sync::RwLock<crate::fx_hash::FxHashMap<crate::names::modules::resolution::DiscoveryRequest, std::sync::Arc<std::sync::OnceLock<reads::Cached<Option<Vec<PathBuf>>>>>>>,
     programs: program::Programs,
     module_graphs: std::sync::Arc<module_graph::ModuleGraphs>,
     /// Per-(file, name) `definition` rule answers kept across navigation asks
@@ -595,6 +595,13 @@ impl LintRun<'_> {
     /// and units no lint has used for a while are dropped, not kept to its end.
     pub fn retiring(self) -> Self {
         self.programs.retire_idle();
+        self
+    }
+
+    /// Retains module answers of retired programs so [`Self::keep_answers_in`]
+    /// can persist them into `.dxcache` at the end of a background run.
+    pub fn keeping_answers(self) -> Self {
+        self.programs.keep_retired();
         self
     }
 
@@ -1042,7 +1049,7 @@ impl Linter {
             Dep::Module(ask, hash) => module_graph::ModuleAnswer::hash(self.module_answer(ask).as_deref()) == *hash,
             Dep::Indexed(read) => self.index.holds(read),
             Dep::Requested(request, hash) => {
-                if let Some(cached) = self.discoveries.read().expect("unit discoveries").get(&**request) {
+                if let Some(cached) = self.discoveries.read().expect("unit discoveries").get(&**request).and_then(|slot| slot.get()) {
                     if let Some(Dep::Requested(_, current)) = cached.reads.deps.iter().find(|d| matches!(d, Dep::Requested(r, _) if r == request)) {
                         return *current == *hash;
                     }
@@ -1065,17 +1072,17 @@ impl Linter {
         run: Option<&program::Snapshot>,
     ) -> crate::names::question::Known<Vec<PathBuf>> {
         use crate::names::question::Known;
-        if let Some(cached) = self.discoveries.read().expect("unit discoveries").get(request) {
-            return cached.get().map_or(Known::Unknown, Known::Yes);
-        }
+        let existing = self.discoveries.read().expect("unit discoveries").get(request).cloned();
+        let slot = match existing {
+            Some(slot) => slot,
+            None => self.discoveries.write().expect("unit discoveries").entry(request.clone()).or_default().clone(),
+        };
         let revision = self.revision();
-        let computed = reads::Cached::compute(|| match run {
+        let cached = slot.get_or_init(|| reads::Cached::compute(|| match run {
             Some(snapshot) => reads::requested_listed(request, &|dir| snapshot.listing(revision, dir)),
             None => reads::requested(request),
-        });
-        let paths = computed.get();
-        self.discoveries.write().expect("unit discoveries").entry(request.clone()).or_insert(computed);
-        paths.map_or(Known::Unknown, Known::Yes)
+        }));
+        cached.get().map_or(Known::Unknown, Known::Yes)
     }
 
     /// Whether everything `reads` read still holds, scans included.
@@ -1497,19 +1504,12 @@ impl Linter {
         let active: Vec<bool> = self.rules.iter().enumerate()
             .map(|(i, f)| {
                 let on = only.map_or(f.lints(), |only| only[i]) && f.applies_to(&rel, lang, occurs, severity(i));
+                if !on { return false }
                 let passes = f.requires.iter().all(|regex| regex.is_match(text));
-                gated |= on && !passes;
-                on && passes
+                gated |= !passes;
+                passes
             })
             .collect();
-        // Some of a lint's rules (an index, rules changed since a save) plan
-        // the tree the whole lint does, so they read what they read there.
-        let linting = only.is_some_and(|only| self.rules.iter().zip(only).all(|(f, &on)| !on || f.lints()));
-        let planned: std::borrow::Cow<'_, [bool]> = if !linting { std::borrow::Cow::Borrowed(&active) } else {
-            self.rules.iter().enumerate()
-                .map(|(i, f)| f.lints() && f.applies_to(&rel, lang, occurs, severity(i)) && f.requires.iter().all(|regex| regex.is_match(text)))
-                .collect()
-        };
         if let (Some(meeting), Some(only)) = (met, only) {
             // One kept off here by its own `files`, `ignore` or severity could
             // apply after an edit of it: as good as met.
@@ -1521,6 +1521,14 @@ impl Linter {
             if let (true, Some(meeting)) = (gated, met) { meeting.gated.store(true, std::sync::atomic::Ordering::Relaxed) }
             return Vec::new();
         }
+        // Some of a lint's rules (an index, rules changed since a save) plan
+        // the tree the whole lint does, so they read what they read there.
+        let linting = only.is_some_and(|only| self.rules.iter().zip(only).all(|(f, &on)| !on || f.lints()));
+        let planned: std::borrow::Cow<'_, [bool]> = if !linting { std::borrow::Cow::Borrowed(&active) } else {
+            self.rules.iter().enumerate()
+                .map(|(i, f)| active[i] || (f.lints() && f.applies_to(&rel, lang, occurs, severity(i)) && f.requires.iter().all(|regex| regex.is_match(text))))
+                .collect()
+        };
 
         // Overlays only matter when an active rule can see inside them, and
         // each tree only when an active rule targets its layers.
@@ -2426,11 +2434,12 @@ struct PullsCheckHost<'a> {
     listings: RefCell<crate::fx_hash::FxHashMap<std::ffi::OsString, Option<std::sync::Arc<reads::Listing>>>>,
     configs: RefCell<crate::fx_hash::FxHashMap<PathBuf, std::sync::Arc<crate::names::modules::resolution::Configuration>>>,
     links: RefCell<crate::fx_hash::FxHashMap<PathBuf, Option<PathBuf>>>,
+    texts: RefCell<crate::fx_hash::FxHashMap<std::ffi::OsString, Option<std::sync::Arc<str>>>>,
 }
 
 impl<'a> PullsCheckHost<'a> {
     fn new(anchor: &'a Path) -> Self {
-        Self { anchor, listings: Default::default(), configs: Default::default(), links: Default::default() }
+        Self { anchor, listings: Default::default(), configs: Default::default(), links: Default::default(), texts: Default::default() }
     }
 
     fn listing(&self, dir: &Path) -> Option<std::sync::Arc<reads::Listing>> {
@@ -2440,18 +2449,48 @@ impl<'a> PullsCheckHost<'a> {
         self.listings.borrow_mut().insert(key.to_os_string(), listing.clone());
         listing
     }
+
+    fn missing_folder(&self, path: &Path) -> bool {
+        reads::missing_ancestor(path, &|dir| self.listing(dir)).is_some()
+    }
 }
 
 impl crate::names::modules::resolution::Host for PullsCheckHost<'_> {
     fn program(&self) -> crate::names::question::Known<u32> { crate::names::question::Known::Yes(0) }
     fn path(&self, _: u32) -> crate::names::question::Known<PathBuf> { crate::names::question::Known::Yes(self.anchor.join("_")) }
     fn text(&self, path: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<Option<String>> {
-        crate::names::question::Known::Yes(reads::read_unrecorded(path).0.map(|t| (*t).to_owned()))
+        let key = path.as_os_str();
+        if let Some(found) = self.texts.borrow().get(key) {
+            return crate::names::question::Known::Yes(found.as_deref().map(str::to_owned));
+        }
+        let text = if reads::overlaid(path).is_none()
+            && (self.missing_folder(path)
+                || path.parent().and_then(|dir| self.listing(dir)).is_some_and(|listing| !reads::is_file_listed(path, &listing)))
+        {
+            None
+        } else {
+            reads::read_unrecorded(path).0
+        };
+        self.texts.borrow_mut().insert(key.to_os_string(), text.clone());
+        crate::names::question::Known::Yes(text.as_deref().map(str::to_owned))
     }
     fn is_file(&self, path: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<bool> {
+        if reads::overlaid(path).is_none() && self.missing_folder(path) {
+            return crate::names::question::Known::Yes(false);
+        }
         let found = match path.parent().and_then(|dir| self.listing(dir)) {
             Some(listing) => reads::is_file_listed(path, &listing),
             None => reads::is_file_unrecorded(path),
+        };
+        crate::names::question::Known::Yes(found)
+    }
+    fn is_dir(&self, path: &Path, _: &crate::names::question::QueryContext) -> crate::names::question::Known<bool> {
+        if self.missing_folder(path) {
+            return crate::names::question::Known::Yes(false);
+        }
+        let found = match path.parent().and_then(|dir| self.listing(dir)) {
+            Some(listing) => reads::is_dir_listed(path, &listing),
+            None => reads::is_dir_unrecorded(path),
         };
         crate::names::question::Known::Yes(found)
     }
@@ -2478,7 +2517,10 @@ impl crate::names::modules::resolution::Host for PullsCheckHost<'_> {
         if let Some(found) = self.links.borrow().get(dir) {
             return crate::names::question::Known::Yes(found.clone());
         }
-        let found = reads::resolve_link_unrecorded(dir);
+        let found = match dir.parent().and_then(|parent| self.listing(parent)) {
+            Some(listing) if !reads::may_be_link(dir, &listing) => None,
+            _ => reads::resolve_link_unrecorded(dir),
+        };
         self.links.borrow_mut().insert(dir.to_path_buf(), found.clone());
         crate::names::question::Known::Yes(found)
     }
@@ -2530,6 +2572,112 @@ impl Deferral<'_> {
         states[i] = if hidden { DeferState::Dropped } else { DeferState::Kept };
         !hidden
     }
+}
+
+static ACTIVE_WORKERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+thread_local! {
+    static WORKER_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the calling thread as an active worker in [`ACTIVE_WORKERS`] so nested
+/// helpers do not oversubscribe the machine while workers are busy.
+pub struct WorkerGuard(bool);
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            WORKER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+}
+
+pub fn worker_active() -> WorkerGuard {
+    let entered = WORKER_DEPTH.with(|d| {
+        let prev = d.get();
+        d.set(prev + 1);
+        prev == 0
+    });
+    if entered {
+        ACTIVE_WORKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    WorkerGuard(entered)
+}
+
+/// Partitions `0..total` into `workers` contiguous slices so each worker starts
+/// in a different region of a path-sorted file list (warming distinct project
+/// configs in parallel instead of convoying on the same `Memo::get` condvar),
+/// then steals from whichever slice has the most remaining items.
+pub struct WorkSteal {
+    ranges: Vec<(std::sync::atomic::AtomicUsize, usize)>,
+}
+
+impl WorkSteal {
+    pub fn new(total: usize, workers: usize) -> Self {
+        let workers = workers.max(1).min(total.max(1));
+        let mut ranges = Vec::with_capacity(workers);
+        for w in 0..workers {
+            let start = w * total / workers;
+            let end = (w + 1) * total / workers;
+            ranges.push((std::sync::atomic::AtomicUsize::new(start), end));
+        }
+        Self { ranges }
+    }
+
+    pub fn next(&self, worker: usize) -> Option<usize> {
+        if let Some((cursor, end)) = self.ranges.get(worker) {
+            let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx < *end { return Some(idx) }
+        }
+        loop {
+            let mut best = None;
+            let mut best_rem = 0usize;
+            for (i, (cursor, end)) in self.ranges.iter().enumerate() {
+                let cur = cursor.load(std::sync::atomic::Ordering::Relaxed);
+                if cur < *end {
+                    let rem = *end - cur;
+                    if rem > best_rem {
+                        best_rem = rem;
+                        best = Some(i);
+                    }
+                }
+            }
+            let victim = best?;
+            let (cursor, end) = &self.ranges[victim];
+            let idx = cursor.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if idx < *end { return Some(idx) }
+        }
+    }
+}
+
+/// Temporarily releases this worker's slot in [`ACTIVE_WORKERS`] while sleeping
+/// on a `Condvar` so the thread building a shared program answer can use the
+/// idle cores.
+pub(crate) struct WorkerPark(bool);
+
+impl Drop for WorkerPark {
+    fn drop(&mut self) {
+        if self.0 {
+            ACTIVE_WORKERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+pub(crate) fn park_worker() -> WorkerPark {
+    let active = WORKER_DEPTH.with(|d| d.get() > 0);
+    if active {
+        ACTIVE_WORKERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    WorkerPark(active)
+}
+
+/// How many worker threads an inner parallel helper may spawn without
+/// oversubscribing `available_parallelism`.
+pub(crate) fn nested_workers(wanted: usize) -> usize {
+    let cap = std::thread::available_parallelism().map_or(1, usize::from);
+    let active = ACTIVE_WORKERS.load(std::sync::atomic::Ordering::Relaxed);
+    cap.saturating_sub(active).min(wanted).max(1)
 }
 
 /// Byte ranges share text; an empty range overlaps what holds its offset.

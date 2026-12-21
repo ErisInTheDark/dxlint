@@ -14,7 +14,7 @@ use super::Linter;
 /// Versions of files as they read now, and how older versions differ from them.
 #[derive(Default)]
 pub(super) struct Judged {
-    now: Mutex<FxHashMap<DepPath, Arc<FileParts>>>,
+    now: Mutex<FxHashMap<DepPath, (u64, Arc<std::sync::OnceLock<Option<Arc<FileParts>>>>)>>,
     diffs: Mutex<FxHashMap<(DepPath, u64, u64), Arc<Diff>>>,
     /// Each file's text hash, as of an invalidation revision: files change
     /// only through invalidations, and many part reads name one file.
@@ -55,14 +55,26 @@ impl Linter {
     }
 
     /// `path`'s parts as its text (hashing `hash`) reads now; `None` when
-    /// it does not parse.
+    /// it does not parse. Concurrent asks for the same `(path, hash)` share one
+    /// description instead of parsing in parallel.
     pub(super) fn parts_now(&self, path: &DepPath, hash: u64) -> Option<Arc<FileParts>> {
-        if let Some(found) = self.parts.now.lock().expect("parts now").get(path).filter(|parts| parts.hash == hash) {
-            return Some(found.clone());
-        }
-        let parts = self.alone_unit(path, |world, unit| Arc::new(super::world::describe_alone(world, unit)))?;
-        self.parts.now.lock().expect("parts now").insert(path.clone(), parts.clone());
-        Some(parts)
+        let slot = {
+            let mut map = self.parts.now.lock().expect("parts now");
+            if let Some((stored_hash, slot)) = map.get(path) {
+                if *stored_hash == hash {
+                    slot.clone()
+                } else {
+                    let slot = Arc::new(std::sync::OnceLock::new());
+                    map.insert(path.clone(), (hash, slot.clone()));
+                    slot
+                }
+            } else {
+                let slot = Arc::new(std::sync::OnceLock::new());
+                map.insert(path.clone(), (hash, slot.clone()));
+                slot
+            }
+        };
+        slot.get_or_init(|| self.alone_unit(path, |world, unit| Arc::new(super::world::describe_alone(world, unit)))).clone()
     }
 
     /// The opaque body of `unit` holding byte `at`, if any.

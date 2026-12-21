@@ -51,7 +51,7 @@ fn locations(shared: &Shared, places: Vec<Place>) -> Value {
 
 pub(super) fn compute_definition(shared: &Shared, linters: &Linters, linter: &Arc<Linter>, path: &Path, text: &str, line: u32, character: u32) -> Value {
     let offset = LineIndex::new(text).from_utf16(text, line, character);
-    let _index = linter.indexes().then(|| shown::install_index(shared, linters, linter));
+    let _index = (linter.indexes() && linter.nav_reads_index()).then(|| shown::install_index(shared, linters, linter));
     let carried = shared.nav_carried(linter);
     let run = linter.run_shared(&carried).serial();
     match linter.definition(&run, path, text, offset) {
@@ -63,7 +63,7 @@ pub(super) fn compute_definition(shared: &Shared, linters: &Linters, linter: &Ar
 #[allow(clippy::too_many_arguments)]
 pub(super) fn compute_references(shared: &Shared, linters: &Linters, linter: &Arc<Linter>, roots: &[PathBuf], path: &Path, text: &str, line: u32, character: u32, include_declaration: bool, cancel: &AtomicBool) -> Value {
     let offset = LineIndex::new(text).from_utf16(text, line, character);
-    let _index = linter.indexes().then(|| shown::install_index(shared, linters, linter));
+    let _index = (linter.indexes() && linter.nav_reads_index()).then(|| shown::install_index(shared, linters, linter));
     let carried = shared.nav_carried(linter);
     let run = linter.run_shared(&carried).serial();
     let project = Project { shared, linters, roots };

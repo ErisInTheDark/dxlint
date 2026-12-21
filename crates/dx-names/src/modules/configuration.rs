@@ -95,6 +95,26 @@ impl Configuration {
             Ok(clean(&value.directory.join(relative)))
         }).transpose()
     }
+
+    /// Hash of the fields affecting `Search::Paths` / `Search::Base` file
+    /// resolution (`base`, `paths`, `added_extensions`): sibling configs
+    /// inheriting the same base config share one key.
+    pub fn resolution_key(&self, settings: &super::resolution::Settings) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = dx_core::fx_hash::FxHasher::default();
+        for key in [&*settings.config.base, &*settings.config.paths] {
+            match self.options.get(key) {
+                Some(opt) => {
+                    true.hash(&mut h);
+                    opt.directory.hash(&mut h);
+                    opt.value.hash_into(&mut h);
+                }
+                None => false.hash(&mut h),
+            }
+        }
+        self.added_extensions.hash(&mut h);
+        h.finish()
+    }
 }
 
 struct Frame {

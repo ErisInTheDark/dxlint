@@ -62,6 +62,28 @@ impl Json {
     pub fn array(&self) -> Option<&[Self]> {
         match self { Self::Array(values) => Some(values), _ => None }
     }
+
+    pub fn hash_into(&self, state: &mut impl std::hash::Hasher) {
+        use std::hash::Hash;
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Null => {}
+            Self::Bool(v) => v.hash(state),
+            Self::Number(v) => v.to_bits().hash(state),
+            Self::Text(v) => v.hash(state),
+            Self::Array(values) => {
+                values.len().hash(state);
+                for value in values { value.hash_into(state); }
+            }
+            Self::Object(entries) => {
+                entries.len().hash(state);
+                for (key, value) in entries {
+                    key.hash(state);
+                    value.hash_into(state);
+                }
+            }
+        }
+    }
 }
 
 impl<'de> Deserialize<'de> for Json {

@@ -20,7 +20,10 @@ fn ts_nav_sites_places(n, sites) = {
 
 # `typeof x` names a value even inside a type.
 fn ts_nav_in_type_position(n) = containing(ts_type_query) == null
-  && (n.parent is (ts_type_reference, ts_qualified_name, ts_interface, ts_type_alias) || containing(ts_type_reference) != null)
+  && (n.parent is (ts_type_reference, ts_qualified_name, ts_interface, ts_type_alias)
+    || containing(ts_type_reference) != null
+    || n.parent is ts_import_specifier && (n.parent.kind == "type" || n.parent.parent.kind == "type")
+    || n.parent is ts_export_specifier && (n.parent.kind == "type" || n.parent.parent.kind == "type"))
 
 fn ts_nav_identifier_sites(n) = {
   value target: if n.parent is ts_import_specifier && n.parent.imported.node == n && n.parent.local != null

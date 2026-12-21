@@ -22,6 +22,7 @@ const ASSIGNED: &str = "=";
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Request {
     Definition(NodeRef, u64),
+    UseDefinition(NodeRef, u64),
     Global(u32, Box<str>, u64),
     GlobalReach(ScopeRef, u64),
 }
@@ -192,6 +193,64 @@ impl<'a> Queries<'a> {
         /// How far above an undeclared name a `resolves` item may sit
         /// (specifier, clause, statement).
         const UNDECLARED_RESOLVE_DEPTH: usize = 3;
+        self.sync_revision();
+        let Some(names) = self.semantic.world.names(name.file) else { return Known::Unknown };
+        let declaration = names.declaration_in(name.node, class);
+        if declaration != name.node {
+            let decl = NodeRef { file: name.file, node: declaration };
+            return self.cached(Request::UseDefinition(decl, class), || {
+                let world = self.semantic.world;
+                let names = world.names(name.file).ok_or(())?;
+                if !names.declared.contains_key(&declaration) {
+                    return Ok(None);
+                }
+                match self.definition_uncounted(decl, class) {
+                    Known::Yes(Some(targets)) => return Ok(Some(targets)),
+                    Known::Yes(None) => {}
+                    Known::Unknown => return Err(()),
+                }
+                let tree = self.semantic.tree(name.file).ok_or(())?;
+                let mut handled = false;
+                let mut targets = Vec::new();
+                let target = Target::Node(decl);
+                if self.merges(target, class)? {
+                    let syntax = tree.nodes.get(declaration as usize).ok_or(())?;
+                    let text = world.text(name.file).ok_or(())?.get(syntax.start as usize..syntax.end as usize).ok_or(())?;
+                    let key = world.name_key(name.file, text);
+                    let mut scope = names.scope_of(declaration).ok_or(())?;
+                    loop {
+                        let current = ScopeRef { file: name.file, scope };
+                        if self.is_publication(current)? {
+                            // One class at a time: a name asked in several
+                            // (`import X = A.B`'s `A`) reads each publication.
+                            for bit in (0..64).map(|bit| 1 << bit).filter(|bit| class & bit != 0) {
+                                let published = self.global_scope(current, &key, bit).known().ok_or(())?.ok_or(())?;
+                                if published.contains(&target) {
+                                    targets.extend(self.global(name.file, &key, bit).known().ok_or(())?);
+                                    handled = true;
+                                    continue;
+                                }
+                                // A module's own reference to a name it exports reads
+                                // every declaration merged into that export, as its
+                                // importers do: augmentations from other files
+                                // (`declare module "m" { interface X {} }`).
+                                let Known::Yes(Some(exported)) = self.publication(current, &key, bit) else { continue };
+                                if exported.contains(&target) && exported.iter().any(|other| other.file() != Some(name.file)) {
+                                    targets.extend(exported);
+                                    handled = true;
+                                }
+                            }
+                            break;
+                        }
+                        let Some(parent) = names.scopes.get(scope as usize).ok_or(())?.parent else { break };
+                        scope = parent;
+                    }
+                }
+                targets.sort_unstable();
+                targets.dedup();
+                Ok(handled.then_some(targets))
+            });
+        }
         self.cached(Request::Definition(name, class), || {
             let world = self.semantic.world;
             let names = world.names(name.file).ok_or(())?;
@@ -263,42 +322,6 @@ impl<'a> Queries<'a> {
                 if at == owner { break }
                 let Some(parent) = tree.parent(at) else { break };
                 at = parent;
-            }
-            if !handled && name.node != declaration {
-                let target = Target::Node(NodeRef { file: name.file, node: declaration });
-                if self.merges(target, class)? {
-                    let syntax = tree.nodes.get(declaration as usize).ok_or(())?;
-                    let text = world.text(name.file).ok_or(())?.get(syntax.start as usize..syntax.end as usize).ok_or(())?;
-                    let key = world.name_key(name.file, text);
-                    let mut scope = names.scope_of(declaration).ok_or(())?;
-                    loop {
-                        let current = ScopeRef { file: name.file, scope };
-                        if self.is_publication(current)? {
-                            // One class at a time: a name asked in several
-                            // (`import X = A.B`'s `A`) reads each publication.
-                            for bit in (0..64).map(|bit| 1 << bit).filter(|bit| class & bit != 0) {
-                                let published = self.global_scope(current, &key, bit).known().ok_or(())?.ok_or(())?;
-                                if published.contains(&target) {
-                                    targets.extend(self.global(name.file, &key, bit).known().ok_or(())?);
-                                    handled = true;
-                                    continue;
-                                }
-                                // A module's own reference to a name it exports reads
-                                // every declaration merged into that export, as its
-                                // importers do: augmentations from other files
-                                // (`declare module "m" { interface X {} }`).
-                                let Known::Yes(Some(exported)) = self.publication(current, &key, bit) else { continue };
-                                if exported.contains(&target) && exported.iter().any(|other| other.file() != Some(name.file)) {
-                                    targets.extend(exported);
-                                    handled = true;
-                                }
-                            }
-                            break;
-                        }
-                        let Some(parent) = names.scopes.get(scope as usize).ok_or(())?.parent else { break };
-                        scope = parent;
-                    }
-                }
             }
             targets.sort_unstable();
             targets.dedup();

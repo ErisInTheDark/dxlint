@@ -31,9 +31,10 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
         return 2;
     };
     let root = path.parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let walk_jobs = std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 8);
     let mut walked = None;
     let loaded = super::load_tree_with(output, &path, |ignores| {
-        let mut found = super::lint::walk(std::slice::from_ref(&root), 1, &root, ignores);
+        let mut found = super::lint::walk(std::slice::from_ref(&root), walk_jobs, &root, ignores);
         for config in &between {
             if !found.nested.contains(config) { found.nested.push(config.clone()) }
         }
@@ -55,7 +56,7 @@ pub fn run(output: &mut Output<'_>, arg: &ConfigArg, request: &Request<'_>) -> u
         }
         return 0;
     }
-    let mut walked = walked.unwrap_or_else(|| super::lint::walk(std::slice::from_ref(&root), 1, &root, &crate::path_globs::PathGlobs::default()));
+    let mut walked = walked.unwrap_or_else(|| super::lint::walk(std::slice::from_ref(&root), walk_jobs, &root, &crate::path_globs::PathGlobs::default()));
     walked.folded = folded;
     let stamps = std::mem::take(&mut walked.stamps);
     let files: Vec<PathBuf> = super::lint::lintable(linter, walked, &[]).0.into_iter().map(|(_, path)| path).collect();

@@ -45,6 +45,15 @@ type ModuleAnswers = crate::fx_hash::FxHashMap<Box<str>, ModuleAnswer>;
 /// configuration, which outlives any one list.
 type Inputs = (Arc<Vec<PathBuf>>, Arc<super::reads::Reads>, u64);
 
+/// Tracks unaugmented `module_scopes` checks during a `Publication { kind: Exports }`
+/// computation so the result can be shared across sibling programs where those
+/// scopes are likewise unaugmented.
+#[derive(Default)]
+struct PubTrack {
+    checked_scopes: Vec<(super::program::Layout, u32)>,
+    scope_reads: Vec<Arc<super::reads::Reads>>,
+}
+
 #[derive(Default)]
 struct ProgramMemo<'a> {
     selected: RefCell<Selection<'a>>,
@@ -58,11 +67,17 @@ struct ProgramMemo<'a> {
     answers: RefCell<crate::fx_hash::FxHashMap<*const Settings, Arc<super::program::ProgramAnswers>>>,
     /// Each file's resolution context under a program.
     contexts: RefCell<crate::fx_hash::FxHashMap<(u32, *const Settings), super::reads::Cached<Value<'static>>>>,
+    /// Per program settings, the hash of `config.extensions(selected)` and its reads.
+    ext_hash: RefCell<crate::fx_hash::FxHashMap<*const Settings, super::reads::Cached<Option<u64>>>>,
     /// The linted text's hash: a run-shared answer computed from the linted
     /// file's own tree (not a run unit) records it.
     linted_hash: std::cell::OnceCell<u64>,
     /// Reads of the linted file's tree, text, names or index so far.
     linted_reads: Cell<u64>,
+    /// Incremented whenever a program-dependent query runs (outside tracked unaugmented `module_scopes`).
+    program_reads: Cell<u64>,
+    /// Active tracker during a neutral `Publication { kind: Exports }` computation.
+    pub_tracking: RefCell<Option<PubTrack>>,
     /// The run's unit for the linted file, when it holds the linted text.
     linted_unit: std::cell::OnceCell<Option<Arc<super::units::Unit>>>,
     /// Whether the linted text is what the run reads for its path, so this
@@ -942,6 +957,7 @@ impl<'a> Files<'a> {
     /// options and directory, without reading package metadata (callers read
     /// only `config` or `directory`).
     fn resolution_context(self, at: Leaf, semantic: &Semantic<'_>) -> Known<Value<'static>> {
+        self.note_program_read();
         let Some(ctx) = self.0.here(at) else { return Known::Unknown };
         let Known::Yes(Some(settings)) = self.program_selected() else { return Known::Unknown };
         let key = (ctx.file_id, settings as *const Settings);
@@ -997,6 +1013,7 @@ impl<'a> Files<'a> {
     }
 
     fn input_paths(self, selected: &Settings) -> Known<Inputs> {
+        self.note_program_read();
         let key = selected as *const Settings;
         if let Some(cached) = self.0.program().inputs.borrow().get(&key) { return cached.get().map_or(Known::Unknown, Known::Yes) }
         let _timed = super::timing::enter(super::timing::Phase::Program);
@@ -1062,7 +1079,7 @@ impl<'a> Files<'a> {
         let roots = paths.len();
         let mut walk = paths.clone();
         if let Some(snapshot) = self.0.snapshot {
-            let workers = self.0.linter.graph_jobs.min(walk.len());
+            let workers = super::nested_workers(self.0.linter.graph_jobs).min(walk.len());
             if workers > 1 && walk.len() >= 16 {
                 let rev = self.0.revision();
                 let settings_id = selected as *const Settings as usize;
@@ -1071,13 +1088,18 @@ impl<'a> Files<'a> {
                 std::thread::scope(|s| {
                     for _ in 0..workers {
                         s.spawn(|| {
+                            let _worker = super::worker_active();
                             let _pool = crate::alloc::own_pool_in(family);
                             while let Some(path) = walk.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
                                 if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
                                 let _ = snapshot.pulled(rev, settings_id, path, || {
-                                    let (text, hash) = snapshot.text(rev, path);
+                                    let (text, hash) = snapshot.text_peek(rev, path);
                                     let text = text.as_deref().unwrap_or_default();
-                                    super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text) }
+                                    let ambient = selected.globals.may_declare_ambient(text);
+                                    if hash != super::reads::MISSING {
+                                        snapshot.note_ambient(rev, settings_id, path, hash, ambient);
+                                    }
+                                    super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text), ambient }
                                 });
                             }
                         });
@@ -1090,9 +1112,56 @@ impl<'a> Files<'a> {
         let mut resolved: crate::fx_hash::FxHashMap<PathBuf, FolderResolutions> = crate::fx_hash::FxHashMap::default();
         let mut program_resolved = FolderResolutions::default();
         let mut parent_of: Vec<Option<(usize, String)>> = vec![None; walk.len()];
-        let mut pulled_meta: Vec<(super::reads::DepPath, Vec<String>, Option<bool>)> = Vec::with_capacity(walk.len());
+        let mut pulled_meta: Vec<(usize, super::reads::DepPath, Arc<super::program::Pulled>, Option<bool>)> = Vec::with_capacity(walk.len());
+        let config_for_paths = self.0.snapshot.and_then(|_| {
+            let cfg = resolver.configuration_for(question).ok()?;
+            let key = cfg.resolution_key(selected);
+            let preserves_links = resolver.preserves_links_for(question).ok()?;
+            Some((cfg, key, preserves_links))
+        });
+        let searches_packages = resolver.searches_packages();
+        let mut config_misses: crate::fx_hash::FxHashSet<Box<str>> = crate::fx_hash::FxHashSet::default();
+        let mut dir_pkg_dirs: crate::fx_hash::FxHashMap<PathBuf, (Vec<PathBuf>, u64)> = crate::fx_hash::FxHashMap::default();
+        let mut pkg_resolved: crate::fx_hash::FxHashMap<u64, crate::fx_hash::FxHashMap<Box<str>, Option<PathBuf>>> = crate::fx_hash::FxHashMap::default();
+        let mut scanned_up_to = walk.len();
         let mut at = 0;
         while let Some(path) = walk.get(at).cloned() {
+            // Pre-scan each newly discovered BFS wave in parallel so the first
+            // program reads & extracts specifiers across all cores instead of one.
+            if at == scanned_up_to && walk.len() > scanned_up_to {
+                if let Some(snapshot) = self.0.snapshot {
+                    let wave = &walk[scanned_up_to..];
+                    let workers = super::nested_workers(self.0.linter.graph_jobs).min(wave.len());
+                    if workers > 1 && wave.len() >= 16 {
+                        let rev = self.0.revision();
+                        let settings_id = selected as *const Settings as usize;
+                        let next = std::sync::atomic::AtomicUsize::new(0);
+                        let family = crate::alloc::family();
+                        std::thread::scope(|s| {
+                            for _ in 0..workers {
+                                s.spawn(|| {
+                                    let _worker = super::worker_active();
+                                    let _pool = crate::alloc::own_pool_in(family);
+                                    while let Some(path) = wave.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed)) {
+                                        if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
+                                        if snapshot.has_pulled(rev, settings_id, path) { continue }
+                                        let _ = snapshot.pulled(rev, settings_id, path, || {
+                                            let (text, hash) = snapshot.text_peek(rev, path);
+                                            let text = text.as_deref().unwrap_or_default();
+                                            let ambient = selected.globals.may_declare_ambient(text);
+                                            if hash != super::reads::MISSING {
+                                                snapshot.note_ambient(rev, settings_id, path, hash, ambient);
+                                            }
+                                            super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text), ambient }
+                                        });
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+                scanned_up_to = walk.len();
+            }
             let cur = at;
             at += 1;
             if selected.origin(&path) == crate::names::modules::resolution::Origin::Library { continue }
@@ -1100,35 +1169,124 @@ impl<'a> Files<'a> {
             // list is shared), summarised once per run.
             let compute = || {
                 let (text, hash) = match self.0.snapshot {
-                    Some(snapshot) => snapshot.text(self.0.revision(), &path),
+                    Some(snapshot) => snapshot.text_peek(self.0.revision(), &path),
                     None => super::reads::read_unrecorded(&path),
                 };
                 let text = text.as_deref().unwrap_or_default();
-                super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text) }
+                let ambient = selected.globals.may_declare_ambient(text);
+                if let Some(snapshot) = self.0.snapshot.filter(|_| hash != super::reads::MISSING) {
+                    snapshot.note_ambient(self.0.revision(), selected as *const Settings as usize, &path, hash, ambient);
+                }
+                super::program::Pulled { hash, specifiers: selected.globals.pulled(text), joins: selected.globals.joins(text), ambient }
             };
             let summary = match self.0.snapshot {
                 Some(snapshot) => snapshot.pulled(self.0.revision(), selected as *const Settings as usize, &path, compute),
                 None => Arc::new(compute()),
             };
-            let (hash, pulled, joins) = (summary.hash, summary.specifiers.clone(), summary.joins);
+            let (hash, joins) = (summary.hash, summary.joins);
             let pulled_in = cur >= roots;
             if pulled_in && joins { paths.push(path.clone()) }
             let file = super::reads::dep_path(&path);
             deps.push(super::reads::Dep::Text(file.clone(), hash));
             if let Some(dir) = path.parent() {
-                for specifier in &pulled {
+                for specifier in &summary.specifiers {
                     let target = if program_resolved.contains(specifier) {
                         program_resolved.resolve(specifier, question, || resolver.file_of(dir, specifier, question))
                     } else if let Some(from_dir) = resolved.get_mut(dir).filter(|from_dir| from_dir.contains(specifier)) {
                         from_dir.resolve(specifier, question, || resolver.file_of(dir, specifier, question))
+                    } else if selected.resolves_from_directory(specifier) {
+                        let before = question.budget.remaining();
+                        let found = match self.0.snapshot {
+                            Some(snapshot) => snapshot.pulled_relative(self.0.revision(), selected as *const Settings as usize, dir, specifier, || resolver.file_of(dir, specifier, question)),
+                            None => resolver.file_of(dir, specifier, question),
+                        };
+                        let steps = before.saturating_sub(question.budget.remaining());
+                        match found {
+                            Ok(target) => {
+                                resolved.entry(dir.to_path_buf()).or_default().insert_measured(specifier, target.clone(), steps);
+                                target
+                            }
+                            Err(()) => None,
+                        }
+                    } else if selected.is_config_bare(specifier)
+                        && self.0.snapshot.is_some()
+                        && config_for_paths.is_some()
+                    {
+                        let snapshot = self.0.snapshot.expect("checked snapshot");
+                        let (cfg, config_key, preserves_links) = config_for_paths.as_ref().expect("checked config");
+                        let before = question.budget.remaining();
+                        let rev = self.0.revision();
+                        let settings_id = selected as *const Settings as usize;
+                        let config_res = if config_misses.contains(specifier.as_str()) {
+                            Ok(None)
+                        } else {
+                            let res = snapshot.config_resolve(rev, settings_id, *config_key, specifier, || {
+                                resolver.config_file_of(cfg, specifier, question)
+                            });
+                            if matches!(res, Ok(None)) {
+                                config_misses.insert(specifier.as_str().into());
+                            }
+                            res
+                        };
+                        match config_res {
+                            Ok(Some(target)) => {
+                                let steps = before.saturating_sub(question.budget.remaining());
+                                program_resolved.insert_measured(specifier, Some(target.clone()), steps);
+                                Some(target)
+                            }
+                            Ok(None) if !searches_packages => {
+                                let steps = before.saturating_sub(question.budget.remaining());
+                                program_resolved.insert_measured(specifier, None, steps);
+                                None
+                            }
+                            Ok(None) => {
+                                let (pkg_dirs, pkg_hash) = match dir_pkg_dirs.get(dir) {
+                                    Some(entry) => entry,
+                                    None => {
+                                        if let Ok(dirs) = resolver.package_dirs(dir, question) {
+                                            let hash = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), &dirs);
+                                            dir_pkg_dirs.entry(dir.to_path_buf()).or_insert((dirs, hash))
+                                        } else {
+                                            continue;
+                                        }
+                                    }
+                                };
+                                let pkg_hash = *pkg_hash;
+                                let target = if let Some(cached) = pkg_resolved.get(&pkg_hash).and_then(|m| m.get(specifier.as_str())) {
+                                    cached.clone()
+                                } else {
+                                    match snapshot.pulled_package(rev, settings_id, *preserves_links, pkg_hash, specifier, || {
+                                        resolver.package_probe_in(pkg_dirs, specifier, question)
+                                    }) {
+                                        Ok(probe) => {
+                                            let target = match probe {
+                                                crate::names::modules::resolution::Probe::Found(path) => Some(path),
+                                                crate::names::modules::resolution::Probe::Missing
+                                                | crate::names::modules::resolution::Probe::Blocked => None,
+                                            };
+                                            pkg_resolved.entry(pkg_hash).or_default().insert(specifier.as_str().into(), target.clone());
+                                            target
+                                        }
+                                        Err(()) => None,
+                                    }
+                                };
+                                let steps = before.saturating_sub(question.budget.remaining());
+                                resolved.entry(dir.to_path_buf()).or_default().insert_measured(specifier, target.clone(), steps);
+                                target
+                            }
+                            Err(()) => None,
+                        }
                     } else {
+                        let before = question.budget.remaining();
                         match resolver.file_of_tracked(dir, specifier, question) {
                             Ok((target, true)) => {
-                                program_resolved.insert(specifier, target.clone());
+                                let steps = before.saturating_sub(question.budget.remaining());
+                                program_resolved.insert_measured(specifier, target.clone(), steps);
                                 target
                             }
                             Ok((target, false)) => {
-                                resolved.entry(dir.to_path_buf()).or_default().insert(specifier, target.clone());
+                                let steps = before.saturating_sub(question.budget.remaining());
+                                resolved.entry(dir.to_path_buf()).or_default().insert_measured(specifier, target.clone(), steps);
                                 target
                             }
                             Err(()) => None,
@@ -1147,7 +1305,7 @@ impl<'a> Files<'a> {
                     }
                 }
             }
-            pulled_meta.push((file, pulled, pulled_in.then_some(joins)));
+            pulled_meta.push((cur, file, summary, pulled_in.then_some(joins)));
         }
         // Order pulled-in global files canonically so BFS discovery order
         // never changes `paths` when an edit adds an import to an already
@@ -1158,10 +1316,8 @@ impl<'a> Files<'a> {
         // disappear or they vanish.
         let mut contributes = vec![false; walk.len()];
         let mut required_edges: Vec<Vec<String>> = vec![Vec::new(); walk.len()];
-        let mut meta_idx = 0usize;
-        for (walk_idx, path) in walk.iter().enumerate() {
-            if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
-            if let Some((_, _, Some(true))) = pulled_meta.get(meta_idx) {
+        for &(walk_idx, _, _, joins) in &pulled_meta {
+            if joins == Some(true) {
                 let mut cur = walk_idx;
                 while !contributes[cur] {
                     contributes[cur] = true;
@@ -1170,19 +1326,14 @@ impl<'a> Files<'a> {
                     cur = parent;
                 }
             }
-            meta_idx += 1;
         }
         let mut required: Vec<(super::reads::DepPath, Box<[Box<str>]>)> = Vec::new();
-        let mut meta_iter = pulled_meta.into_iter();
-        for (walk_idx, path) in walk.iter().enumerate() {
-            if selected.origin(path) == crate::names::modules::resolution::Origin::Library { continue }
-            if let Some((file, pulled, joins)) = meta_iter.next() {
-                let req = std::mem::take(&mut required_edges[walk_idx]);
-                if !req.is_empty() {
-                    required.push((file.clone(), req.into_iter().map(String::into_boxed_str).collect()));
-                }
-                found.push((file, super::pulls_hash(&pulled, joins, contributes[walk_idx])));
+        for (walk_idx, file, summary, joins) in pulled_meta {
+            let req = std::mem::take(&mut required_edges[walk_idx]);
+            if !req.is_empty() {
+                required.push((file.clone(), req.into_iter().map(String::into_boxed_str).collect()));
             }
+            found.push((file, super::pulls_hash(&summary.specifiers, joins, contributes[walk_idx])));
         }
         found.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
         required.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
@@ -1218,6 +1369,7 @@ impl<'a> Files<'a> {
     }
 
     fn roots(self, selected: &Settings, name: &str) -> Known<Vec<ScopeRef>> {
+        self.note_program_read();
         let hinted = !selected.globals.name_hints.is_empty();
         let key = (selected as *const Settings, if hinted { Box::from(name) } else { Box::from("") });
         if let Some(cached) = self.0.program().roots.borrow().get(&key) { return cached.get() }
@@ -1238,7 +1390,7 @@ impl<'a> Files<'a> {
                             let hints: Arc<[Box<str>]> = globals.name_hints.clone().into();
                             let (publishers, modules): (Arc<[Box<str>]>, Arc<[Box<str>]>) = (globals.pulled_publishers.clone().into(), globals.global_modules.clone().into());
                             let mut deps = Vec::with_capacity(paths.len());
-                            let workers = self.0.linter.graph_jobs.min(paths.len());
+                            let workers = super::nested_workers(self.0.linter.graph_jobs).min(paths.len());
                             let scanned: Vec<(Option<Arc<str>>, u64, super::program::Publishes)> = if workers > 1 && paths.len() >= 16 {
                                 let rev = self.0.revision();
                                 let linted_path = self.0.path;
@@ -1252,6 +1404,7 @@ impl<'a> Files<'a> {
                                 std::thread::scope(|s| {
                                     let handles: Vec<_> = paths.chunks(chunk_size).map(|chunk| {
                                         s.spawn(move || {
+                                            let _worker = super::worker_active();
                                             let _pool = crate::alloc::own_pool_in(family);
                                             chunk.iter().map(|path| {
                                                 let (text, hash) = if path == linted_path {
@@ -1401,6 +1554,13 @@ impl<'a> Files<'a> {
             let test = super::reads::ScanTest::Declares { name: name.into(), classes, hints: hints() };
             self.note_catalog_question(&answer, test, catalog.candidates(Some(name), classes).map(|declaration| &declaration.path));
         } else if scope.file != 0 {
+            if !catalog.has_augmentations(classes) {
+                if let (Some(layout), Some(settings), Some(anchor)) = (self.shared_layout(scope.file), self.0.linter.names.settings_index(selected), self.program_dir()) {
+                    let test = super::reads::ScanTest::Augments { settings, anchor, target: layout.path, classes, hints: hints() };
+                    self.note_catalog_question(&answer, test, std::iter::empty());
+                    return Known::Yes(merged);
+                }
+            }
             if let Known::Yes(Some(index)) = self.timed("modules.scopes.augmentations", || self.augmentations(selected, classes, catalog, semantic)) {
                 let layout = self.shared_layout(scope.file);
                 let found = layout.as_ref().and_then(|layout| index.get(&(layout.clone(), scope.scope)).cloned()).unwrap_or_default();
@@ -1443,6 +1603,7 @@ impl<'a> Files<'a> {
     /// (an augmentation in or of the linted file, or no run).
     fn augmentations(self, selected: &Settings, classes: u64, catalog: &super::program::Catalog, semantic: &Semantic<'_>)
         -> Known<Option<Arc<super::program::Augmentations>>> {
+        self.note_program_read();
         let key = (selected as *const Settings, classes);
         if let Some(known) = self.0.program().augmentations.borrow().get(&key) {
             return Known::Yes(known.as_ref().map(super::reads::Cached::get));
@@ -1516,6 +1677,22 @@ impl<'a> Files<'a> {
         let read = match (!found).then(|| snapshot.missing_folder(self.0.revision(), path)).flatten() {
             Some(folder) => super::reads::Dep::IsDir(super::reads::dep_path(&folder), false),
             None => super::reads::Dep::IsFile(super::reads::dep_path(path), found),
+        };
+        super::reads::note(read);
+        found
+    }
+
+    /// Whether `path` is a directory, recorded; probed once per run.
+    fn probe_dir(self, path: &Path) -> bool {
+        let Some(snapshot) = self.0.snapshot else {
+            let found = super::reads::is_dir_unrecorded(path);
+            super::reads::note(super::reads::Dep::IsDir(super::reads::dep_path(path), found));
+            return found;
+        };
+        let found = snapshot.is_dir(self.0.revision(), path);
+        let read = match (!found).then(|| snapshot.missing_folder(self.0.revision(), path)).flatten() {
+            Some(folder) => super::reads::Dep::IsDir(super::reads::dep_path(&folder), false),
+            None => super::reads::Dep::IsDir(super::reads::dep_path(path), found),
         };
         super::reads::note(read);
         found
@@ -1690,14 +1867,255 @@ impl<'a> Files<'a> {
         answer.value
     }
 
+    /// Notes that the current evaluation consulted program-specific state.
+    #[inline]
+    fn note_program_read(self) {
+        let reads = &self.0.program().program_reads;
+        reads.set(reads.get().wrapping_add(1));
+    }
+
+    /// Hash of `config.extensions(selected)` for this program, cached once per
+    /// world so unaugmented exports only share across programs with identical
+    /// configured extensions.
+    fn config_ext_hash(self, selected: &Settings) -> Option<(u64, Option<Arc<super::reads::Reads>>)> {
+        if selected.config.extensions.is_empty() { return Some((0, None)) }
+        let key = selected as *const Settings;
+        if let Some(cached) = self.0.program().ext_hash.borrow().get(&key) {
+            return cached.value.map(|h| (h, Some(cached.reads.clone())));
+        }
+        let pr_before = self.0.program().program_reads.get();
+        let computed = super::reads::Cached::compute(|| {
+            let resolver = Resolver { host: &self, settings: selected };
+            let cfg = resolver.configuration_for(&QueryContext::once()).ok()?;
+            let exts = cfg.extensions(selected);
+            Some(std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), &*exts))
+        });
+        let computed = super::reads::Cached {
+            value: computed.value,
+            reads: super::reads::shared(computed.reads),
+        };
+        self.0.program().program_reads.set(pr_before);
+        let value = computed.value;
+        let reads = computed.reads.clone();
+        self.0.program().ext_hash.borrow_mut().insert(key, computed);
+        value.map(|h| (h, Some(reads)))
+    }
+
+    /// Like [`Self::shared`] for `Publication { kind: Exports }`: answers that
+    /// touched no program-specific query (aside from empty `module_scopes` checks
+    /// on `checked_scopes`) are shared across all sibling programs whose
+    /// `checked_scopes` are likewise unaugmented.
+    fn shared_publication(
+        self,
+        path: super::program::Layout,
+        scope: u32,
+        name: &str,
+        class: u64,
+        ask: &dyn Fn(&Semantic<'_>),
+        compute: &mut dyn FnMut() -> Known<Vec<Target>>,
+    ) -> Known<Vec<Target>> {
+        let Some(snapshot) = self.0.snapshot else { return compute() };
+        let rev = self.0.revision();
+        let question = super::program::StableQuestion::Publication {
+            kind: crate::names::modules::index::PublicationKind::Exports,
+            path: path.clone(),
+            scope,
+            name: name.into(),
+            class,
+        };
+        let local = (rev, question.clone());
+        if let Some(found) = self.0.program().shared_local.borrow().get(&local) {
+            if self.0.program().pub_tracking.borrow().is_some() {
+                self.note_program_read();
+            }
+            super::reads::note_group(&found.reads);
+            return Known::Yes(found.value.clone());
+        }
+        if !self.shares(snapshot) { return compute() }
+        let Known::Yes(Some(selected)) = self.timed("modules.resolve.shared.select", || self.program_selected()) else { return compute() };
+        let settings_id = selected as *const Settings as usize;
+        let ext_info = self.config_ext_hash(selected);
+        let unaug_key = ext_info.as_ref().map(|(ext_hash, _)| {
+            (settings_id, *ext_hash, path.clone(), scope, Box::<str>::from(name), class)
+        });
+        let try_unaug = || -> Option<Vec<Target>> {
+            let key = unaug_key.as_ref()?;
+            let entry = snapshot.unaugmented_export(rev, key)?;
+            let outer_tracking = self.0.program().pub_tracking.borrow_mut().take();
+            let pr_before = self.0.program().program_reads.get();
+            let tracked_scopes = if entry.checked_scopes.is_empty() {
+                super::reads::Cached { value: Some(true), reads: Arc::default() }
+            } else {
+                super::reads::Cached::compute(|| -> Option<bool> {
+                    let q = QueryContext::once();
+                    let sem = Semantic::new(&self, &self.0.ctx.names, &q);
+                    for (s_layout, s_scope) in &entry.checked_scopes {
+                        let file = self.laid_out(s_layout)?;
+                        let s_ref = ScopeRef { file, scope: *s_scope };
+                        let Known::Yes(scopes) = self.module_scopes_inner(s_ref, &sem) else { return None };
+                        if scopes.len() != 1 || scopes[0] != s_ref { return Some(false) }
+                    }
+                    Some(true)
+                })
+            };
+            *self.0.program().pub_tracking.borrow_mut() = outer_tracking;
+            if tracked_scopes.value != Some(true) { return None }
+            let targets = self.local_targets(&entry.targets)?;
+            if let Some((_, Some(ext_reads))) = &ext_info {
+                super::reads::note_group(ext_reads);
+            }
+            super::reads::note_group(&entry.own_reads);
+            let mut groups = vec![entry.own_reads.clone()];
+            if let Some((_, Some(ext_reads))) = &ext_info {
+                if !ext_reads.is_empty() { groups.push(ext_reads.clone()); }
+            }
+            if !tracked_scopes.reads.is_empty() {
+                groups.push(tracked_scopes.reads.clone());
+            }
+            let combined = if groups.len() == 1 {
+                entry.own_reads.clone()
+            } else {
+                Arc::new(super::reads::Reads { groups, ..Default::default() })
+            };
+            let mut tracking = self.0.program().pub_tracking.borrow_mut();
+            if let Some(outer) = tracking.as_mut() {
+                self.0.program().program_reads.set(pr_before);
+                outer.checked_scopes.extend(entry.checked_scopes.iter().cloned());
+                if !tracked_scopes.reads.is_empty() {
+                    outer.scope_reads.push(tracked_scopes.reads.clone());
+                }
+            } else if !tracked_scopes.reads.is_empty() {
+                super::reads::note_group(&tracked_scopes.reads);
+            }
+            drop(tracking);
+            self.0.program().shared_local.borrow_mut().insert(local.clone(), super::reads::Cached { value: targets.clone(), reads: combined.clone() });
+            if self.0.program().outside.borrow().contains_key(&(selected as *const Settings)) {
+                if let Some(program_key) = self.module_key(question.clone()) {
+                    let kept_reads = super::reads::shared(combined);
+                    snapshot.keep_module_answer(rev, program_key, super::reads::Cached { value: entry.targets, reads: kept_reads });
+                }
+            }
+            Some(targets)
+        };
+        if let Some(targets) = try_unaug() {
+            return Known::Yes(targets);
+        }
+        if !self.0.neutral.get() {
+            // Try computing in neutral first so pure non-merging exports publish
+            // into `unaugmented_exports` without forcing `program_identity` (`input_paths`).
+            self.0.in_neutral(Leaf { target: Target::Traits(0), frame: FrameId::ROOT }, ask);
+            if let Some(targets) = try_unaug() {
+                return Known::Yes(targets);
+            }
+            return self.shared(question, ask, compute);
+        }
+        let mut program_key = if self.0.program().outside.borrow().contains_key(&(selected as *const Settings)) || snapshot.has_kept() {
+            self.timed("modules.resolve.shared.key", || self.module_key(question.clone()))
+        } else {
+            None
+        };
+        if let Some(ref pk) = program_key {
+            if let Some(shared) = self.timed("modules.resolve.shared.lookup", || snapshot.module_answer(self.0.linter, rev, pk)) {
+                if let Some(targets) = self.timed("modules.resolve.shared.targets", || self.local_targets(&shared.value)) {
+                    if self.0.program().pub_tracking.borrow().is_some() {
+                        self.note_program_read();
+                    }
+                    self.timed("modules.resolve.shared.record", || super::reads::note_group(&shared.reads));
+                    self.0.program().shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: shared.reads });
+                    return Known::Yes(targets);
+                }
+            }
+        }
+        let outer_tracking = self.0.program().pub_tracking.borrow_mut().replace(PubTrack::default());
+        let pr_before = self.0.program().program_reads.get();
+        let own = super::reads::Cached::compute(|| compute());
+        let track = self.0.program().pub_tracking.borrow_mut().take().unwrap_or_default();
+        *self.0.program().pub_tracking.borrow_mut() = outer_tracking;
+        let pr_after = self.0.program().program_reads.get();
+        let own_reads = super::reads::shared(own.reads);
+        let combined = if track.scope_reads.is_empty() {
+            own_reads.clone()
+        } else {
+            let mut groups = Vec::with_capacity(1 + track.scope_reads.len());
+            groups.push(own_reads.clone());
+            groups.extend(track.scope_reads.iter().cloned());
+            super::reads::shared(Arc::new(super::reads::Reads { groups, ..Default::default() }))
+        };
+        let is_unaugmented = pr_after == pr_before;
+        {
+            let mut tracking = self.0.program().pub_tracking.borrow_mut();
+            if let Some(outer) = tracking.as_mut() {
+                if is_unaugmented && matches!(own.value, Known::Yes(_)) {
+                    super::reads::note_group(&own_reads);
+                    outer.checked_scopes.extend(track.checked_scopes.iter().cloned());
+                    outer.scope_reads.extend(track.scope_reads.iter().cloned());
+                } else {
+                    self.note_program_read();
+                    super::reads::note_group(&combined);
+                }
+            } else {
+                super::reads::note_group(&combined);
+            }
+        }
+        if let Known::Yes(targets) = &own.value {
+            if let Some(stable) = self.stable_targets(targets) {
+                let mut published_unaug = false;
+                if is_unaugmented {
+                    if let Some(key) = unaug_key {
+                        let mut checked = track.checked_scopes;
+                        checked.sort_unstable_by(|a, b| a.0.path.cmp(&b.0.path).then(a.1.cmp(&b.1)));
+                        checked.dedup();
+                        snapshot.keep_unaugmented_export(rev, key, super::program::UnaugmentedExport {
+                            targets: stable.clone(),
+                            own_reads,
+                            checked_scopes: checked.into_boxed_slice(),
+                        });
+                        published_unaug = true;
+                    }
+                }
+                if program_key.is_none() && (!published_unaug || self.0.program().outside.borrow().contains_key(&(selected as *const Settings))) {
+                    program_key = self.timed("modules.resolve.shared.key", || self.module_key(question));
+                }
+                if let Some(pk) = program_key {
+                    if let Some(profile) = self.0.ctx.profile {
+                        super::Profile::add(&profile.shared_answers[0], 1);
+                        super::Profile::add(&profile.shared_answer_deps[0], combined.deps.len() as u64);
+                        super::Profile::add(&profile.shared_answer_groups[0], combined.groups.len() as u64);
+                    }
+                    snapshot.keep_module_answer(rev, pk, super::reads::Cached { value: stable, reads: combined.clone() });
+                }
+            }
+            self.0.program().shared_local.borrow_mut().insert(local, super::reads::Cached { value: targets.clone(), reads: combined });
+        }
+        own.value
+    }
+
     /// `question` under this world's program; `None` while the program is
     /// not settled.
     fn module_key(self, question: super::program::StableQuestion) -> Option<super::program::ModuleKey> {
         let Known::Yes(Some(selected)) = self.timed("modules.resolve.shared.select", || self.program_selected()) else { return None };
-        if let super::program::StableQuestion::Resolve { specifier, .. } = &question {
-            if selected.resolves_from_directory(specifier) {
+        match &question {
+            super::program::StableQuestion::Resolve { specifier, .. } if selected.resolves_from_directory(specifier) => {
                 return Some(super::program::ModuleKey { settings: selected as *const Settings as usize, program: 0, outside: None, question });
             }
+            // Default library global links and global publications are identical
+            // across every program sharing the same settings profile.
+            super::program::StableQuestion::GlobalReach { path, .. }
+            | super::program::StableQuestion::Publication { kind: crate::names::modules::index::PublicationKind::Globals, path, .. }
+                if selected.origin(&path.path) == crate::names::modules::resolution::Origin::Library =>
+            {
+                return Some(super::program::ModuleKey { settings: selected as *const Settings as usize, program: 0, outside: None, question });
+            }
+            // Bare module resolution only depends on `outside` if the linted
+            // file itself may declare an ambient module; otherwise the program
+            // anchor hash suffices without walking `input_paths`.
+            super::program::StableQuestion::Resolve { .. } | super::program::StableQuestion::ResolveProgram { .. }
+                if !selected.globals.may_declare_ambient(self.0.ctx.source) =>
+            {
+                let Known::Yes(program) = self.timed("modules.resolve.shared.identity", || self.program_anchor_id(selected)) else { return None };
+                return Some(super::program::ModuleKey { settings: selected as *const Settings as usize, program, outside: None, question });
+            }
+            _ => {}
         }
         let Known::Yes((program, outside)) = self.timed("modules.resolve.shared.identity", || self.program_identity(selected)) else { return None };
         Some(super::program::ModuleKey {
@@ -1708,6 +2126,26 @@ impl<'a> Files<'a> {
         })
     }
 
+    /// This program's configuration hash (`(anchor, settings_place)`), without
+    /// collecting `input_paths`. Matches the `u64` returned by [`Self::program_identity`].
+    fn program_anchor_id(self, selected: &Settings) -> Known<u64> {
+        self.note_program_read();
+        if let Some((program, _)) = self.0.program().outside.borrow().get(&(selected as *const Settings)) {
+            return Known::Yes(*program);
+        }
+        let settings = selected as *const Settings as usize;
+        let Known::Yes(anchor) = (match (self.0.snapshot, self.0.path.parent()) {
+            (Some(snapshot), Some(dir)) => snapshot.anchor(self.0.revision(), settings, dir, || {
+                program_anchor(selected, &self, &QueryContext::once())
+            }),
+            _ => program_anchor(selected, &self, &QueryContext::once()),
+        }) else { return Known::Unknown };
+        let place = self.0.linter.names.settings_place(settings);
+        let program = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), (&anchor, place));
+        if let Some(snapshot) = self.0.snapshot { snapshot.using_program(settings, program) }
+        Known::Yes(program)
+    }
+
     /// The program under `selected` as run-shared caches know it: its
     /// configuration (worlds of one program share; other programs with the
     /// same settings profile do not), and the linted file when it is not an
@@ -1715,6 +2153,7 @@ impl<'a> Files<'a> {
     /// the identity outlives files coming and going, and so do the answers
     /// they leave standing.
     fn program_identity(self, selected: &Settings) -> Known<(u64, Option<PathBuf>)> {
+        self.note_program_read();
         if let Some(known) = self.0.program().outside.borrow().get(&(selected as *const Settings)) {
             return Known::Yes(known.clone());
         }
@@ -2191,6 +2630,7 @@ impl<'a> Files<'a> {
     /// only what every asker reads ([`super::program::CatalogReads::base`]); each question
     /// records its own part ([`Files::note_catalog_question`]).
     fn catalog(self, selected: &Settings, classes: u64, semantic: &Semantic<'_>) -> Known<CatalogAnswer> {
+        self.note_program_read();
         let key = (selected as *const Settings, classes);
         if let Some(answer) = self.0.program().catalogs.borrow().get(&key) {
             super::reads::note_group(&answer.reads.base);
@@ -2281,9 +2721,10 @@ impl<'a> Files<'a> {
         let mut candidates = Vec::new();
         let mut candidate_at = Vec::new();
         let mut scanned = Vec::with_capacity(paths.len());
-        let workers = self.0.linter.graph_jobs.min(paths.len());
+        let workers = super::nested_workers(self.0.linter.graph_jobs).min(paths.len());
         if let Some(snapshot) = self.0.snapshot.filter(|_| workers > 1 && paths.len() >= 16) {
             let rev = self.0.revision();
+            let settings_id = selected as *const Settings as usize;
             let linted_path = self.0.path;
             let linted_source = self.0.ctx.source;
             let linted_hash = self.linted_hash();
@@ -2293,15 +2734,14 @@ impl<'a> Files<'a> {
             let results: Vec<Option<(super::reads::DepPath, u64, bool)>> = std::thread::scope(|s| {
                 let handles: Vec<_> = paths.chunks(chunk_size).map(|chunk| {
                     s.spawn(move || {
+                        let _worker = super::worker_active();
                         let _pool = crate::alloc::own_pool_in(family);
                         chunk.iter().map(|path| {
-                            let (text, hash) = if path == linted_path {
-                                (Some(Arc::from(linted_source)), linted_hash)
+                            let (hash, ambient) = if path == linted_path {
+                                (linted_hash, globals.may_declare_ambient(linted_source))
                             } else {
-                                snapshot.text_peek(rev, path)
+                                snapshot.ambient_of(rev, settings_id, path, |text| globals.may_declare_ambient(text))?
                             };
-                            let text = text?;
-                            let ambient = globals.may_declare_ambient(&text);
                             Some((super::reads::dep_path(path), hash, ambient))
                         }).collect::<Vec<_>>()
                     })
@@ -2318,52 +2758,85 @@ impl<'a> Files<'a> {
                 scanned.push(super::reads::Dep::Text(path_read, hash));
             }
         } else {
+            let settings_id = selected as *const Settings as usize;
             for path in paths {
-                let (Some(text), hash) = (if path == self.0.path {
-                    (Some(Arc::from(self.0.ctx.source)), self.linted_hash())
+                let Some((hash, ambient)) = (if path == self.0.path {
+                    Some((self.linted_hash(), selected.globals.may_declare_ambient(self.0.ctx.source)))
                 } else if let Some(snapshot) = self.0.snapshot {
-                    snapshot.text_peek(self.0.revision(), path)
+                    snapshot.ambient_of(self.0.revision(), settings_id, path, |text| selected.globals.may_declare_ambient(text))
                 } else {
-                    super::reads::read_unrecorded(path)
+                    let (text, hash) = super::reads::read_unrecorded(path);
+                    text.map(|text| (hash, selected.globals.may_declare_ambient(&text)))
                 }) else { return Known::Unknown };
                 let path_read = super::reads::dep_path(path);
                 texts.insert(path_read.clone(), hash);
-                if selected.globals.may_declare_ambient(&text) {
+                if ambient {
                     candidate_at.push(scanned.len());
                     candidates.push(path.clone());
                 }
                 scanned.push(super::reads::Dep::Text(path_read, hash));
             }
         }
-        self.prefetch_inputs(selected, || candidates.clone());
+        let rev = self.0.revision();
+        self.prefetch_inputs(selected, || {
+            candidates.iter().filter(|path| {
+                if *path == self.0.path { return true }
+                let shared_path = super::reads::dep_path(path);
+                let hash = texts.get(&shared_path).copied().unwrap_or(super::reads::MISSING);
+                self.0.snapshot.and_then(|s| s.module_decls(rev, &shared_path, hash, classes)).is_none()
+            }).cloned().collect()
+        });
         // Only files that open a module scope of these classes contribute;
         // the scan stands for the others while they still open none.
-        let mut openers = Vec::new();
+        let mut opener_reads: Vec<(usize, super::reads::Dep)> = Vec::new();
         let collected = crate::parts::quiet(|| {
             for (&at, path) in candidate_at.iter().zip(&candidates) {
-                let Some(file) = self.0.file_quiet(path) else { return None };
-                let Known::Yes(declared) = self.module_declarations(file, classes, semantic) else { return None };
-                let Some(declared) = declared else { continue };
-                openers.push((at, file));
                 let shared_path = super::reads::dep_path(path);
-                declarations.extend(declared.into_iter().map(|(node, item)| super::program::Declaration {
+                let hash = texts.get(&shared_path).copied().unwrap_or(super::reads::MISSING);
+                if path != self.0.path {
+                    if let Some(cached) = self.0.snapshot.and_then(|s| s.module_decls(rev, &shared_path, hash, classes)) {
+                        let Some((decls, read)) = cached else { continue };
+                        opener_reads.push((at, read));
+                        declarations.extend(decls.iter().cloned());
+                        continue;
+                    }
+                }
+                let Some(file) = self.0.file_quiet(path) else { return None };
+                let (declared, reads) = super::reads::track(|| self.module_declarations(file, classes, semantic));
+                let reads = Arc::new(reads);
+                let Known::Yes(declared) = declared else { return None };
+                let Some(declared) = declared else {
+                    if path != self.0.path {
+                        if let Some(snapshot) = self.0.snapshot {
+                            snapshot.keep_module_decls(rev, shared_path, hash, classes, super::reads::Cached { value: None, reads });
+                        }
+                    }
+                    continue;
+                };
+                let read = match file.checked_sub(1) {
+                    None => Some(self.0.linted_modules_read()),
+                    Some(view) => self.0.views.get(view).map(|view| self.0.modules_read(&view.unit)),
+                };
+                let built: Arc<[super::program::Declaration]> = declared.into_iter().map(|(node, item)| super::program::Declaration {
                     path: shared_path.clone(), scope: item.scope.scope, node,
                     name: item.name, source: item.source, classes: item.classes,
-                }));
+                }).collect();
+                declarations.extend(built.iter().cloned());
+                if let Some(read) = read {
+                    opener_reads.push((at, read.clone()));
+                    if path != self.0.path {
+                        if let Some(snapshot) = self.0.snapshot {
+                            snapshot.keep_module_decls(rev, shared_path, hash, classes, super::reads::Cached { value: Some((built, read)), reads });
+                        }
+                    }
+                }
             }
             Some(())
         });
         // An opener is read for its module declarations only: what the
         // catalog took from it. Read beside the scan too, which passes a
         // file that stopped opening scopes.
-        for &(at, file) in &openers {
-            let read = match file.checked_sub(1) {
-                None => self.0.linted_modules_read(),
-                Some(view) => match self.0.views.get(view) {
-                    Some(view) => self.0.modules_read(&view.unit),
-                    None => continue,
-                },
-            };
+        for (at, read) in opener_reads {
             super::reads::note(read.clone());
             scanned[at] = read;
         }
@@ -2652,6 +3125,9 @@ impl World for Files<'_> {
     fn module(&self, at: Leaf, specifier: &str, semantic: &Semantic<'_>) -> Known<Option<ScopeRef>> {
         let Some(ctx) = self.0.here(at) else { return Known::Unknown };
         let Known::Yes(Some(selected)) = self.program_selected() else { return Known::Unknown };
+        if !selected.resolves_from_directory(specifier) {
+            self.note_program_read();
+        }
         let key = (ctx.file_id, selected as *const Settings);
         let revision = self.0.revision();
         {
@@ -2670,7 +3146,70 @@ impl World for Files<'_> {
         // or name), so imports are shared by directory, the linted file's too.
         let resolve_tracked = || self.timed("modules.resolve.search", || semantic.question.budget.sized(crate::names::question::Budget::DEFAULT,
             || self.0.asking(semantic, at, || {
-                let (scope, indep) = Resolver { host: self, settings: selected }.resolve_tracked(ctx.file_id, specifier, &[], semantic.question);
+                let resolver = Resolver { host: self, settings: selected };
+                if selected.is_config_bare(specifier) && selected.config_before_rest() {
+                    if let Some(snapshot) = self.0.snapshot.filter(|&snapshot| self.shares(snapshot)) {
+                        if let (Some(dir), Ok(cfg)) = (World::path(self, ctx.file_id).and_then(Path::parent), resolver.configuration_for(semantic.question)) {
+                            let settings_id = selected as *const Settings as usize;
+                            let rev = self.0.revision();
+                            let mut config_checked = false;
+                            let mut dir_used = false;
+                            let mut fast_done = true;
+                            for search in &selected.search {
+                                if !semantic.question.budget.step() { return Known::Unknown }
+                                match search {
+                                    crate::names::modules::resolution::Search::Relative => {}
+                                    crate::names::modules::resolution::Search::Paths
+                                    | crate::names::modules::resolution::Search::Base => {
+                                        if config_checked { continue }
+                                        config_checked = true;
+                                        let config_key = cfg.resolution_key(selected);
+                                        match snapshot.config_resolve(rev, settings_id, config_key, specifier, || {
+                                            resolver.config_file_of(&cfg, specifier, semantic.question)
+                                        }) {
+                                            Ok(Some(path)) => match Host::scope(self, &path, semantic.question) {
+                                                Known::Yes(Some(scope)) => return Known::Yes((Some(scope), !dir_used)),
+                                                Known::Unknown => return Known::Unknown,
+                                                Known::Yes(None) => { fast_done = false; break; }
+                                            },
+                                            Ok(None) => {}
+                                            Err(()) => return Known::Unknown,
+                                        }
+                                    }
+                                    crate::names::modules::resolution::Search::Ambient => {
+                                        match Host::ambient(self, ctx.file_id, specifier, selected.ambient_scopes, semantic.question) {
+                                            Known::Yes(Some(scope)) => return Known::Yes((Some(scope), !dir_used)),
+                                            Known::Yes(None) => {}
+                                            Known::Unknown => return Known::Unknown,
+                                        }
+                                    }
+                                    crate::names::modules::resolution::Search::Packages => {
+                                        dir_used = true;
+                                        let Ok(preserves_links) = resolver.preserves_links_for(semantic.question) else { return Known::Unknown };
+                                        let Ok(pkg_dirs) = resolver.package_dirs(dir, semantic.question) else { return Known::Unknown };
+                                        let pkg_hash = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), &pkg_dirs);
+                                        match snapshot.pulled_package(rev, settings_id, preserves_links, pkg_hash, specifier, || {
+                                            resolver.package_probe_in(&pkg_dirs, specifier, semantic.question)
+                                        }) {
+                                            Ok(crate::names::modules::resolution::Probe::Found(path)) => match Host::scope(self, &path, semantic.question) {
+                                                Known::Yes(Some(scope)) => return Known::Yes((Some(scope), false)),
+                                                Known::Unknown => return Known::Unknown,
+                                                Known::Yes(None) => { fast_done = false; break; }
+                                            },
+                                            Ok(crate::names::modules::resolution::Probe::Blocked) => return Known::Yes((None, false)),
+                                            Ok(crate::names::modules::resolution::Probe::Missing) => {}
+                                            Err(()) => return Known::Unknown,
+                                        }
+                                    }
+                                }
+                            }
+                            if fast_done {
+                                return Known::Yes((None, !dir_used));
+                            }
+                        }
+                    }
+                }
+                let (scope, indep) = resolver.resolve_tracked(ctx.file_id, specifier, &[], semantic.question);
                 scope.map(|scope| (scope, indep))
             }))
             .unwrap_or(Known::Unknown));
@@ -2779,6 +3318,10 @@ impl World for Files<'_> {
         // Other files keep their ids where shared answers are made.
         let ask = |neutral: &Semantic<'_>| neutral.modules().ask_shared(question);
         let question = match question {
+            SharedQuestion::Publication { kind: crate::names::modules::index::PublicationKind::Exports, scope, name, class } => {
+                let Some(path) = self.shared_layout(scope.file) else { return compute() };
+                return self.shared_publication(path, scope.scope, name, class, &ask, compute);
+            }
             SharedQuestion::Publication { kind, scope, name, class } => {
                 let Some(path) = self.shared_layout(scope.file) else { return compute() };
                 super::program::StableQuestion::Publication { kind, path, scope: scope.scope, name: name.into(), class }
@@ -2788,6 +3331,7 @@ impl World for Files<'_> {
                 super::program::StableQuestion::GlobalReach { path, scope: scope.scope, class }
             }
             SharedQuestion::Global { name, class } => {
+                self.note_program_read();
                 // The hottest module question (a million a run): repeats are
                 // found by the borrowed name, building no key.
                 let revision = self.0.revision();
@@ -2807,19 +3351,30 @@ impl World for Files<'_> {
     }
 
     fn module_scopes(&self, scope: ScopeRef, semantic: &Semantic<'_>) -> Known<Vec<ScopeRef>> {
-        let Some(path) = self.shared_layout(scope.file) else { return self.merged_scopes(scope, semantic) };
-        let question = super::program::StableQuestion::Scopes { path, scope: scope.scope };
-        let ask = |neutral: &Semantic<'_>| { let _ = World::module_scopes(self, scope, neutral); };
-        let shared = self.shared(question, &ask, &mut || match self.merged_scopes(scope, semantic) {
-            Known::Yes(scopes) => Known::Yes(scopes.into_iter().map(Target::Scope).collect()),
-            Known::Unknown => Known::Unknown,
-        });
-        let Known::Yes(targets) = shared else { return Known::Unknown };
-        let scopes: Option<Vec<ScopeRef>> = targets.into_iter().map(|target| match target {
-            Target::Scope(scope) => Some(scope),
-            _ => None,
-        }).collect();
-        scopes.map_or(Known::Unknown, Known::Yes)
+        if self.0.program().pub_tracking.borrow().is_some() {
+            let outer = self.0.program().pub_tracking.borrow_mut().take();
+            let pr_before = self.0.program().program_reads.get();
+            let tracked = super::reads::Cached::compute(|| self.module_scopes_inner(scope, semantic));
+            *self.0.program().pub_tracking.borrow_mut() = outer;
+            if let Known::Yes(ref scopes) = tracked.value {
+                if scopes.len() == 1 && scopes[0] == scope {
+                    if let Some(layout) = self.shared_layout(scope.file) {
+                        self.0.program().program_reads.set(pr_before);
+                        if let Some(track) = self.0.program().pub_tracking.borrow_mut().as_mut() {
+                            track.checked_scopes.push((layout, scope.scope));
+                            if !tracked.reads.is_empty() {
+                                track.scope_reads.push(tracked.reads.clone());
+                            }
+                        }
+                        return tracked.value;
+                    }
+                }
+            }
+            self.note_program_read();
+            super::reads::note_group(&tracked.reads);
+            return tracked.value;
+        }
+        self.module_scopes_inner(scope, semantic)
     }
 
     fn shared_value_kept(&self, leaf: Leaf, semantic: &Semantic<'_>) -> Option<NodeValue> {
@@ -3070,7 +3625,12 @@ impl Host for Files<'_> {
         Known::Yes(path == self.0.path || self.probe_file(path))
     }
 
+    fn is_dir(&self, path: &Path, _: &QueryContext) -> Known<bool> {
+        Known::Yes(self.probe_dir(path))
+    }
+
     fn configuration(&self, settings: &Settings, directory: &Path, load: &mut dyn FnMut() -> Result<Arc<Configuration>, ()>) -> Result<Arc<Configuration>, ()> {
+        self.note_program_read();
         match self.0.snapshot {
             Some(snapshot) if self.shares(snapshot) => {
                 let key = (self.0.revision(), settings as *const Settings as usize, directory.to_owned());
@@ -3122,12 +3682,14 @@ impl Host for Files<'_> {
     }
 
     fn ambient(&self, _importer: u32, name: &str, classes: u64, question: &QueryContext) -> Known<Option<ScopeRef>> {
+        self.note_program_read();
         if let Some(active) = self.0.question() { return self.ambient_with(name, classes, active.semantic); }
         let semantic = Semantic::new(self, &self.0.ctx.names, question);
         self.ambient_with(name, classes, &semantic)
     }
 
     fn discover(&self, request: &DiscoveryRequest, _: &QueryContext) -> Known<Vec<PathBuf>> {
+        self.note_program_read();
         self.0.linter.discovered_with(request, self.0.snapshot)
     }
 }
@@ -3192,10 +3754,27 @@ fn text_list(texts: &[Box<str>]) -> Value<'static> {
 }
 
 impl Files<'_> {
+    fn module_scopes_inner(self, scope: ScopeRef, semantic: &Semantic<'_>) -> Known<Vec<ScopeRef>> {
+        let Some(path) = self.shared_layout(scope.file) else { return self.merged_scopes(scope, semantic) };
+        let question = super::program::StableQuestion::Scopes { path, scope: scope.scope };
+        let ask = |neutral: &Semantic<'_>| { let _ = self.module_scopes_inner(scope, neutral); };
+        let shared = self.shared(question, &ask, &mut || match self.merged_scopes(scope, semantic) {
+            Known::Yes(scopes) => Known::Yes(scopes.into_iter().map(Target::Scope).collect()),
+            Known::Unknown => Known::Unknown,
+        });
+        let Known::Yes(targets) = shared else { return Known::Unknown };
+        let scopes: Option<Vec<ScopeRef>> = targets.into_iter().map(|target| match target {
+            Target::Scope(scope) => Some(scope),
+            _ => None,
+        }).collect();
+        scopes.map_or(Known::Unknown, Known::Yes)
+    }
+
     /// What the import graph of `at`'s project answers for file module
     /// `module`, the read recorded; `None` when the program is unknown,
     /// `Some(None)` when it does not hold the file.
     fn module_answer(&self, at: Leaf, module: ScopeRef, stop: Box<[Box<str>]>, ignore: Box<[Box<str>]>, exports: bool) -> Option<Option<Arc<super::module_graph::ModuleAnswer>>> {
+        (*self).note_program_read();
         self.0.here(at)?;
         let Known::Yes(Some(selected)) = self.program_selected() else { return None };
         let path = World::path(self, module.file)?;
@@ -3223,8 +3802,8 @@ impl FolderResolutions {
         self.0.contains_key(specifier)
     }
 
-    fn insert(&mut self, specifier: &str, target: Option<PathBuf>) {
-        self.0.insert(specifier.into(), (target, None));
+    fn insert_measured(&mut self, specifier: &str, target: Option<PathBuf>, steps: u32) {
+        self.0.insert(specifier.into(), (target, Some(steps)));
     }
 
     fn resolve(&mut self, specifier: &str, question: &QueryContext, mut resolve: impl FnMut() -> Result<Option<PathBuf>, ()>) -> Option<PathBuf> {
