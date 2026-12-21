@@ -286,6 +286,18 @@ impl<K: Clone + Eq + Hash, V: Clone> Memo<K, V> {
     }
 }
 
+impl<K: Eq + Hash + Clone, V: Clone> Memo<(u64, K), V> {
+    /// Like [`Self::carry`], cloning kept entries from a shared reference when
+    /// another thread still holds the previous snapshot.
+    fn carry_ref(&self, to: u64, keep: &mut Keep<'_>) -> Self {
+        let entries = self.entries.lock().expect("program cache").iter().filter_map(|((revision, key), entry)| match entry {
+            Entry::Ready(answer) if keep(*revision, Some(&answer.reads), None) => Some(((to, key.clone()), Entry::Ready(answer.clone()))),
+            _ => None,
+        }).collect();
+        Memo { entries: Mutex::new(entries), changed: Condvar::new() }
+    }
+}
+
 impl<K: Eq + Hash, V> Memo<(u64, K), V> {
     /// The finished answers `keep` accepts, moved to revision `to`.
     fn carry(self, to: u64, keep: &mut Keep<'_>) -> Self {
@@ -438,14 +450,16 @@ impl Programs {
         }
     }
 
-    /// `holds`: whether an answer's reads still hold, asked once per
-    /// `revision` of the files and change of their overlays.
-    pub fn paths(&self, context: Context, revision: u64, holds: impl Fn(&Reads) -> bool, build: impl FnOnce() -> Known<Vec<PathBuf>>) -> Known<Arc<Vec<PathBuf>>> {
+    /// `holds`: whether an answer's reads still hold (receiving the previous
+    /// verified `(revision, overlays_changed)` state when available so callers
+    /// can validate incrementally), asked once per `revision` and overlay change.
+    pub fn paths(&self, context: Context, revision: u64, holds: impl Fn(Option<(u64, u64)>, &Reads) -> bool, build: impl FnOnce() -> Known<Vec<PathBuf>>) -> Known<Arc<Vec<PathBuf>>> {
         let state = (revision, reads::overlays_changed());
-        let checked = self.checked.lock().expect("program checks").get(&context) == Some(&state);
+        let prev = self.checked.lock().expect("program checks").get(&context).copied();
+        let checked = prev == Some(state);
         // Kept already split as each run's listed inputs split them
         // ([`reads::track_listing`]), so runs share the parts, not copies.
-        let answer = inputs(self.paths.get(context.clone(), None, |answer| checked || holds(&answer.reads), || {
+        let answer = inputs(self.paths.get(context.clone(), None, |answer| checked || holds(prev, &answer.reads), || {
             let (found, kept, listing) = reads::track_listing(build);
             reads::note_group(&kept);
             reads::note_group(&listing);
@@ -469,11 +483,12 @@ impl Programs {
     /// `holds` as for [`Self::paths`]; `linted`, the linted file's path and
     /// text hash: a catalog that read another text of it is built again,
     /// checked or not.
-    pub fn catalog(&self, key: CatalogKey, revision: u64, profile: Option<&Profile>, linted: (&std::path::Path, u64), holds: impl Fn(&Reads) -> bool, build: impl FnOnce() -> Known<Catalog>) -> Known<Arc<Catalog>> {
+    pub fn catalog(&self, key: CatalogKey, revision: u64, profile: Option<&Profile>, linted: (&std::path::Path, u64), holds: impl Fn(Option<(u64, u64)>, &Reads) -> bool, build: impl FnOnce() -> Known<Catalog>) -> Known<Arc<Catalog>> {
         let state = (revision, reads::overlays_changed());
-        let checked = self.catalogs_checked.lock().expect("catalog checks").get(&key) == Some(&state);
+        let prev = self.catalogs_checked.lock().expect("catalog checks").get(&key).copied();
+        let checked = prev == Some(state);
         let (path, hash) = linted;
-        let accepts = |answer: &Cached<Arc<Catalog>>| if checked { answer.value.reads_text_as(path, hash) } else { holds(&answer.reads) };
+        let accepts = |answer: &Cached<Arc<Catalog>>| answer.value.reads_text_as(path, hash) && (checked || holds(prev, &answer.reads));
         let answer = self.catalogs.get(key.clone(), profile, accepts, || match build() {
             Known::Yes(catalog) => Known::Yes(Arc::new(catalog)),
             Known::Unknown => Known::Unknown,
@@ -510,6 +525,17 @@ pub(super) struct Pulled {
     pub ambient: bool,
 }
 
+/// Full parsed tree + line index + resolved names cached per file during a
+/// navigation run so subsequent unseen-symbol queries skip re-parsing and
+/// re-resolving local names for any file already visited in the session.
+pub(super) struct NavParsed {
+    pub hash: u64,
+    pub plan: u64,
+    pub parsed: super::units::ParsedFile,
+    pub lines: crate::line_index::LineIndex,
+    pub names: std::sync::OnceLock<reads::Cached<Arc<crate::names::Resolved>>>,
+}
+
 #[derive(Default)]
 pub(super) struct Snapshot {
     /// The linter's revision when the run began: answers kept without one
@@ -519,6 +545,8 @@ pub(super) struct Snapshot {
     catalogs: Memo<(u64, CatalogKey), Arc<Catalog>>,
     // Read-mostly maps every lint thread consults: read locks on hits.
     units: RwLock<FxHashMap<OsString, (u64, Arc<UnitSlot>)>>,
+    /// Full trees + resolved names cached for navigation queries (`offsets.is_some()`).
+    nav_parsed: RwLock<FxHashMap<OsString, (u64, Arc<NavParsed>)>>,
     /// Shared module answers, with the revision each holds at.
     modules: RwLock<FxHashMap<ModuleKey, (u64, Cached<Arc<[StableTarget]>>)>>,
     /// Per program and scope classes, the augmentations each module scope
@@ -767,6 +795,15 @@ impl ProgramAnswers {
                     let key = (to, leaf.clone());
                     let shard = shard_for(key_hash(&key));
                     out.values[shard].get_mut().expect("run values").insert(key, answer.clone());
+                }
+            }
+        }
+        for shard in &self.facts {
+            for ((at, fact), answer) in shard.read().expect("run facts").iter() {
+                if keep(*at, Some(&answer.reads), None) {
+                    let key = (to, fact.clone());
+                    let shard = shard_for(key_hash(&key));
+                    out.facts[shard].get_mut().expect("run facts").insert(key, answer.clone());
                 }
             }
         }
@@ -1174,7 +1211,7 @@ impl Snapshot {
     /// hold: an editor's next lint after a keystroke redoes only what read
     /// the edited files.
     pub(super) fn carry(self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
-        let Snapshot { revision, paths, catalogs, units, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, anchors, listings, links, texts, warmer, warmed: _, pulled, pulled_relative, config_resolves, pulled_packages, ambient, module_decls, unaugmented_exports,
+        let Snapshot { revision, paths, catalogs, units, nav_parsed, modules, augmentations, prefetched: _, input_sets: _, mentions: _, text_holds: _, listed: _, anchors, listings, links, texts, warmer, warmed: _, pulled, pulled_relative, config_resolves, pulled_packages, ambient, module_decls, unaugmented_exports,
             candidates, surveys, words, configurations, metadata, packages, answers, tested: _, frames, products, modified, editor, lints: _, uses: _, retired: _, kept: _ } = self;
         // A survey holds while its listing does; inputs whose text changed
         // are read again, and what was built from them patched to match.
@@ -1197,6 +1234,10 @@ impl Snapshot {
             units: carried(units, |path, (at, slot)| {
                 let names = slot.loaded.get().and_then(|(_, unit)| unit.as_ref()?.names.get()).map(|names| &*names.reads);
                 keep(at, names, Some(std::path::Path::new(&path))).then(|| (path, (to, slot.clone())))
+            }),
+            nav_parsed: carried(nav_parsed, |path, (at, parsed)| {
+                let names = parsed.names.get().map(|n| &*n.reads);
+                keep(at, names, Some(std::path::Path::new(&path))).then(|| (path, (to, parsed)))
             }),
             modules: carried_in_place(modules, to, keep),
             augmentations: carried_in_place(augmentations, to, keep),
@@ -1271,6 +1312,168 @@ impl Snapshot {
             retired: Mutex::new(None),
             kept: Default::default(),
         }
+    }
+
+    /// Like [`Self::carry`], cloning kept entries from a shared snapshot when
+    /// another thread still holds a reference to `self`.
+    pub(super) fn carry_ref(&self, to: u64, keep: &mut Keep<'_>) -> Snapshot {
+        let units: FxHashMap<_, _> = self.units.read().expect("run units").iter().filter_map(|(path, (at, slot))| {
+            let names = slot.loaded.get().and_then(|(_, unit)| unit.as_ref()?.names.get()).map(|names| &*names.reads);
+            keep(*at, names, Some(std::path::Path::new(path))).then(|| (path.clone(), (to, slot.clone())))
+        }).collect();
+        let nav_parsed: FxHashMap<_, _> = self.nav_parsed.read().expect("nav parsed").iter().filter_map(|(path, (at, parsed))| {
+            let names = parsed.names.get().map(|n| &*n.reads);
+            keep(*at, names, Some(std::path::Path::new(path))).then(|| (path.clone(), (to, parsed.clone())))
+        }).collect();
+        let modules: FxHashMap<_, _> = self.modules.read().expect("run modules").iter().filter_map(|(k, (at, ans))| {
+            keep(*at, Some(&ans.reads), None).then(|| (k.clone(), (to, ans.clone())))
+        }).collect();
+        let augmentations: FxHashMap<_, _> = self.augmentations.read().expect("run augmentations").iter().filter_map(|(k, (at, ans))| {
+            keep(*at, Some(&ans.reads), None).then(|| (k.clone(), (to, ans.clone())))
+        }).collect();
+        let anchors: FxHashMap<_, _> = self.anchors.read().expect("run anchors").iter().filter_map(|((at, s, d), ans)| {
+            keep(*at, Some(&ans.reads), None).then(|| ((to, *s, d.clone()), ans.clone()))
+        }).collect();
+        let listings: FxHashMap<_, _> = self.listings.read().expect("run listings").iter().filter_map(|(dir, (at, l))| {
+            keep(*at, None, Some(std::path::Path::new(dir))).then(|| (dir.clone(), (to, l.clone())))
+        }).collect();
+        let links: FxHashMap<_, _> = self.links.read().expect("run links").iter().filter_map(|(dir, (at, t))| {
+            keep(*at, None, Some(std::path::Path::new(dir))).then(|| (dir.clone(), (to, t.clone())))
+        }).collect();
+        let texts: FxHashMap<_, _> = self.texts.read().expect("run texts").iter().filter_map(|(path, (at, t, h))| {
+            keep(*at, None, Some(std::path::Path::new(path))).then(|| (path.clone(), (to, t.clone(), *h)))
+        }).collect();
+        let pulled: FxHashMap<_, _> = self.pulled.read().expect("run pulled").iter().filter_map(|(&s, inner)| {
+            let kept: FxHashMap<_, _> = inner.iter()
+                .filter(|(path, (at, _))| keep(*at, None, Some(std::path::Path::new(path))))
+                .map(|(path, (_, info))| (path.clone(), (to, info.clone())))
+                .collect();
+            (!kept.is_empty()).then_some((s, kept))
+        }).collect();
+        let pulled_relative: FxHashMap<_, _> = self.pulled_relative.read().expect("run pulled_relative").iter().filter_map(|(&s, dirs)| {
+            let kept_dirs: FxHashMap<_, _> = dirs.iter().filter_map(|(dir, specs)| {
+                let kept_specs: FxHashMap<_, _> = specs.iter()
+                    .filter(|(_, (at, c))| keep(*at, Some(&c.reads), None))
+                    .map(|(spec, (_, c))| (spec.clone(), (to, c.clone())))
+                    .collect();
+                (!kept_specs.is_empty()).then_some((dir.clone(), kept_specs))
+            }).collect();
+            (!kept_dirs.is_empty()).then_some((s, kept_dirs))
+        }).collect();
+        let config_resolves: FxHashMap<_, _> = self.config_resolves.read().expect("run config_resolves").iter().filter_map(|(&outer, specs)| {
+            let kept: FxHashMap<_, _> = specs.iter()
+                .filter(|(_, (at, c))| keep(*at, Some(&c.reads), None))
+                .map(|(spec, (_, c))| (spec.clone(), (to, c.clone())))
+                .collect();
+            (!kept.is_empty()).then_some((outer, kept))
+        }).collect();
+        let pulled_packages: FxHashMap<_, _> = self.pulled_packages.read().expect("run pulled_packages").iter().filter_map(|(&outer, specs)| {
+            let kept: FxHashMap<_, _> = specs.iter()
+                .filter(|(_, (at, c))| keep(*at, Some(&c.reads), None))
+                .map(|(spec, (_, c))| (spec.clone(), (to, c.clone())))
+                .collect();
+            (!kept.is_empty()).then_some((outer, kept))
+        }).collect();
+        let ambient: FxHashMap<_, _> = self.ambient.read().expect("run ambient").iter().filter_map(|(&s, inner)| {
+            let kept: FxHashMap<_, _> = inner.iter()
+                .filter(|(path, (at, _))| keep(*at, None, Some(std::path::Path::new(path))))
+                .map(|(path, (_, info))| (path.clone(), (to, *info)))
+                .collect();
+            (!kept.is_empty()).then_some((s, kept))
+        }).collect();
+        let module_decls: FxHashMap<_, _> = self.module_decls.read().expect("run module_decls").iter().filter_map(|((path, classes), (at, hash, c))| {
+            keep(*at, Some(&c.reads), Some(path)).then(|| ((path.clone(), *classes), (to, *hash, c.clone())))
+        }).collect();
+        let unaugmented_exports: FxHashMap<_, _> = self.unaugmented_exports.read().expect("run unaugmented").iter().filter_map(|(k, (at, entry))| {
+            keep(*at, Some(&entry.own_reads), Some(&k.2.path)).then(|| (k.clone(), (to, entry.clone())))
+        }).collect();
+        let configurations: FxHashMap<_, _> = self.configurations.read().expect("run configs").iter().filter_map(|((at, s, d), ans)| {
+            keep(*at, Some(&ans.reads), None).then(|| ((to, *s, d.clone()), ans.clone()))
+        }).collect();
+        let metadata: FxHashMap<_, _> = self.metadata.read().expect("run metadata").clone();
+        let packages: FxHashMap<_, _> = self.packages.read().expect("run packages").iter().filter_map(|((at, s, r, sub, cond), ans)| {
+            keep(*at, Some(&ans.reads), None).then(|| ((to, *s, r.clone(), sub.clone(), cond.clone()), ans.clone()))
+        }).collect();
+        let answers: FxHashMap<_, _> = self.answers.read().expect("run answers").iter().map(|(program, table)| {
+            (program.clone(), Arc::new(table.carry(to, keep)))
+        }).collect();
+        let frames = self.frames.read().expect("run frames").clone();
+        let products = self.products.read().expect("run products").clone();
+        let modified = self.modified.read().expect("run modified").clone();
+        Snapshot {
+            revision: to,
+            paths: self.paths.carry_ref(to, keep),
+            catalogs: self.catalogs.carry_ref(to, keep),
+            units: RwLock::new(units),
+            nav_parsed: RwLock::new(nav_parsed),
+            modules: RwLock::new(modules),
+            augmentations: RwLock::new(augmentations),
+            prefetched: Default::default(),
+            input_sets: Default::default(),
+            mentions: Default::default(),
+            text_holds: Default::default(),
+            listed: Default::default(),
+            anchors: RwLock::new(anchors),
+            listings: RwLock::new(listings),
+            links: RwLock::new(links),
+            texts: RwLock::new(texts),
+            warmer: Default::default(),
+            warmed: Default::default(),
+            pulled: RwLock::new(pulled),
+            pulled_relative: RwLock::new(pulled_relative),
+            config_resolves: RwLock::new(config_resolves),
+            pulled_packages: RwLock::new(pulled_packages),
+            ambient: RwLock::new(ambient),
+            module_decls: RwLock::new(module_decls),
+            unaugmented_exports: RwLock::new(unaugmented_exports),
+            candidates: Default::default(),
+            words: Default::default(),
+            surveys: Default::default(),
+            configurations: RwLock::new(configurations),
+            metadata: RwLock::new(metadata),
+            packages: RwLock::new(packages),
+            answers: RwLock::new(answers),
+            tested: Default::default(),
+            frames: RwLock::new(frames),
+            products: RwLock::new(products),
+            modified: RwLock::new(modified),
+            editor: None,
+            lints: Default::default(),
+            uses: Default::default(),
+            retired: Mutex::new(None),
+            kept: Default::default(),
+        }
+    }
+
+    /// Returns a cached full parse + line index + resolved names slot for
+    /// navigation queries on `path` with text hash `hash` and parse plan `plan`.
+    pub(super) fn nav_parsed(
+        &self,
+        revision: u64,
+        path: &std::path::Path,
+        hash: u64,
+        plan: u64,
+        text: &str,
+        parse: impl FnOnce() -> Result<super::units::ParsedFile, (u32, String)>,
+    ) -> Result<Arc<NavParsed>, (u32, String)> {
+        let key = path.as_os_str();
+        if let Some(found) = self.nav_parsed.read().expect("nav parsed").get(key)
+            .filter(|(at, entry)| *at == revision && entry.hash == hash && entry.plan == plan)
+            .map(|(_, entry)| entry.clone())
+        {
+            return Ok(found);
+        }
+        let parsed = parse()?;
+        let lines = crate::line_index::LineIndex::new(text);
+        let entry = Arc::new(NavParsed { hash, plan, parsed, lines, names: std::sync::OnceLock::new() });
+        let mut guard = self.nav_parsed.write().expect("nav parsed");
+        if let Some((at, existing)) = guard.get(key) {
+            if *at == revision && existing.hash == hash && existing.plan == plan {
+                return Ok(existing.clone());
+            }
+        }
+        guard.insert(key.to_os_string(), (revision, entry.clone()));
+        Ok(entry)
     }
 
     /// The run's unit for `path` at `revision`, loaded once even when
@@ -1886,7 +2089,7 @@ mod tests {
         let snapshot = Snapshot::default();
         let hash = reads::hash_bytes(b"main");
         let load = |snapshot: &Snapshot, revision| snapshot.catalog(revision, key.clone(), Some((main, hash)), || {
-            programs.catalog(key.clone(), revision, Some(&profile), (main, hash), |reads| !reads.any(&mut |dep| !dep.holds()), || {
+            programs.catalog(key.clone(), revision, Some(&profile), (main, hash), |_, reads| !reads.any(&mut |dep| !dep.holds()), || {
                 let text = reads::read(library).unwrap();
                 let mut texts = FxHashMap::default();
                 texts.insert(reads::dep_path(main), reads::hash_bytes(reads::read(main).unwrap().as_bytes()));
@@ -1924,7 +2127,7 @@ mod tests {
         let context = Context { anchor: config.to_path_buf(), settings: 0 };
         let (builds, validations) = (Cell::new(0), Cell::new(0));
         let ask = |snapshot: &Snapshot, revision: u64| snapshot.paths(revision, context.clone(), || {
-            programs.paths(context.clone(), revision, |reads| {
+            programs.paths(context.clone(), revision, |_, reads| {
                 validations.set(validations.get() + 1);
                 !reads.any(&mut |dep| !dep.holds())
             }, || {

@@ -34,27 +34,61 @@ fn ts_nav_identifier_sites(n) = {
   value if count(primary) > 0 then primary else name_definitions(target, second_class) ?? []
 }
 
-# The declarations a member access `obj.name` reads.
-fn ts_nav_member_sites(n) = {
-  value member: n.parent.node
-  value call: if member.parent is ts_call && member.parent.callee.node == member then member.parent.node else null
-  value selected: if call != null then call_selection(call) else null
-  value from_call: if selected != null then selected.selected ?? [] else []
-  value if count(from_call) > 0 then from_call else {
-    value value_lookup(member.object.node, n.text).alternatives ?? []
-    flat_map (alt) alt.sources ?? []
-    map (src) src.site
-    filter (site) site != null
-  }
-}
+# The declarations a member access `obj.name` reads. Uses `value_member_sites`
+# directly so overloaded / generic calls return every declaration without
+# running full call-argument type-checking (`call_selection`).
+fn ts_nav_member_sites(n) = value_member_sites(n.parent.node.object.node, n.text) ?? []
 
 fn ts_nav_member_places(n) = ts_nav_sites_places(n, ts_nav_member_sites(n))
 
+fn ts_nav_site_ancestors(n, site) = if site == null then [] else {
+  value [site]
+  walk (cur) {
+    value p: site_parent(n, cur)
+    value if p != null && p.kind != "ts_program" then [p] else []
+  }
+}
+
+fn ts_nav_enclosing_namespace(n, site) = find(ts_nav_site_ancestors(n, site), anc => anc.kind == "ts_namespace")
+fn ts_nav_is_static_site(n, site) = site != null
+  && any(site_field(n, site, "modifier") ?? [], m => site_text(n, m).text == "static")
+fn ts_nav_is_non_overridable_site(n, site) = site != null
+  && (site.kind == "ts_enum_member" || ts_nav_enclosing_namespace(n, site) != null)
+
+# The outermost namespace or enum declaring `site`, if any: its module's
+# importers are the only files that can reach the member through it.
+fn ts_nav_top_container(n, site) = {
+  value containers: filter(ts_nav_site_ancestors(n, site), anc => anc.kind == "ts_namespace" || anc.kind == "ts_enum")
+  value last(containers)
+}
+
 # A member declared in a class or interface that extends or implements
 # something: a base may declare it too, which a search by name can't see.
-fn ts_nav_owner_inherits(n, owner) = owner != null
-  && count([...(site_field(n, owner, "extends") ?? []), ...(site_field(n, owner, "implements") ?? [])]) > 0
-fn ts_nav_sites_inherit(n, sites) = any(sites ?? [], site => ts_nav_owner_inherits(n, site_parent(n, site)))
+# Checks whether any base actually declares `name` (falling back conservatively
+# to true whenever bases can't be resolved).
+fn ts_nav_site_inherits(n, site, name) = {
+  value owner: site_parent(n, site)
+  value is_static: ts_nav_is_static_site(n, site)
+  value exts: if owner != null then site_field(n, owner, "extends") ?? [] else []
+  value impls: if owner != null && !is_static then site_field(n, owner, "implements") ?? [] else []
+  value when {
+    owner == null || count(exts) == 0 && count(impls) == 0 then false
+    is_static then {
+      value owner_val: declaration_value(n, owner)
+      value bases: if owner_val != null then value_bases(owner_val) else null
+      value bases == null || any(bases, base => value_has_member(base, name, null) != false)
+    }
+    count(impls) > 0 then true
+    owner.kind == "ts_class" then {
+      value owner_val: declaration_value(n, owner)
+      value proto: if owner_val != null then value_lookup(owner_val, "prototype").member else null
+      value bases: if proto != null then value_bases(proto) else null
+      value bases == null || any(bases, base => value_has_member(base, name, null) != false)
+    }
+    else then true
+  }
+}
+fn ts_nav_sites_inherit(n, sites, name) = any(sites ?? [], site => ts_nav_site_inherits(n, site, name))
 
 # The key of something declaring a member: a class or interface member, an
 # enum member, or an object literal's property.
@@ -69,7 +103,14 @@ fn ts_nav_definition_places(n) = when {
   }
   n is (ts_identifier, ts_private_name) && n.parent is ts_member && n.parent.property.node == n then ts_nav_member_places(n)
   # A destructured key reads a member of the destructured value.
-  n.parent is ts_pattern_property && n.parent.key.node == n then []
+  n.parent is ts_pattern_property && n.parent.key.node == n then
+    ts_nav_sites_places(n, value_member_sites(n.parent.parent.node, n.text) ?? [])
+  # Self-declaring labels (`[tier: number]` tuple labels, statement labels).
+  n.parent is ts_tuple_member && n.parent.name.node == n
+    || n.parent is (ts_labeled, ts_break, ts_continue) && n.parent.label.node == n then {
+    value place: site_span(n, node_site(n))
+    value if place != null then [place] else []
+  }
   # `export { a as b }`: `b` is `a`.
   n.parent is ts_export_specifier && n.parent.exported.node == n then ts_nav_definition_places(n.parent.local.node)
   ts_nav_member_key(n) && !(n.parent is ts_property && n.parent.value == null) then {
@@ -77,7 +118,25 @@ fn ts_nav_definition_places(n) = when {
     value if place != null then [place] else []
   }
   n is ts_jsx_name then ts_nav_sites_places(n, name_definitions(n, "value") ?? [])
-  n is ts_identifier && n.parent is ts_qualified_name && n.parent.right.node == n then ts_nav_sites_places(n, ts_nav_identifier_sites(n))
+  n is ts_identifier && n.parent is ts_qualified_name && n.parent.right.node == n then {
+    value by_name: ts_nav_sites_places(n, ts_nav_identifier_sites(n))
+    value if count(by_name) > 0 then by_name else {
+      value left: n.parent.left.node
+      value by_val: ts_nav_sites_places(n, value_member_sites(left, n.text) ?? [])
+      value if count(by_val) > 0 then by_val else {
+        value left_defs: unique([...(name_definitions(left, "value") ?? []), ...(name_definitions(left, "type") ?? [])])
+        value sites: flat_map(left_defs, def => {
+          value container: if count(site_field(n, def, "member") ?? []) > 0 then def else site_parent(n, def)
+          value enum_members: filter(site_field(n, container, "member") ?? [], m => site_text(n, first(site_field(n, m, "name") ?? [])).text == n.text)
+          value if count(enum_members) > 0 then enum_members else {
+            value v: declaration_value(n, container ?? def)
+            value if v != null then value_member_sites(v, n.text) ?? [] else []
+          }
+        })
+        value ts_nav_sites_places(n, sites)
+      }
+    }
+  }
   n is ts_identifier then ts_nav_sites_places(n, ts_nav_identifier_sites(n))
   else then []
 }
@@ -90,13 +149,19 @@ fn ts_nav_definition_answer(n) = {
   value quoted: n is ts_string && (ts_nav_member_key(n) || n.parent is ts_index && n.parent.index.node == n
     || n.parent is ts_literal_type && n.parent.parent is ts_indexed_access && n.parent.parent.index.node == n.parent.node)
   value places: if quoted then ts_nav_quoted_key_places(n) else ts_nav_definition_places(n)
-  value alias: if n.parent is ts_import_specifier && n.parent.local != null && n.parent.imported != null && n.parent.local.text != n.parent.imported.text
-    then n.parent.local.text else null
+  value alias: when {
+    n.parent is ts_import_specifier && n.parent.local != null && n.parent.imported != null && n.parent.local.text != n.parent.imported.text then n.parent.local.text
+    n is ts_import.default_import then n.text
+    else then null
+  }
   value exported_as: if n.parent is ts_export_specifier && n.parent.local.node == n && n.parent.exported != null && n.parent.exported.text != n.text
     then n.parent.exported.text else null
   value member: ts_nav_member_key(n)
+    || n.parent is ts_pattern_property && n.parent.key.node == n
+    || quoted
   value when {
     quoted then { places: places, member: member, spells: js_string(n.text) }
+    count(places) == 0 && member then { places: [], member: true }
     count(places) == 0 then null
     alias == null && exported_as == null && !member then places
     else then { places: places, alias: alias, exported_as: exported_as, member: member }
@@ -132,13 +197,38 @@ fn ts_nav_nodes_places(file, nodes) = {
 fn ts_nav_local_places(file, n, binding) = ts_nav_nodes_places(file, [...(binding.declarations ?? []), ...(name_references(n) ?? [])])
 
 # The files that can name an export of module `source` (null: `n`'s own
-# file): the ones reading it, and the ones forwarding anything of it (a
-# forward may rename it). Null when the import graph can't say.
+# file, or a `{file, node}` site, or a specifier string): the ones reading it,
+# and the ones forwarding anything of it (a forward may rename it). Null when
+# the import graph can't say.
 fn ts_nav_export_importers(n, source, name) = {
   value usage: module_export_users(n, source, [], [])
   value row: find(usage.exports ?? [], entry => entry.name == name)
   value forwarders: module_importers(n, source, [], []).importers
   value if row == null || forwarders == null then null else unique([...row.importers, ...forwarders])
+}
+
+# Importers of a module for any of `names` (e.g. both "default" and the
+# declaration's own name when a module exports both), plus direct importers.
+fn ts_nav_export_importers_any(n, source, names) = {
+  value usage: module_export_users(n, source, [], [])
+  value forwarders: module_importers(n, source, [], []).importers
+  value rows: filter(usage.exports ?? [], entry => contains(names, entry.name))
+  value if usage == null || forwarders == null then null
+    else unique([...flat_map(rows, r => r.importers), ...forwarders])
+}
+
+# Narrow candidate files for namespace/enum member sites using the declaring
+# container's module graph. Returns null if any site has no container or its
+# module graph is unavailable.
+fn ts_nav_container_files(n, sites, targets) = {
+  value target_files: map(targets, t => t.file)
+  value lists: map(sites, site => {
+    value top: ts_nav_top_container(n, site)
+    value names: if top != null && top.name != null then [top.name, "default"] else ["default"]
+    value if top != null then ts_nav_export_importers_any(n, top, names) else null
+  })
+  value if count(lists) == 0 || any(lists, list => list == null) then null
+    else unique([...target_files, ...flat_map(lists, list => list)])
 }
 
 fn ts_nav_is_module_private(n, binding) = binding.scope.parent == null
@@ -151,16 +241,34 @@ fn ts_nav_references_answer(file, n) = when {
   n.parent is (ts_property, ts_pattern_property) && n.parent.key.node == n then null
   # Member declaration key (`foo() {}`, `foo: number`, `enum E { Foo }`).
   ts_nav_is_member_decl(n) then {
+    value self_site: node_site(n.parent.node)
     value self_place: site_span(n, node_site(n))
-    value if self_place == null || ts_nav_owner_inherits(n, node_site(n.parent.parent)) then null
-      else { targets: [self_place], names: [n.text], member: true }
+    value non_overridable: ts_nav_is_non_overridable_site(n, self_site)
+    value narrowed: if non_overridable && self_place != null
+      then ts_nav_container_files(n, [self_site], [self_place]) else null
+    value when {
+      self_place == null then null
+      !non_overridable && ts_nav_site_inherits(n, self_site, n.text) then null
+      non_overridable && narrowed != null then { targets: [self_place], names: [n.text], files: narrowed, member: false }
+      non_overridable then { targets: [self_place], names: [n.text], member: false }
+      else then { targets: [self_place], names: [n.text], member: true }
+    }
   }
-  # Member access (`obj.foo`): resolve canonical declaration target, search by name.
+  # Member access (`obj.foo`): resolve canonical declaration targets.
+  # Namespace exports and enum members cannot be structurally overridden and
+  # narrow directly via the declaring module's import graph.
   n.parent is ts_member && n.parent.property.node == n then {
     value sites: ts_nav_member_sites(n)
     value targets: ts_nav_sites_places(n, sites)
-    value if count(targets) == 0 || ts_nav_sites_inherit(n, sites) then null
-      else { targets: targets, names: [n.text], member: true }
+    value non_overridable: count(sites) > 0 && all(sites, site => ts_nav_is_non_overridable_site(n, site))
+    value narrowed: if non_overridable then ts_nav_container_files(n, sites, targets) else null
+    value when {
+      count(targets) == 0 then null
+      !non_overridable && ts_nav_sites_inherit(n, sites, n.text) then null
+      non_overridable && narrowed != null then { targets: targets, names: [n.text], files: narrowed, member: false }
+      non_overridable then { targets: targets, names: [n.text], member: false }
+      else then { targets: targets, names: [n.text], member: true }
+    }
   }
   else then {
     value target: if n.parent is ts_import_specifier && n.parent.imported.node == n && n.parent.local != null
@@ -176,8 +284,28 @@ fn ts_nav_references_answer(file, n) = when {
         || binding.scope.parent != null && !(binding.scope.owner is ts_namespace)
         || ts_nav_is_module_private(target, binding))
     value when {
-      # Default exports/imports can be imported under any local name: let TS answer.
-      is_default then null
+      # Default exports/imports: narrow via the declaring module's import graph
+      # and seed import/re-export positions so locally renamed imports and
+      # `import/export { default as X }` are found without matching unrelated
+      # `.default` properties across the codebase.
+      is_default then {
+        value def_sites: ts_nav_identifier_sites(target)
+        value targets: ts_nav_sites_places(target, def_sites)
+        value first_site: first(def_sites)
+        value def_names: filter(map(def_sites, s => site_text(target, first(site_field(target, s, "name") ?? []) ?? s).text) ?? [], x => x != null && x != "")
+        value export_names: unique(["default", ...def_names])
+        value importers: if first_site != null then ts_nav_export_importers_any(target, first_site, export_names) else null
+        value target_files: map(targets, t => t.file)
+        value names: unique([target.text, ...def_names])
+        value if count(targets) == 0 || importers == null then null
+          else {
+            targets: targets,
+            names: names,
+            files: unique([...target_files, ...importers]),
+            top_level: true,
+            seed: [["ts_import", "default_import"], ["ts_import_specifier", "imported", "default"], ["ts_export_specifier", "local", "default"]],
+          }
+      }
       # Fast path: strictly local variables, parameters, namespace aliases, and file-private module helpers.
       in_local_scope then {
         value targets: ts_nav_nodes_places(file, decls)
@@ -190,8 +318,8 @@ fn ts_nav_references_answer(file, n) = when {
         value importers: ts_nav_export_importers(target, null, target.text)
         value local: ts_nav_local_places(file, target, binding)
         value if count(targets) == 0 then null
-          else if importers != null then { targets: targets, names: [target.text], files: importers, local: local }
-          else { targets: targets, names: [target.text], local: local }
+          else if importers != null then { targets: targets, names: [target.text], files: importers, local: local, top_level: true }
+          else { targets: targets, names: [target.text], local: local, top_level: true }
       }
       # Imported symbol: narrow via the imported module's export users if available.
       is_import && binding != null then {
@@ -204,8 +332,8 @@ fn ts_nav_references_answer(file, n) = when {
         value target_files: map(targets, t => t.file)
         value names: unique([exported_name, target.text])
         value if count(targets) == 0 then null
-          else if importers != null then { targets: targets, names: names, files: unique([...target_files, ...importers]) }
-          else { targets: targets, names: names }
+          else if importers != null then { targets: targets, names: names, files: unique([...target_files, ...importers]), top_level: true }
+          else { targets: targets, names: names, top_level: true }
       }
       # Fallback (re-exported module-level decl, global, qualified name):
       else then {

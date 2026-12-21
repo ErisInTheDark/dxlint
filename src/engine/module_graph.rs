@@ -189,8 +189,9 @@ struct Graph {
     /// By importer's directory and specifier.
     targets: FxHashMap<(PathBuf, Box<str>), Option<u32>>,
     /// Directory-independent (bare / tsconfig-paths) specifier -> target file id,
-    /// shared across every directory in the program.
-    bare_targets: FxHashMap<Box<str>, Option<u32>>,
+    /// keyed by `Configuration::resolution_key` -> `specifier` (zero-alloc on hit)
+    /// so sibling configs with distinct `paths` mappings never cross-contaminate.
+    bare_targets: FxHashMap<u64, FxHashMap<Box<str>, Option<u32>>>,
     imports: Vec<Vec<u32>>,
     importers: Vec<Vec<u32>>,
     reaches: FxHashMap<(Box<[Box<str>]>, Box<[Box<str>]>), Reaches>,
@@ -357,15 +358,20 @@ impl Graph {
     /// `specifier`'s target from `file`, resolving what no file asked yet.
     fn target_of(&mut self, resolver: &Resolver<'_, GraphHost<'_>>, file: usize, specifier: &str) -> Option<u32> {
         let dir_dependent = resolver.settings.resolves_from_directory(specifier);
-        if !dir_dependent {
-            if let Some(&target) = self.bare_targets.get(specifier) {
+        *resolver.host.program.borrow_mut() = self.paths[file].to_path_buf();
+        let config_key = if !dir_dependent {
+            resolver.configuration_for(&QueryContext::once()).ok().map(|c| c.resolution_key(resolver.settings))
+        } else {
+            None
+        };
+        if let Some(ck) = config_key {
+            if let Some(&target) = self.bare_targets.get(&ck).and_then(|m| m.get(specifier)) {
                 return target;
             }
         }
         let directory = self.paths[file].parent()?.to_path_buf();
         let key = (directory, Box::<str>::from(specifier));
         if let Some(&target) = self.targets.get(&key) { return target }
-        *resolver.host.program.borrow_mut() = self.paths[file].to_path_buf();
         let (found, dir_independent) = if dir_dependent {
             (resolver.resolve_path(&key.0, specifier, &QueryContext::once()).ok().flatten(), false)
         } else {
@@ -373,7 +379,11 @@ impl Graph {
         };
         let target = found.and_then(|path| self.by_path.get(&reads::dep_path(&path)).copied());
         if dir_independent && !dir_dependent {
-            self.bare_targets.insert(key.1, target);
+            if let Some(ck) = config_key {
+                self.bare_targets.entry(ck).or_default().insert(key.1, target);
+            } else {
+                self.targets.insert(key, target);
+            }
         } else {
             self.targets.insert(key, target);
         }
@@ -605,6 +615,58 @@ impl Host for GraphHost<'_> {
 }
 
 impl Linter {
+    /// Pre-warms every module resolution profile's root graph (with export links
+    /// and `name_uses` indexed) so the first navigation request never pays a
+    /// cold workspace graph build. Returns true if any graph was newly built or
+    /// indexed.
+    pub fn warm_module_graphs(&self) -> bool {
+        let root = reads::dep_path(&self.root);
+        let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
+        let mut warmed = false;
+        let mut idx = 0u32;
+        while let Some(settings) = self.names.settings_at(idx) {
+            if !settings.config.files.is_empty() {
+                let key = (root.clone(), idx);
+                let slot = {
+                    let existing = self.module_graphs.graphs.read().expect("module graphs").get(&key).cloned();
+                    match existing {
+                        Some(slot) => slot,
+                        None => self.module_graphs.graphs.write().expect("module graphs")
+                            .entry(key.clone()).or_insert_with(|| Arc::new(RwLock::new(None))).clone(),
+                    }
+                };
+                let ready = slot.read().expect("module graph").as_ref()
+                    .is_some_and(|g| g.revision == revision && g.name_uses.is_some());
+                if !ready {
+                    let mut guard = slot.write().expect("module graph");
+                    let need_build = guard.as_ref().is_none_or(|g| g.revision != revision);
+                    if need_build {
+                        let old = guard.take();
+                        if let Ok(mut next) = self.fresh_graph(old, settings, &root, revision, true) {
+                            self.know_names(&mut next, settings, &root);
+                            let reach = Reach::Graph { files: next.by_path.clone(), listing: next.listing.clone(), resolving: next.resolving.clone() };
+                            self.module_graphs.reach.write().expect("program reach").insert(key, reach);
+                            *guard = Some(next);
+                            warmed = true;
+                        }
+                    } else if let Some(graph) = guard.as_mut() {
+                        if graph.name_uses.is_none() {
+                            self.know_names(graph, settings, &root);
+                            let reach = Reach::Graph { files: graph.by_path.clone(), listing: graph.listing.clone(), resolving: graph.resolving.clone() };
+                            self.module_graphs.reach.write().expect("program reach").insert(key, reach);
+                            warmed = true;
+                        }
+                    }
+                }
+                // Only warm the primary profile (`idx == 0`) — secondary profiles
+                // (`ts_require`, `ts_augmentation`) are rarely queried by nav.
+                break;
+            }
+            idx += 1;
+        }
+        warmed
+    }
+
     /// Whether `changed` files could change `ask`'s answer: they are files
     /// of its program, or what chose or resolved them (or failed to list
     /// them) `sees` them. Without a graph to ask, they could.

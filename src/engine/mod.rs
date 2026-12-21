@@ -657,17 +657,17 @@ impl LintRun<'_> {
     /// [`Self::lint`] with only the rules `only` marks.
     pub(crate) fn lint_only(&self, path: &Path, text: &str, only: &[bool]) -> Vec<Diagnostic> {
         let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
-        let found = crate::parts::linting(path, || self.linter.lint_rules_at(&self.programs, jobs, path, text, Some(only), None, None));
+        let found = crate::parts::linting(path, || self.linter.lint_rules_at(&self.programs, jobs, path, text, Some(only), None, None, &[]));
         self.programs.lint_ended(&self.linter.units);
         found
     }
 
     /// [`Self::lint_only`], evaluating only nodes whose span covers at least
-    /// one byte offset in sorted `offsets` (used by cursor navigation).
-    pub(crate) fn lint_only_at(&self, path: &Path, text: &str, only: &[bool], offsets: &[usize]) -> Vec<Diagnostic> {
-        if offsets.is_empty() { return Vec::new() }
+    /// one byte offset in sorted `offsets` (plus any `seeds` fields).
+    pub(crate) fn lint_only_at_with_seeds(&self, path: &Path, text: &str, only: &[bool], offsets: &[usize], seeds: &[navigation::Seed]) -> Vec<Diagnostic> {
+        if offsets.is_empty() && seeds.is_empty() { return Vec::new() }
         let jobs = self.rule_jobs.load(std::sync::atomic::Ordering::Relaxed);
-        let found = crate::parts::linting(path, || self.linter.lint_rules_at(&self.programs, jobs, path, text, Some(only), None, Some(offsets)));
+        let found = crate::parts::linting(path, || self.linter.lint_rules_at(&self.programs, jobs, path, text, Some(only), None, Some(offsets), seeds));
         self.programs.lint_ended(&self.linter.units);
         found
     }
@@ -726,20 +726,24 @@ impl Linter {
 
     fn carry_run(&self, previous: Option<Carried>, editor: bool) -> LintRun<'_> {
         let revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
-        let Some(previous) = previous.and_then(|Carried(arc)| std::sync::Arc::try_unwrap(arc).ok()) else {
+        let Some(Carried(arc)) = previous else {
             let mut programs = program::Snapshot::new(revision);
             if editor { programs.editor = Some(Default::default()); }
             return LintRun { linter: self, programs: std::sync::Arc::new(programs), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) };
         };
         let mut stale: crate::fx_hash::FxHashMap<u64, Option<Stale>> = Default::default();
-        let mut programs = previous.carry(revision, &mut |at, reads, path| {
+        let mut keep = |at: u64, reads: Option<&Reads>, path: Option<&Path>| {
             let Some(stale) = stale.entry(at).or_insert_with(|| self.changed_since(at).map(|changed| {
                 let (paths, stayed): (Vec<_>, Vec<_>) = changed.into_iter().unzip();
                 // Carried answers hold the changed files' node ids.
                 Stale::judging(&paths, &stayed, true)
             })) else { return false };
             path.is_none_or(|path| !stale.files.contains(path) && !stale.holding.contains(path)) && reads.is_none_or(|reads| !self.is_stale(stale, reads))
-        });
+        };
+        let mut programs = match std::sync::Arc::try_unwrap(arc) {
+            Ok(previous) => previous.carry(revision, &mut keep),
+            Err(shared) => shared.carry_ref(revision, &mut keep),
+        };
         if editor { programs.editor.get_or_insert_with(Default::default); } else { programs.editor = None; }
         LintRun { linter: self, programs: std::sync::Arc::new(programs), rule_jobs: std::sync::atomic::AtomicUsize::new(self.rule_jobs()) }
     }
@@ -1090,6 +1094,36 @@ impl Linter {
         reads.holds(&mut |dep| self.holds(dep), &mut |scan| self.scan_holds(scan))
     }
 
+    /// Incremental [`Self::reads_hold`] given a previously verified
+    /// `(prev_rev, prev_ov)` state: checks only files changed since then when
+    /// both invalidation and overlay logs reach back far enough, else falls
+    /// back to [`Self::reads_hold`].
+    pub(super) fn reads_hold_since(&self, prev_rev: u64, prev_ov: u64, reads: &Reads) -> bool {
+        let cur_rev = self.revision();
+        let cur_ov = reads::overlays_changed();
+        if prev_rev == cur_rev && prev_ov == cur_ov {
+            return true;
+        }
+        if let (Some(rev_changed), Some(ov_changed)) = (self.changed_since(prev_rev), reads::overlays_changed_since(prev_ov)) {
+            let mut paths: Vec<PathBuf> = Vec::with_capacity(rev_changed.len() + ov_changed.len());
+            let mut stayed: Vec<bool> = Vec::with_capacity(rev_changed.len() + ov_changed.len());
+            for (path, s) in rev_changed.into_iter().chain(ov_changed) {
+                match paths.iter().position(|p| p == &path) {
+                    Some(i) => stayed[i] &= s,
+                    None => {
+                        paths.push(path);
+                        stayed.push(s);
+                    }
+                }
+            }
+            if paths.is_empty() {
+                return true;
+            }
+            return !self.is_stale(&Stale::new(&paths, &stayed), reads);
+        }
+        self.reads_hold(reads)
+    }
+
     pub fn scan_holds(&self, scan: &reads::Scan) -> bool {
         scan.holds(|path| self.passes(path, reads::read_unrecorded(path).0.as_deref(), &scan.test))
     }
@@ -1204,7 +1238,7 @@ impl Linter {
 
     /// `ask` on a world over `unit` alone.
     fn alone_on<T>(&self, unit: &units::Unit, ask: impl for<'w> FnOnce(&'w world::LintWorld<'w>, &'w units::Unit) -> T) -> T {
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None, nav_names: None };
         let native = unit.parsed.front.map(|front| self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone()));
         let memo = AttrMemo::default();
         let reindented = RefCell::default();
@@ -1225,7 +1259,7 @@ impl Linter {
         let names = &self.names;
         let tree = &unit.parsed.tree;
         if !tree.nodes.iter().any(|node| names.kinds.get(node.matcher as usize).is_some_and(|kind| !kind.opaque.is_empty())) { return Vec::new() }
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None, nav_names: None };
         let native = unit.parsed.front.map(|front| self.native_facts(front, tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone()));
         let memo = AttrMemo::default();
         let reindented = RefCell::default();
@@ -1270,7 +1304,7 @@ impl Linter {
     fn mentions_global(&self, path: &Path, name: &str) -> bool {
         use crate::names::modules::index::PublicationKind;
         let Some(unit) = self.unit_quiet(path, None).1 else { return true };
-        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None };
+        let run = Run { path: &unit.path, lang: unit.lang, text: &unit.text, lines: unit.lines(), file: &unit.rel, active: &[], settings: None, met: None, offsets: None, nav_names: None };
         let native = unit.parsed.front.map(|front| {
             self.native_facts(front, &unit.parsed.tree, &run, (&*unit.path, Path::new(&unit.rel)), unit.parsed.state.clone())
         });
@@ -1478,12 +1512,13 @@ impl Linter {
 
     /// A lint with the rules `only` marks (`None`: all).
     fn lint_rules(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&Meeting>) -> Vec<Diagnostic> {
-        self.lint_rules_at(programs, rule_jobs, path, text, only, met, None)
+        self.lint_rules_at(programs, rule_jobs, path, text, only, met, None, &[])
     }
 
     /// [`Self::lint_rules`], optionally restricting evaluation to nodes covering
-    /// at least one sorted byte offset in `offsets`.
-    fn lint_rules_at(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&Meeting>, offsets: Option<&[usize]>) -> Vec<Diagnostic> {
+    /// at least one sorted byte offset in `offsets` (plus any `seeds` fields).
+    #[allow(clippy::too_many_arguments)]
+    fn lint_rules_at(&self, programs: &program::Snapshot, rule_jobs: usize, path: &Path, text: &str, only: Option<&[bool]>, met: Option<&Meeting>, offsets: Option<&[usize]>, seeds: &[navigation::Seed]) -> Vec<Diagnostic> {
         let rel = self.relative(path);
         if self.ignores.matches(&rel) {
             return Vec::new();
@@ -1598,11 +1633,6 @@ impl Linter {
                 }
             }
         }
-        let lines = LineIndex::new(text);
-        let file = rel.to_string_lossy().replace('\\', "/");
-        let run = Run { path, lang, text, lines: &lines, file: &file, active: &active, settings: settings.as_deref(), met, offsets };
-        let mut out = Vec::new();
-
         let overlays: Vec<bool> = self.reach.iter().map(|r| r.iter().zip(&targets).any(|(r, t)| *r && *t)).collect();
         // One tree per file: where a front end reads the file, its tree with
         // the pattern layers grafted in; elsewhere the pattern layers' own.
@@ -1610,6 +1640,76 @@ impl Linter {
             true => accepting.map(|index| (index, &self.grammar.natives[index])),
             false => None,
         };
+        let file = rel.to_string_lossy().replace('\\', "/");
+        // Navigation queries (`offsets.is_some()`, non-editor) reuse the cached
+        // full tree, line index, and resolved names across unseen-symbol asks.
+        if let (Some(offsets), Some((index, _))) = (offsets.filter(|_| programs.editor.is_none() && met.is_none()), front) {
+            let groups = self.rule_groups(&active, text.len(), rule_jobs);
+            if groups.len() <= 1 {
+                let lint_revision = self.invalidation.load(std::sync::atomic::Ordering::Acquire);
+                let content_hash = reads::hash_bytes(text.as_bytes());
+                let plan_key = std::hash::BuildHasher::hash_one(
+                    &crate::fx_hash::FxBuild::default(),
+                    &(lang, index, wants_layers, &overlays, !rule_layers, &token_kinds),
+                );
+                if let Ok(nav) = programs.nav_parsed(lint_revision, path, content_hash, plan_key, text, || {
+                    self.parse(path, text, units::ParsePlan { lang, front: Some(index), layers: wants_layers, overlays: &overlays, child_layers: !rule_layers, tokens: &token_kinds, recover: true })
+                }) {
+                    let tree = &nav.parsed.tree;
+                    let combined_offsets: std::borrow::Cow<'_, [usize]> = if seeds.is_empty() {
+                        std::borrow::Cow::Borrowed(offsets)
+                    } else {
+                        let mut merged = offsets.to_vec();
+                        for (id, node) in tree.nodes.iter().enumerate() {
+                            for (matcher, label, filter) in seeds {
+                                if node.matcher == *matcher {
+                                    for child in tree.fields(id as u32, *label) {
+                                        let child_node = &tree.nodes[child as usize];
+                                        if let Some(want) = filter.as_deref() {
+                                            if text.get(child_node.start as usize..child_node.end as usize) != Some(want) {
+                                                continue;
+                                            }
+                                        }
+                                        merged.push(child_node.start as usize);
+                                    }
+                                }
+                            }
+                        }
+                        merged.sort_unstable();
+                        merged.dedup();
+                        std::borrow::Cow::Owned(merged)
+                    };
+                    if combined_offsets.is_empty() {
+                        return Vec::new();
+                    }
+                    let mut out = Vec::new();
+                    let run = Run {
+                        path,
+                        lang,
+                        text,
+                        lines: &nav.lines,
+                        file: &file,
+                        active: &active,
+                        settings: settings.as_deref(),
+                        met: None,
+                        offsets: Some(&combined_offsets),
+                        nav_names: Some(&nav.names),
+                    };
+                    let facts = self.native_facts(index, tree, &run, (path, &rel), nav.parsed.state.clone());
+                    let dirty = crate::footprint::Dirty::default();
+                    if !reads::is_tracking() {
+                        let _ = crate::parts::quiet(|| self.check_tree(tree, &run, programs, Some(&*facts), &mut out, None, dirty));
+                    } else {
+                        let (_, own) = reads::track(|| self.check_tree(tree, &run, programs, Some(&*facts), &mut out, None, dirty));
+                        reads::note_group(&std::sync::Arc::new(own));
+                    }
+                    return out;
+                }
+            }
+        }
+        let lines = LineIndex::new(text);
+        let run = Run { path, lang, text, lines: &lines, file: &file, active: &active, settings: settings.as_deref(), met, offsets, nav_names: None };
+        let mut out = Vec::new();
         let mut pattern_tree = wants_layers;
         let mut fallback_active = None;
         if let Some((index, _)) = front {
@@ -1910,6 +2010,11 @@ impl Linter {
         // fixes never changes what another sees, so rules can run apart.
         let reindented: Vec<RefCell<HashMap<usize, String>>> = self.rules.iter().map(|_| RefCell::default()).collect();
         let memo = AttrMemo::default();
+        if let Some(slot) = run.nav_names {
+            if let Some(cached) = slot.get() {
+                memo.seed_names(cached.clone());
+            }
+        }
         let no_reindent = RefCell::default();
         let tree_ctx = self.tree_ctx(run.lang, tree, (run.text, run.lines, run.file), &memo, &no_reindent, native);
         let world = world::LintWorld::in_run(self, run.path, tree_ctx, programs);
@@ -2121,6 +2226,15 @@ impl Linter {
                 let read = crate::footprint::end(outer);
                 if applied && !indented {
                     results[id as usize] = Some(editing::NodeResult { read, linked: linked_here, found: out[before..].to_vec() });
+                }
+            }
+        }
+        if let Some(slot) = run.nav_names {
+            if slot.get().is_none() {
+                if let Some(cached) = memo.names_cached() {
+                    if cached.value.complete {
+                        let _ = slot.set(cached);
+                    }
                 }
             }
         }
@@ -2378,6 +2492,8 @@ struct Run<'a> {
     /// When set, evaluate rules only on nodes covering at least one sorted
     /// byte offset in this slice.
     offsets: Option<&'a [usize]>,
+    /// Shared resolved-names slot for cached navigation parses.
+    nav_names: Option<&'a std::sync::OnceLock<reads::Cached<std::sync::Arc<crate::names::Resolved>>>>,
 }
 
 impl Run<'_> {

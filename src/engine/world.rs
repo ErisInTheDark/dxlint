@@ -1029,7 +1029,10 @@ impl<'a> Files<'a> {
             // By the settings' place, not address: answers keyed by it outlive the process ([`super::cache`]).
             let place = self.0.linter.names.settings_place(context.settings);
             let program = std::hash::BuildHasher::hash_one(&crate::fx_hash::FxBuild::default(), (&context.anchor, place));
-            let load = || self.0.linter.programs.paths(context.clone(), self.0.revision(), |reads| self.0.linter.reads_hold(reads), || {
+            let load = || self.0.linter.programs.paths(context.clone(), self.0.revision(), |prev, reads| match prev {
+                Some((prev_rev, prev_ov)) => self.0.linter.reads_hold_since(prev_rev, prev_ov, reads),
+                None => self.0.linter.reads_hold(reads),
+            }, || {
                 let question = QueryContext::once();
                 let answer = match program_inputs(selected, &self, &question) {
                     Known::Yes(paths) => Known::Yes(self.pulled_inputs(selected, paths, &question)),
@@ -2651,10 +2654,17 @@ impl<'a> Files<'a> {
                 super::reads::Dep::Outside(path, bodies) => **path == *self.0.path && bodies.hash != current_hash,
                 _ => false,
             };
-            let load = || self.0.linter.programs.catalog(key.clone(), self.0.revision(), self.0.ctx.profile, (self.0.path, current_hash), |reads| reads.holds(
-                &mut |dep| !linted_differs(dep) && dep.holds(),
-                &mut |scan| !scan.files.any(&mut |dep| linted_differs(dep)) && self.0.linter.scan_holds(scan),
-            ), || match self.0.complete_attribute(|| {
+            let load = || self.0.linter.programs.catalog(key.clone(), self.0.revision(), self.0.ctx.profile, (self.0.path, current_hash), |prev, reads| {
+                if let Some((prev_rev, prev_ov)) = prev {
+                    if self.0.linter.reads_hold_since(prev_rev, prev_ov, reads) {
+                        return true;
+                    }
+                }
+                reads.holds(
+                    &mut |dep| !linted_differs(dep) && dep.holds(),
+                    &mut |scan| !scan.files.any(&mut |dep| linted_differs(dep)) && self.0.linter.scan_holds(scan),
+                )
+            }, || match self.0.complete_attribute(|| {
                 let Known::Yes((paths, listing, _)) = self.input_paths(selected) else { return Known::Unknown };
                 let Known::Yes((declarations, texts)) = self.catalog_declarations(selected, classes, &paths, &listing, semantic) else { return Known::Unknown };
                 Known::Yes(super::program::Catalog::new(declarations, texts))

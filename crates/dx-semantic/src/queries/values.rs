@@ -16,6 +16,7 @@ pub(super) static FUNCTIONS: &[QueryFunction] = &[
     QueryFunction { name: "member_call_parameters", arity: 2, call: member_parameters },
     QueryFunction { name: "value_member", arity: 2, call: member },
     QueryFunction { name: "value_lookup", arity: 2, call: lookup },
+    QueryFunction { name: "value_member_sites", arity: 2, call: member_sites },
     QueryFunction { name: "value_member_optional", arity: 2, call: member_optional },
     QueryFunction { name: "value_key", arity: 1, call: value_key },
     QueryFunction { name: "value_keys", arity: 1, call: value_keys },
@@ -306,6 +307,32 @@ fn lookup(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<V
     let Some(argument) = args.first() else { return Known::Unknown };
     let Known::Yes(key) = query_key(semantic, at, argument) else { return Known::Unknown };
     lookup_in(semantic, semantic.values().values(at), &key)
+}
+
+/// Declaration `{file, node, kind, name}` sites of member `key` on `at`,
+/// without evaluating the member's value or source flags.
+fn member_sites(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) -> Known<Value<'static>> {
+    let Some(argument) = args.first() else { return Known::Unknown };
+    let Known::Yes(key) = query_key(semantic, at, argument) else { return Known::Unknown };
+    member_sites_in(semantic, semantic.values().values(at), &key)
+}
+
+pub(super) fn member_sites_in(semantic: &Semantic<'_>, value: NodeValue, key: &Key) -> Known<Value<'static>> {
+    let values = semantic.values();
+    let Known::Yes(rows) = values.keyed_members(&value, key) else { return Known::Unknown };
+    let mut sites = Vec::new();
+    for row in rows.into_iter().flatten() {
+        for source in &row.sources {
+            if let Target::Node(node) = source.site.target {
+                if let Some(site) = super::handles::site_record(semantic, node) {
+                    if !sites.contains(&site) {
+                        sites.push(site);
+                    }
+                }
+            }
+        }
+    }
+    Known::Yes(Value::list(sites))
 }
 
 /// Whether some alternative of `at`'s value has member `key` as a declared

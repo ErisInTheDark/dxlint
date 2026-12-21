@@ -27,13 +27,17 @@ use crate::fx_hash::FxHashMap;
 
 /// `DXLINT_NAV_WHY=1`: logs why `references` returned `None` or how many candidate
 /// files it checked, to stderr.
-fn nav_why() -> bool {
+pub(super) fn nav_why() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("DXLINT_NAV_WHY").is_some())
 }
 
+/// One seed specification `(matcher, field_label, optional_exact_text)` used
+/// to discover locally renamed bindings in narrowed candidate files.
+pub(super) type Seed = (u32, u16, Option<Box<str>>);
+
 /// Above this many files to verify, a search answers unknown instead.
-pub const MAX_CANDIDATE_FILES: usize = 350;
+pub const MAX_CANDIDATE_FILES: usize = 2000;
 
 /// Definition answers by cursor kept before [`NavCache`] starts over.
 const OFFSETS_KEPT: usize = 2048;
@@ -54,6 +58,7 @@ struct NavEntry {
     defs: Arc<[Definition]>,
     reads: Arc<Reads>,
     verified_rev: Arc<AtomicU64>,
+    verified_ov: Arc<AtomicU64>,
     fresh: bool,
 }
 
@@ -86,17 +91,21 @@ impl NavCache {
 
     fn get_name(&self, linter: &Linter, run: &LintRun<'_>, rel: &str, name: &str, content: u64) -> Option<Arc<[Definition]>> {
         let rev = linter.revision();
+        let ov = reads::overlays_changed();
         let found = {
             let guard = self.by_name.read().expect("nav cache");
             guard.get(&(rel.to_owned(), name.to_owned())).cloned()
         };
         if let Some(entry) = found {
             if entry.content == content {
-                if entry.verified_rev.load(Ordering::Relaxed) == rev {
+                let prev_rev = entry.verified_rev.load(Ordering::Relaxed);
+                let prev_ov = entry.verified_ov.load(Ordering::Relaxed);
+                if prev_rev == rev && prev_ov == ov {
                     return Some(entry.defs);
                 }
-                if linter.reads_hold(&entry.reads) {
+                if linter.reads_hold_since(prev_rev, prev_ov, &entry.reads) {
                     entry.verified_rev.store(rev, Ordering::Relaxed);
+                    entry.verified_ov.store(ov, Ordering::Relaxed);
                     return Some(entry.defs);
                 }
             }
@@ -108,6 +117,7 @@ impl NavCache {
                 defs: defs.clone(),
                 reads,
                 verified_rev: Arc::new(AtomicU64::new(rev)),
+                verified_ov: Arc::new(AtomicU64::new(ov)),
                 fresh: false,
             };
             self.by_name.write().expect("nav cache").insert((rel.to_owned(), name.to_owned()), entry);
@@ -117,9 +127,17 @@ impl NavCache {
     }
 
     fn put_name(&self, rel: String, name: String, content: u64, defs: Arc<[Definition]>, reads: Arc<Reads>, rev: u64) {
+        let ov = reads::overlays_changed();
         self.by_name.write().expect("nav cache").insert(
             (rel, name),
-            NavEntry { content, defs, reads, verified_rev: Arc::new(AtomicU64::new(rev)), fresh: true },
+            NavEntry {
+                content,
+                defs,
+                reads,
+                verified_rev: Arc::new(AtomicU64::new(rev)),
+                verified_ov: Arc::new(AtomicU64::new(ov)),
+                fresh: true,
+            },
         );
         self.dirty.store(true, Ordering::Relaxed);
     }
@@ -264,12 +282,12 @@ impl Linter {
     /// `kind`'s rule answers in `text`: per node, the one defined last, as
     /// `(start, end, payload)` in text order. With `offsets` (sorted), only
     /// nodes covering one of them.
-    fn navigation_answers(&self, run: &LintRun<'_>, path: &Path, text: &str, kind: fn(&RuleKind) -> bool, offsets: Option<&[usize]>) -> Vec<(usize, usize, Value)> {
+    fn navigation_answers(&self, run: &LintRun<'_>, path: &Path, text: &str, kind: fn(&RuleKind) -> bool, offsets: Option<&[usize]>, seeds: &[Seed]) -> Vec<(usize, usize, Value)> {
         let only: Vec<bool> = self.rules.iter().map(|rule| kind(&rule.kind)).collect();
-        if !only.contains(&true) || offsets.is_some_and(<[usize]>::is_empty) { return Vec::new() }
+        if !only.contains(&true) || (offsets.is_some_and(<[usize]>::is_empty) && seeds.is_empty()) { return Vec::new() }
         let order: HashMap<&str, usize> = self.rules.iter().enumerate().map(|(i, rule)| (rule.name.as_str(), i)).collect();
         let found = match offsets {
-            Some(offsets) => run.lint_only_at(path, text, &only, offsets),
+            Some(offsets) => run.lint_only_at_with_seeds(path, text, &only, offsets, seeds),
             None => run.lint_only(path, text, &only),
         };
         let mut by_node: HashMap<(usize, usize), (usize, Value)> = HashMap::new();
@@ -287,7 +305,7 @@ impl Linter {
     /// Every node's `definition` answer in `text` (all nodes, or with
     /// `offsets` the innermost one covering each offset).
     pub fn definitions(&self, run: &LintRun<'_>, path: &Path, text: &str, offsets: Option<&[usize]>) -> Vec<Definition> {
-        let answers = self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::Definition), offsets);
+        let answers = self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::Definition), offsets, &[]);
         let all = answers.iter().map(|(start, end, payload)| Definition::read(*start, *end, payload, &self.root));
         let Some(offsets) = offsets else { return all.collect() };
         let all: Vec<Definition> = all.collect();
@@ -299,6 +317,35 @@ impl Linter {
             }
         }
         innermost
+    }
+
+    /// `definition` answers for seed `(matcher, field, text?)` child nodes in
+    /// `text`, cached in `NavCache` so repeated default-export queries reuse
+    /// them across candidate files.
+    fn cached_seed_definitions(&self, run: &LintRun<'_>, file: &Path, rel: &str, text: &str, content: u64, seeds: &[Seed], seed_key: &str) -> Vec<Definition> {
+        if seeds.is_empty() { return Vec::new() }
+        if let Some(defs) = self.nav_cache.get_name(self, run, rel, seed_key, content) {
+            return defs.to_vec();
+        }
+        let rev = self.revision();
+        let (computed, mut reads) = reads::track(|| {
+            let answers = self.navigation_answers(run, file, text, |kind| matches!(kind, RuleKind::Definition), Some(&[]), seeds);
+            answers.iter().map(|(start, end, payload)| Definition::read(*start, *end, payload, &self.root)).collect::<Vec<_>>()
+        });
+        let mut target_files: Vec<PathBuf> = computed.iter()
+            .flat_map(|d| d.places.iter().map(|p| p.file.clone()))
+            .filter(|p| p != file)
+            .collect();
+        target_files.sort_unstable();
+        target_files.dedup();
+        for target in target_files {
+            let (_, hash) = run.programs.text(rev, &target);
+            reads.deps.push(reads::Dep::Text(reads::dep_path(&target), hash));
+        }
+        if !computed.iter().any(|d| d.places.is_empty()) {
+            self.nav_cache.put_name(rel.to_owned(), seed_key.to_owned(), content, computed.clone().into(), Arc::new(reads), rev);
+        }
+        computed
     }
 
     /// Where the node at `offset` is defined; None when unknown.
@@ -372,14 +419,14 @@ impl Linter {
 
     /// Every node's `references` answer in `text`, raw, in text order.
     pub fn reference_answers(&self, run: &LintRun<'_>, path: &Path, text: &str) -> Vec<(usize, usize, Value)> {
-        self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::References), None)
+        self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::References), None, &[])
     }
 
     /// The references of the node at `offset`, sorted; None when unknown or
     /// `cancelled`.
     #[allow(clippy::too_many_arguments)]
     pub fn references(&self, run: &LintRun<'_>, path: &Path, text: &str, offset: usize, include_declaration: bool, texts: &(dyn Texts + Sync), cancelled: &(dyn Fn() -> bool + Sync)) -> Option<Vec<Place>> {
-        let answers = self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::References), Some(&[offset]));
+        let answers = self.navigation_answers(run, path, text, |kind| matches!(kind, RuleKind::References), Some(&[offset]), &[]);
         let (_, _, answer) = match answers.into_iter().filter(|(start, end, _)| *start <= offset && offset <= *end).min_by_key(|(start, end, _)| end - start) {
             Some(found) => found,
             None => {
@@ -406,9 +453,38 @@ impl Linter {
                 let files: Option<Vec<PathBuf>> = search.get("files").and_then(Value::as_array).map(|files| files.iter().filter_map(Value::as_str)
                     .map(|file| { let file = Path::new(file); normalize_path(&if file.is_absolute() { file.to_path_buf() } else { root.join(file) }) })
                     .collect());
+                let mut seed_key = String::new();
+                let seeds: Vec<Seed> = search.get("seed").and_then(Value::as_array).into_iter().flatten()
+                    .filter_map(|pair| {
+                        let arr = pair.as_array()?;
+                        let matcher_name = arr.first()?.as_str()?;
+                        let field_name = arr.get(1)?.as_str()?;
+                        let matcher = self.grammar.matcher(matcher_name)?;
+                        let label = self.grammar.labels.get(field_name)?;
+                        let text = arr.get(2).and_then(Value::as_str).map(Box::<str>::from);
+                        if seed_key.is_empty() { seed_key.push_str("\0seed:"); } else { seed_key.push(','); }
+                        seed_key.push_str(matcher_name);
+                        seed_key.push('.');
+                        seed_key.push_str(field_name);
+                        if let Some(t) = text.as_deref() {
+                            seed_key.push('=');
+                            seed_key.push_str(t);
+                        }
+                        Some((matcher, label, text))
+                    })
+                    .collect();
                 let local = search.get("local").filter(|local| local.is_array());
                 let skip: HashSet<PathBuf> = local.map(|_| normalize_path(path)).into_iter().collect();
-                let search = Search { targets: &targets, member: search.get("member").and_then(Value::as_bool).unwrap_or(false), skip: &skip, texts, cancelled };
+                let search = Search {
+                    targets: &targets,
+                    member: search.get("member").and_then(Value::as_bool).unwrap_or(false),
+                    top_level: search.get("top_level").and_then(Value::as_bool).unwrap_or(false),
+                    seeds: &seeds,
+                    seed_key: &seed_key,
+                    skip: &skip,
+                    texts,
+                    cancelled,
+                };
                 let mut found = places(local, root);
                 found.extend(search.run(self, run, names, files)?);
                 if include_declaration {
@@ -430,6 +506,13 @@ impl Linter {
 struct Search<'a> {
     targets: &'a [Place],
     member: bool,
+    /// Searching for a top-level non-member binding: unresolved member/index
+    /// holes (`obj["X"]`, `{ X }`) cannot reference a top-level binding directly.
+    top_level: bool,
+    /// Optional `(matcher, field, text?)` entries evaluated in candidate files
+    /// to find local aliases not spelling any of `names` (e.g. default imports).
+    seeds: &'a [Seed],
+    seed_key: &'a str,
     /// Files the answer already covers.
     skip: &'a HashSet<PathBuf>,
     texts: &'a (dyn Texts + Sync),
@@ -482,7 +565,7 @@ impl Search<'_> {
             let mut forwarded = Vec::new();
             let check_one = |file: &Path, names: &[String], local_found: &mut Vec<Place>| -> Option<Vec<String>> {
                 let Some(text) = self.texts.text(file) else { return Some(Vec::new()) };
-                if !names.iter().any(|name| contains_spelled(text.as_bytes(), name.as_bytes())) {
+                if self.seeds.is_empty() && !names.iter().any(|name| contains_spelled(text.as_bytes(), name.as_bytes())) {
                     return Some(Vec::new());
                 }
                 let rel = linter.relative(file).to_string_lossy().replace('\\', "/");
@@ -552,11 +635,27 @@ impl Search<'_> {
         let mut forwarded = Vec::new();
         let mut names: Vec<String> = names.to_vec();
         let mut done: HashSet<String> = HashSet::new();
+        if !self.seeds.is_empty() {
+            for definition in linter.cached_seed_definitions(run, file, rel, text, content, self.seeds, self.seed_key) {
+                if self.defines_target(&definition.places) {
+                    found.push(Place { file: file.to_path_buf(), start: definition.start, end: definition.end });
+                    if let Some(alias) = definition.alias {
+                        if !names.contains(&alias) {
+                            names.push(alias);
+                        }
+                    }
+                    forwarded.extend(definition.exported_as.clone());
+                }
+            }
+        }
         while !names.is_empty() {
             let mut aliases = Vec::new();
             for definition in linter.cached_definitions_for(run, file, rel, text, content, &names) {
                 if !names.iter().any(|name| name == definition.spelling(text)) { continue }
                 if definition.places.is_empty() {
+                    if self.top_level && definition.member {
+                        continue;
+                    }
                     if nav_why() { eprintln!("dxlint nav: ABORT empty places in {rel}@{}..{} spelling={:?}", definition.start, definition.end, definition.spelling(text)); }
                     return None;
                 }

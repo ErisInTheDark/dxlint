@@ -167,6 +167,16 @@ impl AttrMemo<'_> {
         self.names.get().map(|cached| cached.value.clone())
     }
 
+    /// The tree's resolved names with their reads, when resolved.
+    pub fn names_cached(&self) -> Option<crate::reads::Cached<std::sync::Arc<crate::names::Resolved>>> {
+        self.names.get().cloned()
+    }
+
+    /// Pre-populates the tree's resolved names from a run-cached entry.
+    pub fn seed_names(&self, cached: crate::reads::Cached<std::sync::Arc<crate::names::Resolved>>) {
+        let _ = self.names.set(cached);
+    }
+
     /// Rules are about to run on `node`.
     pub fn enter_node(&self, node: u32) {
         self.visit.set(self.visit.get() + 1);

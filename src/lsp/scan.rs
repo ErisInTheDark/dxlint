@@ -248,9 +248,11 @@ impl Shared {
         self.publish(out, &uri, None, json!([]));
     }
 
-    /// The editor has been idle: its last runs' answers (kept so the next
-    /// keystroke lints fast) go, and with them their memory. The next editor
-    /// lint starts cold. False (nothing done) while an editor lint runs.
+    /// The editor has been idle: its last editor lint runs' answers (per-file
+    /// node memories) go, freeing their memory. Warm navigation runs stay in
+    /// memory across pauses so unseen-symbol lookups never fall back to cold
+    /// (they are saved and released on config reload or server shutdown).
+    /// False (nothing done) while an editor lint runs.
     pub fn forget_editor_runs(&self) -> bool {
         let carried = {
             let mut editing = self.editing.lock().expect("lock");
@@ -258,9 +260,22 @@ impl Shared {
             std::mem::take(&mut editing.carried)
         };
         drop(carried);
-        self.save_nav_caches();
         crate::alloc::release();
         true
+    }
+
+    /// Pre-warms `linter`'s navigation state in the background: opens its
+    /// `.dxcache` (restoring saved programs, module graphs, and nav entries)
+    /// and ensures its primary module graph (with export links) is built and
+    /// ready before the first Find All References request arrives.
+    pub fn warm_nav(&self, linter: &Arc<Linter>) {
+        if self.closing.load(Ordering::Relaxed) { return }
+        if !linter.has_references() && !linter.has_definition() { return }
+        self.open_nav(linter);
+        if self.closing.load(Ordering::Relaxed) { return }
+        if linter.has_references() {
+            linter.warm_module_graphs();
+        }
     }
 
     /// Opens `linter`'s navigation run unless one is open, so its saved
@@ -344,15 +359,8 @@ impl Shared {
     }
 
     /// Saves navigation runs' accumulated program/module answers into `.dxcache`
-    /// and releases their snapshots.
-    pub fn save_nav_caches(&self) {
-        let entries = std::mem::take(&mut *self.nav_runs.lock().expect("lock"));
-        Self::save_nav_entries(entries, false);
-    }
-
-    /// [`Self::save_nav_caches`] as the server closes: the last save of
-    /// each cache, stamped when this process can vouch for what it holds
-    /// ([`crate::engine::cache::Stamp::at_close`]).
+    /// as the server closes: the last save of each cache, stamped when this
+    /// process can vouch for what it holds ([`crate::engine::cache::Stamp::at_close`]).
     pub fn save_nav_caches_closing(&self) {
         let entries = std::mem::take(&mut *self.nav_runs.lock().expect("lock"));
         let stamped_roots: HashSet<PathBuf> = entries.iter().map(|e| e.linter.root.clone()).collect();
@@ -514,12 +522,15 @@ impl<'a> Runs<'a> {
         self.0.iter().find(|(l, _)| std::ptr::eq(*l, linter)).map(|(_, run)| run)
     }
 
-    /// Ends the batch: the linters let go of the files it parsed, and the
-    /// memory goes back to the system.
+    /// Ends the batch: drops the batch's `LintRun`s and trims allocator pools.
+    /// Linters providing navigation keep their parsed units warm in memory so
+    /// unseen-symbol queries never re-parse the workspace from scratch.
     fn finish(self) {
         for (linter, run) in self.0 {
             drop(run);
-            linter.forget_units();
+            if !linter.has_references() && !linter.has_definition() {
+                linter.forget_units();
+            }
         }
         crate::alloc::trim();
         crate::alloc::release();
@@ -934,6 +945,15 @@ impl Scan {
             let stale = self.seed(&files);
             reindexed = stale.len();
             self.reindex(&stale, &runs);
+            // Warm navigation state (restoring `.dxcache` and building the
+            // primary module graph with export links) in the background so
+            // Find All References on any unseen symbol is warm from the start.
+            if self.current() && !self.shared.closing.load(Ordering::Relaxed) {
+                for linter in self.linters.all() {
+                    if !self.current() || self.shared.closing.load(Ordering::Relaxed) { break }
+                    self.shared.warm_nav(linter);
+                }
+            }
             if !self.full && data.iter().any(|run| !run.is_finished()) {
                 self.begin("gathering search data");
                 self.report("gathering search data".to_owned(), 0, 0);

@@ -8,7 +8,7 @@ use crate::names::question::{Handle, Known, NodeValue};
 use crate::semantic::Semantic;
 use crate::names::values::Key;
 
-use super::values::{lookup_in, member_key, member_parameters_in, project, project_path, project_traits, project_with, source_value, trait_ids};
+use super::values::{lookup_in, member_key, member_parameters_in, member_sites_in, project, project_path, project_traits, project_with, source_value, trait_ids};
 use super::QueryFunction;
 
 const FIELD: &str = "value_handle";
@@ -95,6 +95,10 @@ static HANDLES: &[HandleFunction] = &[
     HandleFunction { name: "value_at", call: project_path },
     HandleFunction { name: "value_lookup", call: |semantic, value, args| match handle_key(semantic, &value, args.first()) {
         Some(key) => lookup_in(semantic, value, &key),
+        None => Known::Unknown,
+    } },
+    HandleFunction { name: "value_member_sites", call: |semantic, value, args| match handle_key(semantic, &value, args.first()) {
+        Some(key) => member_sites_in(semantic, value, &key),
         None => Known::Unknown,
     } },
     HandleFunction { name: "member_call_parameters", call: |semantic, value, args| match handle_key(semantic, &value, args.first()) {
@@ -416,16 +420,24 @@ fn signatures(semantic: &Semantic<'_>, value: NodeValue, _: &[Value<'static>]) -
     headers_of(semantic, value, crate::names::calls::InvokeKind::Call)
 }
 
-/// The values one constituent (a part handle, or a value of one leaf)
-/// inherits its members from, as handles in declaration order: declared
-/// bases (`members ... inherits`), a product's base, a primitive's apparent
-/// wrapper. `[]` when it has none; null when unknown or not one constituent.
+/// The values one value (a part handle, a single leaf, or an intersection of
+/// leaves such as a merged class and namespace) inherits its members from, as
+/// handles in declaration order: declared bases (`members ... inherits`), a
+/// product's base, a primitive's apparent wrapper. `[]` when it has none; null
+/// when unknown or a union of multiple arms.
 fn bases(semantic: &Semantic<'_>, value: NodeValue, _: &[Value<'static>]) -> Known<Value<'static>> {
     let NodeValue::Alternatives(rows) = value else { return Known::Unknown };
     let [row] = rows.as_slice() else { return Known::Unknown };
-    let [leaf] = row.as_slice() else { return Known::Unknown };
-    let Known::Yes(bases) = semantic.values().bases(*leaf) else { return Known::Unknown };
-    Known::Yes(Value::list(bases.into_iter().map(|base| handle(semantic, base)).collect()))
+    if row.is_empty() { return Known::Unknown }
+    let mut out = Vec::new();
+    for &leaf in row {
+        let Known::Yes(bases) = semantic.values().bases(leaf) else { return Known::Unknown };
+        for base in bases {
+            let h = handle(semantic, base);
+            if !out.contains(&h) { out.push(h) }
+        }
+    }
+    Known::Yes(Value::list(out))
 }
 
 /// [`signatures`] for `new`.
@@ -672,7 +684,7 @@ fn sources_record(combine: &str, sites: Vec<Value<'static>>) -> Value<'static> {
 }
 
 /// `{file, node, kind, name}` for a node of any program file.
-fn site_record(semantic: &Semantic<'_>, node: crate::names::question::NodeRef) -> Option<Value<'static>> {
+pub(super) fn site_record(semantic: &Semantic<'_>, node: crate::names::question::NodeRef) -> Option<Value<'static>> {
     let tree = semantic.world.tree(node.file)?;
     let matcher = semantic.world.grammar().matchers.get(tree.nodes.get(node.node as usize)?.matcher as usize)?;
     Some(Value::record(vec![
@@ -706,7 +718,7 @@ fn declared_name(semantic: &Semantic<'_>, node: crate::names::question::NodeRef)
 }
 
 /// A `{file, node}` site record's numbers.
-fn site_of(site: &Value<'static>) -> Option<(u32, u32)> {
+pub(super) fn site_of(site: &Value<'static>) -> Option<(u32, u32)> {
     let Value::Record(fields) = site else { return None };
     let number = |name: &str| fields.iter().find(|(key, _)| &**key == name).and_then(|(_, value)| match value {
         Value::Num(n) if *n >= 0.0 && n.fract() == 0.0 && *n <= f64::from(u32::MAX) => Some(*n as u32),

@@ -1002,7 +1002,12 @@ struct Buffers {
     /// Every path this process ever read through an overlay: results saved
     /// from them may say what no disk listing shows ([`ever_overlaid`]).
     ever: std::collections::HashSet<PathBuf>,
+    /// Recent overlay mutations `(seq, path, stayed)`, capped so incremental
+    /// staleness checks can skip rescanning disk on single-file edits.
+    history: std::collections::VecDeque<(u64, PathBuf, bool)>,
 }
+
+const OVERLAY_HISTORY_KEPT: usize = 256;
 
 impl Buffers {
     fn index(&mut self, path: &Path, add: bool) {
@@ -1055,9 +1060,14 @@ fn buffers() -> &'static RwLock<Buffers> {
 }
 
 /// Changes [`buffers`], counted in [`overlays_changed`] once done.
-fn change_buffers(change: impl FnOnce(&mut Buffers)) {
-    change(&mut buffers().write().expect("buffers lock"));
-    OVERLAYS.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+fn change_buffers(path: &Path, stayed: bool, change: impl FnOnce(&mut Buffers)) {
+    let mut guard = buffers().write().expect("buffers lock");
+    change(&mut guard);
+    let seq = OVERLAYS.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
+    guard.history.push_back((seq, path.to_path_buf(), stayed));
+    if guard.history.len() > OVERLAY_HISTORY_KEPT {
+        guard.history.pop_front();
+    }
 }
 
 /// Changes so far to what files read as through overlays: equal counts
@@ -1066,9 +1076,35 @@ pub fn overlays_changed() -> u64 {
     OVERLAYS.load(std::sync::atomic::Ordering::Acquire)
 }
 
+/// Every path whose overlay changed after `since`, with whether it stayed
+/// present throughout; `None` when the log no longer reaches back to `since`.
+pub fn overlays_changed_since(since: u64) -> Option<Vec<(PathBuf, bool)>> {
+    let now = overlays_changed();
+    if now == since {
+        return Some(Vec::new());
+    }
+    if now < since {
+        return None;
+    }
+    let guard = buffers().read().ok()?;
+    let newer: Vec<_> = guard.history.iter().filter(|(seq, ..)| *seq > since).collect();
+    if newer.len() as u64 != now.saturating_sub(since) {
+        return None;
+    }
+    let mut changed: Vec<(PathBuf, bool)> = Vec::new();
+    for (_, path, stayed) in newer {
+        match changed.iter_mut().find(|(seen, _)| seen == path) {
+            Some((_, all)) => *all &= *stayed,
+            None => changed.push((path.clone(), *stayed)),
+        }
+    }
+    Some(changed)
+}
+
 /// From now on, `path` reads as `text` (an unsaved editor buffer).
 pub fn set_buffer(path: &Path, text: &str) {
-    change_buffers(|buffers| {
+    let existed = path.is_file();
+    change_buffers(path, existed, |buffers| {
         buffers.ever.insert(path.to_path_buf());
         if buffers.texts.insert(path.to_path_buf(), text.into()).is_none() {
             buffers.index(path, true);
@@ -1096,7 +1132,7 @@ static STARTED: OnceLock<std::time::SystemTime> = OnceLock::new();
 
 /// `path` reads from disk again, also when it was hidden.
 pub fn drop_buffer(path: &Path) {
-    change_buffers(|buffers| {
+    change_buffers(path, false, |buffers| {
         if buffers.texts.remove(path).is_some() {
             buffers.index(path, false);
         }
@@ -1110,7 +1146,7 @@ pub fn buffer(path: &Path) -> Option<Arc<str>> {
 
 /// From now on, `path` reads as absent, whatever is on disk.
 pub fn hide_file(path: &Path) {
-    change_buffers(|buffers| {
+    change_buffers(path, false, |buffers| {
         buffers.ever.insert(path.to_path_buf());
         buffers.hidden.insert(path.to_path_buf());
     });
@@ -1801,6 +1837,13 @@ fn link_hash(target: Option<&Path>) -> u64 {
     target.map_or(MISSING, |target| hash_bytes(target.as_os_str().as_encoded_bytes()))
 }
 
+fn strip_verbatim(path: PathBuf) -> PathBuf {
+    match path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        Some(plain) if !plain.starts_with("UNC\\") => PathBuf::from(plain),
+        _ => path,
+    }
+}
+
 fn resolve_link(dir: &Path) -> Option<PathBuf> {
     /// Links to links, as far as a resolver follows them.
     const MAX_HOPS: usize = 8;
@@ -1810,11 +1853,21 @@ fn resolve_link(dir: &Path) -> Option<PathBuf> {
         touch_probed(&at);
         let Ok(target) = std::fs::read_link(&at) else { break };
         // Junctions answer in the verbatim form (`\\?\C:\...`).
-        let target = match target.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
-            Some(plain) if !plain.starts_with("UNC\\") => PathBuf::from(plain),
-            _ => target,
+        let target = strip_verbatim(target);
+        let joined = if target.is_absolute() {
+            target
+        } else {
+            let parent = at.parent()?;
+            // A relative symlink target resolves against the real parent
+            // directory when an ancestor component is itself a link (e.g. a
+            // linked package whose own `node_modules` holds a relative link).
+            let base = if parent.ancestors().any(|anc| std::fs::read_link(anc).is_ok()) {
+                std::fs::canonicalize(parent).ok().map(strip_verbatim).unwrap_or_else(|| parent.to_path_buf())
+            } else {
+                parent.to_path_buf()
+            };
+            base.join(target)
         };
-        let joined = if target.is_absolute() { target } else { at.parent()?.join(target) };
         at = joined.components().fold(PathBuf::new(), |mut path, part| {
             match part {
                 std::path::Component::CurDir => {}

@@ -48,6 +48,10 @@ fn graph_question(semantic: &Semantic<'_>, at: Leaf, args: &[Value<'static>]) ->
             Known::Yes(_) => return Known::Yes(None),
             Known::Unknown => return Known::Unknown,
         },
+        Value::Record(_) => match super::handles::site_of(source) {
+            Some((file, _)) => ScopeRef { file, scope: 0 },
+            None => return Known::Yes(None),
+        },
         _ => return Known::Unknown,
     };
     Known::Yes(Some(GraphQuestion { module, stop, ignore }))
