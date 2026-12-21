@@ -1,5 +1,5 @@
 // Builds the release binaries the npm package ships into package/bin.
-//   node scripts/build-binaries.mjs [win32-x64|linux-x64|darwin-arm64 ...]   (default: all)
+//   node scripts/build-binaries.mjs [--tree <commit>] [win32-x64|linux-x64|darwin-arm64 ...]   (default: HEAD, all)
 //   node scripts/build-binaries.mjs --local   (npm run build:local)
 // --local builds this host's binary only, with the incremental `local`
 // profile (Cargo.toml): minutes after the first build, so checkouts linking
@@ -14,12 +14,16 @@
 // The Windows build uses the profile scripts/build-profile.mjs leaves: it runs
 // ~15% faster, and a stale profile only gains less.
 // One cargo run builds every target side by side, one job per target.
-// Building every platform stamps package/source.sha256; a partial build
-// removes the stamp, so publishing waits for a full one.
+// Release builds compile a git tree, never the worktree: `--tree <commit>`
+// (default HEAD) is exported into target/binsrc and built there, so edits
+// nobody committed (another agent's, mid-build ones) never ship. Building
+// every platform stamps package/source.sha256 with that tree's source hash; a
+// partial build removes the stamp, so publishing waits for a full one.
+// --local builds the worktree: it is for trying uncommitted changes.
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { root, removeStamp, replaceFile, sourceHash, windowsProfile, writeStamp } from "./binary-sources.mjs";
+import { exportTree, root, removeStamp, replaceFile, sourceHash, treeOf, windowsProfile, writeStamp } from "./binary-sources.mjs";
 const platforms = {
   // The host build: it also refreshes target/release/dxlint.exe, for editors pointed there.
   "win32-x64": { target: "x86_64-pc-windows-msvc", built: "dxlint.exe", shipped: "dxlint-win32-x64.exe", env: windowsEnv, refresh: "dxlint.exe" },
@@ -27,10 +31,11 @@ const platforms = {
   "darwin-arm64": { target: "aarch64-apple-darwin", built: "dxlint", shipped: "dxlint-darwin-arm64", env: darwinEnv },
 };
 
-function windowsEnv() {
+function windowsEnv(sources) {
   if (process.platform !== "win32") throw new Error("win32-x64 builds on Windows only");
-  if (!fs.existsSync(windowsProfile)) return {};
-  return { CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: `-Cprofile-use=${windowsProfile.replaceAll("\\", "/")} -Cllvm-args=-pgo-warn-missing-function=false` };
+  const profile = path.join(sources, path.relative(root, windowsProfile));
+  if (!fs.existsSync(profile)) return {};
+  return { CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: `-Cprofile-use=${profile.replaceAll("\\", "/")} -Cllvm-args=-pgo-warn-missing-function=false` };
 }
 
 // rust-lld as ld64.lld, finding libSystem in the ziglang Python package.
@@ -52,20 +57,33 @@ function darwinEnv() {
 
 const args = process.argv.slice(2);
 const local = args.includes("--local");
+const treeAt = args.indexOf("--tree");
+const treeish = treeAt >= 0 ? args[treeAt + 1] : "HEAD";
+if (!treeish || treeish.startsWith("--")) throw new Error("--tree needs a commit or tree");
+const platformArgs = args.filter((arg, i) => arg !== "--local" && i !== treeAt && i !== treeAt + 1);
 const host = `${process.platform}-${process.arch}`;
 if (local && !platforms[host]) throw new Error(`no local build for ${host}; known: ${Object.keys(platforms).join(", ")}`);
-const wanted = local ? [host] : args;
+if (local && treeAt >= 0) throw new Error("--local builds the worktree; --tree is for release builds");
+const wanted = local ? [host] : platformArgs;
 for (const name of wanted) if (!platforms[name]) throw new Error(`unknown platform ${name}; known: ${Object.keys(platforms).join(", ")}`);
 const building = (wanted.length ? [...new Set(wanted)] : Object.keys(platforms)).map(name => ({ name, ...platforms[name] }));
 // The linker's temporary files stay in the workspace, like check.mjs's.
 const tmp = path.join(root, "target", "tmp");
 fs.mkdirSync(tmp, { recursive: true });
-const env = Object.assign({ ...process.env, TMP: tmp, TEMP: tmp }, ...building.map(platform => platform.env?.() ?? {}));
+const sources = local ? root : path.join(root, "target", "binsrc");
+let hash = null;
+if (!local) {
+  const tree = treeOf(treeish);
+  console.log(`building tree ${tree} (${treeish})`);
+  exportTree(tree, sources);
+  hash = sourceHash(tree);
+}
+// Outputs land in the workspace's target/ either way.
+const env = Object.assign({ ...process.env, TMP: tmp, TEMP: tmp, CARGO_TARGET_DIR: path.join(root, "target") }, ...building.map(platform => platform.env?.(sources) ?? {}));
 const profile = local ? "local" : "release";
-const hash = sourceHash();
 removeStamp();
 const result = spawnSync("cargo", ["build", "--profile", profile, "--locked", "--bin", "dxlint", "-j", String(building.length), ...building.flatMap(platform => ["--target", platform.target])],
-  { cwd: root, stdio: "inherit", env });
+  { cwd: sources, stdio: "inherit", env });
 if (result.status !== 0) process.exit(result.status ?? 1);
 for (const { name, target, built, shipped, refresh } of building) {
   const binary = path.join(root, "target", target, profile, built);
